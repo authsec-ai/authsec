@@ -131,16 +131,10 @@ var approvalKinds = map[string]approvalKindSpec{
 		               FROM agent_pending_change WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/agent-changes/%s/approve", reject: "/agent-changes/%s/reject",
 	},
-	ApprovalKindHistoryChange: {
-		table: "iga_history_approval", requester: "requested_by",
-		pending: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
-		                 requested_at, expires_at
-		            FROM iga_history_approval WHERE workspace_id = ? AND state = 'pending' AND expires_at > ?`,
-		breakGlass: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
-		                    requested_at, review_due_at
-		               FROM iga_history_approval WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
-		approve: "/history-approvals/%s/approve", reject: "/history-approvals/%s/reject",
-	},
+	// W9 history's own kind is declared with the history code
+	// (iga_history_changes.go): the inbox is SecOps code and names no IGA
+	// table in SQL (scripts/ci-iga-isolation-check.sh).
+	ApprovalKindHistoryChange: historyApprovalKind,
 }
 
 // approvalKindOrder is the order kinds are read in (stable output).
@@ -474,9 +468,9 @@ func RunBreakGlassReviewWorker(ctx context.Context, db *gorm.DB) {
 		return
 	}
 	for {
-		var wss []uuid.UUID
-		// TENANT-EXEMPT: the worker runs across workspaces (no request tenant) and lists workspace ids only; each workspace is read and written in its own workspace-bound transaction (tenancy.InWorkspace).
-		if err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil && ctx.Err() == nil {
+		// Each workspace is read and written in its own workspace-bound transaction (tenancy.InWorkspace).
+		wss, err := listWorkspaceIDs(ctx, db)
+		if err != nil && ctx.Err() == nil {
 			log.Printf("[second-person] list workspaces: %v", err)
 		}
 		for _, ws := range wss {

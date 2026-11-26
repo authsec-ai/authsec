@@ -957,3 +957,25 @@ func applyPendingChange(tx *gorm.DB, ws uuid.UUID, pc AgentPendingChange, approv
 	}
 	return fmt.Errorf("unknown pending change kind %q", pc.Kind)
 }
+
+// agentsByExecutionRole lists the agents (W7) with an IGA workload that runs
+// as roleARN. It lives with the agent identity model, which joins agent_alias
+// to the IGA estate, so remediation (SecOps code) names no IGA table
+// (scripts/ci-iga-isolation-check.sh).
+func agentsByExecutionRole(tx *gorm.DB, ws uuid.UUID, roleARN string) ([]uuid.UUID, error) {
+	var agents []uuid.UUID
+	err := tx.Raw(`SELECT DISTINCT al.agent_id FROM agent_alias al
+	    JOIN iga_workload w ON w.workspace_id = al.workspace_id AND al.source_table = 'iga_workload' AND al.source_id = w.id::text
+	   WHERE al.workspace_id = ? AND w.execution_role_arn = ? ORDER BY al.agent_id`, ws, roleARN).Scan(&agents).Error
+	return agents, err
+}
+
+// agentExecutionRoleARNs lists the execution roles of an agent's IGA
+// workloads (empty ones left out).
+func agentExecutionRoleARNs(tx *gorm.DB, ws, agentID uuid.UUID) ([]string, error) {
+	var arns []string
+	err := tx.Raw(`SELECT DISTINCT w.execution_role_arn FROM agent_alias al
+	    JOIN iga_workload w ON w.workspace_id = al.workspace_id AND al.source_table = 'iga_workload' AND al.source_id = w.id::text
+	   WHERE al.workspace_id = ? AND al.agent_id = ? AND w.execution_role_arn <> ''`, ws, agentID).Scan(&arns).Error
+	return arns, err
+}

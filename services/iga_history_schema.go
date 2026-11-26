@@ -56,7 +56,7 @@ func (p *txSchemaProbe) columns(table string) map[string]bool {
 		}
 	}
 	var names []string
-	if err := p.tx.Raw(`SELECT attname::text FROM pg_attribute
+	if err := p.tx.Raw(`SELECT attname::text FROM pg_catalog.pg_attribute
 	                     WHERE attrelid = to_regclass(?) AND attnum > 0 AND NOT attisdropped`, "public."+table).
 		Scan(&names).Error; err != nil {
 		p.err = err
