@@ -16865,3 +16865,271 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
+
+-- ============================================================================
+-- secops c4-detect (270-279)
+-- ============================================================================
+
+-- 270: mirrored verbatim from migrations/master/270_evidence_contract.sql.
+-- ============================================================================
+-- 270: the evidence contract (SPEC-authsec-iga-backend §5.1; SecOps C4).
+--
+-- agent_evidence_event (170) gets the typed, indexed columns every grouping
+-- reads -- the access key, the session issuer and name, the source IP, the
+-- user agent and the error code -- and record_version: 2 for rows whose body
+-- is the allowlisted evidence record (agentruntime.EvidenceRecord) and whose
+-- raw_hash is sha256 over that REDACTED record; 1 for rows written before
+-- (body = the older normalised shape, raw_hash over the raw record).
+--
+-- The table has no production rows (PR #110 is unmerged); the backfill below
+-- fills the typed columns of older rows from their body for development
+-- databases. Expand only. Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.agent_evidence_event
+    ADD COLUMN IF NOT EXISTS record_version smallint NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS access_key_id  text     NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS session_issuer text     NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS session_name   text     NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS source_ip      text     NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS user_agent     text     NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS error_code     text     NOT NULL DEFAULT '';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_evidence_event_typed_len_chk'
+                      AND conrelid = 'public.agent_evidence_event'::regclass) THEN
+        ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_typed_len_chk CHECK (
+            record_version IN (1, 2)
+            AND length(access_key_id) <= 128 AND length(session_issuer) <= 2048 AND length(session_name) <= 512
+            AND length(source_ip) <= 512 AND length(user_agent) <= 512 AND length(error_code) <= 256);
+    END IF;
+END $$;
+
+-- Older rows: the typed columns from the body they already carry.
+UPDATE public.agent_evidence_event
+   SET source_ip      = left(COALESCE(body->>'source_ip', ''), 512),
+       user_agent     = left(COALESCE(body->>'user_agent', ''), 512),
+       error_code     = left(COALESCE(body->>'error_code', ''), 256),
+       session_issuer = left(COALESCE(body->>'session_issuer_arn', ''), 2048),
+       session_name   = left(COALESCE(body->>'session_name', ''), 512)
+ WHERE record_version = 1 AND source_ip = '' AND user_agent = '' AND error_code = ''
+   AND session_issuer = '' AND session_name = '';
+
+-- Evidence by key and by address (§5.1.4), and by session (§6.4).
+CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_ws_key
+    ON public.agent_evidence_event (workspace_id, access_key_id, event_time) WHERE access_key_id <> '';
+CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_ws_ip
+    ON public.agent_evidence_event (workspace_id, source_ip, event_time) WHERE source_ip <> '';
+CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_ws_session
+    ON public.agent_evidence_event (workspace_id, session_issuer, session_name, event_time) WHERE session_issuer <> '';
+
+COMMENT ON COLUMN public.agent_evidence_event.record_version IS
+    '2: body is the allowlisted evidence record and raw_hash is sha256 over it after redaction; 1: written before the contract.';
+
+-- 271: mirrored verbatim from migrations/master/271_detections_every_principal.sql.
+-- ============================================================================
+-- 271: detections for every principal (SPEC-authsec-iga-backend §6.4, §6.5;
+-- SecOps C4).
+--
+-- 1. agent_alert admits the C4 rules (R-*) and two subject labels: 'identity'
+--    (an inventory identity with no AI label) and 'unresolved' (a principal
+--    the inventory does not hold: an unknown access key, a principal of
+--    another account, an anonymous caller, the root user). For 'unresolved'
+--    identity_id is a stable id derived from the principal or key (no row
+--    behind it; identity_id never had a foreign key, 150).
+-- 2. agent_alert carries the §6.5.4 payload as queryable columns: who (the
+--    principal's type and ARN, the access key of the first cited event and
+--    every key cited, the session, the source IP(s), the user agent), whether
+--    the subject is AI-labelled, whether the cited evidence succeeded or was
+--    attempted ('reported' for a GuardDuty finding), and the rule's coverage
+--    state when the alert opened. access_key_ids is what grouping by
+--    attacker key reads (GIN index).
+-- 3. agent_alert_baseline admits the §6.4 kinds (first-seen action, resource,
+--    destination, IP, network, user-agent family; per long-term key network,
+--    family and first observation; other accounts reached; roles passed).
+-- 4. agent_detect_state: the R-* rules' state per identity and key or
+--    session (kind 'window'), and the workspace-wide chain (scope_id = the
+--    nil uuid): credentials issued ('issued', key = the key id) and Cognito
+--    sign-ups ('signup', key = the account). Rows expire (expires_at).
+--
+-- Expand only. Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_detection_check;
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_detection_chk;
+ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
+    CHECK (detection IN ('D1','D2','D3','D4','D5','D6','D7','D8','COV-01','USAGE-02','USAGE-03',
+                         'R-REFUSED-SWEEP','R-LOG-SECRET-SEARCH','R-SECRET-SWEEP','R-COGNITO-CHAIN','R-ANON-S3',
+                         'R-WRITE-DELETE','R-RHYTHM','R-FAST-PIVOT','R-KEY-NEW-PLACE','R-OFF-AWS-ROLE-CREDS',
+                         'R-XACCOUNT','R-MODEL-THEN-ACT','R-INDICATOR','R-GUARDDUTY'));
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
+ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key', 'identity', 'unresolved'));
+
+ALTER TABLE public.agent_alert
+    ADD COLUMN IF NOT EXISTS subject_ai      boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS principal_type  text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS principal_arn   text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS access_key_id   text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS access_key_ids  text[]  NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS session_key     text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS source_ip       text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS source_ips      text[]  NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS user_agent      text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS evidence_result text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS coverage_state  text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS coverage_reason text    NOT NULL DEFAULT '';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_alert_c4_payload_chk'
+                      AND conrelid = 'public.agent_alert'::regclass) THEN
+        ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_c4_payload_chk CHECK (
+            evidence_result IN ('', 'succeeded', 'attempted', 'reported')
+            AND coverage_state IN ('', 'available', 'degraded', 'unavailable')
+            AND length(principal_arn) <= 2048 AND length(access_key_id) <= 128 AND length(session_key) <= 2600
+            AND length(source_ip) <= 512 AND length(user_agent) <= 512 AND length(coverage_reason) <= 1000
+            AND cardinality(access_key_ids) <= 50 AND cardinality(source_ips) <= 50);
+    END IF;
+END $$;
+
+-- Alerts opened before: AI-labelled subjects are the ones detections ran for.
+UPDATE public.agent_alert SET subject_ai = true
+ WHERE NOT subject_ai AND subject_label IN ('ai_workload', 'suggested_agent', 'agent');
+
+CREATE INDEX IF NOT EXISTS idx_agent_alert_ws_access_key
+    ON public.agent_alert (workspace_id, access_key_id) WHERE access_key_id <> '';
+CREATE INDEX IF NOT EXISTS idx_agent_alert_access_key_ids
+    ON public.agent_alert USING gin (access_key_ids);
+CREATE INDEX IF NOT EXISTS idx_agent_alert_ws_session
+    ON public.agent_alert (workspace_id, session_key) WHERE session_key <> '';
+
+ALTER TABLE public.agent_alert_baseline DROP CONSTRAINT IF EXISTS agent_alert_baseline_kind_check;
+ALTER TABLE public.agent_alert_baseline DROP CONSTRAINT IF EXISTS agent_alert_baseline_kind_chk;
+ALTER TABLE public.agent_alert_baseline ADD CONSTRAINT agent_alert_baseline_kind_chk
+    CHECK (kind IN ('model', 'role', 'ip', 'region', 'hourly', 'denied', 'observed',
+                    'action', 'resource', 'dest', 'ip_any', 'net', 'ua', 'key_net', 'key_ua', 'key_observed',
+                    'xacct', 'passrole'));
+
+CREATE TABLE IF NOT EXISTS public.agent_detect_state (
+    workspace_id uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    -- The identity (or the unresolved principal's derived id); the nil uuid
+    -- for the workspace-wide chain.
+    scope_id     uuid        NOT NULL,
+    kind         text        NOT NULL CHECK (kind IN ('window', 'issued', 'signup')),
+    key          text        NOT NULL CHECK (length(key) BETWEEN 1 AND 2600),
+    state        jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (pg_column_size(state) <= 16384),
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    PRIMARY KEY (workspace_id, scope_id, kind, key)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_detect_state_expiry
+    ON public.agent_detect_state (workspace_id, expires_at);
+
+COMMENT ON TABLE public.agent_detect_state IS
+    'Detection rule state: per identity and key or session (windows), and the workspace chain (credentials issued, Cognito sign-ups).';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_detect_state');
+    END IF;
+END $$;
+
+-- 272: mirrored verbatim from migrations/master/272_guardduty_indicators.sql.
+-- ============================================================================
+-- 272: GuardDuty findings and the indicator feed (SPEC-authsec-iga-backend
+-- §6.5 R-GUARDDUTY, R-INDICATOR; SecOps C4).
+--
+-- 1. agent_guardduty_finding: one row per workspace and GuardDuty finding id,
+--    from the event stream (EventBridge "GuardDuty Finding", source
+--    aws.guardduty, through a separate rule). Typed fields only: id, type,
+--    severity, the AWS-written title (redacted), the resource's access key,
+--    principal, user name and type, the instance and its profile, the API
+--    call, caller IP and ASN organisation. A later update of the finding
+--    (GuardDuty re-sends it as it changes) updates the row. identity_id and
+--    alert_id link it to the identity and the R-GUARDDUTY alert it raised.
+-- 2. agent_indicator_feed: the R-INDICATOR list. Platform data, not a
+--    workspace's (no workspace_id, no RLS): published attacker indicators
+--    (user-agent substrings, IPs or CIDRs) with their source, publication date
+--    and the age after which the list is stale (the rule then reads as
+--    degraded). An operator adds or retires rows without a deploy. Seeded
+--    with the ARTEX address the spec cites (§3, Datadog Security Labs
+--    2026-11-09, Unit 42 2026-11-11).
+--
+-- Expand only. Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_guardduty_finding (
+    id                   uuid          PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id         uuid          NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id         uuid,
+    finding_id           text          NOT NULL CHECK (length(finding_id) BETWEEN 1 AND 128),
+    finding_arn          text          NOT NULL DEFAULT '' CHECK (length(finding_arn) <= 512),
+    finding_type         text          NOT NULL CHECK (length(finding_type) BETWEEN 1 AND 256),
+    severity             numeric(4, 1) NOT NULL DEFAULT 0,
+    severity_label       text          NOT NULL CHECK (severity_label IN ('high', 'medium', 'low')),
+    title                text          NOT NULL DEFAULT '' CHECK (length(title) <= 300),
+    account_id           text          NOT NULL DEFAULT '' CHECK (length(account_id) <= 32),
+    region               text          NOT NULL DEFAULT '' CHECK (length(region) <= 64),
+    resource_type        text          NOT NULL DEFAULT '' CHECK (length(resource_type) <= 64),
+    access_key_id        text          NOT NULL DEFAULT '' CHECK (length(access_key_id) <= 128),
+    principal_id         text          NOT NULL DEFAULT '' CHECK (length(principal_id) <= 256),
+    user_name            text          NOT NULL DEFAULT '' CHECK (length(user_name) <= 256),
+    user_type            text          NOT NULL DEFAULT '' CHECK (length(user_type) <= 64),
+    instance_id          text          NOT NULL DEFAULT '' CHECK (length(instance_id) <= 64),
+    instance_profile_arn text          NOT NULL DEFAULT '' CHECK (length(instance_profile_arn) <= 512),
+    api                  text          NOT NULL DEFAULT '' CHECK (length(api) <= 128),
+    api_service          text          NOT NULL DEFAULT '' CHECK (length(api_service) <= 128),
+    remote_ip            text          NOT NULL DEFAULT '' CHECK (length(remote_ip) <= 64),
+    remote_org           text          NOT NULL DEFAULT '' CHECK (length(remote_org) <= 200),
+    finding_count        integer       NOT NULL DEFAULT 1,
+    archived             boolean       NOT NULL DEFAULT false,
+    aws_created_at       timestamptz,
+    aws_updated_at       timestamptz   NOT NULL,
+    first_seen           timestamptz,
+    last_seen            timestamptz,
+    identity_id          uuid,
+    alert_id             uuid,
+    received_at          timestamptz   NOT NULL DEFAULT now(),
+    UNIQUE (workspace_id, id),
+    UNIQUE (workspace_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_guardduty_finding_ws_updated
+    ON public.agent_guardduty_finding (workspace_id, aws_updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_guardduty_finding_ws_key
+    ON public.agent_guardduty_finding (workspace_id, access_key_id) WHERE access_key_id <> '';
+
+COMMENT ON TABLE public.agent_guardduty_finding IS
+    'GuardDuty findings delivered by the event stream (typed fields only), linked to the identity and the R-GUARDDUTY alert.';
+
+CREATE TABLE IF NOT EXISTS public.agent_indicator_feed (
+    id           uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    kind         text        NOT NULL CHECK (kind IN ('user_agent', 'ip')),
+    value        text        NOT NULL CHECK (length(value) BETWEEN 1 AND 256),
+    source       text        NOT NULL DEFAULT '' CHECK (length(source) <= 300),
+    published_at timestamptz NOT NULL,
+    max_age_days integer     NOT NULL DEFAULT 30 CHECK (max_age_days BETWEEN 1 AND 3650),
+    added_at     timestamptz NOT NULL DEFAULT now(),
+    retired_at   timestamptz,
+    UNIQUE (kind, value)
+);
+
+COMMENT ON TABLE public.agent_indicator_feed IS
+    'Platform-wide R-INDICATOR feed (published attacker user agents and IPs); not workspace data.';
+
+INSERT INTO public.agent_indicator_feed (kind, value, source, published_at, max_age_days)
+VALUES ('ip', '103.54.154.40', 'ARTEX (Datadog Security Labs 2026-11-09; Unit 42 2026-11-11)', '2026-11-11T00:00:00Z', 90)
+ON CONFLICT (kind, value) DO NOTHING;
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_guardduty_finding');
+    END IF;
+END $$;
