@@ -16865,3 +16865,14 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
+
+-- secops a1-compat-inbox (280-284)
+-- 280: agent_alert outcome 'not_recorded' (release compatibility, §5.0).
+
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_outcome_check;
+ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded'));
+
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_outcome_check;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded'));

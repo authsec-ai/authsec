@@ -279,7 +279,7 @@ func socOutcomeMix(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, m *
 	       GROUP BY 1`
 	if !v.caseOutcome {
 		q = `SELECT outcome::text AS outcome, count(*) AS n FROM agent_alert
-		      WHERE workspace_id = ? AND resolved_at >= ? AND resolved_at < ? AND COALESCE(outcome::text, '') <> ''
+		      WHERE workspace_id = ? AND resolved_at >= ? AND resolved_at < ? AND COALESCE(outcome::text, '') NOT IN ('', 'not_recorded')
 		      GROUP BY 1`
 	}
 	if err := tx.Raw(q, ws, w.From, w.To).Scan(&rows).Error; err != nil {

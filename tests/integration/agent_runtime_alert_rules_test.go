@@ -250,8 +250,9 @@ func TestAgentAlertLifecycleReopenOutcomes(t *testing.T) {
 		digs(body, "data", "acknowledged_by") != a.author.String() {
 		t.Fatalf("acknowledge: %d %v", code, body)
 	}
-	// The outcome is required and must be a code.
-	for _, b := range []map[string]any{{"reason": "done"}, {"outcome": "fixed"}} {
+	// A named outcome must be one of the four codes; not_recorded is only what
+	// a resolve without one records (A1-1, a1_compat_inbox_test.go).
+	for _, b := range []map[string]any{{"outcome": "fixed"}, {"outcome": "not_recorded"}} {
 		if code, body := arCall(t, api, http.MethodPost, "/alerts/"+aID+"/resolve", tokApprover, b); code != http.StatusBadRequest {
 			t.Errorf("resolve %v: %d %v", b, code, body)
 		}

@@ -54,8 +54,9 @@ import (
 // its actor on the alert (acknowledged_by, resolved_by, reopened_by) and a
 // row of agent_alert_transition, and writes "agent_alert.acknowledged",
 // "agent_alert.resolved" or "agent_alert.reopened". A resolution carries an
-// outcome code (true_positive | benign | false_positive | duplicate); a
-// reopen carries a reason.
+// outcome code (true_positive | benign | false_positive | duplicate, or
+// not_recorded when the request named none: migration 280); a reopen carries
+// a reason.
 //
 // The detections read the workspace's ACTIVE detection rule version
 // (agent_runtime_alert_rules.go, migration 164).
@@ -95,12 +96,19 @@ const (
 // (not acknowledged, not resolved).
 var AgentAlertActiveStates = []string{AgentAlertOpen, AgentAlertReopened}
 
-// Resolution outcome codes (agent_alert.outcome, required on resolve).
+// Resolution outcome codes (agent_alert.outcome).
 const (
 	AgentAlertOutcomeTruePositive  = "true_positive"
 	AgentAlertOutcomeBenign        = "benign"
 	AgentAlertOutcomeFalsePositive = "false_positive"
 	AgentAlertOutcomeDuplicate     = "duplicate"
+
+	// AgentAlertOutcomeNotRecorded is recorded when a resolve names no
+	// outcome (today's console sends {reason} only; SPEC-authsec-iga-backend.md
+	// §5.0, DECISION A1-1, migration 280). It means "not said", is never
+	// inferred, is not a code a client may send, and every outcome metric
+	// excludes it. The fallback goes in a later contract release.
+	AgentAlertOutcomeNotRecorded = "not_recorded"
 )
 
 // AgentAlertOutcomes lists the outcome codes.
@@ -1076,12 +1084,15 @@ func (s *AgentAlertService) Acknowledge(ctx context.Context, ws, id, actor uuid.
 }
 
 // Resolve is POST /alerts/:id/resolve: open, acknowledged or reopened ->
-// resolved with an outcome code (required) and an optional reason, with an
-// "agent_alert.resolved" log entry. Who acknowledged stays recorded.
+// resolved with an outcome code and an optional reason, with an
+// "agent_alert.resolved" log entry. Who acknowledged stays recorded. A
+// resolve without an outcome (today's console) records "not_recorded"
+// (AgentAlertOutcomeNotRecorded); a named outcome must be one of the four
+// codes.
 func (s *AgentAlertService) Resolve(ctx context.Context, ws, id, actor uuid.UUID, outcome, reason string) (*AgentAlert, error) {
 	outcome = strings.TrimSpace(outcome)
 	if outcome == "" {
-		return nil, GovBadParam("outcome", "outcome is required: true_positive, benign, false_positive or duplicate.")
+		return s.transition(ctx, ws, id, actor, AgentAlertResolved, AgentAlertOutcomeNotRecorded, reason)
 	}
 	if !ValidAgentAlertOutcome(outcome) {
 		return nil, GovBadParam("outcome", "outcome must be true_positive, benign, false_positive or duplicate.")
