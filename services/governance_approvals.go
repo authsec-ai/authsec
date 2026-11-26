@@ -202,14 +202,14 @@ type ApprovalLinks struct {
 
 // ApprovalItem is a pending second-person request in the inbox.
 type ApprovalItem struct {
-	Kind        string        `json:"kind"`
-	Subkind     string        `json:"subkind"`
-	ID          uuid.UUID     `json:"id"`
-	Target      string        `json:"target"`
-	Reason      string        `json:"reason"`
-	RequestedBy *uuid.UUID    `json:"requested_by"`
-	RequestedAt time.Time     `json:"requested_at"`
-	ExpiresAt   *time.Time    `json:"expires_at"`
+	Kind        string     `json:"kind"`
+	Subkind     string     `json:"subkind"`
+	ID          uuid.UUID  `json:"id"`
+	Target      string     `json:"target"`
+	Reason      string     `json:"reason"`
+	RequestedBy *uuid.UUID `json:"requested_by"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ExpiresAt   *time.Time `json:"expires_at"`
 	// ContainmentID and CaseID name a containment release request's stop and
 	// the case whose hold it releases (kind containment_release only).
 	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
@@ -219,15 +219,15 @@ type ApprovalItem struct {
 
 // BreakGlassReviewItem is a break-glass change awaiting its review.
 type BreakGlassReviewItem struct {
-	Kind        string        `json:"kind"`
-	Subkind     string        `json:"subkind"`
-	ID          uuid.UUID     `json:"id"`
-	Target      string        `json:"target"`
-	Reason      string        `json:"reason"`
-	RequestedBy *uuid.UUID    `json:"requested_by"`
-	RequestedAt time.Time     `json:"requested_at"`
-	ReviewDueAt time.Time     `json:"review_due_at"`
-	Overdue     bool          `json:"overdue"`
+	Kind        string     `json:"kind"`
+	Subkind     string     `json:"subkind"`
+	ID          uuid.UUID  `json:"id"`
+	Target      string     `json:"target"`
+	Reason      string     `json:"reason"`
+	RequestedBy *uuid.UUID `json:"requested_by"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ReviewDueAt time.Time  `json:"review_due_at"`
+	Overdue     bool       `json:"overdue"`
 	// ContainmentID and CaseID: as on ApprovalItem.
 	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
 	CaseID        *uuid.UUID    `json:"case_id,omitempty"`

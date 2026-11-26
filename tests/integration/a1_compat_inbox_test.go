@@ -20,6 +20,11 @@ import (
 
 const a1Scopes = "governance:read governance:enforce governance:approve discovery:read"
 
+// a1ContainOn turns containment on for the test (policy gate, R2, the fake
+// AWS access of the containment lab), as production serves it once its
+// schema verifies; the routes answer 503 otherwise.
+func a1ContainOn(t *testing.T) { t.Helper(); _ = newACLab(t) }
+
 // a1Alert inserts an open alert of ws on a fresh role identity.
 func a1Alert(t *testing.T, g *p3Gov) uuid.UUID {
 	t.Helper()
@@ -118,6 +123,7 @@ func TestA1AlertSettingsPendingVersionBesideActiveData(t *testing.T) {
 // (kind containment_release); the author cannot approve; the approver can.
 // B gets 404 everywhere and an empty inbox.
 func TestA1ReleaseKeepsContainmentAsDataAndJoinsTheInbox(t *testing.T) {
+	a1ContainOn(t)
 	e := agSetup(t)
 	a, b := e.gov("a1-release-a"), e.gov("a1-release-b")
 	e.grant(a, a.author, "governance:approve")
@@ -184,6 +190,7 @@ func TestA1ReleaseKeepsContainmentAsDataAndJoinsTheInbox(t *testing.T) {
 // workspace where nobody holds it leaves a pending request; an automation
 // identity never breaks glass and never decides.
 func TestA1ReleaseBreakGlassFollowsTheSharedRule(t *testing.T) {
+	a1ContainOn(t)
 	e := agSetup(t)
 	ctx := context.Background()
 	svc := services.NewAgentContain(e.db)
@@ -259,6 +266,7 @@ func TestA1ReleaseBreakGlassFollowsTheSharedRule(t *testing.T) {
 // its release (CheckApprover's case rule, A1-4); once the case is closed
 // they may.
 func TestA1ReleaseCaseSubjectCannotApprove(t *testing.T) {
+	a1ContainOn(t)
 	e := agSetup(t)
 	a := e.gov("a1-subject")
 	e.grant(a, a.author, "governance:approve")

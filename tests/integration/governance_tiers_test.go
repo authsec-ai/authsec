@@ -149,6 +149,7 @@ const w5Scopes = "governance:read governance:author governance:approve governanc
 // reject routes; expired requests are left out; another workspace sees none of
 // them, and acting on them from there is 404.
 func TestApprovalsInboxListsEveryKindAndIsolates(t *testing.T) {
+	a1ContainOn(t) // containment release requests are a kind (A1)
 	e := agSetup(t)
 	a, b := e.gov("w5-inbox-a"), e.gov("w5-inbox-b")
 	e.grant(a, a.approver, "governance:approve")
@@ -230,6 +231,7 @@ func TestApprovalsInboxListsEveryKindAndIsolates(t *testing.T) {
 // item, once; a second person reviews each kind through the shared route;
 // the requester and another workspace cannot.
 func TestBreakGlassReviewsOverdueWorkerAndSharedReview(t *testing.T) {
+	a1ContainOn(t) // containment release requests are a kind (A1)
 	e := agSetup(t)
 	a, b := e.gov("w5-review-a"), e.gov("w5-review-b")
 	e.grant(a, a.approver, "governance:approve")
