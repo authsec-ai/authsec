@@ -357,6 +357,7 @@ func (f AWSAgentFilter) match(v *AWSAgentView) bool {
 // ListAWSAgents is GET /agent-identities?provider=aws: the workspace's AWS
 // agents, by id, with a cursor to the next page.
 func (s *AgentIdentityService) ListAWSAgents(ctx context.Context, ws uuid.UUID, f AWSAgentFilter) ([]*AWSAgentView, *string, error) {
+	// TENANT-EXEMPT: the 147-149/160/161/177 schema check reads the Postgres catalog only.
 	if err := RequireAgentInventory(s.db); err != nil {
 		return nil, nil, err
 	}
@@ -396,6 +397,7 @@ func (s *AgentIdentityService) ListAWSAgents(ctx context.Context, ws uuid.UUID, 
 // agent, its cloud_workload or iga_workload rows, or, for an identity-only
 // row, its identity). Not found in this workspace is 404.
 func (s *AgentIdentityService) GetAWSAgent(ctx context.Context, ws, id uuid.UUID) (*AWSAgentView, error) {
+	// TENANT-EXEMPT: the 147-149/160/161/177 schema check reads the Postgres catalog only.
 	if err := RequireAgentInventory(s.db); err != nil {
 		return nil, err
 	}
@@ -412,6 +414,7 @@ func (s *AgentIdentityService) GetAWSAgent(ctx context.Context, ws, id uuid.UUID
 // awsAgentForAgent is the AWS view of a W7 agent, nil when it has none (not
 // an AWS agent, or not in inventory). For GET /agent-identities/:id.
 func (s *AgentIdentityService) awsAgentForAgent(ctx context.Context, ws, id uuid.UUID) (*AWSAgentView, error) {
+	// TENANT-EXEMPT: the 147-149/160/161/177 schema check reads the Postgres catalog only.
 	if ok, _ := AgentInventoryStatus(s.db); !ok {
 		return nil, nil // the W7 detail stands without it
 	}
