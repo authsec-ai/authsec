@@ -71,7 +71,7 @@ var ModelAccessAuditDocument []byte
 const (
 	AgentEventStreamTemplateFile         = "authsec-agent-event-stream.yaml"
 	AgentEventStreamStackSetTemplateFile = "authsec-agent-event-stream-stackset.yaml"
-	ModelAccessSCPTemplateFile    = "authsec-model-access-scp.yaml"
-	ModelAccessRCPTemplateFile    = "authsec-model-access-rcp.yaml"
-	ModelAccessPolicyTemplateFile = "authsec-model-access-policy.yaml"
+	ModelAccessSCPTemplateFile           = "authsec-model-access-scp.yaml"
+	ModelAccessRCPTemplateFile           = "authsec-model-access-rcp.yaml"
+	ModelAccessPolicyTemplateFile        = "authsec-model-access-policy.yaml"
 )
