@@ -171,6 +171,8 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_cases":   services.AgentCasesCapabilities(ctl.db()),
 		"agent_asks":    services.AgentAsksCapabilities(ctl.db()),
 		"agent_runtime": services.AgentRuntimeCapabilities(ctl.db()),
+		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
+		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
 	}})
 }
 

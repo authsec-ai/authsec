@@ -1125,6 +1125,12 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("remediation", contractRemediationCapabilities),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
+	// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
+	contractOpt("agent_inventory", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("providers", contractArrMin(1, contractNonEmpty)),
+		contractReq("config_template_version", contractNonEmpty),
+	)),
 )))
 
 // A /capabilities source: one delivering source and its silence state (W1).
