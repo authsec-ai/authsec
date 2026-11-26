@@ -40,6 +40,18 @@ import (
 // (containment.release_break_glass) and due for review by another person
 // within 24 hours (review_due_at).
 //
+// DECISION A1-4 (supersedes the break-glass and approver parts of W2-1):
+// release requests follow the one second-person rule (second_person.go) like
+// every other approvals-inbox kind. Break-glass only when the requester is
+// the workspace's ONLY holder of governance:approve (BreakGlassAllowed; never
+// an automation identity): a requester without it, in a workspace where
+// nobody holds it, leaves a pending request instead of releasing alone.
+// Approve and review use CheckApprover (a person, not the author, holding
+// governance:approve now, and not the subject of an open case the release
+// concerns: the held case, or any open case naming the contained identity);
+// reject uses CheckRejecter. Error codes are the shared ones (self_approval,
+// approver_not_authorized, case_subject, automation_not_decider).
+//
 // DECISION W2-2 (holds): a containment with holds is released only when its
 // last active hold is released; releasing a hold is the tier-3 request
 // above. A containment no case holds (rows written before W2) is released by
@@ -389,11 +401,18 @@ func (s *AgentContain) RequestRelease(ctx context.Context, ws, actor, id uuid.UU
 				others++
 			}
 		}
-		breakGlass := others == 0
+		// The shared rule (second_person.go, DECISION A1-4): applied alone
+		// only by the workspace's ONLY holder of governance:approve, never by
+		// an automation identity. Anyone else's request waits for a second
+		// person, even when nobody can approve it yet.
+		breakGlass, err := BreakGlassAllowed(ctx, tx, ws, actor)
+		if err != nil {
+			return err
+		}
 		if breakGlass {
 			due := now.Add(BreakGlassReviewWithin)
 			rr.State, rr.DecidedBy, rr.DecidedAt, rr.BreakGlass, rr.ReviewDueAt = ReleaseRequestApproved, &actor, &now, true, &due
-			rr.DecisionReason = "break-glass: no other user in the workspace holds governance:approve"
+			rr.DecisionReason = "break-glass: the requester is the workspace's only holder of governance:approve"
 		}
 		if err := tx.Create(&rr).Error; err != nil {
 			if isUniqueViolation(err, "uq_agent_containment_release_request_pending") {
@@ -506,19 +525,18 @@ func loadReleaseRequestTx(tx *gorm.DB, ws, id, rid uuid.UUID) (*AgentContainment
 	return &rows[0], nil
 }
 
-// requireApproverTx: the actor is not the author and holds governance:approve.
-func requireApproverTx(tx *gorm.DB, ws, actor uuid.UUID, rr *AgentContainmentReleaseRequest) error {
-	if actor == rr.RequestedBy {
-		return govErr(http.StatusForbidden, GovCodeSecondPersonRequired, "A release must be approved by someone other than the person who asked for it.", nil)
+// requireApproverTx applies the shared second-person rule (CheckApprover,
+// DECISION A1-4) to a decision or review of rr: a person (never an
+// automation identity) other than its author, holding governance:approve now
+// (database), who is not the subject of an open case the release concerns
+// (the case whose hold it releases, or any open case naming the contained
+// identity).
+func requireApproverTx(ctx context.Context, tx *gorm.DB, ws, actor uuid.UUID, row *AgentContainment, rr *AgentContainmentReleaseRequest) error {
+	opts := []SecondPersonOption{ConcerningIdentities(row.IdentityID)}
+	if rr.CaseID != nil {
+		opts = append(opts, ConcerningCases(*rr.CaseID))
 	}
-	ok, err := WorkspaceUserHoldsPermission(tx, ws, actor, "governance", "approve")
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return GovForbidden("governance:approve is required to approve a containment release.")
-	}
-	return nil
+	return CheckApprover(ctx, tx, ws, rr.RequestedBy, actor, opts...)
 }
 
 // ApproveRelease is POST /containments/:id/release-requests/:rid/approve.
@@ -540,7 +558,7 @@ func (s *AgentContain) ApproveRelease(ctx context.Context, ws, actor, id, rid uu
 		if rr.State != ReleaseRequestPending {
 			return govConflict(GovCodeReleaseNotPending, "This release request is "+rr.State+".", map[string]any{"state": rr.State})
 		}
-		if err := requireApproverTx(tx, ws, actor, rr); err != nil {
+		if err := requireApproverTx(ctx, tx, ws, actor, row, rr); err != nil {
 			return err
 		}
 		now := s.now().UTC()
@@ -591,10 +609,11 @@ func (s *AgentContain) RejectRelease(ctx context.Context, ws, actor, id, rid uui
 		}
 		state := ReleaseRequestWithdrawn
 		if actor != rr.RequestedBy {
-			if err := requireApproverTx(tx, ws, actor, rr); err != nil {
-				return err
-			}
 			state = ReleaseRequestRejected
+		}
+		// The author withdraws; anyone else decides (second_person.go).
+		if err := CheckRejecter(ctx, tx, ws, rr.RequestedBy, actor); err != nil {
+			return err
 		}
 		now := s.now().UTC()
 		if err := tx.Model(&AgentContainmentReleaseRequest{}).Where("workspace_id = ? AND id = ?", ws, rid).
@@ -608,6 +627,26 @@ func (s *AgentContain) RejectRelease(ctx context.Context, ws, actor, id, rid uui
 			"containment_id": id, "release_request_id": rid, "state": state})
 	})
 	return out, err
+}
+
+// ReviewReleaseRequest reviews a break-glass release named by its request
+// id alone (the approvals inbox's shared review route): the request's
+// containment is read in ws (another workspace's request is 404).
+func (s *AgentContain) ReviewReleaseRequest(ctx context.Context, ws, actor, rid uuid.UUID, req AgentContainDecisionRequest) (*AgentContainmentReleaseRequest, error) {
+	// TENANT-EXEMPT: the 151 schema check reads the Postgres catalog only.
+	if err := RequireAgentContain(s.db); err != nil {
+		return nil, err
+	}
+	var ids []uuid.UUID
+	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		return tx.Raw(`SELECT containment_id FROM agent_containment_release_request WHERE workspace_id = ? AND id = ?`, ws, rid).Scan(&ids).Error
+	}); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, GovNotFound()
+	}
+	return s.ReviewRelease(ctx, ws, actor, ids[0], rid, req)
 }
 
 // ReviewRelease is POST /containments/:id/release-requests/:rid/review: a
@@ -626,7 +665,11 @@ func (s *AgentContain) ReviewRelease(ctx context.Context, ws, actor, id, rid uui
 		if !rr.BreakGlass || rr.ReviewedAt != nil {
 			return govConflict(GovCodeReleaseNotPending, "Only an unreviewed break-glass release is reviewed.", nil)
 		}
-		if err := requireApproverTx(tx, ws, actor, rr); err != nil {
+		row, err := loadContainment(tx, ws, id, false)
+		if err != nil {
+			return err
+		}
+		if err := requireApproverTx(ctx, tx, ws, actor, row, rr); err != nil {
 			return err
 		}
 		now := s.now().UTC()
