@@ -17,24 +17,32 @@ import (
 
 // ----- Test Configuration -----
 
-const (
-	testDBHost     = "localhost"
-	testDBPort     = "5432"
-	testDBUser     = "kloudone"
-	testDBPassword = "kloudone"
-	testDBSSLMode  = "disable"
-)
+// The server comes from the same DB_* variables the backend reads (Go CI sets
+// them for its postgres service). The role must be able to CREATE DATABASE:
+// the flow test makes and drops its own database. Without DB_USER the tests
+// that need a server skip, like every other DB-gated suite, instead of
+// guessing a role: a hard-coded one ("kloudone") failed every CI run.
+func testDBEnv(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
 
 func testDSN(dbName string) string {
 	return fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		testDBHost, testDBPort, testDBUser, testDBPassword, dbName, testDBSSLMode,
+		testDBEnv("DB_HOST", "localhost"), testDBEnv("DB_PORT", "5432"), os.Getenv("DB_USER"),
+		os.Getenv("DB_PASSWORD"), dbName, testDBEnv("DB_SSL_MODE", "disable"),
 	)
 }
 
 func connectTestDB(t *testing.T, dbName string) *sql.DB {
 	t.Helper()
-	skipWithoutPostgres(t, testDBHost, testDBPort)
+	if os.Getenv("DB_USER") == "" {
+		t.Skip("DB_USER not set: no Postgres role to run the migration flow with")
+	}
+	skipWithoutPostgres(t, testDBEnv("DB_HOST", "localhost"), testDBEnv("DB_PORT", "5432"))
 	db, err := sql.Open("postgres", testDSN(dbName))
 	require.NoError(t, err, "failed to open connection to %s", dbName)
 	require.NoError(t, db.Ping(), "failed to ping %s", dbName)
