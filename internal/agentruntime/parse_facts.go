@@ -1,0 +1,320 @@
+package agentruntime
+
+import (
+	"encoding/json"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Typed, allowlisted request facts per service (SPEC-authsec-iga-backend
+// §5.1.3). serviceFacts reads only named fields of requestParameters and
+// responseElements and keeps typed values: ids, ARNs, counts, booleans,
+// classes. Free text that the caller chose (S3 object keys, session names,
+// log group names) is redacted (RedactFree); a log search's pattern is
+// reduced to its class and never kept.
+//
+// DECISION C4-2: responseElements are read for ids only -- the access key id
+// a call issued (sts credentials, iam CreateAccessKey, cognito-identity
+// credentials) and the cognito identity id GetId returned. The secret key,
+// session token and everything else are never read into the event.
+
+// AccountOfARN is the 12-digit account of an ARN, "" when it names none.
+func AccountOfARN(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" {
+		return ""
+	}
+	if a := parts[4]; len(a) == 12 && allDigits(a) {
+		return a
+	}
+	return ""
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func setFact(e *Event, k, v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return
+	}
+	if e.RequestFacts == nil {
+		e.RequestFacts = map[string]string{}
+	}
+	e.RequestFacts[k] = truncate(v, 512)
+}
+
+// rawString is v as a string ("" when v is not a JSON string).
+func rawString(v json.RawMessage) string {
+	var s string
+	if json.Unmarshal(v, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+// rawStrings is v as a list of strings: a string, or an array of strings.
+func rawStrings(v json.RawMessage) []string {
+	if s := rawString(v); s != "" {
+		return []string{s}
+	}
+	var arr []string
+	if json.Unmarshal(v, &arr) == nil {
+		return arr
+	}
+	return nil
+}
+
+func joinCapped(vs []string, f func(string) string) string {
+	var out []string
+	for _, v := range vs {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		if f != nil {
+			v = f(v)
+		}
+		out = append(out, v)
+		if len(out) == 20 {
+			break
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+var twelveDigits = regexp.MustCompile(`\b\d{12}\b`)
+
+// sharingCalls are the calls that share a resource with other accounts; their
+// request names the accounts (as ids or inside a policy document).
+var sharingCalls = map[string]map[string]bool{
+	"ec2.amazonaws.com":            {"ModifySnapshotAttribute": true, "ModifyImageAttribute": true},
+	"rds.amazonaws.com":            {"ModifyDBSnapshotAttribute": true, "ModifyDBClusterSnapshotAttribute": true},
+	"lambda.amazonaws.com":         {"AddPermission20150331v2": true, "AddPermission20150331": true, "AddPermission": true, "AddLayerVersionPermission20181031": true, "AddLayerVersionPermission": true},
+	"s3.amazonaws.com":             {"PutBucketPolicy": true, "PutBucketAcl": true},
+	"secretsmanager.amazonaws.com": {"PutResourcePolicy": true},
+	"kms.amazonaws.com":            {"CreateGrant": true, "PutKeyPolicy": true},
+	"sns.amazonaws.com":            {"AddPermission": true, "SetTopicAttributes": true},
+	"sqs.amazonaws.com":            {"AddPermission": true, "SetQueueAttributes": true},
+	"ecr.amazonaws.com":            {"SetRepositoryPolicy": true},
+	"ram.amazonaws.com":            {"CreateResourceShare": true, "AssociateResourceShare": true},
+	"iam.amazonaws.com":            {"UpdateAssumeRolePolicy": true, "CreateRole": true},
+	"glacier.amazonaws.com":        {"SetVaultAccessPolicy": true},
+	"backup.amazonaws.com":         {"PutBackupVaultAccessPolicy": true},
+}
+
+// IsSharingCall reports whether e is a call that can share a resource with
+// another account (sharingCalls).
+func IsSharingCall(e Event) bool { return sharingCalls[e.EventSource][e.EventName] }
+
+// serviceFacts fills the typed facts of e from its request and response.
+func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
+	src, name := e.EventSource, e.EventName
+	str := func(k string) string {
+		if v, ok := req[k]; ok {
+			return rawString(v)
+		}
+		return ""
+	}
+	switch src {
+	case "ssm.amazonaws.com":
+		if v := joinCapped(append(rawStrings(req["name"]), rawStrings(req["names"])...), nil); v != "" {
+			setFact(e, FactParameter, v)
+		}
+		if p := str("path"); p != "" && e.RequestFacts[FactParameter] == "" {
+			setFact(e, FactParameter, p)
+		}
+	case "cloudtrail.amazonaws.com":
+		if v := str("name"); v != "" {
+			setFact(e, FactTrailName, v)
+		}
+	case "secretsmanager.amazonaws.com":
+		if v := joinCapped(rawStrings(req["secretIdList"]), nil); v != "" && e.RequestFacts[FactSecretID] == "" {
+			setFact(e, FactSecretID, v)
+		}
+	case "logs.amazonaws.com":
+		groups := append(rawStrings(req["logGroupName"]), rawStrings(req["logGroupNames"])...)
+		groups = append(groups, rawStrings(req["logGroupIdentifier"])...)
+		groups = append(groups, rawStrings(req["logGroupIdentifiers"])...)
+		if v := joinCapped(groups, RedactFree); v != "" {
+			setFact(e, FactLogGroup, v)
+		}
+		if v, ok := req["limit"]; ok {
+			var n json.Number
+			if json.Unmarshal(v, &n) == nil {
+				setFact(e, FactLimit, n.String())
+			}
+		}
+		if IsLogSearch(*e) {
+			pattern := str("filterPattern") + "\n" + str("queryString") + "\n" + str("logEventFilterPattern")
+			setFact(e, FactQueryClass, ClassifyLogQuery(pattern))
+		}
+	case "s3.amazonaws.com":
+		if v := str("key"); v != "" {
+			setFact(e, FactObjectKey, RedactFree(v))
+		}
+	case "cognito-idp.amazonaws.com":
+		setFact(e, FactUserPoolID, str("userPoolId"))
+		setFact(e, FactClientID, str("clientId"))
+	case "cognito-identity.amazonaws.com":
+		setFact(e, FactIdentityPoolID, str("identityPoolId"))
+		setFact(e, FactCognitoIdentityID, str("identityId"))
+		if name == "GetCredentialsForIdentity" || name == "GetId" || name == "GetOpenIdToken" {
+			_, has := req["logins"]
+			if has && strings.TrimSpace(string(req["logins"])) != "null" && strings.TrimSpace(string(req["logins"])) != "{}" {
+				setFact(e, FactCognitoLogins, "true")
+			} else {
+				setFact(e, FactCognitoLogins, "false")
+			}
+		}
+		if id := nestedString(resp, "identityId"); id != "" && e.RequestFacts[FactCognitoIdentityID] == "" {
+			setFact(e, FactCognitoIdentityID, id)
+		}
+		setFact(e, FactIssuedKeyID, nestedString(resp, "credentials", "accessKeyId"))
+	case "sts.amazonaws.com":
+		if r := e.RequestFacts[FactRoleARN]; r != "" {
+			setFact(e, FactTargetAccount, AccountOfARN(r))
+		}
+		setFact(e, FactRoleSessionName, RedactFree(str("roleSessionName")))
+		setFact(e, FactIssuedKeyID, nestedString(resp, "credentials", "accessKeyId"))
+	case "iam.amazonaws.com":
+		if name == "CreateAccessKey" {
+			setFact(e, FactIssuedKeyID, nestedString(resp, "accessKey", "accessKeyId"))
+		}
+	case "lambda.amazonaws.com":
+		if r := str("role"); r != "" {
+			setFact(e, FactPassedRole, r)
+		}
+		if strings.HasPrefix(name, "UpdateFunctionConfiguration") {
+			var changed []string
+			for _, k := range []string{"role", "layers", "environment"} {
+				if _, ok := req[k]; ok {
+					changed = append(changed, k)
+				}
+			}
+			setFact(e, FactLambdaChange, strings.Join(changed, ","))
+		}
+	case "ec2.amazonaws.com":
+		if v, ok := req["iamInstanceProfile"]; ok {
+			var p struct {
+				ARN  string `json:"arn"`
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(v, &p) == nil {
+				if p.ARN != "" {
+					setFact(e, FactInstanceProfile, p.ARN)
+				} else {
+					setFact(e, FactInstanceProfile, p.Name)
+				}
+			}
+		}
+	case "cloudformation.amazonaws.com":
+		if r := str("roleARN"); r != "" {
+			setFact(e, FactPassedRole, r)
+		}
+		if r := str("administrationRoleARN"); r != "" && e.RequestFacts[FactPassedRole] == "" {
+			setFact(e, FactPassedRole, r)
+		}
+	case "ecs.amazonaws.com":
+		if v := joinCapped([]string{str("taskRoleArn"), str("executionRoleArn")}, nil); v != "" {
+			setFact(e, FactPassedRole, v)
+		}
+	}
+	// Sharing: the 12-digit accounts the request names (ids or inside a policy
+	// document), sorted; the event's own account is dropped by the rule.
+	if sharingCalls[src][name] && len(req) > 0 {
+		raw, _ := json.Marshal(req)
+		set := map[string]bool{}
+		for _, a := range twelveDigits.FindAllString(string(raw), 50) {
+			set[a] = true
+		}
+		var accts []string
+		for a := range set {
+			accts = append(accts, a)
+		}
+		sort.Strings(accts)
+		if len(accts) > 10 {
+			accts = accts[:10]
+		}
+		setFact(e, FactSharedAccounts, strings.Join(accts, ","))
+	}
+}
+
+// nestedString reads m[k0][k1]... as a string ("" when absent).
+func nestedString(m map[string]json.RawMessage, keys ...string) string {
+	if len(m) == 0 || len(keys) == 0 {
+		return ""
+	}
+	v, ok := m[keys[0]]
+	if !ok {
+		return ""
+	}
+	for _, k := range keys[1:] {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(v, &inner) != nil {
+			return ""
+		}
+		if v, ok = inner[k]; !ok {
+			return ""
+		}
+	}
+	return rawString(v)
+}
+
+// logSearchCalls are the CloudWatch Logs calls that search or read log
+// events. UNVERIFIED: whether CloudTrail records each as a management or a
+// data event, and whether it keeps filterPattern / queryString
+// (SPEC-authsec-iga-backend §5.2 confirm row).
+var logSearchCalls = map[string]bool{
+	"FilterLogEvents": true, "StartQuery": true, "GetLogEvents": true, "StartLiveTail": true,
+}
+
+// IsLogSearch reports whether e searches or reads CloudWatch Logs events.
+func IsLogSearch(e Event) bool {
+	return e.EventSource == "logs.amazonaws.com" && logSearchCalls[e.EventName]
+}
+
+var (
+	queryCredential = []string{"akia", "asia", "aws_secret", "secret_access", "secretaccess", "access_key", "accesskey",
+		"api_key", "apikey", "api-key", "token", "bearer", "authorization", "private key", "private_key", "-----begin",
+		"credential", "secret", "sk-", "ghp_", "xox", "ssh-rsa", "client_secret"}
+	queryPassword  = []string{"password", "passwd", "pwd", "passphrase", "pass="}
+	queryFinancial = []string{"credit", "card", "iban", "swift", "ssn", "social security", "cvv", "routing", "account_number",
+		"accountnumber", "account number", "bank", "payment", "visa", "mastercard", "amex"}
+	queryCardNumber = regexp.MustCompile(`\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}|\\d\{1[3-9]\}|\[0-9\]\{1[3-9]\}`)
+)
+
+// ClassifyLogQuery is the class of a log search pattern or query
+// (credential_like, password_like, financial_like, other). The pattern itself
+// is never kept: a search string can itself be a credential.
+func ClassifyLogQuery(q string) string {
+	l := strings.ToLower(q)
+	if strings.TrimSpace(l) == "" {
+		return QueryClassOther
+	}
+	for _, t := range queryCredential {
+		if strings.Contains(l, t) {
+			return QueryClassCredential
+		}
+	}
+	for _, t := range queryPassword {
+		if strings.Contains(l, t) {
+			return QueryClassPassword
+		}
+	}
+	for _, t := range queryFinancial {
+		if strings.Contains(l, t) {
+			return QueryClassFinancial
+		}
+	}
+	if queryCardNumber.MatchString(q) {
+		return QueryClassFinancial
+	}
+	return QueryClassOther
+}

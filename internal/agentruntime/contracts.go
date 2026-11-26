@@ -76,6 +76,18 @@ type Event struct {
 	// SessionCreatedAt is sessionContext.attributes.creationDate: when the
 	// temporary credentials were issued (aws:TokenIssueTime), nil when none.
 	SessionCreatedAt *time.Time
+	// PrincipalAccountID is userIdentity.accountId: the caller's account
+	// ("anonymous" for an unauthenticated S3 request), "" when not stated.
+	PrincipalAccountID string
+	// EC2RoleDelivery is sessionContext.ec2RoleDelivery ("1.0" or "2.0"):
+	// the session's credentials came from an EC2 instance's metadata service.
+	EC2RoleDelivery string
+	// WebIDProvider is sessionContext.webIdFederationData.federatedProvider
+	// (e.g. "cognito-identity.amazonaws.com") of a web-identity session.
+	// UNVERIFIED against a lab record (SPEC-authsec-iga-backend §5.2 confirm).
+	WebIDProvider string
+	// VPCEndpointID is vpcEndpointId: the call came through a VPC endpoint.
+	VPCEndpointID string
 
 	ErrorCode    string
 	ErrorMessage string
@@ -117,6 +129,47 @@ const (
 	// key naming a Secrets Manager secret or SSM parameter (SecretARN,
 	// PARAMETER_ARN, aws:secretsmanager:*, aws:ssm:*). Keys only, never values.
 	FactSecretContext = "secret_context"
+
+	// Typed facts of the evidence contract (SPEC-authsec-iga-backend §5.1.3,
+	// parse_facts.go). Free text is never kept: a log search keeps the CLASS
+	// of its pattern, never the pattern.
+	FactQueryClass        = "query_class"         // logs search: QueryClass*
+	FactLimit             = "limit"               // logs search limit
+	FactLogGroup          = "log_group"           // logs group name(s) or ARN(s), comma-joined
+	FactObjectKey         = "object_key"          // s3 object key (redacted)
+	FactUserPoolID        = "user_pool_id"        // cognito-idp userPoolId
+	FactClientID          = "client_id"           // cognito-idp app clientId
+	FactIdentityPoolID    = "identity_pool_id"    // cognito-identity identityPoolId
+	FactCognitoIdentityID = "cognito_identity_id" // cognito-identity identityId
+	// FactCognitoLogins is "true" when GetCredentialsForIdentity / GetId
+	// named logins (an authenticated identity), "false" when it named none.
+	FactCognitoLogins   = "cognito_logins"
+	FactTargetAccount   = "target_account"    // sts: the account of roleArn
+	FactRoleSessionName = "role_session_name" // sts AssumeRole roleSessionName (redacted)
+	// FactPassedRole is the role ARN(s) a call hands to a service (iam:PassRole
+	// use): lambda role, cloudformation roleARN, ecs task/execution role.
+	FactPassedRole = "passed_role_arn"
+	// FactInstanceProfile is the instance profile (ARN or name) RunInstances or
+	// an instance-profile association passes: a role, by its profile.
+	FactInstanceProfile = "instance_profile"
+	// FactLambdaChange lists what UpdateFunctionConfiguration changed, by
+	// field name only: role, layers, environment (never values).
+	FactLambdaChange = "lambda_change"
+	// FactIssuedKeyID is the access key id a call issued (responseElements:
+	// sts credentials, iam CreateAccessKey, cognito-identity credentials).
+	// A key id, never the secret key or session token.
+	FactIssuedKeyID = "issued_key_id"
+	// FactSharedAccounts are the 12-digit accounts a sharing call names
+	// (snapshot/AMI permissions, resource and key policies, RAM shares).
+	FactSharedAccounts = "shared_accounts"
+)
+
+// Log search query classes (FactQueryClass).
+const (
+	QueryClassCredential = "credential_like"
+	QueryClassPassword   = "password_like"
+	QueryClassFinancial  = "financial_like"
+	QueryClassOther      = "other"
 )
 
 // Attribution is how an event is tied to an identity, mirroring
