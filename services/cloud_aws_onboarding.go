@@ -347,6 +347,17 @@ func (s *AWSOnboardingService) Onboard(
 		}
 		return nil, false, fmt.Errorf("failed to record the connector: %w", err)
 	}
+	if created {
+		// SecOps C1 (DECISION C1-7): a NEW connector is scanned daily from
+		// the start. A reconnected one keeps whatever schedule it had (a
+		// revoke turned it off, and it stays off). Not fatal: the connection
+		// is proven and recorded; the console can turn scans on.
+		if s.db != nil {
+			if _, _, serr := EnableDefaultScanSchedule(ctx, s.db, workspaceID, stored.ID, actor); serr != nil {
+				log.Printf("[aws-sched] could not enable the default schedule of new connector=%s: %v", stored.ID, serr)
+			}
+		}
+	}
 	return stored, created, nil
 }
 

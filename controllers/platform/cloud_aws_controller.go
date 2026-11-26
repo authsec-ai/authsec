@@ -288,11 +288,15 @@ func (ctl *CloudAWSController) GetOnboardingSession(c *gin.Context) {
 	if !sess.StartedBy(userID, actor) {
 		view.QuickCreateURL, view.ExternalID = "", ""
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"data": view,
-		"meta": gin.H{"as_of": time.Now().UTC(), "terminal": sess.Status == services.AWSOnbConnected ||
-			sess.Status == services.AWSOnbFailed},
-	})
+	meta := gin.H{"as_of": time.Now().UTC(), "terminal": sess.Status == services.AWSOnbConnected ||
+		sess.Status == services.AWSOnbFailed}
+	// SecOps C1: once connected, the next steps of the connect flow -- the
+	// scan schedule and the event stream's per-region state -- read live for
+	// the session's connector (in the token's workspace only).
+	if sess.Status == services.AWSOnbConnected && sess.ConnectorID != nil {
+		meta["connect_steps"] = services.ConnectSteps(c.Request.Context(), ctl.db, nil, workspaceID, *sess.ConnectorID)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": view, "meta": meta})
 }
 
 // mapAWSQuickCreateError maps a session error to a status. The code travels
@@ -374,6 +378,9 @@ func (ctl *CloudAWSController) CreateConnector(c *gin.Context) {
 			"verified": connector.VerifiedAt,
 			"note": "the connection is proven but nothing has been discovered yet; " +
 				"IAM identity discovery runs as a separate step",
+			// SecOps C1: whether scans are scheduled (daily for a new
+			// connector) and the event stream step.
+			"connect_steps": services.ConnectSteps(c.Request.Context(), ctl.db, nil, workspaceID, connector.ID),
 		},
 	})
 }
