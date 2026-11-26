@@ -620,7 +620,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		byIdentity[subj.IdentityID] = len(targets)
 		targets = append(targets, agentAlertTarget{subj: subj, events: g.events})
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 || s.db == nil {
 		return first
 	}
 	var settings AgentAlertSettings

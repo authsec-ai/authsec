@@ -62,8 +62,11 @@ func isB64(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '+'
 }
 
-// redact40 replaces every maximal run of exactly 40 base64 characters that
-// mixes upper case, lower case and digits.
+// redact40 replaces every 40-character secret-key-shaped token: within a run
+// of base64 characters, a 40-character stretch mixing upper case, lower case
+// and digits that starts at the run's start or after a "/" and ends at the
+// run's end or before a "/" (a secret key can itself hold "/", and a path
+// can carry one: "drop/<key>.txt").
 func redact40(s string) string {
 	var b strings.Builder
 	i := 0
@@ -79,18 +82,38 @@ func redact40(s string) string {
 			j++
 		}
 		run := s[i:j]
-		if len(run) == 40 && mixedCase(run) {
-			b.WriteString(Redacted)
+		out, hit := redactRun40(run)
+		if hit {
 			changed = true
-		} else {
-			b.WriteString(run)
 		}
+		b.WriteString(out)
 		i = j
 	}
 	if !changed {
 		return s
 	}
 	return b.String()
+}
+
+func redactRun40(run string) (string, bool) {
+	if len(run) < 40 {
+		return run, false
+	}
+	isEnd := func(k int) bool { return k == len(run) || run[k] == '/' }
+	var b strings.Builder
+	hit := false
+	k := 0
+	for k < len(run) {
+		if (k == 0 || run[k-1] == '/') && k+40 <= len(run) && isEnd(k+40) && mixedCase(run[k:k+40]) {
+			b.WriteString(Redacted)
+			k += 40
+			hit = true
+			continue
+		}
+		b.WriteByte(run[k])
+		k++
+	}
+	return b.String(), hit
 }
 
 func mixedCase(s string) bool {

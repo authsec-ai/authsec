@@ -29,7 +29,7 @@ func TestEvidenceRowOf_PrincipalClassAndRedaction(t *testing.T) {
 		EventName: "GetSecretValue", EventType: "AwsApiCall", PrincipalType: "AssumedRole",
 		PrincipalARN: "arn:aws:sts::111111111111:assumed-role/app/s", SessionIssuerARN: "arn:aws:iam::111111111111:role/app",
 		ErrorCode: "AccessDenied", ErrorMessage: "User x is not authorized to read secret hunter2", AuthorizationDenied: true}
-	r, ok := evidenceRowOf(e, now)
+	r, ok := evidenceRowOf(e, now, agentruntime.DeliveryAWSStream, uuid.Nil)
 	if !ok {
 		t.Fatal("row refused")
 	}
@@ -44,15 +44,15 @@ func TestEvidenceRowOf_PrincipalClassAndRedaction(t *testing.T) {
 	}
 	plain := agentruntime.Event{EventID: "ev2", EventSource: "ec2.amazonaws.com", EventName: "DescribeInstances",
 		PrincipalType: "IAMUser", PrincipalARN: "arn:aws:iam::111111111111:user/bob"}
-	r, _ = evidenceRowOf(plain, now)
+	r, _ = evidenceRowOf(plain, now, agentruntime.DeliveryCloudTrailPoll, uuid.Nil)
 	if r.RecordClass != EvidenceClassDefault || r.Principal != plain.PrincipalARN || !r.EventTime.Equal(now) {
 		t.Errorf("plain row %+v", r)
 	}
-	if _, ok := evidenceRowOf(agentruntime.Event{}, now); ok {
+	if _, ok := evidenceRowOf(agentruntime.Event{}, now, agentruntime.DeliveryOther, uuid.Nil); ok {
 		t.Error("an event without id must not be stored")
 	}
 	az := agentruntime.Event{Provider: agentruntime.ProviderAzure, EventID: "a", PrincipalID: "oid", PrincipalARN: "upn@x"}
-	if r, _ := evidenceRowOf(az, now); r.Principal != "oid" || r.Provider != "azure" {
+	if r, _ := evidenceRowOf(az, now, agentruntime.DeliveryAzureDiag, uuid.Nil); r.Principal != "oid" || r.Provider != "azure" {
 		t.Errorf("azure principal %q", r.Principal)
 	}
 }
