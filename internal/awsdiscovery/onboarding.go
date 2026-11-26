@@ -78,7 +78,13 @@ var CloudFormationTemplate string
 // StopQuery on the aws/spans log group only, for the activity timeline's
 // AgentCore span reader (2026-11-06 had left it without, once StartQuery
 // stopped covering every log group).
-const TemplateVersion = "2026-11-07"
+//
+// Bumped again (2026-11-27, ResourceTagsTemplateVersion): ResourceTags grants
+// tag:GetResources, so a scan reads which resources carry the workspace's
+// crown-jewel tag (SPEC-authsec-iga-backend.md §6.3). Stacks on an older
+// version keep working: the resource_tags surface is reported denied with
+// the call and AWS's code, and nothing is classified from tags.
+const TemplateVersion = "2026-11-27"
 
 // PermissionsVersion is the oldest template version that grants every
 // permission this build reads with: the last bump that changed the role's
@@ -86,9 +92,13 @@ const TemplateVersion = "2026-11-07"
 // the Quick Create callback) leaves it where it is, so existing stacks are not
 // reported outdated for permissions they already hold. 2026-10-07 changed the
 // role's permissions (ResourcePolicyTemplateVersion), and so did 2026-11-05
-// (DNSQueryLogTemplateVersion) and 2026-11-07 (ActivitySpansTemplateVersion),
-// so it moves with them.
-const PermissionsVersion = ActivitySpansTemplateVersion
+// (DNSQueryLogTemplateVersion), 2026-11-07 (ActivitySpansTemplateVersion)
+// and 2026-11-27 (ResourceTagsTemplateVersion), so it moves with them.
+const PermissionsVersion = ResourceTagsTemplateVersion
+
+// ResourceTagsTemplateVersion is the oldest template version that grants
+// tag:GetResources (crown jewels from AWS tags, C3).
+const ResourceTagsTemplateVersion = "2026-11-27"
 
 // ActivitySpansTemplateVersion is the oldest template version that grants the
 // activity timeline's AgentCore span reads (logs:StartQuery on aws/spans).

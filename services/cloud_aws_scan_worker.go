@@ -319,7 +319,8 @@ func (w *AWSScanWorker) execute(ctx context.Context, run *models.CloudScanRun, b
 	// and its projection job carry.
 	scanner := NewAWSIAMScanner(w.db, svc).WithEvidence(evidence).WithFence(fence).
 		WithGeneration(run.Generation)
-	permissionScanner := NewAWSPermissionScanner(w.db, svc).WithEvidence(evidence).WithFence(fence)
+	permissionScanner := NewAWSPermissionScanner(w.db, svc).WithEvidence(evidence).WithFence(fence).
+		WithConnectorResourceTagging()
 	workloadScanner := NewAWSWorkloadScanner(w.db, svc).WithEvidence(evidence).WithFence(fence)
 	if w.scannerHook != nil {
 		w.scannerHook(scanner, permissionScanner, workloadScanner)

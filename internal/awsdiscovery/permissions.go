@@ -190,6 +190,16 @@ func AdditionalPermissions() []Permission {
 				"the Lambda, ECS task or instance network interface holding it. " +
 				"StartQuery is scoped to this account's log groups.",
 		},
+		{
+			Surface: "resource-tags",
+			Actions: []string{"tag:GetResources"},
+			Why: "Finds the resources the customer marked as crown jewels with a " +
+				"tag (default authsec:crown-jewel=true; template 2026-11-27): one " +
+				"Resource Groups Tagging API listing per selected region, " +
+				"filtered by that tag. Tags only -- no resource content is read " +
+				"and nothing is tagged. SecurityAudit may already grant it.",
+			Redundant: true,
+		},
 	}
 }
 

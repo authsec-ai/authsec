@@ -126,6 +126,8 @@ var iamPrefixBySDKService = map[string]string{
 	"SNS":             "sns",
 	"Secrets Manager": "secretsmanager",
 	"Auto Scaling":    "autoscaling",
+	// Crown jewels from tags (C3).
+	"Resource Groups Tagging API": "tag",
 }
 
 func apiName(service, operation string) string {

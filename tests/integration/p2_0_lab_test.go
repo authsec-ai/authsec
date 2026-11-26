@@ -57,6 +57,9 @@ type p2Account struct {
 	// cloudTrail answers the scan's CloudTrail reads in every region (nil:
 	// an empty trail).
 	cloudTrail awsdiscovery.CloudTrailAPI
+	// tagging answers the crown-jewel tag pass (C3) in every region; nil: no
+	// resource carries a tag.
+	tagging *fakeTagging
 }
 
 // newP2Lab builds a workspace. projection=true verifies the switch against the
@@ -183,7 +186,8 @@ func (a *p2Account) hook() services.ScannerHook {
 		noSleep := func(context.Context, time.Duration) error { return nil }
 		iamS.WithIAMAPI(a.iam).WithCredentialReportAPI(&fakeCredentialReport{}, noSleep)
 		perm.WithIAMAPI(a.iam).WithEKSAPI(newFakeEKS()).
-			WithResourcePolicyAPIs(&fakeS3Policy{policyByBucket: map[string]string{}}, &fakeKMSPolicy{})
+			WithResourcePolicyAPIs(&fakeS3Policy{policyByBucket: map[string]string{}}, &fakeKMSPolicy{}).
+			WithResourceTagging(a.taggingClient)
 		wl.WithRegionalAPIs(func(region string) (awsdiscovery.LambdaAPI, awsdiscovery.ECSAPI,
 			awsdiscovery.EC2API, awsdiscovery.InstanceProfileAPI, awsdiscovery.BedrockAgentAPI,
 			awsdiscovery.AgentCoreAPI, awsdiscovery.CloudTrailAPI) {
