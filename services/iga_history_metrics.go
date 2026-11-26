@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -396,7 +397,7 @@ var PostureMetricIDs = []string{PostureAgentsTotal, PostureAgentsLabelled, Postu
 type postureVariants struct {
 	responder     bool // agent.responder_group_id (W7)
 	agentEnded    bool // agent.ended_at (W7)
-	crownJewel    bool // iga_resources.crown_jewel (W7, C12)
+	crownJewel    bool // cloud_resource.crown_jewel (W7, C12; migration 179)
 	capability    bool // agent_capability_state (W1)
 	tempGrant     bool
 	findings      bool
@@ -408,7 +409,9 @@ func probePosture(p SchemaProbe) postureVariants {
 	return postureVariants{
 		responder:     p.Has("agent", "workspace_id", "responder_group_id"),
 		agentEnded:    p.Has("agent", "ended_at"),
-		crownJewel:    p.Has("iga_resources", "crown_jewel"),
+		// The classification lives on cloud_resource (179), never on the
+		// canonical iga_resources row (DECISION C3-1).
+		crownJewel: p.Has("cloud_resource", "crown_jewel", "native_id"),
 		capability:    p.Has("agent_capability_state", "capability", "state"),
 		tempGrant:     p.Has("iga_gov_temp_grant", "identity_account_id", "state"),
 		findings:      p.Has("iga_gov_finding", "status", "excepted_until"),
@@ -445,7 +448,9 @@ func postureDefinition(id string, v postureVariants) MetricDefinition {
 		}
 		return MetricDefinition{ID: id, Version: 1, Text: "Agents (agent table) with no responder group."}
 	case PostureCrownJewelReach:
-		return MetricDefinition{ID: id, Version: 1, Text: "Distinct identities behind labelled agents holding a current allow grant whose statement names a resource classified crown jewel."}
+		// Version 2 (C3-1): version 1 probed a column that never existed and
+		// was always unavailable; 2 reads cloud_resource's classification.
+		return MetricDefinition{ID: id, Version: 2, Text: "Distinct identities behind labelled agents holding a current allow grant whose statement names, by its exact ARN, an AWS resource classified crown jewel (cloud_resource.crown_jewel)."}
 	case PostureStandingVsTimed:
 		return MetricDefinition{ID: id, Version: 1, Text: "Identities behind labelled agents: current allow grants with no end (standing) and active AuthSec temporary grants (time-bound); value is the time-bound share."}
 	case PostureStaleAgents:
@@ -577,23 +582,37 @@ func postureLive(tx *gorm.DB, ws uuid.UUID, now time.Time) (map[string]MetricRes
 	     WHERE r.workspace_id = ? AND r.state = 'current' AND r.target_identity_account_id IS NOT NULL
 	       AND w.lifecycle = 'active' AND w.classification IN ` + agentClassificationsSQL + `)`
 
-	// Crown jewels (W7, C12).
+	// Crown jewels (W7, C12; DECISION C3-1). The classification is stored on
+	// cloud_resource (179); the grant's target is the canonical iga_resources
+	// row. The AWS projection keys that row by the reference text exactly as
+	// the statement wrote it: source_key = "aws" US "ref" US <text>
+	// (internal/igagraph/sourcekey.go ResourceRefKey, written by resourceRef in
+	// internal/igagraph/permissions.go) with immutable_key '' (recognition
+	// only), and the AWS collector stores the same text as
+	// cloud_resource.native_id (services/cloud_aws_permission_scan.go
+	// getOrCreateResource, awsdiscovery.TypeResourceARN keeps the ARN). So the
+	// join is by workspace, provider aws and that key -- served by
+	// uq_iga_resources_source_key. A selector (arn:aws:s3:::*) names no
+	// resource exactly and is not counted here; /identities/:id/reach shows
+	// what a selector reaches.
 	if v.crownJewel {
 		var n int64
 		if err := tx.Raw(agentIdentityCTE+`
 	        SELECT count(DISTINCT g.subject_identity_account_id) FROM iga_access_edges g
 	          JOIN iga_entitlements e ON e.workspace_id = g.workspace_id AND e.id = g.entitlement_id
 	          JOIN iga_entitlement_target t ON t.workspace_id = e.workspace_id AND t.entitlement_id = e.id AND t.target_mode = 'resource'
-	          JOIN iga_resources rs ON rs.workspace_id = t.workspace_id AND rs.id = t.resource_id AND rs.crown_jewel IS TRUE
+	          JOIN cloud_resource cr ON cr.workspace_id = t.workspace_id AND cr.crown_jewel
+	          JOIN iga_resources rs ON rs.workspace_id = cr.workspace_id AND rs.id = t.resource_id AND rs.provider = 'aws'
+	                               AND rs.lifecycle <> 'retired' AND rs.source_key = ? || cr.native_id
 	         WHERE g.workspace_id = ? AND g.state = 'current' AND e.effect = 'allow'
-	           AND g.subject_identity_account_id IN (SELECT id FROM agent_identity)`, ws, ws).Scan(&n).Error; err != nil {
+	           AND g.subject_identity_account_id IN (SELECT id FROM agent_identity)`, ws, awsResourceRefKeyPrefix, ws).Scan(&n).Error; err != nil {
 			return nil, err
 		}
 		m = mk(PostureCrownJewelReach)
 		m.Value = fptr(float64(n))
 		out[m.ID] = m
 	} else {
-		un(PostureCrownJewelReach, "source_missing: crown-jewel classification (iga_resources.crown_jewel, C12 / W7) is not in this database")
+		un(PostureCrownJewelReach, "source_missing: crown-jewel classification (cloud_resource.crown_jewel, migration 179) is not in this database")
 	}
 
 	// Standing vs time-bound.
@@ -752,3 +771,8 @@ func postureFromSnapshots(tx *gorm.DB, ws uuid.UUID, day time.Time) (map[string]
 	}
 	return out, nil
 }
+
+// awsResourceRefKeyPrefix is the AWS projection's resource source_key
+// without its reference text: igagraph.ResourceRefKey(text) is this prefix
+// followed by the text (DECISION C3-1).
+var awsResourceRefKeyPrefix = igagraph.ResourceRefKey("")
