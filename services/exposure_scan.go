@@ -482,6 +482,7 @@ func RequestExposureScan(ctx context.Context, db *gorm.DB, ws, connectorID uuid.
 		return err
 	}
 	exposureDeps.RLock()
+	// TENANT-EXEMPT: not a statement: the process handle the background scan opens its workspace transactions on.
 	kick, pdb := exposureDeps.kick, exposureDeps.db
 	exposureDeps.RUnlock()
 	if kick != nil {

@@ -374,6 +374,15 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 				}
 			}
 		}
+		// The remediation of each exposure's fix: the latest one of its kind
+		// on its target.
+		if err := tx.Exec(`UPDATE exposure e SET remediation_id = r.id FROM (
+		        SELECT DISTINCT ON (kind, target_ref) id, kind, target_ref FROM agent_remediation WHERE workspace_id = ?
+		         ORDER BY kind, target_ref, created_at DESC) r
+		    WHERE e.workspace_id = ? AND e.fix->>'remediation_kind' = r.kind AND e.fix->'target'->>'ref' = r.target_ref
+		      AND e.remediation_id IS DISTINCT FROM r.id`, ws, ws).Error; err != nil {
+			return err
+		}
 		// Expired acceptances reopen.
 		var expired []uuid.UUID
 		if err := tx.Raw(`UPDATE exposure SET status = 'open', status_reason = 'acceptance expired', accepted_at = NULL, accepted_by = NULL,
