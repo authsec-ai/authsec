@@ -48,7 +48,7 @@ func IsAWSOp(op string) bool {
 		OpCreatePolicyVersion, OpDeletePolicyVersion, OpRotateAccessKey, OpDeactivateAccessKey, OpRotateSecret:
 		return true
 	}
-	return false
+	return IsExposureOp(op)
 }
 
 // Principal kinds.

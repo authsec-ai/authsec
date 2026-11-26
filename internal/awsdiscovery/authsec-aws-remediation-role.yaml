@@ -7,7 +7,9 @@ Description: >-
   customer-managed policy), rotate an IAM user's access key (the new key is
   handed over ONLY through a Secrets Manager secret you tagged
   authsec:key-handover=true), start a Secrets Manager rotation you configured,
-  and block a retired agent's identity with an AuthSec deny policy. It can
+  block a retired agent's identity with an AuthSec deny policy, and close
+  an exposure (Cognito admin-only sign-up, identity pool guests and roles,
+  S3 Block Public Access on one bucket). It can
   never read a secret value, never change an AuthSec-owned policy outside
   /authsec/remediation/, and never touch service-linked roles, AWS reserved
   roles, AuthSec's own roles or anything tagged authsec:protected=true.
@@ -17,7 +19,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-25'
+    TemplateVersion: '2026-11-27'
     Kind: remediation
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -233,6 +235,44 @@ Resources:
                   ForAllValues:StringLike:
                     aws:TagKeys: 'authsec:remediation*'
 
+              # --------------------------- close an exposure (template 2026-11-27)
+
+              # Turn a Cognito user pool's self sign-up off (admin-only sign-up).
+              # AuthSec reads the pool through its discovery role and sends
+              # every other setting back unchanged.
+              - Sid: CloseCognitoUserPoolSignUp
+                Effect: Allow
+                Action:
+                  - cognito-idp:UpdateUserPool
+                Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:*:${AWS::AccountId}:userpool/*'
+
+              # Stop an identity pool's guest identities, or replace or remove
+              # the roles it hands out.
+              - Sid: RestrictCognitoIdentityPools
+                Effect: Allow
+                Action:
+                  - cognito-identity:UpdateIdentityPool
+                  - cognito-identity:SetIdentityPoolRoles
+                Resource: !Sub 'arn:${AWS::Partition}:cognito-identity:*:${AWS::AccountId}:identitypool/*'
+
+              # SetIdentityPoolRoles passes the roles it keeps to Cognito: only
+              # to cognito-identity.amazonaws.com, never to any other service.
+              - Sid: PassRolesToCognitoIdentityOnly
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cognito-identity.amazonaws.com
+
+              # Turn every Block Public Access setting on for one bucket.
+              - Sid: BlockBucketPublicAccess
+                Effect: Allow
+                Action:
+                  - s3:PutBucketPublicAccessBlock
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::*'
+
               # ------------------------------------------------- protections
 
               # Never read a secret value, whatever else is granted to this
@@ -314,6 +354,10 @@ Resources:
                   - iam:DeletePolicyVersion
                   - secretsmanager:RotateSecret
                   - secretsmanager:PutSecretValue
+                  - cognito-idp:UpdateUserPool
+                  - cognito-identity:UpdateIdentityPool
+                  - cognito-identity:SetIdentityPoolRoles
+                  - s3:PutBucketPublicAccessBlock
                 Resource: '*'
                 Condition:
                   StringEquals:
@@ -339,4 +383,4 @@ Outputs:
 
   TemplateVersion:
     Description: Identifies which remediation permission set this stack granted.
-    Value: '2026-11-25'
+    Value: '2026-11-27'

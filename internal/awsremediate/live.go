@@ -371,8 +371,17 @@ func (l liveReader) DescribeSecret(ctx context.Context, arn string) (*SecretInfo
 	return info, nil
 }
 
-// Join makes an Account of a reader and a writer.
-func Join(r Reader, w Writer) Account { return joined{r, w} }
+// Join makes an Account of a reader and a writer. When both can run the
+// exposure fixes, so can the account (an ExposureAccount).
+func Join(r Reader, w Writer) Account {
+	j := joined{r, w}
+	xr, ok1 := r.(ExposureReader)
+	xw, ok2 := w.(ExposureWriter)
+	if ok1 && ok2 {
+		return joinedExposure{j, xr, xw}
+	}
+	return j
+}
 
 type joined struct {
 	Reader

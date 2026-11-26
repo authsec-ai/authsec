@@ -266,6 +266,9 @@ func (e *Engine) Check(ctx context.Context, st *Step) error {
 			return stepErr(CodeRotationOff, "rotation is not configured on %s", st.Target)
 		}
 	default:
+		if IsExposureOp(st.Op) {
+			return e.checkExposure(ctx, st)
+		}
 		return fmt.Errorf("awsremediate: unknown op %q", st.Op)
 	}
 	return nil
@@ -333,6 +336,9 @@ func (e *Engine) Apply(ctx context.Context, st *Step) (map[string]any, error) {
 			return nil, writeErr("RotateSecret", err)
 		}
 		return map[string]any{"version_id": v}, nil
+	}
+	if IsExposureOp(st.Op) {
+		return e.applyExposure(ctx, st)
 	}
 	return nil, fmt.Errorf("awsremediate: unknown op %q", st.Op)
 }
@@ -434,6 +440,9 @@ func Readback(ctx context.Context, r Reader, st *Step) (bool, map[string]any, er
 		before := str(st.Before, "current_version")
 		return info.CurrentVersion != "" && (info.CurrentVersion == v || (before != "" && info.CurrentVersion != before)), obs, nil
 	}
+	if IsExposureOp(st.Op) {
+		return readbackExposure(ctx, r, st)
+	}
 	return false, obs, fmt.Errorf("awsremediate: unknown op %q", st.Op)
 }
 
@@ -448,6 +457,8 @@ type Prepared struct {
 	Document    string         `json:"document,omitempty"`
 	CLI         []string       `json:"cli"`
 	NotBefore   string         `json:"not_before,omitempty"`
+	// Rollback is how a person undoes the step (exposure fixes, §7.2).
+	Rollback *PreparedRollback `json:"rollback,omitempty"`
 }
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'" }
@@ -465,6 +476,10 @@ func Prepare(st Step) Prepared {
 		out.API = "iam:" + st.EventName
 	} else if st.EventSource == SourceSecrets {
 		out.API = "secretsmanager:" + st.EventName
+	}
+	if IsExposureOp(st.Op) {
+		prepareExposure(st, &out)
+		return out
 	}
 	switch st.Op {
 	case OpDetachPolicy, OpAttachPolicy:

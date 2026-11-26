@@ -27,7 +27,14 @@ var RemediationCloudFormationTemplate string
 // RemediationTemplateVersion identifies the remediation permission set. It
 // must match the template's Metadata.AuthSec.TemplateVersion and its
 // TemplateVersion output (the template test checks both).
-const RemediationTemplateVersion = "2026-11-25"
+const RemediationTemplateVersion = "2026-11-27"
+
+// ExposureFixTemplateVersion is the oldest remediation template that grants
+// the exposure fixes (UpdateUserPool, UpdateIdentityPool,
+// SetIdentityPoolRoles with iam:PassRole to cognito-identity only,
+// PutBucketPublicAccessBlock). A binding on an older stack gets these fixes
+// as prepared changes.
+const ExposureFixTemplateVersion = "2026-11-27"
 
 // remediationTemplateFile is the published object name of the template.
 const remediationTemplateFile = "authsec-aws-remediation-role.yaml"
