@@ -39,6 +39,9 @@ type RemediationStepProof struct {
 	Read    map[string]any `json:"read"`
 	Proven  bool           `json:"proven"`
 	Missing []string       `json:"missing"`
+	// Verification is a scoped check beyond the change event and the read
+	// (§7.1: Cognito sign-up off is verified only by a refused SignUp).
+	Verification map[string]any `json:"verification,omitempty"`
 }
 
 // RemediationProof is GET /remediations/:id/proof.
@@ -168,6 +171,18 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 					sp.Read = map[string]any{"ok": true, "observed": obs}
 				}
 			}
+			if row.Op == awsremediate.OpCognitoAdminOnlySignUp && len(sp.Missing) == 0 {
+				v, err := s.verifySignUpOff(ctx, ws, st, since, account)
+				switch {
+				case err != nil:
+					sp.Missing = append(sp.Missing, "verification: the evidence store could not be read")
+				case v["state"] == "failed":
+					sp.Verification = v
+					sp.Missing = append(sp.Missing, "verification: a SignUp succeeded after the change")
+				default:
+					sp.Verification = v
+				}
+			}
 		case row.Op == RemOpProviderKeyRevokeOld:
 			out.Unverifiable = append(out.Unverifiable, fmt.Sprintf("step %d: AuthSec cannot read the provider console; the old key's revocation is the provider admin's to confirm", row.Seq))
 			sp.Event, sp.Read = map[string]any{"cannot_verify": true}, map[string]any{"cannot_verify": true}
@@ -179,6 +194,12 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 			}
 		}
 		sp.Proven = len(sp.Missing) == 0
+		if sp.Proven && sp.Verification != nil && sp.Verification["state"] != "verified" {
+			// Applied and read back, not verified for its scope: inconclusive.
+			sp.Proven = false
+			proven = false
+			out.Unverifiable = append(out.Unverifiable, fmt.Sprintf("step %d %s: inconclusive: %v", row.Seq, row.Op, sp.Verification["reason"]))
+		}
 		if !sp.Proven {
 			proven = false
 			for _, m := range sp.Missing {
@@ -187,6 +208,10 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		}
 		counted++
 		out.Steps = append(out.Steps, sp)
+	}
+	if m := exposureProofMissing(r); m != "" {
+		proven = false
+		out.Missing = append(out.Missing, m)
 	}
 	out.Proven = proven && counted > 0
 	// Record it, and promote.

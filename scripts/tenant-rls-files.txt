@@ -187,3 +187,9 @@ controllers/platform/agent_gateway_w6_pdp_controller.go
 services/governance_approvals.go
 services/second_person.go
 services/secops_wiring.go
+services/exposure.go
+services/exposure_scan.go
+services/exposure_reach.go
+services/exposure_log_search.go
+services/agent_remediation_exposure.go
+controllers/platform/exposure_controller.go

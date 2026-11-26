@@ -107,6 +107,10 @@ func (s *RemediationService) Apply(ctx context.Context, ws, id, actor uuid.UUID,
 		}
 		switch r.Mode {
 		case RemediationModePrepared:
+			if r.Kind == RemediationIAMDeleteUser {
+				// A prepared deletion's "apply" is its second-person approval.
+				return approvePreparedTx(ctx, tx, ws, r, actor, note, now, res)
+			}
 			return govConflict(RemCodePrepared, "AuthSec cannot write this remediation ("+r.ModeReason+"): run its prepared change, then read its proof.",
 				map[string]any{"mode_reason": r.ModeReason})
 		case RemediationModeIaCPR:

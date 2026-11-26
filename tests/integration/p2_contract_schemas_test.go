@@ -1125,7 +1125,18 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("remediation", contractRemediationCapabilities),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
+	// Exposures (track c6, migrations 265-267).
+	contractOpt("exposures", contractExposureCapabilities),
 )))
+
+// The /capabilities exposures block.
+var contractExposureCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("kinds", contractArrMin(1, contractNonEmpty)), contractReq("reach_source", contractNonEmpty),
+	contractReq("log_secret_search", contractObj(contractReq("available", contractBool),
+		contractReq("reason", contractNullable(contractNonEmpty)), contractReq("rule", contractNonEmpty))),
+	contractReq("fixes", contractMap(contractNonEmpty)),
+)
 
 // A /capabilities source: one delivering source and its silence state (W1).
 var contractSourceHeartbeat = contractObj(

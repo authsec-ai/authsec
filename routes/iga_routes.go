@@ -102,6 +102,10 @@ func SetupIGARoutes(r gin.IRouter, igaController *platformCtrl.IGAController, ig
 		// (plan, apply at tier 4 with a second person, proof, cancel) and the
 		// remediation role bindings (agent_remediation_controller.go).
 		platformCtrl.MountRemediationRoutes(r, platformCtrl.NewRemediationControllerFor(igaGraphRead), middlewares.AuthMiddleware(), middlewares.Require)
+		// Exposures (SPEC-authsec-iga-backend.md §6.3, track c6): /api/iga/v1/exposures
+		// (open doors with what they reach and the fix; accept is tier 3)
+		// (exposure_controller.go).
+		platformCtrl.MountExposureRoutes(r, platformCtrl.NewExposureControllerFor(igaGraphRead), middlewares.AuthMiddleware(), middlewares.Require)
 		iga.GET("/classification-candidates", middlewares.Require("iga", "review"), igaController.ListCandidates)
 
 		// Governance decisions. Both require an expected version, so a

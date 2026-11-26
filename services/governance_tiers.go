@@ -230,6 +230,12 @@ var govActions = map[string]GovAction{
 	"remediation.binding.verify": gt1,
 	"remediation.binding.revoke": gt1,
 	GovActionRemediationApply:    gt4,
+
+	// Exposures (track c6): scanning reads only; accepting a risk is a
+	// suppression (tier 3, a second person); reopening tightens.
+	"exposure.scan":   gt1,
+	"exposure.accept": gt3,
+	"exposure.reopen": gt1,
 }
 
 const (
@@ -380,6 +386,10 @@ var govRouteActions = map[string]string{
 	"POST " + igaV1 + "/remediations/bindings":            "remediation.binding.set",
 	"POST " + igaV1 + "/remediations/bindings/:id/verify": "remediation.binding.verify",
 	"DELETE " + igaV1 + "/remediations/bindings/:id":      "remediation.binding.revoke",
+
+	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
+	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",
+	"POST " + igaV1 + "/exposures/:id/reopen": "exposure.reopen",
 }
 
 // GovTieredSurfaces are the path prefixes of the tiered surfaces: every write
@@ -403,6 +413,7 @@ var GovTieredSurfaces = []string{
 	igaV1 + "/directory/",
 	igaV1 + "/agent-hygiene/",
 	igaV1 + "/remediations",
+	igaV1 + "/exposures",
 	igaV1 + "/integrations/ticketing",
 	igaV1 + "/integrations/paging",
 }
