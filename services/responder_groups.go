@@ -266,7 +266,7 @@ func ensureDefaultResponderGroup(tx *gorm.DB, ws uuid.UUID) error {
 	if len(gid) == 0 {
 		return nil // a group of that name exists already: an admin named one so
 	}
-	// The admins come from workspaceAdmins (agent_asks.go), the one reader
+	// The admins come from workspaceAdmins (workspace_registry.go), the one reader
 	// of memberships and role names: the identity code names no platform
 	// roles table (scripts/ci-iga-isolation-check.sh).
 	admins, err := workspaceAdmins(tx, ws)
