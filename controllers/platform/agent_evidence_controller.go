@@ -102,6 +102,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	cov.POST("/declarations/:id/approve", approve, ctl.requireSchema, ctl.Approve)
 	cov.POST("/declarations/:id/reject", approve, ctl.requireSchema, ctl.Reject)
 	cov.POST("/declarations/:id/review", approve, ctl.requireSchema, ctl.Review)
+	// SecOps C4 reads (agent_detect_controller.go).
+	RegisterAgentDetectRoutes(ar, cov, ctl, read)
 }
 
 // MountAgentCollectorIngestRoutes mounts the two collectors on the

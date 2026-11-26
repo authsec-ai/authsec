@@ -145,8 +145,11 @@ const (
 )
 
 var (
-	agentCaseSuccessDetections = []string{string(detect.D1), string(detect.D2), string(detect.D3), string(detect.D4)}
-	agentCaseAttemptDetections = []string{string(detect.D5)}
+	// SecOps C4: the R-* rules that fire only on a harmful call that
+	// succeeded are successes; the refused sweep is an attempt.
+	agentCaseSuccessDetections = []string{string(detect.D1), string(detect.D2), string(detect.D3), string(detect.D4),
+		string(detect.RSecretSweep), string(detect.RXAccount), string(detect.RModelThenAct), string(detect.RCognitoChain)}
+	agentCaseAttemptDetections = []string{string(detect.D5), string(detect.RRefusedSweep)}
 )
 
 // AgentAlertOutcomeClass is the class of an alert's detection.

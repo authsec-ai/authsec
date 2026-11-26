@@ -162,11 +162,11 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 		return GovBadParam("identity_id", "identity_id is required.")
 	}
 	if !detect.Valid(detect.ID(r.Detection)) {
-		return GovBadParam("detection", "detection must be one of D1..D8.")
+		return GovBadParam("detection", "detection must be one of "+agentAlertDetectionList()+".")
 	}
 	if detect.HarmfulOnSuccess(detect.ID(r.Detection)) {
 		return govErr(http.StatusBadRequest, GovCodeSuppressionNotAllowed,
-			"This detection fires only on a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened or a new role assumed); it is never suppressed.",
+			"This detection fires only on a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened, a new role assumed, secrets swept, cross-account access, a sensitive action after a model call, or a Cognito sign-up's credentials used); it is never suppressed.",
 			map[string]any{"detection": r.Detection})
 	}
 	r.InstanceDigest = strings.TrimSpace(r.InstanceDigest)

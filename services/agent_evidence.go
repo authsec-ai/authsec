@@ -26,11 +26,17 @@ import (
 // ON CONFLICT DO NOTHING, so the same CloudTrail event from the stream and
 // the poller is stored once (source = the path that delivered it first).
 //
-// What is stored: the redacted normalised event (agentruntime.Event):
-// names, ARNs and ids, the request facts by fixed key, resources, result.
-// Never a request or response body, an error message (it can echo input),
-// a secret value or a prompt. raw_hash is sha256 of the record as received,
-// so a copy of the raw record can be matched against it later.
+// What is stored (SPEC-authsec-iga-backend §5.1, SecOps C4): the body is
+// the ONE allowlisted evidence record (agentruntime.EvidenceRecord), built
+// from the normalised event, REDACTED, then hashed -- raw_hash is sha256 over
+// the redacted record's canonical JSON (record_version 2), never over the raw
+// CloudTrail record. Every producer (event stream, CloudTrail poll, trail
+// backfill, Azure and Kubernetes collectors) reaches this sink through
+// agentruntime.Dispatch, so all of them store the same record. Never a
+// request or response body, an error message (it can echo input), a secret
+// value, a search pattern or a prompt. The typed columns (access key, session
+// issuer and name, source IP, user agent, error code) are the record's, for
+// grouping and the evidence-by-key reads.
 //
 // Each batch also refreshes the heartbeat of the source that delivered it
 // (source_heartbeat), which the coverage worker turns into silence alerts
@@ -46,7 +52,7 @@ import (
 // Sink name, schema head and 503 code.
 const (
 	AgentEvidenceSinkName              = "agent_evidence"
-	AgentEvidenceSchemaHead            = "170"
+	AgentEvidenceSchemaHead            = "170, 270"
 	GovCodeAgentEvidenceUnavailable    = "agent_evidence_unavailable"
 	agentEvidenceInsertChunk           = 400
 	agentEvidenceBodyString            = 512
@@ -72,7 +78,8 @@ var DefaultEvidenceRetentionDays = map[string]int{
 
 var agentEvidenceGate = &agentSchemaGate{head: AgentEvidenceSchemaHead, relations: []string{
 	"agent_evidence_event", "agent_evidence_retention", "source_heartbeat", "agent_capability_state",
-	"agent_capability_declaration", "agent_ingest_secret", "agent_trail_backfill"}}
+	"agent_capability_declaration", "agent_ingest_secret", "agent_trail_backfill"},
+	columns: [][2]string{{"agent_evidence_event", "record_version"}, {"agent_evidence_event", "access_key_id"}}}
 
 // AgentEvidenceStatus is whether the evidence store and coverage can run
 // (migration 170).
@@ -131,6 +138,9 @@ type evidenceRow struct {
 	Principal, PrincipalKind, PrincipalDetail string
 	AccountID, Region, EventSource, EventName string
 	Outcome, RawHash, Body, RecordClass       string
+	// Typed columns (270), from the redacted record.
+	AccessKeyID, SessionIssuer, SessionName string
+	SourceIP, UserAgent, ErrorCode          string
 }
 
 // Process implements agentruntime.EventSink: it stores the batch and
@@ -151,7 +161,7 @@ func (s *AgentEvidenceSink) Process(ctx context.Context, workspaceID, connectorI
 	seen := map[string]bool{}
 	var newest time.Time
 	for _, e := range events {
-		row, ok := evidenceRowOf(e, now)
+		row, ok := evidenceRowOf(e, now, d.Kind, connectorID)
 		if !ok || seen[row.Provider+"|"+row.EventID] {
 			continue
 		}
@@ -183,37 +193,37 @@ func (s *AgentEvidenceSink) Process(ctx context.Context, workspaceID, connectorI
 	})
 }
 
-// evidenceRowOf builds the stored row of e; false for an event without id.
-func evidenceRowOf(e agentruntime.Event, now time.Time) (evidenceRow, bool) {
+// evidenceRowOf builds the stored row of e as producer delivered it for
+// connector; false for an event without id. Redact, then hash, then persist:
+// the body is the redacted record and raw_hash is sha256 over exactly it.
+func evidenceRowOf(e agentruntime.Event, now time.Time, producer string, connector uuid.UUID) (evidenceRow, bool) {
 	if e.EventID == "" || len(e.EventID) > agentEvidenceMaxIDLen {
 		return evidenceRow{}, false
 	}
-	body := evidenceBody(e)
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return evidenceRow{}, false
+	if !validEvidenceSource(producer) {
+		producer = agentruntime.DeliveryOther
 	}
-	hash := e.RawHash
-	if len(hash) != 64 {
-		hash = agentruntime.RawHash(raw)
+	rec := agentruntime.NewEvidenceRecord(e, producer, connector, now)
+	body := rec.Canonical()
+	if body == nil {
+		return evidenceRow{}, false
 	}
 	at := e.EventTime.UTC()
 	if at.IsZero() {
 		at = now
 	}
 	r := evidenceRow{
-		Provider: e.ProviderOf(), EventID: e.EventID, EventTime: at, SkewMS: now.Sub(at).Milliseconds(),
-		PrincipalKind: truncate(e.PrincipalType, 64), AccountID: truncate(e.AccountID, 256),
-		Region: truncate(e.Region, 64), EventSource: truncate(e.EventSource, 256), EventName: truncate(e.EventName, 256),
-		Outcome: "success", RawHash: hash, Body: string(raw), RecordClass: evidenceRecordClass(e),
+		Provider: rec.Provider, EventID: e.EventID, EventTime: at, SkewMS: rec.Provenance.SkewMS,
+		PrincipalKind: truncate(rec.PrincipalType, 64), AccountID: truncate(rec.AccountID, 256),
+		Region: truncate(rec.Region, 64), EventSource: truncate(rec.EventSource, 256), EventName: truncate(rec.EventName, 256),
+		Outcome: rec.Outcome, RawHash: agentruntime.RawHash(body), Body: string(body), RecordClass: evidenceRecordClass(e),
+		AccessKeyID: truncate(rec.AccessKeyID, 128), SessionIssuer: truncate(rec.SessionIssuer, 2048),
+		SessionName: truncate(rec.SessionName, 512), SourceIP: truncate(rec.SourceIP, 512),
+		UserAgent: truncate(rec.UserAgent, 512), ErrorCode: truncate(rec.ErrorCode, 256),
 	}
 	r.Principal, r.PrincipalDetail = evidencePrincipal(e)
-	switch {
-	case e.AuthorizationDenied:
-		r.Outcome = "denied"
-	case e.ErrorCode != "":
-		r.Outcome = "error"
-	}
+	r.Principal = truncate(agentruntime.RedactPrincipalARN(r.Principal), 2048)
+	r.PrincipalDetail = truncate(agentruntime.RedactPrincipalARN(r.PrincipalDetail), 2048)
 	return r, true
 }
 
@@ -266,59 +276,6 @@ func evidenceRecordClass(e agentruntime.Event) string {
 	return EvidenceClassDefault
 }
 
-// evidenceBody is the redacted normalised event (the same fields as the
-// activity timeline keeps, agentactivity.FromCloudTrail): no request or
-// response body, no error message.
-func evidenceBody(e agentruntime.Event) map[string]any {
-	b := map[string]any{"provider": e.ProviderOf(), "event_source": truncate(e.EventSource, agentEvidenceBodyString),
-		"event_name": truncate(e.EventName, agentEvidenceBodyString)}
-	put := func(k, v string) {
-		if v != "" {
-			b[k] = truncate(v, agentEvidenceBodyString)
-		}
-	}
-	put("event_type", e.EventType)
-	put("event_category", e.EventCategory)
-	put("account_id", e.AccountID)
-	put("region", e.Region)
-	put("source_ip", e.SourceIP)
-	put("user_agent", e.UserAgent)
-	put("error_code", e.ErrorCode)
-	put("principal_type", e.PrincipalType)
-	put("principal_arn", e.PrincipalARN)
-	put("principal_id", e.PrincipalID)
-	put("session_issuer_type", e.SessionIssuerType)
-	put("session_issuer_arn", e.SessionIssuerARN)
-	put("user_name", e.UserName)
-	put("invoked_by", e.InvokedBy)
-	// Weak, unverified evidence only (as on the activity timeline).
-	put("session_name", e.SessionName)
-	if e.ReadOnly != nil {
-		b["read_only"] = *e.ReadOnly
-	}
-	if e.AuthorizationDenied {
-		b["authorization_denied"] = true
-	}
-	if len(e.RequestFacts) > 0 {
-		facts := map[string]any{}
-		for k, v := range e.RequestFacts {
-			facts[k] = truncate(v, agentEvidenceBodyString)
-		}
-		b["request_facts"] = facts
-	}
-	if len(e.Resources) > 0 {
-		var res []string
-		for _, r := range e.Resources {
-			if len(res) == agentEvidenceBodyItems {
-				break
-			}
-			res = append(res, truncate(r, agentEvidenceBodyString))
-		}
-		b["resources"] = res
-	}
-	return b
-}
-
 // insertEvidenceRows inserts rows ON CONFLICT DO NOTHING, in chunks.
 func insertEvidenceRows(tx *gorm.DB, ws uuid.UUID, source string, conn *uuid.UUID, rows []evidenceRow, now time.Time) error {
 	if !validEvidenceSource(source) {
@@ -332,16 +289,18 @@ func insertEvidenceRows(tx *gorm.DB, ws uuid.UUID, source string, conn *uuid.UUI
 		var sb strings.Builder
 		sb.WriteString(`INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time,
 			received_at, skew_ms, principal, principal_kind, principal_detail, account_id, region, event_source, event_name,
-			outcome, raw_hash, body, record_class) VALUES `)
-		args := make([]any, 0, (end-start)*19)
+			outcome, raw_hash, body, record_class, record_version, access_key_id, session_issuer, session_name, source_ip,
+			user_agent, error_code) VALUES `)
+		args := make([]any, 0, (end-start)*26)
 		for i, r := range rows[start:end] {
 			if i > 0 {
 				sb.WriteString(",")
 			}
-			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)")
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?,?,?,?)")
 			args = append(args, ws, r.Provider, source, r.EventID, conn, r.EventTime, now, r.SkewMS, r.Principal,
 				r.PrincipalKind, r.PrincipalDetail, r.AccountID, r.Region, r.EventSource, r.EventName, r.Outcome,
-				r.RawHash, r.Body, r.RecordClass)
+				r.RawHash, r.Body, r.RecordClass, agentruntime.EvidenceRecordVersion, r.AccessKeyID, r.SessionIssuer,
+				r.SessionName, r.SourceIP, r.UserAgent, r.ErrorCode)
 		}
 		sb.WriteString(` ON CONFLICT (workspace_id, provider, event_id) DO NOTHING`)
 		if err := tx.Exec(sb.String(), args...).Error; err != nil {
@@ -437,11 +396,19 @@ type AgentEvidenceEvent struct {
 	Body            json.RawMessage `json:"body" gorm:"column:body"`
 	RecordClass     string          `json:"record_class" gorm:"column:record_class"`
 	PinCount        int             `json:"pin_count" gorm:"column:pin_count"`
+	// The evidence contract (270): the record's version and typed columns.
+	RecordVersion int    `json:"record_version" gorm:"column:record_version"`
+	AccessKeyID   string `json:"access_key_id" gorm:"column:access_key_id"`
+	SessionIssuer string `json:"session_issuer" gorm:"column:session_issuer"`
+	SessionName   string `json:"session_name" gorm:"column:session_name"`
+	SourceIP      string `json:"source_ip" gorm:"column:source_ip"`
+	UserAgent     string `json:"user_agent" gorm:"column:user_agent"`
+	ErrorCode     string `json:"error_code" gorm:"column:error_code"`
 }
 
 const agentEvidenceColumns = `id, provider, source, event_id, connector_id, event_time, received_at, skew_ms, principal,
 	principal_kind, principal_detail, account_id, region, event_source, event_name, outcome, raw_hash, body,
-	record_class, pin_count`
+	record_class, pin_count, record_version, access_key_id, session_issuer, session_name, source_ip, user_agent, error_code`
 
 // AgentEvidenceFilter filters GET /agent-runtime/evidence.
 type AgentEvidenceFilter struct {

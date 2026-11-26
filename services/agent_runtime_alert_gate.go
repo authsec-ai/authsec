@@ -20,8 +20,10 @@ import (
 
 const (
 	// AgentAlertsSchemaHead names the migrations alerts need: 150, rule
-	// versions (164), the lifecycle (165) and suppressions (166).
-	AgentAlertsSchemaHead = "150, 164, 165, 166"
+	// versions (164), the lifecycle (165), suppressions (166), and SecOps
+	// C4's detections for every principal (271) and GuardDuty findings and
+	// the indicator feed (272).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272"
 	// AgentCasesSchemaHead is the migration cases need (over 150).
 	AgentCasesSchemaHead = "186"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
@@ -38,7 +40,7 @@ const (
 
 var agentAlertsSchemaRelations = []string{"agent_alert", "agent_alert_siem_endpoint", "agent_alert_delivery",
 	"agent_alert_baseline", "agent_alert_setting", "agent_alert_event_seen", "agent_detection_rule_version",
-	"agent_alert_transition", "agent_alert_suppression"}
+	"agent_alert_transition", "agent_alert_suppression", "agent_detect_state", "agent_guardduty_finding", "agent_indicator_feed"}
 
 var agentCasesSchemaRelations = []string{"agent_alert", "agent_case", "agent_case_alert", "agent_case_link",
 	"agent_case_note", "agent_case_evidence"}
@@ -59,7 +61,8 @@ type agentSchemaGate struct {
 
 var (
 	agentAlertsGate = &agentSchemaGate{head: AgentAlertsSchemaHead, relations: agentAlertsSchemaRelations,
-		columns: [][2]string{{"agent_alert", "reopen_count"}, {"agent_alert", "suppressed_by"}}}
+		columns: [][2]string{{"agent_alert", "reopen_count"}, {"agent_alert", "suppressed_by"}, {"agent_alert", "access_key_ids"},
+			{"agent_alert", "coverage_state"}}}
 	agentCasesGate   = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}

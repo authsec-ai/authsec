@@ -42,6 +42,7 @@ type EvidenceRecord struct {
 	EventSource        string            `json:"event_source"`
 	EventName          string            `json:"event_name"`
 	EventType          string            `json:"event_type,omitempty"`
+	EventCategory      string            `json:"event_category,omitempty"` // Management | Data (coverage C2 reads it)
 	ReadOnly           *bool             `json:"read_only,omitempty"`
 	Outcome            string            `json:"outcome"`
 	ErrorCode          string            `json:"error_code,omitempty"`
@@ -108,7 +109,7 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 	r := EvidenceRecord{
 		V: EvidenceRecordVersion, Provider: e.ProviderOf(), EventID: clipRecord(e.EventID),
 		EventTime: at.Format(time.RFC3339Nano), EventSource: clipRecord(RedactMarkers(e.EventSource)),
-		EventName: clipRecord(RedactMarkers(e.EventName)), EventType: clipRecord(e.EventType), ReadOnly: e.ReadOnly,
+		EventName: clipRecord(RedactMarkers(e.EventName)), EventType: clipRecord(e.EventType), EventCategory: clipRecord(e.EventCategory), ReadOnly: e.ReadOnly,
 		Outcome: EventOutcome(e), ErrorCode: clipRecord(RedactMarkers(e.ErrorCode)),
 		PrincipalType: clipRecord(e.PrincipalType), PrincipalARN: clipRecord(RedactPrincipalARN(e.PrincipalARN)),
 		PrincipalAccountID: clipRecord(e.PrincipalAccountID), AccessKeyID: clipRecord(RedactMarkers(e.AccessKeyID)),

@@ -146,9 +146,13 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 	// Empty until migration 170 verified.
 	var sources any = []any{}
 	var scopes any = []any{}
+	var rules = map[string]any{"available": false, "reason": "no workspace", "rules": []any{}}
 	if ws, ok := tokenWorkspace(c); ok {
 		hb, caps := services.CoverageCapabilitiesBlock(c.Request.Context(), ctl.db(), ws)
 		sources, scopes = hb, caps
+		// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
+		// telemetry contract and its state for this workspace.
+		rules = services.DetectionRulesCapabilities(c.Request.Context(), ctl.db(), ws)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"sources":          sources,
@@ -171,6 +175,7 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_cases":   services.AgentCasesCapabilities(ctl.db()),
 		"agent_asks":    services.AgentAsksCapabilities(ctl.db()),
 		"agent_runtime": services.AgentRuntimeCapabilities(ctl.db()),
+		"detection_rules": rules,
 	}})
 }
 

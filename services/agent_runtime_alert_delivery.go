@@ -599,7 +599,8 @@ func (d *AgentAlertDeliverer) Purge(ctx context.Context) error {
 	// TENANT-EXEMPT: retention runs across workspaces (no request tenant) and lists workspace ids only; each workspace is purged in its own workspace_id-bound transaction.
 	if err := d.db.WithContext(ctx).Raw(`SELECT workspace_id FROM agent_alert
 	                                  UNION SELECT workspace_id FROM agent_alert_baseline WHERE kind IN ('hourly', 'denied')
-	                                  UNION SELECT workspace_id FROM agent_alert_event_seen`).Scan(&wss).Error; err != nil {
+	                                  UNION SELECT workspace_id FROM agent_alert_event_seen
+	                                  UNION SELECT workspace_id FROM agent_detect_state`).Scan(&wss).Error; err != nil {
 		return err
 	}
 	var first error
@@ -639,6 +640,10 @@ func (d *AgentAlertDeliverer) purgeWorkspace(ctx context.Context, ws uuid.UUID) 
 		if err := tx.Exec(`DELETE FROM agent_alert_baseline WHERE workspace_id = ? AND kind IN ('hourly', 'denied') AND last_seen < ?`, ws, short).Error; err != nil {
 			return err
 		}
-		return tx.Exec(`DELETE FROM agent_alert_event_seen WHERE workspace_id = ? AND seen_at < ?`, ws, short).Error
+		if err := tx.Exec(`DELETE FROM agent_alert_event_seen WHERE workspace_id = ? AND seen_at < ?`, ws, short).Error; err != nil {
+			return err
+		}
+		// SecOps C4: expired rule windows and chain rows.
+		return tx.Exec(`DELETE FROM agent_detect_state WHERE workspace_id = ? AND expires_at < ?`, ws, now).Error
 	})
 }

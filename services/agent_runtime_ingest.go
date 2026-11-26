@@ -309,6 +309,9 @@ type AgentRuntimeIngestService struct {
 	now             func() time.Time
 	dispatch        func(ctx context.Context, ws, connectorID uuid.UUID, events []agentruntime.Event) error
 	dispatchTimeout time.Duration
+	// guardduty takes the new GuardDuty findings of a request (SecOps C4,
+	// agent_guardduty.go); they never go to the CloudTrail sinks.
+	guardduty func(ctx context.Context, ws, connectorID uuid.UUID, findings []agentruntime.GuardDutyFinding) error
 
 	limitMu  sync.Mutex
 	limiters map[uuid.UUID]*rate.Limiter
@@ -331,7 +334,16 @@ func NewAgentRuntimeIngestService(db *gorm.DB) *AgentRuntimeIngestService {
 		rps:             rate.Limit(envPositiveInt(AgentEventIngestRPSEnv, defaultAgentEventRPS)),
 		burst:           envPositiveInt(AgentEventIngestBurstEnv, defaultAgentEventBurst),
 		lastPurge:       map[uuid.UUID]time.Time{},
+		guardduty: func(ctx context.Context, ws, connectorID uuid.UUID, findings []agentruntime.GuardDutyFinding) error {
+			return ProcessGuardDutyFindings(ctx, db, ws, connectorID, findings, time.Now())
+		},
 	}
+}
+
+// WithGuardDuty replaces the GuardDuty consumer (tests).
+func (s *AgentRuntimeIngestService) WithGuardDuty(f func(ctx context.Context, ws, connectorID uuid.UUID, findings []agentruntime.GuardDutyFinding) error) *AgentRuntimeIngestService {
+	s.guardduty = f
+	return s
 }
 
 // WithDispatch replaces agentruntime.Dispatch (tests).
@@ -629,6 +641,24 @@ func splitAgentEventBody(body []byte) ([]json.RawMessage, error) {
 	return nil, ErrAgentEventBadBody
 }
 
+// classifyGuardDuty parses a GuardDuty finding event (ok false when raw is
+// not one) and checks both the envelope's and the finding's account are the
+// connector's. reason is "" for an accepted finding.
+func classifyGuardDuty(raw json.RawMessage, accountID string) (f agentruntime.GuardDutyFinding, reason string, ok bool) {
+	var env agentruntime.EventBridgeEnvelope
+	if len(raw) > AgentEventMaxEventBytes || json.Unmarshal(raw, &env) != nil || !agentruntime.IsGuardDutyEnvelope(env) {
+		return f, "", false
+	}
+	f, err := agentruntime.ParseGuardDutyFinding(raw)
+	if err != nil || len(f.SeenID()) > agentEventMaxIDLen {
+		return f, agentEventRejectInvalid, true
+	}
+	if env.Account != accountID || f.AccountID != accountID {
+		return f, agentEventRejectAccount, true
+	}
+	return f, "", true
+}
+
 // classifyAgentEvent parses one EventBridge event and checks it belongs to
 // the connector's account: both the envelope's account and the CloudTrail
 // record's recipient account must be it. reason is "" for an accepted event.
@@ -671,11 +701,33 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 
 	var (
 		valid    []agentruntime.Event
+		findings []agentruntime.GuardDutyFinding
 		ids      []string
 		inReq    = map[string]bool{}
 		maxEvent *time.Time
 	)
 	for _, raw := range raws {
+		// A GuardDuty finding (its own EventBridge rule, SecOps C4) shares the
+		// seen marks, never the CloudTrail sinks.
+		if f, reason, ok := classifyGuardDuty(raw, p.AccountID); ok {
+			switch reason {
+			case agentEventRejectAccount:
+				res.Rejected++
+				res.RejectedAccount++
+			case agentEventRejectInvalid:
+				res.Rejected++
+				res.RejectedInvalid++
+			default:
+				if inReq[f.SeenID()] {
+					res.Duplicates++
+					continue
+				}
+				inReq[f.SeenID()] = true
+				findings = append(findings, f)
+				ids = append(ids, f.SeenID())
+			}
+			continue
+		}
 		e, reason := classifyAgentEvent(raw, p.AccountID)
 		switch reason {
 		case agentEventRejectAccount:
@@ -700,7 +752,7 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 		}
 	}
 
-	accepted := len(valid) + res.Duplicates
+	accepted := len(valid) + len(findings) + res.Duplicates
 	fresh := map[string]bool{}
 	err = tenancy.InWorkspace(ctx, s.db, p.WorkspaceID, func(tx *gorm.DB) error {
 		if len(ids) > 0 {
@@ -767,7 +819,27 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			res.Duplicates++
 		}
 	}
-	res.Accepted = len(newEvents)
+	var newFindings []agentruntime.GuardDutyFinding
+	for _, f := range findings {
+		if fresh[f.SeenID()] {
+			newFindings = append(newFindings, f)
+			newIDs = append(newIDs, f.SeenID())
+		} else {
+			res.Duplicates++
+		}
+	}
+	res.Accepted = len(newEvents) + len(newFindings)
+
+	if len(newFindings) > 0 && s.guardduty != nil {
+		gctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
+		gerr := s.guardduty(gctx, p.WorkspaceID, p.ConnectorID, newFindings)
+		cancel()
+		if gerr != nil {
+			log.Printf("[agent-event-ingest] stage=guardduty workspace=%s connector=%s findings=%d outcome=failed err=%v",
+				p.WorkspaceID, p.ConnectorID, len(newFindings), gerr)
+			return res, ErrAgentEventDispatch
+		}
+	}
 
 	if len(newEvents) > 0 {
 		dctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
@@ -782,6 +854,8 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 				p.WorkspaceID, p.ConnectorID, len(newEvents), derr)
 			return res, ErrAgentEventDispatch
 		}
+	}
+	if len(newIDs) > 0 {
 		s.markDispatched(p, newIDs)
 	}
 	s.maybePurge(ctx, p.WorkspaceID)

@@ -526,7 +526,8 @@ Resources:
               - eventCategory:
                   - Management
               - !Ref AWS::NoValue
-            # Everything from the model endpoints and the low-volume sources.
+            # Everything from the model endpoints and the low-volume sources
+            # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities).
             - eventSource:
                 - bedrock.amazonaws.com
                 - !Ref MantleEventSource
@@ -535,6 +536,8 @@ Resources:
                 - secretsmanager.amazonaws.com
                 - cloudtrail.amazonaws.com
                 - lambda.amazonaws.com
+                - cognito-idp.amazonaws.com
+                - cognito-identity.amazonaws.com
             # Busy sources: writes, by the caller itself.
             - eventSource:
                 - kms.amazonaws.com
@@ -544,8 +547,10 @@ Resources:
               readOnly: [false]
               userIdentity:
                 invokedBy: [{exists: false}]
-            # Busy sources: the reads detections use (D1, D2, D4, D7), by the
-            # caller itself.
+            # Busy sources: the reads detections use (D1, D2, D4, D7; the
+            # secret sweep's DescribeParameters; the log searches of
+            # R-LOG-SECRET-SEARCH, whose CloudTrail category is unconfirmed),
+            # by the caller itself.
             - eventSource:
                 - kms.amazonaws.com
                 - sts.amazonaws.com
@@ -556,11 +561,17 @@ Resources:
                 - Decrypt
                 - AssumeRole
                 - GetFederationToken
+                - GetSessionToken
                 - GetParameter
                 - GetParameters
                 - GetParametersByPath
+                - DescribeParameters
                 - GetObject
                 - DeleteLogGroup
+                - FilterLogEvents
+                - StartQuery
+                - GetLogEvents
+                - StartLiveTail
               userIdentity:
                 invokedBy: [{exists: false}]
             # Busy sources: authorization denials (D5), by the caller itself.

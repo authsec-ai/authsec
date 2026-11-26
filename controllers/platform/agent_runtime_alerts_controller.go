@@ -20,7 +20,7 @@ import (
 // suppressions (P6), under /api/iga/v1/agent-runtime:
 //
 //	GET    /alerts                       governance:read or discovery:read
-//	       ?state=&severity=&detection=&identity_id=&suppressed=&cursor=&limit=
+//	       ?state=&severity=&detection=&identity_id=&suppressed=&access_key_id=&session_key=&cursor=&limit=
 //	GET    /alerts/:id                   governance:read or discovery:read
 //	POST   /alerts/:id/acknowledge       governance:enforce   {reason?}
 //	POST   /alerts/:id/resolve           governance:enforce   {outcome, reason?}
@@ -175,7 +175,8 @@ func (ctl *AgentRuntimeAlertsController) ListAlerts(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f := services.AgentAlertFilter{State: c.Query("state"), Severity: c.Query("severity"), Detection: c.Query("detection")}
+	f := services.AgentAlertFilter{State: c.Query("state"), Severity: c.Query("severity"), Detection: c.Query("detection"),
+		AccessKeyID: c.Query("access_key_id"), SessionKey: c.Query("session_key")}
 	if v := c.Query("identity_id"); v != "" {
 		id, err := uuid.Parse(v)
 		if err != nil {

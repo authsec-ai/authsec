@@ -170,16 +170,17 @@ func agentAlertLoosening(cur, next AgentAlertSettings) []string {
 		if c.Enabled && !n.Enabled {
 			out = append(out, k+": disabled")
 		}
-		if id == detect.D5 {
-			if n.N > c.N {
-				out = append(out, fmt.Sprintf("%s: n raised from %d to %d", k, c.N, n.N))
-			}
-			// N denials within a SHORTER window is harder to reach.
-			if n.Minutes < c.Minutes {
-				out = append(out, fmt.Sprintf("%s: minutes lowered from %d to %d", k, c.Minutes, n.Minutes))
-			}
+		// Every rule's thresholds (detect.ParamSpecs) loosen the same way: a
+		// higher n, a SHORTER window (N within less time is harder to reach;
+		// "within M minutes after" matches less) or a higher k (SecOps C4).
+		spec := detect.ParamSpecs[id]
+		if spec.N && n.N > c.N {
+			out = append(out, fmt.Sprintf("%s: n raised from %d to %d", k, c.N, n.N))
 		}
-		if id == detect.D6 && n.K > c.K {
+		if spec.Minutes && n.Minutes < c.Minutes {
+			out = append(out, fmt.Sprintf("%s: minutes lowered from %d to %d", k, c.Minutes, n.Minutes))
+		}
+		if spec.K && n.K > c.K {
 			out = append(out, fmt.Sprintf("%s: k raised from %g to %g", k, c.K, n.K))
 		}
 		cs, ns := c.effectiveSeverity(id), n.effectiveSeverity(id)

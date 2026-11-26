@@ -333,11 +333,15 @@ func main() {
 	}
 
 	// Agent runtime alerts (SPEC-agent-runtime-visibility.md §5.7): the
-	// "agent_alerts" event sink (detections D1-D8 on events the poller and the
-	// stream dispatch), and the SIEM delivery / retention worker.
+	// "agent_alerts" event sink (detections D1-D8 and SecOps C4's R-* rules,
+	// for every principal, on events the poller and the stream dispatch), and
+	// the SIEM delivery / retention worker.
 	services.InstallAgentRuntimeAlerts(config.DB)
 	services.InstallAgentRuntimeActivity(config.DB) // agent runtime P4: the "agent_activity" sink and activity retention
 	go services.RunAgentRuntimeAlertWorker(context.Background(), config.DB)
+	// SecOps C4: AWS's published IP ranges for R-OFF-AWS-ROLE-CREDS, loaded
+	// daily (AUTHSEC_DISABLE_AWS_RANGES_REFRESH=true turns it off).
+	go services.RunAWSRangesWorker(context.Background())
 	// SecOps W1: source heartbeats and COV-01, capability states, evidence
 	// retention (AUTHSEC_DISABLE_AGENT_COVERAGE_WORKER=true turns it off).
 	go services.RunAgentCoverageWorker(context.Background(), config.DB)
