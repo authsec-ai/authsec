@@ -15,7 +15,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
-// Pending changes (pending_change, migration 163): the generic two-person
+// Pending changes (pending_change, migration 171): the generic two-person
 // rule for tier-3 actions (SPEC-secops-backend-upgrade.md, P3, decision 4).
 // A loosening change is not applied by its requester; it is stored with its
 // payload, and another workspace member who holds governance:approve NOW

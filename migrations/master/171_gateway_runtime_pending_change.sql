@@ -1,4 +1,4 @@
--- 163_gateway_runtime_pending_change.sql
+-- 171_gateway_runtime_pending_change.sql
 --
 -- AS-174 (gateway revocation can fail open).
 --
@@ -20,6 +20,14 @@
 --    had no second approver (review due by review_due_at).
 --
 -- Expand only; idempotent. 001_bootstrap.sql carries the same objects.
+--
+-- Numbered 163 on secops/batch1 until 2026-11-27, when authsec-staging took
+-- 163 (163_native_tokens_auth_code_family.sql, PR #113). The runner records
+-- (version, name), so a database that applied it as 163 applies it again as
+-- 171; every statement is IF NOT EXISTS (an ADD COLUMN IF NOT EXISTS skips its
+-- CHECK with the column) and tenancy_enable_rls is re-runnable, so the second
+-- run changes nothing. Nothing in 164-170 uses these objects; 211 is the first
+-- migration that does.
 
 ALTER TABLE agent_gateway ADD COLUMN IF NOT EXISTS fail_mode text NOT NULL DEFAULT 'auto'
   CHECK (fail_mode IN ('closed','auto','open'));
