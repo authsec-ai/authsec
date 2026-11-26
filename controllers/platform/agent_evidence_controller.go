@@ -27,7 +27,7 @@ import (
 //	GET  /agent-runtime/evidence/retention                                     read
 //	PUT  /agent-runtime/evidence/retention   {retention_days: {class: days}}   governance:enforce
 //	POST /agent-runtime/backfill             {connector_id, from, to}          governance:enforce (tier 1)
-//	GET  /agent-runtime/backfill                                               read
+//	GET  /agent-runtime/backfill?connector_id=                                 read (progress per connector in meta.by_connector)
 //	GET  /agent-runtime/azure/connectors/:id/ingest                            read
 //	POST /agent-runtime/azure/connectors/:id/ingest   (secret shown once)      discovery:admin
 //	DELETE /agent-runtime/azure/connectors/:id/ingest                          discovery:admin
@@ -280,12 +280,23 @@ func (ctl *AgentEvidenceController) ListBackfills(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := services.NewTrailBackfillService(ctl.db(), nil).List(c.Request.Context(), ws)
+	var conn *uuid.UUID
+	if raw := strings.TrimSpace(c.Query("connector_id")); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			govErrorOut(c, services.GovBadParam("connector_id", "connector_id must be a UUID."))
+			return
+		}
+		conn = &id
+	}
+	rows, err := services.NewTrailBackfillService(ctl.db(), nil).ListFor(c.Request.Context(), ws, conn)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows})
+	// SecOps C1: progress per connector (newest backfill, completion, how
+	// many are queued or running).
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"by_connector": services.BackfillProgressByConnector(rows)}})
 }
 
 /* ------------------------------- Azure ingest ------------------------------ */

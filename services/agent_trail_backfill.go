@@ -106,12 +106,39 @@ func trailFileStamp(key string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// TrailProgress is how far a window read is: (region, day) prefixes read of
+// the total, the prefix just read, and the counts so far (SecOps C1).
+type TrailProgress struct {
+	UnitsTotal int
+	UnitsDone  int
+	Ref        string // "<region>/YYYY/MM/DD"
+	Stats      TrailReadStats
+}
+
 // ReadTrailWindow reads the log files of [from, to) of the given regions
 // (every region the bucket holds when none) and hands each file's records of
 // the account, inside the window, to sink. It stops after maxObjects files
 // (partial).
 func ReadTrailWindow(ctx context.Context, api TrailBucketAPI, loc TrailLocation, regions []string,
 	from, to time.Time, maxObjects int, sink func([]agentruntime.Event) error) (TrailReadStats, error) {
+	return ReadTrailWindowProgress(ctx, api, loc, regions, from, to, maxObjects, sink, nil)
+}
+
+// trailWindowDays is the number of UTC days [from, to) touches.
+func trailWindowDays(from, to time.Time) int {
+	n := 0
+	for day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC); day.Before(to); day = day.Add(24 * time.Hour) {
+		n++
+	}
+	return n
+}
+
+// ReadTrailWindowProgress is ReadTrailWindow reporting progress: once when
+// the regions are known (nothing read yet) and after every (region, day)
+// prefix. progress nil reports nothing. How events are read and handed to
+// sink is unchanged.
+func ReadTrailWindowProgress(ctx context.Context, api TrailBucketAPI, loc TrailLocation, regions []string,
+	from, to time.Time, maxObjects int, sink func([]agentruntime.Event) error, progress func(TrailProgress)) (TrailReadStats, error) {
 	var st TrailReadStats
 	if maxObjects <= 0 {
 		maxObjects = TrailBackfillMaxObjects
@@ -131,6 +158,10 @@ func ReadTrailWindow(ctx context.Context, api TrailBucketAPI, loc TrailLocation,
 		sort.Strings(regions)
 	}
 	from, to = from.UTC(), to.UTC()
+	total, done := len(regions)*trailWindowDays(from, to), 0
+	if progress != nil {
+		progress(TrailProgress{UnitsTotal: total})
+	}
 	for _, region := range regions {
 		for day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC); day.Before(to); day = day.Add(24 * time.Hour) {
 			prefix := base + region + "/" + day.Format("2006/01/02") + "/"
@@ -166,6 +197,10 @@ func ReadTrailWindow(ctx context.Context, api TrailBucketAPI, loc TrailLocation,
 					break
 				}
 				token = out.NextContinuationToken
+			}
+			done++
+			if progress != nil {
+				progress(TrailProgress{UnitsTotal: total, UnitsDone: done, Ref: region + "/" + day.Format("2006/01/02"), Stats: st})
 			}
 		}
 	}
@@ -243,10 +278,88 @@ type TrailBackfill struct {
 	CreatedAt   time.Time  `json:"created_at" gorm:"column:created_at"`
 	StartedAt   *time.Time `json:"started_at" gorm:"column:started_at"`
 	FinishedAt  *time.Time `json:"finished_at" gorm:"column:finished_at"`
+	// Progress (migration 251, SecOps C1): (region, day) prefixes read of the
+	// total, the prefix just read and when. Zero until 251 is verified.
+	UnitsTotal  int        `json:"units_total" gorm:"column:units_total"`
+	UnitsDone   int        `json:"units_done" gorm:"column:units_done"`
+	ProgressRef string     `json:"progress_ref" gorm:"column:progress_ref"`
+	ProgressAt  *time.Time `json:"progress_at" gorm:"column:progress_at"`
+	// Percent is units_done of units_total (100 when done); null while the
+	// total is unknown.
+	Percent *int `json:"percent" gorm:"-"`
 }
 
 const trailBackfillColumns = `id, workspace_id, connector_id, window_from, window_to, cause, heartbeat_id, state, requested_by,
 	objects_read, events_read, partial, last_error, created_at, started_at, finished_at`
+
+// trailBackfillProgressColumns are the 251 columns, read once it verified.
+const trailBackfillProgressColumns = `, units_total, units_done, progress_ref, progress_at`
+
+// backfillColumns is the select list: with progress once 170/250/251
+// verified (AWSConnectStatus), without before (an older schema).
+func (s *TrailBackfillService) backfillColumns() string {
+	// TENANT-EXEMPT: the 170/250/251 schema check reads the Postgres catalog only.
+	if ok, _ := AWSConnectStatus(s.db); ok {
+		return trailBackfillColumns + trailBackfillProgressColumns
+	}
+	return trailBackfillColumns
+}
+
+// backfillPercent is the completion of a backfill: 100 when done, null
+// while its total is unknown, else units_done of units_total.
+func backfillPercent(b TrailBackfill) *int {
+	var p int
+	switch {
+	case b.State == "done":
+		p = 100
+	case b.UnitsTotal <= 0:
+		return nil
+	default:
+		p = b.UnitsDone * 100 / b.UnitsTotal
+		if p > 100 {
+			p = 100
+		}
+	}
+	return &p
+}
+
+func withPercent(rows []TrailBackfill) []TrailBackfill {
+	for i := range rows {
+		rows[i].Percent = backfillPercent(rows[i])
+	}
+	return rows
+}
+
+// BackfillConnectorProgress is one connector's backfills in short: how many
+// are queued or running, the newest one and its completion.
+type BackfillConnectorProgress struct {
+	ConnectorID uuid.UUID  `json:"connector_id"`
+	Active      int        `json:"active"`
+	LatestID    uuid.UUID  `json:"latest_id"`
+	LatestState string     `json:"latest_state"`
+	Percent     *int       `json:"percent"`
+	EventsRead  int        `json:"events_read"`
+	ProgressAt  *time.Time `json:"progress_at"`
+}
+
+// BackfillProgressByConnector summarises rows (newest first) per connector.
+func BackfillProgressByConnector(rows []TrailBackfill) []BackfillConnectorProgress {
+	idx := map[uuid.UUID]int{}
+	out := []BackfillConnectorProgress{}
+	for _, b := range rows {
+		i, ok := idx[b.ConnectorID]
+		if !ok {
+			out = append(out, BackfillConnectorProgress{ConnectorID: b.ConnectorID, LatestID: b.ID, LatestState: b.State,
+				Percent: backfillPercent(b), EventsRead: b.EventsRead, ProgressAt: b.ProgressAt})
+			i = len(out) - 1
+			idx[b.ConnectorID] = i
+		}
+		if b.State == "queued" || b.State == "running" {
+			out[i].Active++
+		}
+	}
+	return out
+}
 
 // TrailLocator finds a connector's trail bucket and an S3 client for it.
 type TrailLocator func(ctx context.Context, ws, connectorID uuid.UUID, accountID string) (TrailBucketAPI, TrailLocation, error)
@@ -303,7 +416,7 @@ func (s *TrailBackfillService) Request(ctx context.Context, ws, connectorID, act
 			return govConflict("connector_revoked", "The connector is revoked.", nil)
 		}
 		return tx.Raw(`INSERT INTO agent_trail_backfill (workspace_id, connector_id, window_from, window_to, cause, requested_by)
-		               VALUES (?, ?, ?, ?, 'manual', ?) RETURNING `+trailBackfillColumns, ws, connectorID, from, to, actor).Scan(&out).Error
+		               VALUES (?, ?, ?, ?, 'manual', ?) RETURNING `+s.backfillColumns(), ws, connectorID, from, to, actor).Scan(&out).Error
 	})
 	if errors.Is(err, repositories.ErrCloudConnectorNotFound) {
 		return nil, govErr(http.StatusNotFound, "not_found", "Not found.", nil)
@@ -311,20 +424,32 @@ func (s *TrailBackfillService) Request(ctx context.Context, ws, connectorID, act
 	if err != nil {
 		return nil, err
 	}
+	out.Percent = backfillPercent(out)
 	return &out, nil
 }
 
 // List is GET /agent-runtime/backfill: the workspace's newest 100 backfills.
 func (s *TrailBackfillService) List(ctx context.Context, ws uuid.UUID) ([]TrailBackfill, error) {
+	return s.ListFor(ctx, ws, nil)
+}
+
+// ListFor is List narrowed to one connector of ws when connectorID is set
+// (another workspace's connector simply has no rows here).
+func (s *TrailBackfillService) ListFor(ctx context.Context, ws uuid.UUID, connectorID *uuid.UUID) ([]TrailBackfill, error) {
 	var out []TrailBackfill
+	cols := s.backfillColumns()
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT `+trailBackfillColumns+` FROM agent_trail_backfill WHERE workspace_id = ?
+		if connectorID != nil {
+			return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ? AND connector_id = ?
+			               ORDER BY created_at DESC, id DESC LIMIT 100`, ws, *connectorID).Scan(&out).Error
+		}
+		return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ?
 		               ORDER BY created_at DESC, id DESC LIMIT 100`, ws).Scan(&out).Error
 	})
 	if out == nil {
 		out = []TrailBackfill{}
 	}
-	return out, err
+	return withPercent(out), err
 }
 
 // RunDue claims and runs due backfills (queued, or running with an expired
@@ -366,7 +491,7 @@ func (s *TrailBackfillService) Run(ctx context.Context, ws, id uuid.UUID) (bool,
 		var rows []TrailBackfill
 		if err := tx.Raw(`UPDATE agent_trail_backfill SET state = 'running', started_at = COALESCE(started_at, ?), leased_until = ?
 		                   WHERE workspace_id = ? AND id = ? AND (state = 'queued' OR (state = 'running' AND leased_until < ?))
-		                   RETURNING `+trailBackfillColumns, now, now.Add(trailBackfillLease), ws, id, now).Scan(&rows).Error; err != nil {
+		                   RETURNING `+s.backfillColumns(), now, now.Add(trailBackfillLease), ws, id, now).Scan(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) == 0 {
@@ -410,9 +535,46 @@ func (s *TrailBackfillService) execute(ctx context.Context, ws uuid.UUID, b Trai
 	}
 	dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryTrailBackfill,
 		Ref: HeartbeatRef(b.ConnectorID) + "/backfill"})
-	return ReadTrailWindow(ctx, api, loc, nil, b.WindowFrom, b.WindowTo, TrailBackfillMaxObjects, func(events []agentruntime.Event) error {
+	return ReadTrailWindowProgress(ctx, api, loc, nil, b.WindowFrom, b.WindowTo, TrailBackfillMaxObjects, func(events []agentruntime.Event) error {
 		return s.dispatch(dctx, ws, b.ConnectorID, events)
-	})
+	}, s.progressWriter(ctx, ws, b.ID))
+}
+
+// trailProgressEvery bounds how often a running backfill writes progress.
+const trailProgressEvery = 2 * time.Second
+
+// progressWriter records a running backfill's progress (251) in its own
+// workspace transaction, at most every trailProgressEvery and always for the
+// first report and the last unit. A failed write is logged and the read goes
+// on: progress is information, never a reason to fail a backfill. nil (no
+// progress) until 251 verified.
+func (s *TrailBackfillService) progressWriter(ctx context.Context, ws, id uuid.UUID) func(TrailProgress) {
+	// TENANT-EXEMPT: the 170/250/251 schema check reads the Postgres catalog only.
+	if ok, _ := AWSConnectStatus(s.db); !ok {
+		return nil
+	}
+	var last time.Time
+	return func(p TrailProgress) {
+		now := s.now().UTC()
+		final := p.UnitsTotal > 0 && p.UnitsDone >= p.UnitsTotal
+		if !last.IsZero() && !final && now.Sub(last) < trailProgressEvery {
+			return
+		}
+		last = now
+		ref := p.Ref
+		if len(ref) > 200 {
+			ref = ref[:200]
+		}
+		err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+			return tx.Exec(`UPDATE agent_trail_backfill SET units_total = ?, units_done = ?, progress_ref = ?, progress_at = ?,
+			                       objects_read = ?, events_read = ?
+			                 WHERE workspace_id = ? AND id = ? AND state = 'running'`,
+				p.UnitsTotal, p.UnitsDone, ref, now, p.Stats.Objects, p.Stats.Events, ws, id).Error
+		})
+		if err != nil {
+			log.Printf("[trail-backfill] workspace=%s backfill=%s progress write failed: %v", ws, id, err)
+		}
+	}
 }
 
 // AWSTrailLocator is the production locator: the connector's discovery-role
