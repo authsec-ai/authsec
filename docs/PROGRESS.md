@@ -4,6 +4,22 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-11-27 — SecOps batch 3, c1-connect
+
+Branch `secops/c1-connect` (from `secops/batch1` @ 84bb1774), migrations 250-251, SPEC-authsec-iga-backend.md §6.1. Local commits only.
+
+- Event stream across every region: per-region template 2026-11-27 (optional separate GuardDuty Finding rule, `ForwardGuardDutyFindings`; no delivery-time promise; "CreateTrail in EXACTLY ONE region") and a new launcher `authsec-agent-event-stream-stackset.yaml` (self-managed StackSet in the same account: scoped admin/exec roles, a Lambda planning the enabled regions with `ec2:DescribeRegions`, the one trail created in the launch region, every instance CreateTrail=false, failure tolerance 100%). The existing per-region template keeps working (new parameter defaults off).
+- Existing stream API extended: `GET/POST .../event-stream` return `deploy` (Quick Create links, `?launch_region=`, secret never in a link), `GET` returns `delivery` per region (receiving / silent / never_seen, p50/p95 skew of stream and poll from `agent_evidence_event.skew_ms`, step pending/partial/complete); `.../template?variant=region|stackset`.
+- Ingest: per-region `source_heartbeat` rows (kinds `aws_stream`, `aws_guardduty`), GuardDuty findings accepted for the connector's account only, deduped with the stream's ids, handed to `SetGuardDutyFindingSink` (C4 installs the parser; without it findings are recorded as delivered and go no further).
+- Scheduled scans: `Onboard` enables a daily schedule for a NEW connector only; `POST /aws/connectors` and the connected onboarding session return `meta.connect_steps` (schedule, `scans_scheduled`, how to turn on, stream step).
+- Backfill progress (251): units per (region, day), percent, `GET /agent-runtime/backfill?connector_id=` with `meta.by_connector`.
+- `/capabilities` `aws_connect` (gate 170/250/251, Quick Create availability, GuardDuty availability); contract updated.
+- Decisions C1-1..C1-7 (in `services/aws_connect.go`): the launcher plans regions itself; the trail only in the launcher; per-region heartbeats carry no silence threshold (no COV-01 per region; the connector-level heartbeat keeps it); delivery region = EventBridge envelope region; expected regions = scan regions + us-east-1; GuardDuty silent after 7 days and never required for "complete"; existing connectors' schedules are never changed (turn on with `PUT .../schedule {"enabled":true,"interval_minutes":1440}`).
+- Checks (private Postgres 16 cluster in the session scratchpad, port 55250; Docker hung, native 5432 credentials not found): `go build ./...`, `go vet` (services, controllers/platform, internal/awsdiscovery, tests/integration) clean; unit tests pass (`internal/awsdiscovery`, `routes`, `controllers/platform`; `services` only the 7 known cgo/sqlite failures); `TestAWSConnect*` (3, cross-workspace cases) plus evidence, coverage, backfill, onboarding, agent runtime and `TestP2Contract*` integration tests pass; ratchet 69 (baseline 72); `scripts/schema-parity.sh`: fresh == upgraded, the upgrade applies 250 and 251 only.
+- Not verified: anything against real AWS (StackSet roles and policy, the planner Lambda, IAM propagation, NoEcho through StackSet parameters, GuardDuty event shape in production); templates 2026-11-27 must be published to the template bucket before the links work; `tests/integration/flows` not run (AS-182); cfn-lint not available (structural Go tests instead).
+
+---
+
 ## 2026-11-26 — SecOps backend upgrade, batch 2 and wiring (branch `secops/batch1`)
 
 - Built from `secops/batch1` in parallel worktrees, then merged into it (local only, nothing pushed):
