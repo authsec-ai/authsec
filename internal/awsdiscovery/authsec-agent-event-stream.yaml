@@ -3,14 +3,19 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   AuthSec agent runtime event stream - sends the CloudTrail events AuthSec
   needs (model calls and what an AI workload does next) from this account and
-  region to AuthSec within about a minute, through an EventBridge rule and an
-  API destination. It reads nothing and changes nothing in your account
-  beyond the resources below. Deleting this stack stops the stream; AuthSec
-  keeps reading CloudTrail during scans as before.
+  region to AuthSec as EventBridge delivers them, through an EventBridge rule
+  and an API destination, and optionally GuardDuty findings through a second
+  rule. It reads nothing and changes nothing in your account beyond the
+  resources below. Deleting this stack stops the stream; AuthSec keeps
+  reading CloudTrail during scans as before.
 
-# Deploy it in every region you want watched (a StackSet works), and in
-# us-east-1 for IAM, STS (global endpoint) and CloudTrail console events:
-# global-service events reach EventBridge in us-east-1 only.
+# Deploy it in every region you want watched, and in us-east-1 for IAM, STS
+# (global endpoint) and CloudTrail console events: global-service events
+# reach EventBridge in us-east-1 only. AuthSec's StackSet template
+# (authsec-agent-event-stream-stackset.yaml) deploys this stack to every
+# enabled region of the account from one launch, and creates the trail once.
+# AuthSec measures how long events take to arrive (Coverage); this template
+# promises no delivery time.
 #
 # REQUIRES A TRAIL. Read-only management events (Converse, InvokeModel,
 # GetSecretValue, ...) reach EventBridge only from a trail that logs them and
@@ -22,11 +27,19 @@ Description: >-
 # DataEvents* parameters add them to the trail this stack creates; for your
 # own trail, add the same selectors to it yourself.
 #
-# STACKSETS: CreateTrail=true in every region's instance creates one
-# multi-region trail PER REGION -- duplicate trails, each copy of management
-# events beyond the first charged by CloudTrail. Deploy the StackSet with
-# CreateTrail=false and set it to true in one region's stack only (a
-# parameter override), or keep your own trail.
+# DUPLICATE TRAILS: CreateTrail=true in more than ONE region's stack creates
+# one multi-region trail PER STACK -- duplicate trails, each copy of
+# management events beyond the first charged by CloudTrail. Set it to true in
+# exactly one region, or keep your own trail. AuthSec's StackSet template
+# always deploys this stack with CreateTrail=false and creates the one trail
+# itself, in the region you launch it from.
+#
+# GUARDDUTY (optional, ForwardGuardDutyFindings): a SEPARATE rule forwards
+# GuardDuty findings (source aws.guardduty, detail-type GuardDuty Finding) of
+# this region to the same AuthSec endpoint. It needs GuardDuty enabled in the
+# region. AuthSec refuses a finding about another account than this
+# connector's (a delegated administrator account receives its members'
+# findings).
 #
 # WHAT IS FORWARDED (the rule's pattern). With ForwardAllManagementEvents
 # 'true' (the default): EVERY management event of the account, from every
@@ -60,7 +73,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-05'
+    TemplateVersion: '2026-11-27'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -89,6 +102,7 @@ Metadata:
           - InvocationRateLimit
           - DeadLetterAlarmTopicArn
           - ForwardAllManagementEvents
+          - ForwardGuardDutyFindings
 
 Parameters:
 
@@ -127,10 +141,11 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: >-
       'true' creates a multi-region trail (and its S3 bucket) logging all
-      management events, plus the data events chosen below. Set it in ONE
-      region only: in a StackSet, 'true' in every region creates a duplicate
-      trail per region, each charged. 'false' reuses a trail you already have,
-      which must log management events (read and write) in this region.
+      management events, plus the data events chosen below. Set it to 'true'
+      in EXACTLY ONE region: every other stack with 'true' creates a
+      duplicate trail, each charged by CloudTrail. 'false' reuses a trail you
+      already have, which must log management events (read and write) in
+      this region.
 
   DataEventsBedrockAgents:
     Type: String
@@ -219,6 +234,16 @@ Parameters:
       AuthSec's detections read (fewer EventBridge invocations, less
       evidence).
 
+  ForwardGuardDutyFindings:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' adds a separate EventBridge rule forwarding this region's
+      GuardDuty findings to AuthSec through the same API destination. Needs
+      GuardDuty enabled in the region. One API destination invocation per
+      finding event.
+
 Conditions:
 
   CreateTrailCond: !Equals [!Ref CreateTrail, 'true']
@@ -231,6 +256,7 @@ Conditions:
   S3Cond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsS3, 'true']]
   HasAlarmTopic: !Not [!Equals [!Ref DeadLetterAlarmTopicArn, '']]
   ForwardAllCond: !Equals [!Ref ForwardAllManagementEvents, 'true']
+  GuardDutyCond: !Equals [!Ref ForwardGuardDutyFindings, 'true']
 
 Resources:
 
@@ -429,7 +455,10 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
-                aws:SourceArn: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                # The CloudTrail rule, and the GuardDuty rule when it exists.
+                aws:SourceArn:
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
       Policies:
         - PolicyName: InvokeAuthSecApiDestination
           PolicyDocument:
@@ -474,7 +503,9 @@ Resources:
             Resource: !GetAtt AuthSecEventDeadLetterQueue.Arn
             Condition:
               ArnEquals:
-                aws:SourceArn: !GetAtt AuthSecEventRule.Arn
+                aws:SourceArn:
+                  - !GetAtt AuthSecEventRule.Arn
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: '*'
@@ -587,10 +618,36 @@ Resources:
           DeadLetterConfig:
             Arn: !GetAtt AuthSecEventDeadLetterQueue.Arn
 
+  # GuardDuty findings of this region, through the same API destination,
+  # retry policy and dead-letter queue. A separate rule: findings are not
+  # CloudTrail events, and the CloudTrail rule's state and pattern do not
+  # apply to them.
+  AuthSecGuardDutyRule:
+    Type: AWS::Events::Rule
+    Condition: GuardDutyCond
+    Properties:
+      Name: !Sub 'AuthSecGuardDuty-${ConnectorId}'
+      Description: AuthSec - GuardDuty findings of this account and region
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.guardduty
+        detail-type:
+          - GuardDuty Finding
+      Targets:
+        - Id: AuthSecIngest
+          Arn: !GetAtt AuthSecEventApiDestination.Arn
+          RoleArn: !GetAtt AuthSecEventInvokeRole.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt AuthSecEventDeadLetterQueue.Arn
+
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-11-05'
+    Value: '2026-11-27'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn
@@ -604,3 +661,7 @@ Outputs:
     Condition: CreateTrailCond
     Description: The trail this stack created.
     Value: !GetAtt AuthSecTrail.Arn
+  GuardDutyRuleArn:
+    Condition: GuardDutyCond
+    Description: The EventBridge rule forwarding GuardDuty findings to AuthSec.
+    Value: !GetAtt AuthSecGuardDutyRule.Arn

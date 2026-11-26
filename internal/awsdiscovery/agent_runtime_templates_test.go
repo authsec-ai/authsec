@@ -17,15 +17,19 @@ import (
 
 func parseAgentTemplate(t *testing.T, name, src string) map[string]any {
 	t.Helper()
+	want := awsdiscovery.AgentRuntimeTemplateVersion
+	if src == awsdiscovery.AgentEventStreamTemplate || src == awsdiscovery.AgentEventStreamStackSetTemplate {
+		want = awsdiscovery.AgentEventStreamTemplateVersion
+	}
 	tpl, err := enforcetest.ParseTemplate(src)
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	if v := enforcetest.Dig(tpl, "Metadata", "AuthSec", "TemplateVersion"); v != awsdiscovery.AgentRuntimeTemplateVersion {
-		t.Errorf("%s: Metadata.AuthSec.TemplateVersion %v, want %s", name, v, awsdiscovery.AgentRuntimeTemplateVersion)
+	if v := enforcetest.Dig(tpl, "Metadata", "AuthSec", "TemplateVersion"); v != want {
+		t.Errorf("%s: Metadata.AuthSec.TemplateVersion %v, want %s", name, v, want)
 	}
-	if v := enforcetest.Dig(tpl, "Outputs", "TemplateVersion", "Value"); v != awsdiscovery.AgentRuntimeTemplateVersion {
-		t.Errorf("%s: TemplateVersion output %v, want %s", name, v, awsdiscovery.AgentRuntimeTemplateVersion)
+	if v := enforcetest.Dig(tpl, "Outputs", "TemplateVersion", "Value"); v != want {
+		t.Errorf("%s: TemplateVersion output %v, want %s", name, v, want)
 	}
 	return tpl
 }
