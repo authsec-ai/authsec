@@ -25,6 +25,7 @@ import (
 
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
@@ -299,6 +300,9 @@ type AgentEventIngestResult struct {
 	RejectedAccount int `json:"rejected_account"`
 	// RejectedInvalid: not a CloudTrail event EventBridge delivers, or over 256 KB.
 	RejectedInvalid int `json:"rejected_invalid"`
+	// GuardDuty counts new GuardDuty findings handed to the GuardDuty sink
+	// (included in Accepted).
+	GuardDuty int `json:"guardduty"`
 }
 
 // AgentRuntimeIngestService owns agent_event_stream and agent_event_seen: the
@@ -633,21 +637,33 @@ func splitAgentEventBody(body []byte) ([]json.RawMessage, error) {
 // the connector's account: both the envelope's account and the CloudTrail
 // record's recipient account must be it. reason is "" for an accepted event.
 func classifyAgentEvent(raw json.RawMessage, accountID string) (agentruntime.Event, string) {
+	e, _, reason := classifyAgentEventRegion(raw, accountID)
+	return e, reason
+}
+
+// classifyAgentEventRegion is classifyAgentEvent that also returns the
+// EventBridge envelope's region: the bus, hence the stack, that forwarded the
+// event (DECISION C1-4). "" when it is not a region code.
+func classifyAgentEventRegion(raw json.RawMessage, accountID string) (agentruntime.Event, string, string) {
 	if len(raw) > AgentEventMaxEventBytes {
-		return agentruntime.Event{}, agentEventRejectOversize
+		return agentruntime.Event{}, "", agentEventRejectOversize
 	}
 	var env agentruntime.EventBridgeEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return agentruntime.Event{}, agentEventRejectInvalid
+		return agentruntime.Event{}, "", agentEventRejectInvalid
 	}
 	e, err := agentruntime.ParseEventBridge(raw)
 	if err != nil || len(e.EventID) > agentEventMaxIDLen {
-		return agentruntime.Event{}, agentEventRejectInvalid
+		return agentruntime.Event{}, "", agentEventRejectInvalid
 	}
 	if env.Account != accountID || e.AccountID != accountID {
-		return agentruntime.Event{}, agentEventRejectAccount
+		return agentruntime.Event{}, "", agentEventRejectAccount
 	}
-	return e, ""
+	region := env.Region
+	if awsdiscovery.ValidateRegion(region) != nil {
+		region = ""
+	}
+	return e, region, ""
 }
 
 // Ingest takes one request's body for an authenticated connector. Every
@@ -671,12 +687,53 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 
 	var (
 		valid    []agentruntime.Event
+		findings []GuardDutyFinding
 		ids      []string
 		inReq    = map[string]bool{}
 		maxEvent *time.Time
+		// Per-region deliveries (SecOps C1), written only once the connect
+		// schema (170, 250, 251) verified; GuardDuty findings are refused
+		// until then (fail closed).
+		// TENANT-EXEMPT: the 170/250/251 schema check reads the Postgres catalog only.
+		connectOK, _  = AWSConnectStatus(s.db)
+		streamRegions = map[string]*regionDelivery{}
+		gdRegions     = map[string]*regionDelivery{}
 	)
+	seeRegion := func(m map[string]*regionDelivery, region string, at time.Time) {
+		if region == "" || (m[region] == nil && len(m) >= streamMaxRegions) {
+			return
+		}
+		if m[region] == nil {
+			m[region] = &regionDelivery{}
+		}
+		m[region].see(at)
+	}
 	for _, raw := range raws {
-		e, reason := classifyAgentEvent(raw, p.AccountID)
+		if f, reason, isGD := classifyGuardDutyFinding(raw, p.AccountID); isGD {
+			if reason == "" && !connectOK {
+				reason = agentEventRejectInvalid
+			}
+			switch reason {
+			case agentEventRejectAccount:
+				res.Rejected++
+				res.RejectedAccount++
+				continue
+			case agentEventRejectInvalid, agentEventRejectOversize:
+				res.Rejected++
+				res.RejectedInvalid++
+				continue
+			}
+			seeRegion(gdRegions, f.Region, f.Time)
+			if inReq[f.EventID] {
+				res.Duplicates++
+				continue
+			}
+			inReq[f.EventID] = true
+			findings = append(findings, f)
+			ids = append(ids, f.EventID)
+			continue
+		}
+		e, region, reason := classifyAgentEventRegion(raw, p.AccountID)
 		switch reason {
 		case agentEventRejectAccount:
 			res.Rejected++
@@ -687,6 +744,7 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			res.RejectedInvalid++
 			continue
 		}
+		seeRegion(streamRegions, region, e.EventTime)
 		if inReq[e.EventID] {
 			res.Duplicates++
 			continue
@@ -700,7 +758,7 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 		}
 	}
 
-	accepted := len(valid) + res.Duplicates
+	accepted := len(valid) + len(findings) + res.Duplicates
 	fresh := map[string]bool{}
 	err = tenancy.InWorkspace(ctx, s.db, p.WorkspaceID, func(tx *gorm.DB) error {
 		if len(ids) > 0 {
@@ -751,6 +809,15 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			// Revoked or rotated since Authenticate: refuse the whole call.
 			return ErrAgentEventUnauthenticated
 		}
+		if connectOK {
+			now := s.now().UTC()
+			if err := touchRegionHeartbeats(tx, p.WorkspaceID, p.ConnectorID, agentruntime.DeliveryAWSStream, streamRegions, now); err != nil {
+				return err
+			}
+			if err := touchRegionHeartbeats(tx, p.WorkspaceID, p.ConnectorID, DeliveryAWSGuardDuty, gdRegions, now); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -767,7 +834,32 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			res.Duplicates++
 		}
 	}
-	res.Accepted = len(newEvents)
+	var newFindings []GuardDutyFinding
+	for _, f := range findings {
+		if fresh[f.EventID] {
+			newFindings = append(newFindings, f)
+			newIDs = append(newIDs, f.EventID)
+		} else {
+			res.Duplicates++
+		}
+	}
+	res.Accepted = len(newEvents) + len(newFindings)
+	res.GuardDuty = len(newFindings)
+
+	if len(newFindings) > 0 {
+		// The GuardDuty consumer (the detection track's parser). Without one
+		// the findings are recorded as delivered and go no further.
+		if sink := guardDutySink(); sink != nil {
+			dctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
+			derr := sink(dctx, p.WorkspaceID, p.ConnectorID, newFindings)
+			cancel()
+			if derr != nil {
+				log.Printf("[agent-event-ingest] stage=guardduty workspace=%s connector=%s findings=%d outcome=failed err=%v",
+					p.WorkspaceID, p.ConnectorID, len(newFindings), derr)
+				return res, ErrAgentEventDispatch
+			}
+		}
+	}
 
 	if len(newEvents) > 0 {
 		dctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
@@ -782,6 +874,8 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 				p.WorkspaceID, p.ConnectorID, len(newEvents), derr)
 			return res, ErrAgentEventDispatch
 		}
+	}
+	if len(newIDs) > 0 {
 		s.markDispatched(p, newIDs)
 	}
 	s.maybePurge(ctx, p.WorkspaceID)

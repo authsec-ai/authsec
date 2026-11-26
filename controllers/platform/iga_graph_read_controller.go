@@ -171,6 +171,10 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_cases":   services.AgentCasesCapabilities(ctl.db()),
 		"agent_asks":    services.AgentAsksCapabilities(ctl.db()),
 		"agent_runtime": services.AgentRuntimeCapabilities(ctl.db()),
+		// SecOps C1 (Connect): per-region stream delivery, GuardDuty
+		// findings and backfill progress (170, 250, 251), and whether the
+		// event stream's Quick Create links can be built here.
+		"aws_connect": services.AWSConnectCapabilities(ctl.db()),
 	}})
 }
 

@@ -1125,7 +1125,19 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("remediation", contractRemediationCapabilities),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
+	// SecOps C1 Connect (170, 250, 251): per-region stream delivery,
+	// GuardDuty findings, backfill progress, Quick Create availability.
+	contractOpt("aws_connect", contractAWSConnectCapabilities),
 )))
+
+// The /capabilities aws_connect block (SecOps C1).
+var contractAWSConnectCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("event_stream_quick_create", contractAgentSchemaCapabilities),
+	contractReq("event_stream_variants", contractArrMin(1, contractNonEmpty)),
+	contractReq("guardduty_findings", contractAgentSchemaCapabilities),
+	contractReq("default_scan_interval_minutes", contractInt),
+)
 
 // A /capabilities source: one delivering source and its silence state (W1).
 var contractSourceHeartbeat = contractObj(
