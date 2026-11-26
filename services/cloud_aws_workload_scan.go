@@ -1077,6 +1077,7 @@ func (s *AWSWorkloadScanner) recordWorkload(
 			TargetID: t.TargetID, Name: t.Name, Status: t.Status, Type: t.Type,
 		})
 	}
+	setAgentConfigAttrs(&attrs, w)
 
 	// Attribution. A role the IAM scan never recorded leaves identity_id NULL
 	// and the ARN in attrs, so the row still says which role it was looking

@@ -335,7 +335,13 @@ const workloadIdentityMerge = `CASE WHEN (EXCLUDED.attrs->>'detail_incomplete'):
 //
 // Both "previous list" arms are jsonb_strip_nulls: with no earlier list
 // there is nothing to keep, and this run's (partial, flagged) list stands.
-const workloadAttrsMerge = `CASE
+//
+// A Bedrock agent's action group and knowledge base lists (SecOps C2) follow
+// the gateway target rule on top of whichever arm applied: a list whose read
+// failed this run (agent_action_groups_incomplete,
+// agent_knowledge_bases_incomplete) keeps the previous list, flag set; a list
+// read in full replaces it, and an absent one means none (DECISION C2-2).
+const workloadAttrsMerge = `(CASE
 	WHEN (EXCLUDED.attrs->>'detail_incomplete')::boolean IS TRUE
 		THEN ((cloud_workload.attrs - 'gateway_targets' - 'targets_incomplete') || EXCLUDED.attrs)
 			|| CASE WHEN (EXCLUDED.attrs->>'targets_incomplete')::boolean IS TRUE
@@ -345,7 +351,15 @@ const workloadAttrsMerge = `CASE
 	WHEN (EXCLUDED.attrs->>'targets_incomplete')::boolean IS TRUE
 		THEN EXCLUDED.attrs || jsonb_strip_nulls(jsonb_build_object(
 			'gateway_targets', cloud_workload.attrs->'gateway_targets'))
-	ELSE EXCLUDED.attrs END`
+	ELSE EXCLUDED.attrs END)
+	|| CASE WHEN (EXCLUDED.attrs->>'agent_action_groups_incomplete')::boolean IS TRUE
+		THEN jsonb_strip_nulls(jsonb_build_object(
+			'agent_action_groups', cloud_workload.attrs->'agent_action_groups'))
+		ELSE '{}'::jsonb END
+	|| CASE WHEN (EXCLUDED.attrs->>'agent_knowledge_bases_incomplete')::boolean IS TRUE
+		THEN jsonb_strip_nulls(jsonb_build_object(
+			'agent_knowledge_bases', cloud_workload.attrs->'agent_knowledge_bases'))
+		ELSE '{}'::jsonb END`
 
 func (r *cloudWorkloadRepository) UpsertUsage(u *models.CloudUsage) (*models.CloudUsage, bool, error) {
 	if u.WorkspaceID == uuid.Nil || u.ConnectorID == uuid.Nil || u.IdentityID == uuid.Nil {

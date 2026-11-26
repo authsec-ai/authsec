@@ -78,7 +78,12 @@ var CloudFormationTemplate string
 // StopQuery on the aws/spans log group only, for the activity timeline's
 // AgentCore span reader (2026-11-06 had left it without, once StartQuery
 // stopped covering every log group).
-const TemplateVersion = "2026-11-07"
+//
+// Bumped again (2026-11-27, SecOps C2): BedrockAgents grants the action
+// group, knowledge base and data source reads (AgentConfigTemplateVersion).
+// Stacks on an older version keep working: each agent records the denied
+// call in agent_config_errors and the surface is unaffected (DECISION C2-2).
+const TemplateVersion = "2026-11-27"
 
 // PermissionsVersion is the oldest template version that grants every
 // permission this build reads with: the last bump that changed the role's
@@ -86,9 +91,14 @@ const TemplateVersion = "2026-11-07"
 // the Quick Create callback) leaves it where it is, so existing stacks are not
 // reported outdated for permissions they already hold. 2026-10-07 changed the
 // role's permissions (ResourcePolicyTemplateVersion), and so did 2026-11-05
-// (DNSQueryLogTemplateVersion) and 2026-11-07 (ActivitySpansTemplateVersion),
-// so it moves with them.
-const PermissionsVersion = ActivitySpansTemplateVersion
+// (DNSQueryLogTemplateVersion), 2026-11-07 (ActivitySpansTemplateVersion)
+// and 2026-11-27 (AgentConfigTemplateVersion), so it moves with them.
+const PermissionsVersion = AgentConfigTemplateVersion
+
+// AgentConfigTemplateVersion is the oldest template version that grants a
+// Bedrock agent's configuration reads: action groups, knowledge bases and
+// their data sources (SecOps C2).
+const AgentConfigTemplateVersion = "2026-11-27"
 
 // ActivitySpansTemplateVersion is the oldest template version that grants the
 // activity timeline's AgentCore span reads (logs:StartQuery on aws/spans).
