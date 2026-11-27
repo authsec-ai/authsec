@@ -187,3 +187,6 @@ controllers/platform/agent_gateway_w6_pdp_controller.go
 services/governance_approvals.go
 services/second_person.go
 services/secops_wiring.go
+# Tenant-registry reads for IGA and SecOps code: workspaceAdmins runs on the caller's
+# workspace transaction; listWorkspaceIDs carries its own TENANT-EXEMPT reason.
+services/workspace_registry.go
