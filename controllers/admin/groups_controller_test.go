@@ -77,15 +77,16 @@ func ensureControllerDB(t *testing.T) {
 	if config.GetDatabase() != nil && config.DB != nil {
 		return
 	}
-	skipWithoutPostgres(t, "localhost", "5432")
-	// Force sane local defaults so InitDatabaseWithoutGORM connects
-	os.Setenv("DB_HOST", "localhost")
-	os.Setenv("DB_PORT", "5432")
-	os.Setenv("DB_USER", "postgres")
-	os.Setenv("DB_PASSWORD", "postgres")
-	if os.Getenv("DB_NAME") == "" {
-		os.Setenv("DB_NAME", "authsec")
+	// The DB_* the environment gives (Go CI's postgres service), else local
+	// defaults. Overwriting them sent the test to localhost:5432 whatever the
+	// environment named.
+	for k, def := range map[string]string{"DB_HOST": "localhost", "DB_PORT": "5432",
+		"DB_USER": "postgres", "DB_PASSWORD": "postgres", "DB_NAME": "authsec"} {
+		if os.Getenv(k) == "" {
+			os.Setenv(k, def)
+		}
 	}
+	skipWithoutPostgres(t, os.Getenv("DB_HOST"), os.Getenv("DB_PORT"))
 	cfg := config.LoadConfig()
 	config.InitDatabaseWithoutGORM(cfg)
 	require.NotNil(t, config.GetDatabase(), "master DB should be initialized")
