@@ -176,6 +176,9 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_asks":    services.AgentAsksCapabilities(ctl.db()),
 		"agent_runtime": services.AgentRuntimeCapabilities(ctl.db()),
 		"detection_rules": rules,
+		// C3: reach by configured path, the action classifier and the
+		// crown-jewel tag (migration 260).
+		"reach": services.ReachCapabilities(ctl.db()),
 	}})
 }
 

@@ -31,6 +31,9 @@ func RegisterIGAGraphReadRoutes(g gin.IRoutes, ctl *IGAGraphReadController, requ
 	g.GET("/identities/:id/used-by", read, ctl.GetIdentityUsedBy)
 	g.GET("/identities/:id/permissions", read, ctl.GetIdentityPermissions)
 	g.GET("/identities/:id/changes", read, ctl.GetIdentityChanges)
+	// C3: what the identity (or an access key's identity) reaches, by
+	// configured path, with action classes and classification.
+	g.GET("/identities/:id/reach", read, ctl.GetIdentityReach)
 
 	g.GET("/external-principals/:id", read, ctl.GetExternalPrincipal)
 	g.GET("/external-principals/:id/referenced-by", read, ctl.GetExternalPrincipalReferencedBy)

@@ -164,6 +164,7 @@ services/agent_instances.go
 services/agent_hygiene.go
 services/directory.go
 services/resource_classification.go
+services/crown_jewel_tag.go
 services/responder_groups.go
 services/agent_remediation.go
 services/agent_remediation_binding.go

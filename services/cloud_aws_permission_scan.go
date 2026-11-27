@@ -76,6 +76,10 @@ type AWSPermissionScanner struct {
 	rpClients     awsdiscovery.ResourcePolicyClientsFunc
 	regionsAPI    awsdiscovery.RegionsAPI
 	collectorOpts *awsdiscovery.CollectorOptions
+
+	// tagging is the crown-jewel tag pass's client source (C3,
+	// cloud_aws_resource_tags.go); nil skips the pass.
+	tagging TaggingClientFunc
 }
 
 // WithEvidence attaches an observation writer for this run.
@@ -339,6 +343,20 @@ func (s *AWSPermissionScanner) ScanFromSnapshot(
 	// permission scan refuse to reconcile edges and grants over it.
 	resourcePolicyCount, resourcePolicyErr := s.scanResourcePolicies(ctx, workspaceID, snapshot.ConnectorID, out)
 	out.Surfaces[models.SurfaceResourcePolicies] = resourcePolicyCoverage(resourcePolicyCount, resourcePolicyErr) // D-93
+
+	// Crown jewels from AWS tags (C3): bonus evidence like resource policies,
+	// decided after out.Complete and before reconciliation, so a partial
+	// read can keep its tagged rows (cloud_aws_resource_tags.go).
+	if s.tagging != nil {
+		tags, tagErr := s.scanResourceTags(ctx, workspaceID, snapshot)
+		if errors.Is(tagErr, repositories.ErrScanFenceLost) {
+			return out, tagErr
+		}
+		if tagErr != nil {
+			log.Printf("aws permission scan: resource tags: %v", tagErr)
+		}
+		out.Surfaces[models.SurfaceResourceTags] = resourceTagsCoverage(tags, tagErr)
+	}
 
 	if out.Complete {
 		edgesRemoved, permsRemoved, resRemoved, err := s.grants.ReconcileGenerationKeeping(

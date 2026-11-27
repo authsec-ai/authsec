@@ -232,6 +232,10 @@ const (
 	// SensitivityFromCustomer is the customer's own classification, which
 	// outranks both.
 	SensitivityFromCustomer = "customer_classification"
+	// SensitivityFromAWSTag is the workspace's crown-jewel tag on the AWS
+	// resource itself (migration 260, C3): crown_jewel true, sensitivity high.
+	// A customer classification outranks it; a scan follows the tag.
+	SensitivityFromAWSTag = "aws_tag"
 	// SensitivityUnknown is a row collected before sources were recorded.
 	SensitivityUnknown = "unknown"
 )
@@ -304,6 +308,10 @@ const (
 	// SurfaceResourcePolicies is the per-resource GetBucketPolicy/GetKeyPolicy
 	// read; per-resource failures are counted (T3.7), never silently reached.
 	SurfaceResourcePolicies = "resource_policies"
+	// SurfaceResourceTags is the per-region Resource Groups Tagging API read
+	// of the workspace's crown-jewel tag (C3). Bonus evidence: it gates no
+	// reconciliation, and only a complete read clears a tag's classification.
+	SurfaceResourceTags = "resource_tags"
 	// SurfaceOrganizations is AWS Organizations and SCPs, which AuthSec does
 	// not collect. Always reported unsupported (§1.2, §1.4, T3.8), so coverage
 	// can say what that prevents instead of staying silent about it.

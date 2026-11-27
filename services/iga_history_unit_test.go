@@ -157,7 +157,7 @@ func TestHistoryPostureVariants(t *testing.T) {
 		t.Fatalf("no W1/W7 sources: %+v", v)
 	}
 	w := probePosture(staticSchemaProbe{"agent": true, "agent.workspace_id": true, "agent.responder_group_id": true,
-		"iga_resources": true, "iga_resources.crown_jewel": true,
+		"cloud_resource": true, "cloud_resource.crown_jewel": true, "cloud_resource.native_id": true,
 		"agent_capability_state": true, "agent_capability_state.capability": true, "agent_capability_state.state": true})
 	if !w.responder || !w.crownJewel || !w.capability || w.agentEnded {
 		t.Fatalf("W1/W7 sources: %+v", w)

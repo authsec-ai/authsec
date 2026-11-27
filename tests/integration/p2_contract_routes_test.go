@@ -461,6 +461,16 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 				}
 			}},
 		{route: "GET /identities/:id/permissions", path: "/identities/" + u(f.ops) + "/permissions", shape: contractPermissions},
+		// C3: reach by configured path, for a role and a user (through its
+		// group); a group answers too.
+		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.shared) + "/reach", shape: contractReach,
+			check: func(t *testing.T, b map[string]any) {
+				if digs(b, "data", "claim") != "configured_path" || len(digl(b, "data", "resources")) == 0 {
+					t.Errorf("reach of SharedToolRole = %s", contractJSON(b["data"]))
+				}
+			}},
+		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.priya) + "/reach", shape: contractReach},
+		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.ops) + "/reach", shape: contractReach},
 		{route: "GET /identities/:id/changes", path: "/identities/" + u(f.shared) + "/changes", shape: contractChanges,
 			check: func(t *testing.T, b map[string]any) {
 				if ev := contractEvents(b); ev["relationship_started"] == nil || ev["policy_detached"] == nil || ev["first_seen"] == nil {

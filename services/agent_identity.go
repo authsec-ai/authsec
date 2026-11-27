@@ -954,6 +954,8 @@ func applyPendingChange(tx *gorm.DB, ws uuid.UUID, pc AgentPendingChange, approv
 			return err
 		}
 		return writeResourceClassification(tx, ws, pc.SubjectID, c, pc.RequestedBy, uuidOrNil(approver), pc.Reason)
+	case PendingCrownJewelTagChange:
+		return applyCrownJewelTagChange(tx, ws, pc, approver)
 	}
 	return fmt.Errorf("unknown pending change kind %q", pc.Kind)
 }

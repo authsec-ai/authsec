@@ -32,6 +32,8 @@ import (
 //	POST   /agent-changes/:id/withdraw             governance:author, the requester only
 //	GET    /resources/:id/classification           discovery:read
 //	PUT    /resources/:id/classification           iga:review (raise tier 0; lower tier 3)
+//	GET    /classification/crown-jewel-tag         discovery:read
+//	PUT    /classification/crown-jewel-tag         iga:review (tier 3 -> pending change)
 //	GET    /directory/people                       discovery:read
 //	GET    /agent-hygiene/findings                 discovery:read
 //	GET    /responder-groups                       governance:read
@@ -105,6 +107,10 @@ func RegisterAgentIdentityRoutes(g gin.IRoutes, ctl *AgentIdentityController, re
 
 	g.GET("/resources/:id/classification", read, ctl.GetClassification)
 	g.PUT("/resources/:id/classification", review, ctl.SetClassification)
+	// Crown jewels from AWS tags (C3, migration 260): the workspace's tag;
+	// a change is tier 3 and waits for a second person (/agent-changes).
+	g.GET("/classification/crown-jewel-tag", read, ctl.GetCrownJewelTag)
+	g.PUT("/classification/crown-jewel-tag", review, ctl.SetCrownJewelTag)
 
 	g.GET("/directory/people", read, ctl.ListDirectory)
 	g.GET("/agent-hygiene/findings", read, ctl.ListHygiene)
@@ -447,6 +453,52 @@ func (ctl *AgentIdentityController) SetClassification(c *gin.Context) {
 			return nil, nil, err
 		}
 		auditAdminMutation(c, ws.String(), "resource_classification_set", "cloud_resource", id.String(), http.StatusOK, nil, out)
+		return out, nil, nil
+	})
+}
+
+// GetCrownJewelTag handles GET /classification/crown-jewel-tag.
+func (ctl *AgentIdentityController) GetCrownJewelTag(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		if err := arOnlyParams(c); err != nil {
+			return nil, nil, err
+		}
+		// TENANT-EXEMPT: not a statement: the service runs every statement in a workspace transaction.
+		out, err := services.NewCrownJewelTagService(ctl.db()).Get(c.Request.Context(), ws)
+		return out, nil, err
+	})
+}
+
+// SetCrownJewelTag handles PUT /classification/crown-jewel-tag: {key, value,
+// reason}. An unchanged tag answers the tag; a change answers the pending
+// change a second person decides (or, break-glass, the applied tag).
+func (ctl *AgentIdentityController) SetCrownJewelTag(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		actor, err := ctl.actor(c, ws)
+		if err != nil {
+			return nil, nil, err
+		}
+		var b struct {
+			Key    *string `json:"key"`
+			Value  *string `json:"value"`
+			Reason *string `json:"reason"`
+		}
+		if err := decodeARBody(c, &b, "key", "value", "reason"); err != nil {
+			return nil, nil, err
+		}
+		if b.Key == nil || b.Value == nil {
+			return nil, nil, services.GovBadParam("key", "key and value are required.")
+		}
+		reason := ""
+		if b.Reason != nil {
+			reason = *b.Reason
+		}
+		// TENANT-EXEMPT: not a statement: the service runs every statement in a workspace transaction.
+		out, err := services.NewCrownJewelTagService(ctl.db()).Set(c.Request.Context(), ws, actor, *b.Key, *b.Value, reason)
+		if err != nil {
+			return nil, nil, err
+		}
+		auditAdminMutation(c, ws.String(), "crown_jewel_tag_set", "workspace", ws.String(), http.StatusOK, nil, out)
 		return out, nil, nil
 	})
 }

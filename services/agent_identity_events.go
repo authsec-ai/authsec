@@ -73,6 +73,7 @@ var agentLifecycleVocabulary = []GovEventKind{
 	{GovEventAgentDeployerAdded, GovCatAgentLifecycle, GovObjAgent, "A workspace member recorded a deployer for an agent."},
 	{GovEventAgentStale, GovCatAgentLifecycle, GovObjAgent, "An agent made no call in 30 days on a source that sees its calls."},
 	{GovEventResourceClassified, GovCatAgentLifecycle, "", "A resource's classification (sensitivity, crown jewel, data category, residency) was set by a person."},
+	{GovEventCrownJewelTagSet, GovCatAgentLifecycle, "", "The workspace's crown-jewel AWS tag changed (a second person approved it, or break-glass); resources follow it at the next scan."},
 	{GovEventDirectoryLeft, GovCatAgentLifecycle, "", "The directory reports a person left (SCIM or Entra)."},
 	{GovEventCredentialOverdue, GovCatAgentLifecycle, "", "An IAM access key was last rotated more than 90 days ago."},
 	{GovEventResponderGroupCreated, GovCatAgentLifecycle, "", "A responder group was created (or the workspace default with its admins)."},

@@ -33,9 +33,11 @@ import (
 //
 // Tags: a scan that already reads a resource's tags (Azure Resource Graph)
 // takes authsec:sensitivity, authsec:crown-jewel, authsec:data-category and
-// authsec:residency as provider metadata (ClassificationFromTags). AWS
-// resources carry no tags in the inventory today, and no Macie or Purview
-// client exists: ExternalClassificationSource is the seam they plug into.
+// authsec:residency as provider metadata (ClassificationFromTags). AWS reads
+// one tag, the workspace's crown-jewel tag (default authsec:crown-jewel=true,
+// source aws_tag; crown_jewel_tag.go, cloud_aws_resource_tags.go, C3). No
+// Macie or Purview client exists: ExternalClassificationSource is the seam
+// they plug into.
 
 var sensitivityRank = map[string]int{models.SensitivityLow: 0, models.SensitivityMedium: 1, models.SensitivityHigh: 2}
 
