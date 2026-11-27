@@ -242,7 +242,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_coverage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection = 'COV-01' AND state <> 'resolved';
 

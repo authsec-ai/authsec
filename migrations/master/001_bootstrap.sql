@@ -14870,7 +14870,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_coverage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection = 'COV-01' AND state <> 'resolved';
 
@@ -16761,7 +16761,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source', 'provider_key'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_usage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection IN ('USAGE-02', 'USAGE-03') AND state <> 'resolved';
 
@@ -16865,3 +16865,6 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
+
+-- 244: agent_alert.subject_label admits 'possible_ai_workload' again (170 and
+-- 243 above carry it; nothing further to apply on a fresh database).
