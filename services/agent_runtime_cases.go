@@ -1005,12 +1005,12 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 }
 
 type agentCaseMemberRow struct {
-	AlertID      uuid.UUID
-	Indicators   pq.StringArray
-	AddedBy      string
-	AddedAt      time.Time
-	JoinStrength *string
-	Matched      pq.StringArray
+	AlertID      uuid.UUID      `gorm:"column:alert_id"`
+	Indicators   pq.StringArray `gorm:"column:indicators;type:text[]"`
+	AddedBy      string         `gorm:"column:added_by"`
+	AddedAt      time.Time      `gorm:"column:added_at"`
+	JoinStrength *string        `gorm:"column:join_strength"`
+	Matched      pq.StringArray `gorm:"column:matched;type:text[]"`
 }
 
 // readAgentCaseView reads a case with everything attached; forExport leaves

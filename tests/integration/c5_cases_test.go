@@ -255,6 +255,13 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		if digs(body, "data", "alerts", i, "why") == "" || digs(body, "data", "alerts", i, "join_strength") == "" {
 			t.Fatalf("alert %d has no why/join_strength: %v", i, dig(body, "data", "alerts", i))
 		}
+		// The view reads the matched indicators back (a strong join names the key).
+		if digs(body, "data", "alerts", i, "join_strength") == "strong" &&
+			(len(digl(body, "data", "alerts", i, "matched")) == 0 || !strings.Contains(digs(body, "data", "alerts", i, "why"), c5AttackerKey) ||
+				len(digl(body, "data", "alerts", i, "indicators")) == 0) {
+			t.Fatalf("alert %d: matched %v indicators %v why %q", i, dig(body, "data", "alerts", i, "matched"),
+				dig(body, "data", "alerts", i, "indicators"), digs(body, "data", "alerts", i, "why"))
+		}
 	}
 	keys, _ := json.Marshal(dig(body, "data", "attribution"))
 	if !strings.Contains(string(keys), c5AttackerKey) || !strings.Contains(string(keys), c4IndicatorIP) || strings.Contains(string(keys), c5CIKey) ||
