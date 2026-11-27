@@ -18,7 +18,8 @@ Branch `secops/a3-ci-session` (from `secops/batch1` @ `84bb1774`, PR #110). Loca
   - Backend rollback (rehearsal 4): new backend upgrades, rows written in the new shapes (reopened alert, `low`/`COV-01`/`USAGE-02`, `provider_key` label, `key`-level containment with `proof_state`, gateway `fail_mode`, `ask` decision, W7 agent, `pending_change`, chained audit row); the production binary then starts (0 applied) and serves healthz, readyz, capabilities, agents, alerts list/detail (old and new rows), alert settings, gateways list/detail, cross-workspace 404. Containments answer 503 (no enforcement role on the scratch stack, same as before the upgrade).
 - **AS-182**: the integration harness runs without Docker (`TESTSUPPORT_PG_HOST`). `tests/integration/flows`: 188 passed, 1 skipped, 0 failed; onboarding and flags-off pass.
 - **Split plan** for PR #110: 14 stacked local branches `secops/split-01..14`, each builds, passes migration hygiene and the ratchet (69); the IGA isolation check passes at every step that has IGA files; the tip equals this branch. See `docs/secops-pr110-split.md`.
-- Open: **AS-199** (`TestB9ForeignKeyCatalogGuard`, 25 findings on staging + 23 from SecOps); sqlite-backed unit tests fail on this Windows build (cgo off), not on Linux CI.
+- **AS-199** (`TestB9ForeignKeyCatalogGuard`), reviewer decision applied (`bbd96c04`, `671f1690`): migration 245 keys PR #110's two bare references; every PR #110 key has a B9 case; actor ids and one polymorphic subject are permanent exemptions; the 19 production findings are a shrink-only list (`tests/igagraph/b9_staging_exemptions.txt`) with a follow-up plan (`docs/as199-staging-fk-plan.md`). B9 passes; schema parity still 0 differences; seeded rows unchanged.
+- Open: the AS-199 production references; sqlite-backed unit tests fail on this Windows build (cgo off), not on Linux CI.
 
 ---
 

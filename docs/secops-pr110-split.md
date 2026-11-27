@@ -93,3 +93,14 @@ have no file the check scopes in, so it passes there trivially.
 - No PR is opened and nothing is pushed.
 - `secops/split-00-base` is only `origin/authsec-staging` (`0a4b0672`), kept
   as the stack's base marker. Delete it if not wanted.
+
+## Not yet in the split branches (AS-199, 2026-11-27)
+
+`bbd96c04` (migration 245) and `671f1690` (B9 cases, staging exemption list)
+are on `secops/a3-ci-session` only. To carry them into the stack: 245 and the
+`iga_agent_instances` writer go in step 08 (W7, after W9's 201 exists at 06);
+each B9 case goes in the step that introduces its table (04 `agent_ingest_secret`,
+06 `iga_snapshot*` / `iga_history_approval` / `iga_export`, 08 `agent_ref`,
+10 `cloud_remediation_binding`); the staging list and its ratchet go in 01.
+Until then `TestB9ForeignKeyCatalogGuard` fails on the split steps as it did on
+PR #110.
