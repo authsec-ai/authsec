@@ -146,7 +146,9 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 	if case1 == nil {
 		t.Fatal("the first alert is in no case")
 	}
-	sawSweep := false
+	// One alert opened the case (alerts of one batch share created_at, so
+	// which one is not fixed); every other joined strong on the key.
+	sawSweep, opened := false, 0
 	for _, x := range al {
 		if x.CaseID == nil || *x.CaseID != *case1 {
 			t.Fatalf("same-key activity split across cases: %+v", al)
@@ -154,13 +156,16 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		if !strings.Contains(x.AccessKeyIDs, c5AttackerKey) {
 			t.Fatalf("alert %s does not cite the attacker key: %s", x.Detection, x.AccessKeyIDs)
 		}
-		if x.ID != al[0].ID && (x.JoinStrength == nil || *x.JoinStrength != "strong" || !strings.Contains(x.Matched, "access_key:"+c5AttackerKey)) {
+		switch {
+		case x.JoinStrength != nil && *x.JoinStrength == "opened":
+			opened++
+		case x.JoinStrength == nil || *x.JoinStrength != "strong" || !strings.Contains(x.Matched, "access_key:"+c5AttackerKey):
 			t.Fatalf("%s joined %v on %s, want strong on the key", x.Detection, x.JoinStrength, x.Matched)
 		}
 		sawSweep = sawSweep || x.Detection == "R-REFUSED-SWEEP"
 	}
-	if !sawSweep || al[0].JoinStrength == nil || *al[0].JoinStrength != "opened" {
-		t.Fatalf("phase 1 alerts: %+v", al)
+	if !sawSweep || opened != 1 {
+		t.Fatalf("phase 1 alerts (opened %d): %+v", opened, al)
 	}
 
 	// Phase 2: the same session gets through: reads secrets. A success after
