@@ -269,6 +269,11 @@ type RemediationStepView struct {
 	Error       string          `json:"error"`
 	DueAt       *time.Time      `json:"due_at"`
 	AppliedAt   *time.Time      `json:"applied_at"`
+	// Partial results (§5.4 item 8, agent_remediation_progress.go):
+	// status, why the write is not confirmed, the supported recovery.
+	Status        string              `json:"status"`
+	ReadbackError *string             `json:"readback_error"`
+	Recovery      RemediationRecovery `json:"recovery"`
 }
 
 // RemediationPR is a remediation's pull request.
@@ -312,6 +317,8 @@ type RemediationView struct {
 	ProvenAt        *time.Time            `json:"proven_at"`
 	CancelledAt     *time.Time            `json:"cancelled_at"`
 	Steps           []RemediationStepView `json:"steps,omitempty"`
+	// Progress: the steps' outcome (§5.4 item 8); with steps only.
+	Progress *RemediationProgress `json:"progress,omitempty"`
 }
 
 type remediationRow struct {
@@ -536,6 +543,7 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 		for _, st := range steps {
 			v.Steps = append(v.Steps, st.view())
 		}
+		decorateRemediation(&v)
 		return nil
 	})
 	if err != nil {
@@ -852,6 +860,7 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		for _, st := range steps {
 			v.Steps = append(v.Steps, st.view())
 		}
+		decorateRemediation(&v)
 		out = &v
 		return nil
 	})
