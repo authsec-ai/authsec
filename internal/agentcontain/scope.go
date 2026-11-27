@@ -251,11 +251,11 @@ type Rejected struct {
 
 // Why codes of Rejected.
 const (
-	RejectOutOfScope     = "out_of_scope"          // another key or a session issued after T
-	RejectBeforeCutoff   = "before_cutoff"         // inside the skew allowance
-	RejectClass          = "refusal_not_this_stop" // names another policy, an implicit deny or another control
-	RejectNoPrior        = "action_not_seen_before"
-	RejectFailingBefore  = "action_failing_before"
+	RejectOutOfScope      = "out_of_scope"          // another key or a session issued after T
+	RejectBeforeCutoff    = "before_cutoff"         // inside the skew allowance
+	RejectClass           = "refusal_not_this_stop" // names another policy, an implicit deny or another control
+	RejectNoPrior         = "action_not_seen_before"
+	RejectFailingBefore   = "action_failing_before"
 	RejectPriorUnreadable = "prior_unreadable"
 )
 
