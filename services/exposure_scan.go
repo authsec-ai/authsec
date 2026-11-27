@@ -343,7 +343,7 @@ func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv 
 	seenIP := map[string][]string{}
 	for _, p := range inv.IdentityPools {
 		seenIP[p.Region] = append(seenIP[p.Region], p.ARN)
-		var rowID uuid.UUID
+		var rowIDs []uuid.UUID
 		if err := tx.Raw(`INSERT INTO cloud_cognito_identity_pool (workspace_id, connector_id, account_id, region, pool_id, arn, name,
 		        allow_unauthenticated, allow_classic_flow, authenticated_role_arn, unauthenticated_role_arn, providers, role_mappings,
 		        roles_error, first_seen_at, last_seen_at)
@@ -355,9 +355,13 @@ func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv 
 		        last_seen_at = EXCLUDED.last_seen_at
 		    RETURNING id`, ws, c.ID, c.Account, p.Region, p.ID, p.ARN, truncate(p.Name, 256), p.AllowUnauthenticated, p.AllowClassicFlow,
 			p.AuthenticatedRoleARN, p.UnauthenticatedRoleARN, jsonOf(p.Providers), jsonOf(p.RoleMappings), truncate(p.RolesError, 512), now, now).
-			Scan(&rowID).Error; err != nil {
+			Scan(&rowIDs).Error; err != nil {
 			return err
 		}
+		if len(rowIDs) != 1 {
+			return fmt.Errorf("identity pool %s: upsert returned %d rows", p.ARN, len(rowIDs))
+		}
+		rowID := rowIDs[0]
 		if p.RolesError != "" {
 			// Roles unknown this time: keep the links last read.
 			continue

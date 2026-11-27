@@ -190,7 +190,8 @@ func (s *RemediationService) planExposureFixDB(tx *gorm.DB, ws uuid.UUID, p *rem
 		if parts[2] != "s3" || parts[3] != "" || parts[4] != "" || parts[5] == "" || strings.Contains(parts[5], "/") {
 			return GovBadParam("target.ref", "target.ref must be an S3 bucket ARN (arn:aws:s3:::name).")
 		}
-		p.targetKind = "s3_bucket"
+		// target_kind admits [a-z_] only (230).
+		p.targetKind = "storage_bucket"
 		var rows []struct {
 			AccountID   string
 			Region      string

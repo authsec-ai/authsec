@@ -30,7 +30,8 @@ const (
 	OpCognitoAdminOnlySignUp = "cognito_admin_only_signup"
 	OpCognitoDisableUnauth   = "cognito_disable_unauthenticated"
 	OpCognitoSetRoles        = "cognito_set_identity_pool_roles"
-	OpS3BlockPublicAccess    = "s3_block_public_access"
+	// agent_remediation_step.op admits [a-z_] only (230).
+	OpS3BlockPublicAccess = "bucket_block_public_access"
 	// OpIAMDeleteUser is never written by AuthSec (DECISION C6-6): it is a
 	// prepared change only; Apply refuses it.
 	OpIAMDeleteUser = "iam_delete_user"
