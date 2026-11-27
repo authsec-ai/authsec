@@ -139,7 +139,7 @@ func arCall(c *gin.Context, fn func(ws uuid.UUID) (data any, meta any, err error
 	if meta == nil {
 		meta = gin.H{}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": data, "meta": meta})
+	c.JSON(http.StatusOK, withPending(c, gin.H{"data": data, "meta": meta}, data))
 }
 
 // arOnlyParams refuses a query parameter the route does not take (400 naming

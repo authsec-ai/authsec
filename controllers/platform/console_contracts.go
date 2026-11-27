@@ -1,7 +1,10 @@
 package platform
 
 import (
+	"reflect"
+
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/services"
@@ -27,7 +30,9 @@ import (
 func consoleCapabilities(db *gorm.DB) gin.H {
 	return gin.H{
 		"write_recovery": services.OperationsCapabilities(db),
-		"links":          services.ConsoleLinksCapabilities(),
+		"pending_answers": gin.H{"fields": []string{"pending_change_id", "pending_kind"},
+			"inbox": "/api/iga/v1/approvals", "routes": services.SecondPersonAnswers},
+		"links": services.ConsoleLinksCapabilities(),
 		"event_stream_setup": gin.H{
 			"enable": "POST /authsec/discovery/aws/connectors/{id}/event-stream/enable",
 			"rotate": "POST /authsec/discovery/aws/connectors/{id}/event-stream/rotate",
@@ -38,4 +43,25 @@ func consoleCapabilities(db *gorm.DB) gin.H {
 			"recovery": services.RemediationRecoveryOps()},
 		"pending_contracts": []string{"preview_revision", "stop_state_three_part"},
 	}
+}
+
+// withPending adds the explicit second-person fields (DECISION A4-9,
+// services/second_person_answers.go) to the answer of a second-person route:
+// pending_change_id and pending_kind, from data when it is a
+// services.PendingAnswer, null when nothing waits. Other routes' answers are
+// unchanged.
+func withPending(c *gin.Context, body gin.H, data any) gin.H {
+	if _, ok := services.SecondPersonRoute(c.Request.Method, c.FullPath()); !ok {
+		return body
+	}
+	body["pending_change_id"], body["pending_kind"] = nil, nil
+	if rv := reflect.ValueOf(data); !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+		return body
+	}
+	if p, ok := data.(services.PendingAnswer); ok {
+		if kind, id, waits := p.PendingRef(); waits && id != uuid.Nil {
+			body["pending_change_id"], body["pending_kind"] = id.String(), kind
+		}
+	}
+	return body
 }

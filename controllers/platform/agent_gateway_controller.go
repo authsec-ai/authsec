@@ -291,7 +291,7 @@ func (ctl *AgentGatewayController) PutGatewayRuntime(c *gin.Context) {
 	case !res.Applied:
 		auditAdminMutation(c, ws.String(), "pending_change.request", "pending_change", res.PendingChange.ID.String(),
 			http.StatusAccepted, before, res.PendingChange)
-		c.JSON(http.StatusAccepted, gin.H{"data": res})
+		c.JSON(http.StatusAccepted, withPending(c, gin.H{"data": res}, res))
 	case res.BreakGlass:
 		auditAdminMutation(c, ws.String(), "agent_gateway.runtime_break_glass", "agent_gateway", id.String(), http.StatusOK,
 			before, res)

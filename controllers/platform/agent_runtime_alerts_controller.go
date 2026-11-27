@@ -360,7 +360,7 @@ func (ctl *AgentRuntimeAlertsController) PutSettings(c *gin.Context) {
 	if ch.Pending && ch.Version != nil {
 		body["pending_version"] = ch.Version
 	}
-	c.JSON(status, body)
+	c.JSON(status, withPending(c, body, ch))
 }
 
 // ListRuleVersions handles GET /alert-settings/versions.
@@ -487,7 +487,7 @@ func (ctl *AgentRuntimeAlertsController) CreateSuppression(c *gin.Context) {
 	}
 	status := suppressionStatus(r)
 	auditAdminMutation(c, ws.String(), "agent_alert.suppression_request", "agent_alert_suppression", r.Suppression.ID.String(), status, nil, r)
-	c.JSON(status, gin.H{"data": r})
+	c.JSON(status, withPending(c, gin.H{"data": r}, r))
 }
 
 // ApproveSuppression handles POST /suppressions/:id/approve.
@@ -552,7 +552,7 @@ func (ctl *AgentRuntimeAlertsController) RenewSuppression(c *gin.Context) {
 	status := suppressionStatus(r)
 	auditAdminMutation(c, ws.String(), "agent_alert.suppression_renew", "agent_alert_suppression", r.Suppression.ID.String(), status,
 		map[string]any{"renewal_of": id}, r)
-	c.JSON(status, gin.H{"data": r})
+	c.JSON(status, withPending(c, gin.H{"data": r}, r))
 }
 
 // EndSuppression handles POST /suppressions/:id/end.
