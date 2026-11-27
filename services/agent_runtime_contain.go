@@ -106,6 +106,14 @@ type AgentContainmentView struct {
 	Holds []AgentContainmentHold `json:"holds,omitempty"`
 	// ReleaseRequests are its release requests (detail only).
 	ReleaseRequests []AgentContainmentReleaseRequest `json:"release_requests,omitempty"`
+	// Scope is what a key, sessions_before or identity stop covers and where
+	// its proof stands (§7.1; nil for the other levels).
+	Scope *StopScopeView `json:"scope,omitempty"`
+}
+
+// containView is a row as the API returns it, with its scope.
+func containView(r AgentContainment) AgentContainmentView {
+	return AgentContainmentView{AgentContainment: r, Scope: stopScopeOf(r)}
 }
 
 // MaxContainReason bounds a reason's length.
@@ -516,7 +524,8 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 	if err != nil {
 		return nil, err
 	}
-	return &AgentContainmentView{AgentContainment: row}, nil
+	v := containView(row)
+	return &v, nil
 }
 
 // recordContainment inserts the row (one live per identity, level and
@@ -656,7 +665,7 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 	}
 	out := make([]AgentContainmentView, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, AgentContainmentView{AgentContainment: r})
+		out = append(out, containView(r))
 	}
 	return out, nil
 }
@@ -686,7 +695,9 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 		if err != nil {
 			return err
 		}
-		out = &AgentContainmentView{AgentContainment: *row, Steps: steps}
+		v := containView(*row)
+		v.Steps = steps
+		out = &v
 		if err := tx.Where("workspace_id = ? AND containment_id = ?", ws, id).Order("held_at, id").Find(&out.Holds).Error; err != nil {
 			return err
 		}
@@ -779,6 +790,7 @@ func AgentContainCapabilities(ctx context.Context, db *gorm.DB, ws uuid.UUID) ma
 	}
 	out["workload_containment"] = map[string]any{"available": ok && anyWorkload, "reason": wr}
 	out["accounts"] = accounts
+	out["scoped_proof"] = containScopedCapability(ok, reason)
 	return out
 }
 

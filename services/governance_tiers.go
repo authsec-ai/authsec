@@ -161,16 +161,16 @@ var govActions = map[string]GovAction{
 	"resource_classification.set":    gt03,
 	// C3: the crown-jewel AWS tag; every change can lower classifications.
 	"classification.crown_jewel_tag.set": gt3,
-	"responder_group.create":         gt1,
-	"responder_group.update":         gt1,
-	"responder_group.delete":         gt1,
-	"responder_group.member.add":     gt1,
-	"responder_group.member.remove":  gt1,
-	"responder_group.accept":         gt1,
-	"responder_group.delegate":       gt1,
-	"responder_group.scope.add":      gt1,
-	"responder_group.scope.remove":   gt1,
-	"responder_group.handover":       gt1,
+	"responder_group.create":             gt1,
+	"responder_group.update":             gt1,
+	"responder_group.delete":             gt1,
+	"responder_group.member.add":         gt1,
+	"responder_group.member.remove":      gt1,
+	"responder_group.accept":             gt1,
+	"responder_group.delegate":           gt1,
+	"responder_group.scope.add":          gt1,
+	"responder_group.scope.remove":       gt1,
+	"responder_group.handover":           gt1,
 
 	// History (W9).
 	"history.hold.place":        gt1, // keeps more
@@ -355,6 +355,10 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/containments/:id/release-requests/:rid/review":  "agent_containment.release_request.review",
 	"POST " + arV1 + "/containments/:id/probe":                         "agent_containment.probe",
 	"POST " + arV1 + "/containments/:id/narrow":                        "agent_containment.narrow",
+	// C7 (§7.3): a stop from an alert or a case is a containment request
+	// (tier 1; the identity scope is tier 2, checked by the handler).
+	"POST " + arV1 + "/alerts/:id/stops": "agent_containment.create",
+	"POST " + arV1 + "/cases/:id/stops":  "agent_containment.create",
 
 	"POST " + arV1 + "/asks":                                "agent_ask.create",
 	"POST " + arV1 + "/asks/:id/answer":                     "agent_ask.answer",

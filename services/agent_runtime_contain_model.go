@@ -191,7 +191,7 @@ func init() {
 }
 
 // AgentContainSchemaHead is the migration containment needs.
-const AgentContainSchemaHead = "194"
+const AgentContainSchemaHead = "290"
 
 var agentContainSchema struct {
 	sync.Mutex
@@ -233,6 +233,16 @@ func VerifyAgentContainSchema(db *gorm.DB) error {
 		}
 		if !ok {
 			missing = append(missing, "constraint "+tbl+"."+c.con+" admitting "+c.v)
+		}
+	}
+	// 290 (C7): the scoped proof, rollback and origin columns.
+	for _, col := range []string{"proof_cutoff_at", "proof_basis", "proof_evidence_ids", "rollback_state", "origin_alert_id", "origin_case_id"} {
+		ok, err := repositories.HasColumn(db, "agent_containment", col)
+		if err != nil {
+			return fmt.Errorf("agent containment schema verification could not run: %w", err)
+		}
+		if !ok {
+			missing = append(missing, "column agent_containment."+col)
 		}
 	}
 	if len(missing) > 0 {
