@@ -7,7 +7,9 @@
 --    the inventory does not hold: an unknown access key, a principal of
 --    another account, an anonymous caller, the root user). For 'unresolved'
 --    identity_id is a stable id derived from the principal or key (no row
---    behind it; identity_id never had a foreign key, 150).
+--    behind it; identity_id never had a foreign key, 150). The list keeps
+--    every label an earlier migration admitted, 'possible_ai_workload'
+--    (152) included: the CHECK is replaced whole (batch 3 integration).
 -- 2. agent_alert carries the §6.5.4 payload as queryable columns: who (the
 --    principal's type and ARN, the access key of the first cited event and
 --    every key cited, the session, the source IP(s), the user agent), whether
@@ -37,7 +39,8 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key', 'identity', 'unresolved'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key', 'identity', 'unresolved',
+                             'possible_ai_workload'));
 
 ALTER TABLE public.agent_alert
     ADD COLUMN IF NOT EXISTS subject_ai      boolean NOT NULL DEFAULT false,
