@@ -17608,6 +17608,41 @@ ALTER TABLE public.agent_case_link DROP CONSTRAINT IF EXISTS agent_case_link_rea
 ALTER TABLE public.agent_case_link ADD CONSTRAINT agent_case_link_reason_chk
     CHECK (reason IS NULL OR reason IN ('success_after_attempts', 'weak_indicator'));
 
+-- 286_case_suggested_links.sql: medium indicators become suggested links an
+-- operator accepts or rejects.
+CREATE TABLE IF NOT EXISTS public.agent_case_suggestion (
+    id              uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id    uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    case_id         uuid        NOT NULL,
+    alert_id        uuid        NOT NULL,
+    strength        text        NOT NULL DEFAULT 'medium' CHECK (strength IN ('medium')),
+    indicators      text[]      NOT NULL DEFAULT '{}',
+    reason          text        NOT NULL CHECK (btrim(reason) <> '' AND char_length(reason) <= 2000),
+    state           text        NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected')),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    decided_by      uuid,
+    decided_at      timestamptz,
+    decision_reason text        NOT NULL DEFAULT '' CHECK (char_length(decision_reason) <= 1000),
+    UNIQUE (workspace_id, id),
+    -- A pair is suggested once: a rejected pair is never suggested again.
+    UNIQUE (workspace_id, case_id, alert_id),
+    CONSTRAINT agent_case_suggestion_decided_chk
+        CHECK ((state = 'pending') = (decided_at IS NULL) AND (decided_at IS NULL) = (decided_by IS NULL)),
+    FOREIGN KEY (workspace_id, case_id) REFERENCES public.agent_case (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, alert_id) REFERENCES public.agent_alert (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_case_suggestion_case
+    ON public.agent_case_suggestion (workspace_id, case_id, state);
+CREATE INDEX IF NOT EXISTS idx_agent_case_suggestion_alert
+    ON public.agent_case_suggestion (workspace_id, alert_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_case_suggestion');
+    END IF;
+END $$;
+
 -- ============================================================================
 -- secops c7-stops (290-294)
 -- ============================================================================

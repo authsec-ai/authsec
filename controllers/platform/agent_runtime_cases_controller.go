@@ -23,6 +23,9 @@ import (
 //	GET  /cases/:id                 governance:read or discovery:read
 //	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
+//	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
+//	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
+//	POST /cases/:id/suggestions/:sid/reject  governance:enforce  {reason?}      tier 1
 //	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?}       tier 1
 //	POST /cases/:id/assign          governance:enforce  {assignee_user_id|null}                tier 1
 //	POST /cases/:id/notes           governance:enforce  {body}                                 tier 1
@@ -69,6 +72,9 @@ func RegisterAgentRuntimeCaseRoutes(g gin.IRoutes, ctl *AgentRuntimeCasesControl
 	g.GET("/cases/:id", read, ctl.requireSchema, ctl.GetCase)
 	g.GET("/cases/:id/timeline", read, ctl.requireSchema, ctl.CaseTimeline)
 	g.GET("/cases/:id/reach", read, ctl.requireSchema, ctl.CaseReach)
+	g.GET("/cases/:id/suggestions", read, ctl.requireSchema, ctl.ListSuggestions)
+	g.POST("/cases/:id/suggestions/:sid/accept", write, ctl.requireSchema, ctl.AcceptSuggestion)
+	g.POST("/cases/:id/suggestions/:sid/reject", write, ctl.requireSchema, ctl.RejectSuggestion)
 	g.POST("/cases", write, ctl.requireSchema, ctl.CreateCase)
 	g.POST("/cases/:id/assign", write, ctl.requireSchema, ctl.AssignCase)
 	g.POST("/cases/:id/notes", write, ctl.requireSchema, ctl.AddNote)
@@ -248,6 +254,70 @@ func (ctl *AgentRuntimeCasesController) CaseReach(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": v})
+}
+
+// ListSuggestions handles GET /cases/:id/suggestions (C5).
+func (ctl *AgentRuntimeCasesController) ListSuggestions(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	rows, err := ctl.svc().Suggestions(c.Request.Context(), ws, id, c.Query("state"))
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows})
+}
+
+// agentCaseSuggestionID parses :sid (an unparsable id is 404, like an
+// unknown one).
+func agentCaseSuggestionID(c *gin.Context) (uuid.UUID, bool) {
+	sid, err := uuid.Parse(c.Param("sid"))
+	if err != nil {
+		govErrorOut(c, services.GovNotFound())
+		return uuid.Nil, false
+	}
+	return sid, true
+}
+
+// AcceptSuggestion handles POST /cases/:id/suggestions/:sid/accept (C5).
+func (ctl *AgentRuntimeCasesController) AcceptSuggestion(c *gin.Context) {
+	ctl.decideSuggestion(c, true)
+}
+
+// RejectSuggestion handles POST /cases/:id/suggestions/:sid/reject (C5).
+func (ctl *AgentRuntimeCasesController) RejectSuggestion(c *gin.Context) {
+	ctl.decideSuggestion(c, false)
+}
+
+func (ctl *AgentRuntimeCasesController) decideSuggestion(c *gin.Context, accept bool) {
+	ws, id, actor, ok := ctl.begin(c, true)
+	if !ok {
+		return
+	}
+	sid, ok := agentCaseSuggestionID(c)
+	if !ok {
+		return
+	}
+	var body agentCaseReasonBody
+	if !agentCaseBind(c, &body, `{"reason": "..."}`) {
+		return
+	}
+	var sg *services.AgentCaseSuggestion
+	var err error
+	action := "agent_case.suggestion.reject"
+	if accept {
+		action = "agent_case.suggestion.accept"
+		sg, err = ctl.svc().AcceptSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
+	} else {
+		sg, err = ctl.svc().RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
+	}
+	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, map[string]any{"suggestion_id": sid, "reason": body.Reason}, err)
 }
 
 func (ctl *AgentRuntimeCasesController) done(c *gin.Context, ws uuid.UUID, action, id string, status int, data, audit any, err error) {

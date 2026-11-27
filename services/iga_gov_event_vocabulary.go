@@ -337,6 +337,8 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentCaseClosed, GovCatAgentCase, GovObjAgentCase, "A case was closed with an outcome (true_positive, benign, false_positive, duplicate)."},
 	{GovEventAgentCaseReopened, GovCatAgentCase, GovObjAgentCase, "A closed case was reopened (the previous outcome is in the entry)."},
 	{GovEventAgentCaseExported, GovCatAgentCase, GovObjAgentCase, "A case was exported as a bundle (its sha256 is in the entry)."},
+	{GovEventAgentCaseLinkSuggested, GovCatAgentCase, GovObjAgentCase, "A medium indicator tied an alert to a case: a suggested link, never a join, until an operator accepts it."},
+	{GovEventAgentCaseSuggestionDecided, GovCatAgentCase, GovObjAgentCase, "An operator accepted (the alert joined the case) or rejected (never suggested again) a suggested link."},
 	// Audit governance (audit_governance*.go).
 	{GovEventAuditRetentionChanged, GovCatAuditGovernance, "", "An audit retention was set to the same or a longer period (applied at once)."},
 	{GovEventAuditChangeRequested, GovCatAuditGovernance, GovObjAuditChange, "A tier-3 audit change (shorter retention, hold release, unsuspend) awaits a second person."},

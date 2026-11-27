@@ -83,19 +83,30 @@ func TestChooseAgentCaseMatch(t *testing.T) {
 	}
 	// Most recently active first: the strong one wins over a fresher medium.
 	ms := []agentCaseCandidateMatch{c("weak"), c("medium"), c("strong"), c("strong")}
-	if j, w := chooseAgentCaseMatch(ms); j == nil || j.ID != ms[2].ID || w != nil {
-		t.Fatalf("strong: %v %v", j, w)
+	if j, m, w := chooseAgentCaseMatch(ms); j == nil || j.ID != ms[2].ID || m != nil || w != nil {
+		t.Fatalf("strong: %v %v %v", j, m, w)
 	}
+	// Medium never joins (§6.6 as revised): it is suggested; weak links.
 	ms = []agentCaseCandidateMatch{c("weak"), c("medium")}
-	if j, _ := chooseAgentCaseMatch(ms); j == nil || j.ID != ms[1].ID {
-		t.Fatalf("medium: %v", j)
+	if j, m, w := chooseAgentCaseMatch(ms); j != nil || len(m) != 1 || m[0].ID != ms[1].ID || len(w) != 1 || w[0].ID != ms[0].ID {
+		t.Fatalf("medium: %v %v %v", j, m, w)
 	}
 	var weak []agentCaseCandidateMatch
 	for i := 0; i < 8; i++ {
-		weak = append(weak, c("weak"))
+		weak = append(weak, c("weak"), c("medium"))
 	}
-	if j, w := chooseAgentCaseMatch(weak); j != nil || len(w) != agentCaseWeakLinks || w[0].ID != weak[0].ID {
-		t.Fatalf("weak never joins and links at most %d: %v %d", agentCaseWeakLinks, j, len(w))
+	if j, m, w := chooseAgentCaseMatch(weak); j != nil || len(w) != agentCaseWeakLinks || len(m) != agentCaseWeakLinks || w[0].ID != weak[0].ID {
+		t.Fatalf("at most %d suggestions and links: %v %d %d", agentCaseWeakLinks, j, len(m), len(w))
+	}
+}
+
+func TestAgentCaseSuggestionReason(t *testing.T) {
+	r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "ua:boto3"})
+	if !strings.Contains(r, "not joined") || !strings.Contains(r, "198.51.100.1") || !strings.Contains(r, "boto3") {
+		t.Fatal(r)
+	}
+	if !strings.Contains(AgentCaseWhy("medium", []string{"ip:198.51.100.1"}), "operator accepted") {
+		t.Fatal("why of an accepted suggestion")
 	}
 }
 
