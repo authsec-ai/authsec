@@ -80,6 +80,20 @@ func (l *acLab) refusal(ws uuid.UUID, id uuid.UUID, policy, eventID string, at t
 	}
 }
 
+// priorSuccess stores, through the evidence sink, a successful call by the
+// containment's identity before it was requested: §7.1 counts a refusal of
+// an identity or sessions_before stop only for an action the identity (or
+// session) performed successfully before (C7).
+func (l *acLab) priorSuccess(ws, id uuid.UUID, eventID, src, name string) {
+	l.t.Helper()
+	v := l.get(ws, id)
+	ev := agentruntime.Event{EventID: eventID, EventTime: v.CreatedAt.Add(-time.Hour), EventSource: src, EventName: name, EventType: "AwsApiCall",
+		Provider: agentruntime.ProviderAWS, SessionIssuerARN: v.IdentityARN, SessionIssuerPrincipalID: v.UniqueID, PrincipalType: "AssumedRole"}
+	if err := services.NewAgentEvidenceSink(l.db).Process(context.Background(), ws, v.ConnectorID, []agentruntime.Event{ev}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
 /* ------------------------------- proof states ------------------------------ */
 
 func TestContainW2ProofStates(t *testing.T) {
@@ -99,6 +113,7 @@ func TestContainW2ProofStates(t *testing.T) {
 		t.Fatalf("contained and applied: %s %s", got.State, got.ProofState)
 	}
 	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	l.priorSuccess(a.g.ws, c.ID, "ok-before-w2", "s3.amazonaws.com", "GetObject")
 	l.refusal(a.g.ws, c.ID, policy, "deny-w2", got.ContainedAt.Add(8*time.Minute), "s3.amazonaws.com", "GetObject")
 	v := l.get(a.g.ws, c.ID)
 	if v.ProofState != agentcontain.ProofProven || v.ProvenByEventID == nil || *v.ProvenByEventID != "deny-w2" || v.SkewMs == nil || *v.SkewMs < 0 {

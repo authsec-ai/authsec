@@ -421,7 +421,9 @@ func TestAgentContainIdentityLevelDeferredRevocationAndVerification(t *testing.T
 	if v, _ := l.svc.Get(ctx, a.g.ws, c.ID); v.VerifiedAt != nil || v.Effective != nil {
 		t.Fatalf("a refusal not naming the policy verified it: %v %v", v.VerifiedAt, v.Effective)
 	}
-	// A refusal naming the containment's policy verifies it, with the event.
+	// A refusal naming the containment's policy, of an action the role did
+	// successfully before the stop (C7, §7.1), verifies it, with the event.
+	l.priorSuccess(a.g.ws, c.ID, "ok-before-1", "s3.amazonaws.com", "GetObject")
 	if err := sink.Process(ctx, a.g.ws, a.g.conn, []agentruntime.Event{refused("deny-1",
 		"User: x is not authorized to perform: s3:GetObject with an explicit deny in an identity-based policy: arn:aws:iam::111111111111:policy/authsec/"+policy)}); err != nil {
 		t.Fatal(err)
