@@ -87,6 +87,10 @@ type AgentContainRequest struct {
 	// CaseID, when set, makes the case the containment's first hold; an
 	// automation identity must name an open case (W5, CheckStopCase).
 	CaseID string `json:"case_id"`
+	// OriginAlertID / OriginCaseID: the alert or case the stop was started
+	// from (§7.3, StopFromAlert / StopFromCase). Never bound from a body.
+	OriginAlertID *uuid.UUID `json:"-"`
+	OriginCaseID  *uuid.UUID `json:"-"`
 }
 
 // AgentContainReleaseRequest is POST /containments/:id/release.
@@ -498,7 +502,8 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 		WorkloadIDs: pq.StringArray{}, Level: level, State: agentcontain.StatePreviewed, Reason: reason, CreatedBy: actor,
 		Verification: json.RawMessage(`{}`), Preview: raw, CreatedAt: now, UpdatedAt: now,
 		ProofState: agentcontain.ProofRequested, Target: req.Target, NarrowedFrom: narrowedFrom,
-		TokenExpiryAt: agentcontain.TokenExpiryAt(level, inv.identity.Kind, now)}
+		TokenExpiryAt: agentcontain.TokenExpiryAt(level, inv.identity.Kind, now),
+		OriginAlertID: req.OriginAlertID, OriginCaseID: req.OriginCaseID}
 	if level == agentcontain.LevelWorkload {
 		for _, w := range p.Selected {
 			row.WorkloadIDs = append(row.WorkloadIDs, w.String())
@@ -533,6 +538,12 @@ func (s *AgentContain) recordContainment(ctx context.Context, ws, actor uuid.UUI
 			return govConflict(GovCodeContainmentExists, "This identity already has a live containment at this level; release it first.",
 				map[string]any{"containment_id": live[0].ID, "state": live[0].State})
 		}
+		if row.ProofEvidenceIDs == nil {
+			row.ProofEvidenceIDs = pq.StringArray{}
+		}
+		if row.RollbackEvidenceIDs == nil {
+			row.RollbackEvidenceIDs = pq.StringArray{}
+		}
 		if err := tx.Create(row).Error; err != nil {
 			if isUniqueViolation(err, "uq_agent_containment_live") {
 				return govConflict(GovCodeContainmentExists, "This identity already has a live containment at this level; release it first.", nil)
@@ -544,6 +555,12 @@ func (s *AgentContain) recordContainment(ctx context.Context, ws, actor uuid.UUI
 			"level": row.Level, "target": row.Target, "reason": row.Reason}
 		if row.NarrowedFrom != nil {
 			payload["narrowed_from"] = *row.NarrowedFrom
+		}
+		if row.OriginAlertID != nil {
+			payload["origin_alert_id"] = *row.OriginAlertID
+		}
+		if row.OriginCaseID != nil {
+			payload["origin_case_id"] = *row.OriginCaseID
 		}
 		if caseID != nil {
 			payload["case_id"] = *caseID
