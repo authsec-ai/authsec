@@ -219,7 +219,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			if len(cur) == 1 && !f.UpdatedAt.After(cur[0].AWSUpdatedAt) {
 				return nil // this update, or a newer one, is already stored
 			}
-			var rowID uuid.UUID
+			var rowIDs []uuid.UUID
 			if err := tx.Raw(`INSERT INTO agent_guardduty_finding (workspace_id, connector_id, finding_id, finding_arn, finding_type,
 			        severity, severity_label, title, account_id, region, resource_type, access_key_id, principal_id, user_name,
 			        user_type, instance_id, instance_profile_arn, api, api_service, remote_ip, remote_org, finding_count, archived,
@@ -237,9 +237,13 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 				ws, conn, f.ID, f.ARN, f.Type, f.Severity, f.SeverityLabel(), f.Title, truncate(f.AccountID, 32), truncate(f.Region, 64),
 				f.ResourceTyp, f.AccessKeyID, f.PrincipalID, f.UserName, f.UserType, f.InstanceID, f.InstanceProfileARN, f.API,
 				f.APIService, f.RemoteIP, f.RemoteOrgAS, max(f.Count, 1), f.Archived, nilIfZeroTime(f.CreatedAt), f.UpdatedAt,
-				f.FirstSeen, f.LastSeen, subj.IdentityID, now).Scan(&rowID).Error; err != nil {
+				f.FirstSeen, f.LastSeen, subj.IdentityID, now).Scan(&rowIDs).Error; err != nil {
 				return err
 			}
+			if len(rowIDs) != 1 {
+				return fmt.Errorf("guardduty finding upsert returned %d rows", len(rowIDs))
+			}
+			rowID := rowIDs[0]
 			if err := touchSourceHeartbeat(tx, ws, agentruntime.Delivery{Kind: agentruntime.DeliveryOther,
 				Ref: GuardDutyHeartbeatRef(connectorID)}, conn, &f.UpdatedAt, now); err != nil {
 				return err
