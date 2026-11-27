@@ -272,6 +272,10 @@ type AgentAlertView struct {
 	DetectionName string                 `json:"detection_name"`
 	Deliveries    []AgentAlertDelivery   `json:"deliveries,omitempty"`
 	Transitions   []AgentAlertTransition `json:"transitions"`
+	// Attribution: the subject, correlation, window, the window's coverage
+	// and the subject's call counts (detail only; agent_alert_attribution.go,
+	// SPEC-authsec-iga-backend §5.4 item 6). Additive.
+	Attribution *AgentAlertAttribution `json:"attribution,omitempty"`
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1318,6 +1322,11 @@ func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAl
 		if v.Transitions == nil {
 			v.Transitions = []AgentAlertTransition{}
 		}
+		att, err := alertAttribution(tx, s.db, ws, v.AgentAlert, s.now())
+		if err != nil {
+			return err
+		}
+		v.Attribution = att
 		out = v
 		return nil
 	})
