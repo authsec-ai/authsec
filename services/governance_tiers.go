@@ -238,11 +238,18 @@ var govActions = map[string]GovAction{
 	"exposure.scan":   gt1,
 	"exposure.accept": gt3,
 	"exposure.reopen": gt1,
+
+	// AWS event stream setup (track a4-console, §5.4 item 5): enable is
+	// idempotent; rotate is explicit (the old secret stops at once).
+	"agent_event_stream.enable": gt1,
+	"agent_event_stream.rotate": gt1,
 }
 
 const (
 	igaV1 = "/api/iga/v1"
 	arV1  = igaV1 + "/agent-runtime"
+	// The AWS event stream's setup routes (track a4-console).
+	eventStreamV1 = "/authsec/discovery/aws/connectors/:id/event-stream"
 )
 
 // govRouteActions maps "METHOD fullpath" (gin's route path) of every write
@@ -393,6 +400,9 @@ var govRouteActions = map[string]string{
 	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
 	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",
 	"POST " + igaV1 + "/exposures/:id/reopen": "exposure.reopen",
+
+	"POST " + eventStreamV1 + "/enable": "agent_event_stream.enable",
+	"POST " + eventStreamV1 + "/rotate": "agent_event_stream.rotate",
 }
 
 // GovTieredSurfaces are the path prefixes of the tiered surfaces: every write
@@ -420,6 +430,7 @@ var GovTieredSurfaces = []string{
 	igaV1 + "/exposures",
 	igaV1 + "/integrations/ticketing",
 	igaV1 + "/integrations/paging",
+	eventStreamV1 + "/",
 }
 
 // GovActionFor returns an action's tier.

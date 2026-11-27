@@ -28,6 +28,12 @@ func consoleCapabilities(db *gorm.DB) gin.H {
 	return gin.H{
 		"write_recovery": services.OperationsCapabilities(db),
 		"links":          services.ConsoleLinksCapabilities(),
+		"event_stream_setup": gin.H{
+			"enable": "POST /authsec/discovery/aws/connectors/{id}/event-stream/enable",
+			"rotate": "POST /authsec/discovery/aws/connectors/{id}/event-stream/rotate",
+			"legacy": "POST /authsec/discovery/aws/connectors/{id}/event-stream (enables or rotates; deprecated)",
+			"stages": services.SetupStages,
+		},
 		"fix_progress": gin.H{"step_statuses": []string{services.RemStepAppliedConfirmed, services.RemStepAppliedNotConfirmed, services.RemStepFailed},
 			"recovery": services.RemediationRecoveryOps()},
 		"pending_contracts": []string{"preview_revision", "stop_state_three_part"},
