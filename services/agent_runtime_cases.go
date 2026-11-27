@@ -111,7 +111,8 @@ const (
 	agentCaseStopsLimit    = 100
 	agentCaseClusterBatch  = 500
 	// AgentCaseExportFormat names the export bundle's shape.
-	AgentCaseExportFormat = "authsec.agent_case.v1"
+	// v2 (C5): attribution, fixes and the timeline's §5.1 records.
+	AgentCaseExportFormat = "authsec.agent_case.v2"
 )
 
 // iga_gov_event names (iga_gov_event_vocabulary.go).
@@ -263,15 +264,23 @@ type AgentCase struct {
 	UpdatedAt      time.Time  `json:"updated_at" gorm:"column:updated_at"`
 	AlertCount     int        `json:"alert_count" gorm:"column:alert_count"`
 	LastActivityAt *time.Time `json:"last_activity_at" gorm:"column:last_activity_at"`
+	// Confidence is the weakest automatic join among the case's alerts
+	// (C5, DECISION C5-5): strong, medium or unrecorded.
+	Confidence string `json:"confidence" gorm:"column:confidence"`
 }
 
-// AgentCaseAlert is an alert of a case with its membership.
+// AgentCaseAlert is an alert of a case with its membership: how it joined
+// (join_strength: opened, strong, medium, manual, or unrecorded before C5),
+// the indicators that matched, and why, in a sentence.
 type AgentCaseAlert struct {
 	AgentAlert
 	OutcomeClass string    `json:"outcome_class"`
 	Indicators   []string  `json:"indicators"`
 	AddedBy      string    `json:"added_by"`
 	AddedAt      time.Time `json:"added_at"`
+	JoinStrength string    `json:"join_strength"`
+	Matched      []string  `json:"matched"`
+	Why          string    `json:"why"`
 }
 
 // AgentCaseEvidence is one agent_case_evidence row.
@@ -303,17 +312,26 @@ type AgentCaseLink struct {
 	Relation        string    `json:"relation" gorm:"column:relation"`
 	CreatedBy       string    `json:"created_by" gorm:"column:created_by"`
 	CreatedAt       time.Time `json:"created_at" gorm:"column:created_at"`
+	// Reason and Indicators: why the system linked the cases (C5:
+	// success_after_attempts or weak_indicator; null for a person's link).
+	Reason     *string        `json:"reason" gorm:"column:reason"`
+	Indicators pq.StringArray `json:"indicators" gorm:"column:indicators;type:text[]"`
 }
 
 // AgentCaseStop is a containment related to the case: held by it (W2's
 // agent_containment_hold) or on one of its alerts' identities or workloads.
 type AgentCaseStop struct {
-	ID          uuid.UUID  `json:"id" gorm:"column:id"`
-	IdentityID  uuid.UUID  `json:"identity_id" gorm:"column:identity_id"`
-	IdentityARN string     `json:"identity_arn" gorm:"column:identity_arn"`
-	Level       string     `json:"level" gorm:"column:level"`
-	State       string     `json:"state" gorm:"column:state"`
-	Effective   *bool      `json:"effective" gorm:"column:effective"`
+	ID          uuid.UUID `json:"id" gorm:"column:id"`
+	IdentityID  uuid.UUID `json:"identity_id" gorm:"column:identity_id"`
+	IdentityARN string    `json:"identity_arn" gorm:"column:identity_arn"`
+	Level       string    `json:"level" gorm:"column:level"`
+	State       string    `json:"state" gorm:"column:state"`
+	Effective   *bool     `json:"effective" gorm:"column:effective"`
+	// ProofState (193): requested, applied, proven, unproven, cannot_verify
+	// or kept; Target: what the stop names within its identity (a key stop's
+	// access key id).
+	ProofState  string     `json:"proof_state" gorm:"column:proof_state"`
+	Target      string     `json:"target" gorm:"column:target"`
 	CreatedAt   time.Time  `json:"created_at" gorm:"column:created_at"`
 	ContainedAt *time.Time `json:"contained_at" gorm:"column:contained_at"`
 	ReleasedAt  *time.Time `json:"released_at" gorm:"column:released_at"`
@@ -325,11 +343,17 @@ type AgentCaseStop struct {
 // AgentCaseView is GET /cases/:id.
 type AgentCaseView struct {
 	AgentCase
-	Alerts   []AgentCaseAlert    `json:"alerts"`
-	Evidence []AgentCaseEvidence `json:"evidence"`
+	// Attribution is who did it (C5): the keys, sessions, identities,
+	// addresses and user agents the case's alerts name.
+	Attribution AgentCaseAttribution `json:"attribution"`
+	Alerts      []AgentCaseAlert     `json:"alerts"`
+	Evidence    []AgentCaseEvidence  `json:"evidence"`
 	// Asks are the case's asks (W4: agent_ask.case_id).
-	Asks  []AgentAskSummary   `json:"asks"`
-	Stops []AgentCaseStop     `json:"stops"`
+	Asks  []AgentAskSummary `json:"asks"`
+	Stops []AgentCaseStop   `json:"stops"`
+	// Fixes are the remediations requested for the case (W8:
+	// agent_remediation.case_id).
+	Fixes []AgentCaseFix      `json:"fixes"`
 	Notes []AgentCaseNote     `json:"notes"`
 	Links []AgentCaseLink     `json:"links"`
 	Log   []AgentCaseLogEntry `json:"log"`
@@ -376,7 +400,10 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	c.reopened_count, c.updated_at,
 	(SELECT count(*) FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS alert_count,
 	(SELECT max(a.last_seen) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at
+	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at,
+	(SELECT CASE WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
+	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
+	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS confidence
 	FROM agent_case c`
 
 // getAgentCase reads one case of ws (404 when absent or another workspace's).
@@ -405,15 +432,22 @@ type agentCaseAlertRow struct {
 	Evidence    json.RawMessage
 	CaseID      *uuid.UUID
 	CaseState   *string
+	// The C4 credentials (migration 271) correlation reads (C5).
+	AccessKeyID  string
+	AccessKeyIDs pq.StringArray `gorm:"type:text[]"`
+	SessionKey   string
+	SourceIP     string
+	SourceIPs    pq.StringArray `gorm:"type:text[]"`
+	UserAgent    string
 }
 
-func (r agentCaseAlertRow) indicators() []string {
-	var ids []uuid.UUID
-	if len(r.WorkloadIDs) > 0 {
-		_ = json.Unmarshal(r.WorkloadIDs, &ids) // unreadable: the identity alone
-	}
-	return AgentCaseIndicators(r.IdentityID, ids)
+func (r agentCaseAlertRow) signals() agentCaseSignals {
+	return agentCaseSignalsOf(r.IdentityID, r.WorkloadIDs, r.AccessKeyID, r.AccessKeyIDs, r.SessionKey, r.SourceIP, r.SourceIPs, r.UserAgent)
 }
+
+// indicators are every indicator the alert carries (C5: identity, workloads,
+// access keys, the complete session), stored on its membership.
+func (r agentCaseAlertRow) indicators() []string { return r.signals().indicators() }
 
 // loadAgentCaseAlerts reads alerts of ws by id; an id of another workspace
 // or none is absent from the map.
@@ -424,7 +458,8 @@ func loadAgentCaseAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.U
 	}
 	var rows []agentCaseAlertRow
 	if err := tx.Raw(`SELECT a.id, a.identity_id, a.workload_ids, a.detection, a.severity, a.title, a.first_seen, a.last_seen,
-	                         a.evidence, ca.case_id, c.state AS case_state
+	                         a.evidence, ca.case_id, c.state AS case_state, a.access_key_id, a.access_key_ids, a.session_key,
+	                         a.source_ip, a.source_ips, a.user_agent
 	                    FROM agent_alert a
 	                    LEFT JOIN agent_case_alert ca ON ca.workspace_id = a.workspace_id AND ca.alert_id = a.id
 	                    LEFT JOIN agent_case c ON c.workspace_id = ca.workspace_id AND c.id = ca.case_id
@@ -473,12 +508,17 @@ func openAgentCase(tx *gorm.DB, ws uuid.UUID, title, severity string, exercise *
 	return ids[0], number, nil
 }
 
-// addAlertToAgentCase puts a (case-less) alert in caseID: membership, the
-// case's severity raised to the alert's, its evidence pinned, logged.
-func addAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow, from *uuid.UUID, act agentCaseActor, now time.Time) error {
-	if err := tx.Exec(`INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, indicators, added_by, added_at)
-	                   VALUES (?, ?, ?, ?::text[], ?, ?)`,
-		ws, caseID, a.ID, pq.StringArray(a.indicators()), act.by, now).Error; err != nil {
+// addAlertToAgentCase puts a (case-less) alert in caseID: membership (with
+// how it joined and the indicators that matched, C5), the case's severity
+// raised to the alert's, its evidence pinned, logged.
+func addAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow, from *uuid.UUID, act agentCaseActor, now time.Time,
+	join string, matched []string) error {
+	if matched == nil {
+		matched = []string{}
+	}
+	if err := tx.Exec(`INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, indicators, added_by, added_at, join_strength, matched)
+	                   VALUES (?, ?, ?, ?::text[], ?, ?, ?, ?::text[])`,
+		ws, caseID, a.ID, pq.StringArray(a.indicators()), act.by, now, join, pq.StringArray(matched)).Error; err != nil {
 		return err
 	}
 	if err := raiseAgentCaseSeverity(tx, ws, caseID, a.Severity, now); err != nil {
@@ -493,7 +533,7 @@ func addAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow,
 		return err
 	}
 	payload := map[string]any{"case_id": caseID, "alert_id": a.ID, "detection": a.Detection, "severity": a.Severity,
-		"outcome_class": AgentAlertOutcomeClass(a.Detection)}
+		"outcome_class": AgentAlertOutcomeClass(a.Detection), "join_strength": join, "matched": matched}
 	if from != nil {
 		payload["from_case_id"] = *from
 	}
@@ -527,7 +567,7 @@ func moveAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow
 			return err
 		}
 	}
-	return addAlertToAgentCase(tx, ws, caseID, a, a.CaseID, act, now)
+	return addAlertToAgentCase(tx, ws, caseID, a, a.CaseID, act, now, AgentCaseJoinManual, nil)
 }
 
 func touchAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, now time.Time) error {
@@ -547,19 +587,33 @@ func raiseAgentCaseSeverity(tx *gorm.DB, ws, caseID uuid.UUID, sev string, now t
 }
 
 // linkAgentCases records caseID -relation-> other, logged on both cases.
-func linkAgentCases(tx *gorm.DB, ws, caseID, other uuid.UUID, relation string, act agentCaseActor, now time.Time) error {
-	res := tx.Exec(`INSERT INTO agent_case_link (workspace_id, case_id, other_case_id, relation, created_by, created_at)
-	                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id, case_id, other_case_id, relation) DO NOTHING`,
-		ws, caseID, other, relation, act.by, now)
+// reason and indicators say why the system linked them (C5; "" and nil for
+// a person's link).
+func linkAgentCases(tx *gorm.DB, ws, caseID, other uuid.UUID, relation string, act agentCaseActor, now time.Time,
+	reason string, indicators []string) error {
+	if indicators == nil {
+		indicators = []string{}
+	}
+	var why any
+	if reason != "" {
+		why = reason
+	}
+	res := tx.Exec(`INSERT INTO agent_case_link (workspace_id, case_id, other_case_id, relation, created_by, created_at, reason, indicators)
+	                VALUES (?, ?, ?, ?, ?, ?, ?, ?::text[]) ON CONFLICT (workspace_id, case_id, other_case_id, relation) DO NOTHING`,
+		ws, caseID, other, relation, act.by, now, why, pq.StringArray(indicators))
 	if res.Error != nil || res.RowsAffected == 0 {
 		return res.Error
 	}
-	if err := appendGovEvent(tx, ws, GovEventAgentCaseLinked, act.kind, act.id, govEventRefs{},
-		map[string]any{"case_id": caseID, "other_case_id": other, "relation": relation, "direction": "outgoing"}); err != nil {
+	out := map[string]any{"case_id": caseID, "other_case_id": other, "relation": relation, "direction": "outgoing"}
+	in := map[string]any{"case_id": other, "other_case_id": caseID, "relation": relation, "direction": "incoming"}
+	if reason != "" {
+		out["reason"], in["reason"] = reason, reason
+		out["indicators"], in["indicators"] = indicators, indicators
+	}
+	if err := appendGovEvent(tx, ws, GovEventAgentCaseLinked, act.kind, act.id, govEventRefs{}, out); err != nil {
 		return err
 	}
-	return appendGovEvent(tx, ws, GovEventAgentCaseLinked, act.kind, act.id, govEventRefs{},
-		map[string]any{"case_id": other, "other_case_id": caseID, "relation": relation, "direction": "incoming"})
+	return appendGovEvent(tx, ws, GovEventAgentCaseLinked, act.kind, act.id, govEventRefs{}, in)
 }
 
 // pinAgentCaseAlertEvidence pins an alert's evidence references to caseID
@@ -651,10 +705,12 @@ type agentCaseCandidate struct {
 	HasAttempt   bool
 }
 
-// clusterAgentAlert places a case-less alert of ws (the case lock held):
-// it joins the most recently active open case sharing an indicator within
-// the window, unless a success would join an attempts-only case; else a case
-// is opened. It returns the case.
+// clusterAgentAlert places a case-less alert of ws (the case lock held), by
+// indicator strength (C5, agent_case_correlation.go): it joins the most
+// recently active open case within the window tied to it by a strong
+// indicator, else by a medium one (recorded), unless a success would join an
+// attempts-only case; else it opens a case, linked "related" to the cases
+// tied to it only weakly. It returns the case.
 func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.UUID, error) {
 	rows, err := loadAgentCaseAlerts(tx, ws, []uuid.UUID{alertID})
 	if err != nil {
@@ -668,7 +724,8 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		return *a.CaseID, nil
 	}
 	act := agentCaseSystemActor()
-	ind := a.indicators()
+	sig := a.signals()
+	ind := sig.indicators()
 	var cands []agentCaseCandidate
 	if len(ind) > 0 {
 		if err := tx.Raw(`SELECT c.id, max(a.last_seen) AS last_activity,
@@ -677,37 +734,75 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		                    JOIN agent_case_alert ca ON ca.workspace_id = c.workspace_id AND ca.case_id = c.id
 		                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 		                   WHERE c.workspace_id = ? AND c.state = 'open'
-		                     AND c.id IN (SELECT m.case_id FROM agent_case_alert m WHERE m.workspace_id = ? AND m.indicators && ?::text[])
+		                     AND c.id IN (SELECT m.case_id FROM agent_case_alert m
+		                                    JOIN agent_alert x ON x.workspace_id = m.workspace_id AND x.id = m.alert_id
+		                                   WHERE m.workspace_id = ?
+		                                     AND (m.indicators && ?::text[] OR x.access_key_ids && ?::text[]
+		                                          OR (? <> '' AND x.session_key = ?) OR x.identity_id = ?))
 		                   GROUP BY c.id
 		                  HAVING max(a.last_seen) >= ? AND min(a.first_seen) <= ?
-		                   ORDER BY max(a.last_seen) DESC, c.id`,
-			agentCaseSuccessDetections, agentCaseAttemptDetections, ws, ws, pq.StringArray(ind),
-			a.FirstSeen.Add(-AgentCaseClusterWindow), a.LastSeen.Add(AgentCaseClusterWindow)).Scan(&cands).Error; err != nil {
+		                   ORDER BY max(a.last_seen) DESC, c.id
+		                   LIMIT 50`,
+			agentCaseSuccessDetections, agentCaseAttemptDetections, ws, ws, pq.StringArray(ind), pq.StringArray(sig.keys), sig.session, sig.session,
+			sig.identity, a.FirstSeen.Add(-AgentCaseClusterWindow), a.LastSeen.Add(AgentCaseClusterWindow)).Scan(&cands).Error; err != nil {
 			return uuid.Nil, err
 		}
 	}
-	var related *uuid.UUID
+	var matches []agentCaseCandidateMatch
 	if len(cands) > 0 {
-		c := cands[0]
-		if !(AgentAlertOutcomeClass(a.Detection) == AgentAlertClassSuccess && c.HasAttempt && !c.HasSuccess) {
-			return c.ID, addAlertToAgentCase(tx, ws, c.ID, a, nil, act, now)
+		ids := make([]uuid.UUID, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.ID)
 		}
-		related = &c.ID // a success breaks the group
+		var members []agentCaseMemberSignals
+		if err := tx.Raw(`SELECT ca.case_id, a.id AS alert_id, a.identity_id, a.workload_ids, a.access_key_id, a.access_key_ids,
+		                         a.session_key, a.source_ip, a.source_ips, a.user_agent
+		                    FROM agent_case_alert ca
+		                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+		                   WHERE ca.workspace_id = ? AND ca.case_id IN ?`, ws, ids).Scan(&members).Error; err != nil {
+			return uuid.Nil, err
+		}
+		matches = bestAgentCaseMatches(sig, cands, members)
+	}
+	join, weak := chooseAgentCaseMatch(matches)
+	var related *agentCaseCandidateMatch
+	if join != nil {
+		if !(AgentAlertOutcomeClass(a.Detection) == AgentAlertClassSuccess && join.HasAttempt && !join.HasSuccess) {
+			strength := AgentCaseJoinStrong
+			if join.Strength == AgentCaseStrengthMedium {
+				strength = AgentCaseJoinMedium
+			}
+			return join.ID, addAlertToAgentCase(tx, ws, join.ID, a, nil, act, now, strength, join.Matched)
+		}
+		related = join // a success breaks the group
 	}
 	extra := map[string]any{"alert_id": a.ID}
 	if related != nil {
-		extra["related_to"] = *related
-		extra["reason"] = "success_after_attempts"
+		extra["related_to"] = related.ID
+		extra["reason"] = AgentCaseLinkReasonSuccessAfterAttempts
+	} else if len(weak) > 0 {
+		to := make([]uuid.UUID, 0, len(weak))
+		for _, w := range weak {
+			to = append(to, w.ID)
+		}
+		extra["weakly_related_to"] = to
+		extra["reason"] = AgentCaseLinkReasonWeakIndicator
 	}
 	caseID, _, err := openAgentCase(tx, ws, a.Title, a.Severity, nil, act, now, extra)
 	if err != nil {
 		return uuid.Nil, err
 	}
-	if err := addAlertToAgentCase(tx, ws, caseID, a, nil, act, now); err != nil {
+	if err := addAlertToAgentCase(tx, ws, caseID, a, nil, act, now, AgentCaseJoinOpened, nil); err != nil {
 		return uuid.Nil, err
 	}
 	if related != nil {
-		if err := linkAgentCases(tx, ws, caseID, *related, AgentCaseLinkRelated, act, now); err != nil {
+		if err := linkAgentCases(tx, ws, caseID, related.ID, AgentCaseLinkRelated, act, now,
+			AgentCaseLinkReasonSuccessAfterAttempts, related.Matched); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	for _, w := range weak {
+		if err := linkAgentCases(tx, ws, caseID, w.ID, AgentCaseLinkRelated, act, now, AgentCaseLinkReasonWeakIndicator, w.Matched); err != nil {
 			return uuid.Nil, err
 		}
 	}
@@ -890,10 +985,12 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 }
 
 type agentCaseMemberRow struct {
-	AlertID    uuid.UUID
-	Indicators pq.StringArray
-	AddedBy    string
-	AddedAt    time.Time
+	AlertID      uuid.UUID
+	Indicators   pq.StringArray
+	AddedBy      string
+	AddedAt      time.Time
+	JoinStrength *string
+	Matched      pq.StringArray
 }
 
 // readAgentCaseView reads a case with everything attached; forExport leaves
@@ -905,9 +1002,9 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 		return nil, err
 	}
 	v := &AgentCaseView{AgentCase: *c, Alerts: []AgentCaseAlert{}, Evidence: []AgentCaseEvidence{}, Asks: []AgentAskSummary{},
-		Stops: []AgentCaseStop{}, Notes: []AgentCaseNote{}, Links: []AgentCaseLink{}, Log: []AgentCaseLogEntry{}}
+		Stops: []AgentCaseStop{}, Fixes: []AgentCaseFix{}, Notes: []AgentCaseNote{}, Links: []AgentCaseLink{}, Log: []AgentCaseLogEntry{}}
 	var members []agentCaseMemberRow
-	if err := tx.Raw(`SELECT alert_id, indicators, added_by, added_at FROM agent_case_alert
+	if err := tx.Raw(`SELECT alert_id, indicators, added_by, added_at, join_strength, matched FROM agent_case_alert
 	                   WHERE workspace_id = ? AND case_id = ?`, ws, id).Scan(&members).Error; err != nil {
 		return nil, err
 	}
@@ -929,8 +1026,17 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 			if ind == nil {
 				ind = []string{}
 			}
+			matched := []string(m.Matched)
+			if matched == nil {
+				matched = []string{}
+			}
+			join := AgentCaseJoinUnrecorded
+			if m.JoinStrength != nil {
+				join = *m.JoinStrength
+			}
 			v.Alerts = append(v.Alerts, AgentCaseAlert{AgentAlert: a, OutcomeClass: AgentAlertOutcomeClass(a.Detection),
-				Indicators: ind, AddedBy: m.AddedBy, AddedAt: m.AddedAt})
+				Indicators: ind, AddedBy: m.AddedBy, AddedAt: m.AddedAt, JoinStrength: join, Matched: matched,
+				Why: AgentCaseWhy(join, matched)})
 		}
 	}
 	if err := tx.Raw(`SELECT id, source, event_id, alert_id, alert_event_ref, pinned_by, pinned_at FROM agent_case_evidence
@@ -941,7 +1047,8 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 	                   WHERE workspace_id = ? AND case_id = ? ORDER BY created_at, id`, ws, id).Scan(&v.Notes).Error; err != nil {
 		return nil, err
 	}
-	if err := tx.Raw(`SELECT l.id, l.case_id, l.other_case_id, o.number AS other_case_number, l.relation, l.created_by, l.created_at
+	if err := tx.Raw(`SELECT l.id, l.case_id, l.other_case_id, o.number AS other_case_number, l.relation, l.created_by, l.created_at,
+	                         l.reason, l.indicators
 	                    FROM agent_case_link l
 	                    JOIN agent_case o ON o.workspace_id = l.workspace_id
 	                     AND o.id = CASE WHEN l.case_id = ? THEN l.other_case_id ELSE l.case_id END
@@ -959,6 +1066,10 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 		return nil, err
 	}
 	v.Stops = stops
+	if v.Fixes, err = readAgentCaseFixes(tx, ws, id); err != nil {
+		return nil, err
+	}
+	v.Attribution = agentCaseAttributionOf(v.Alerts)
 	entries, err := readAgentCaseLog(tx, ws, id, forExport)
 	if err != nil {
 		return nil, err
@@ -973,6 +1084,11 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 	if v.Links == nil {
 		v.Links = []AgentCaseLink{}
 	}
+	for i := range v.Links {
+		if v.Links[i].Indicators == nil {
+			v.Links[i].Indicators = pq.StringArray{}
+		}
+	}
 	return v, nil
 }
 
@@ -985,7 +1101,8 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 	if err := tx.Raw(`SELECT to_regclass('public.agent_containment') IS NOT NULL`).Scan(&present).Error; err != nil || !present {
 		return out, err
 	}
-	const cols = `SELECT id, identity_id, identity_arn, level, state, effective, created_at, contained_at, released_at FROM agent_containment`
+	const cols = `SELECT id, identity_id, identity_arn, level, state, effective, proof_state, target, created_at, contained_at, released_at
+	              FROM agent_containment`
 	seen := map[uuid.UUID]bool{}
 	var holdCols int64
 	// TENANT-EXEMPT: Postgres catalog (information_schema), whether W2's hold table is there.
@@ -1008,6 +1125,7 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 		}
 	}
 	var identities, workloads []string
+	keys := agentCaseAttributionOf(alerts).AccessKeys
 	idSeen := map[string]bool{}
 	for _, a := range alerts {
 		if a.IdentityID != uuid.Nil && !idSeen[a.IdentityID.String()] {
@@ -1021,13 +1139,16 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 			}
 		}
 	}
-	if len(identities)+len(workloads) == 0 {
+	if len(identities)+len(workloads)+len(keys) == 0 {
 		return out, nil
 	}
+	// C5: a key stop on one of the case's access keys is the case's too,
+	// whatever identity it is recorded on.
 	var rel []AgentCaseStop
-	if err := tx.Raw(cols+` WHERE workspace_id = ? AND (identity_id = ANY(?::uuid[]) OR workload_ids && ?::uuid[])
+	if err := tx.Raw(cols+` WHERE workspace_id = ? AND (identity_id = ANY(?::uuid[]) OR workload_ids && ?::uuid[]
+	                                                   OR (level = 'key' AND target = ANY(?::text[])))
 	                   ORDER BY created_at DESC, id LIMIT ?`,
-		ws, pq.StringArray(identities), pq.StringArray(workloads), agentCaseStopsLimit).Scan(&rel).Error; err != nil {
+		ws, pq.StringArray(identities), pq.StringArray(workloads), pq.StringArray(keys), agentCaseStopsLimit).Scan(&rel).Error; err != nil {
 		return nil, err
 	}
 	for _, r := range rel {
@@ -1279,7 +1400,7 @@ func (s *AgentCaseService) Split(ctx context.Context, ws, id, actor uuid.UUID, a
 				return err
 			}
 		}
-		if err := linkAgentCases(tx, ws, newID, id, AgentCaseLinkSplitFrom, act, now); err != nil {
+		if err := linkAgentCases(tx, ws, newID, id, AgentCaseLinkSplitFrom, act, now, "", nil); err != nil {
 			return err
 		}
 		if err := appendGovEvent(tx, ws, GovEventAgentCaseSplit, act.kind, act.id, govEventRefs{},
@@ -1385,7 +1506,7 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 			return err
 		}
 		if in.DuplicateOf != nil {
-			if err := linkAgentCases(tx, ws, id, *in.DuplicateOf, AgentCaseLinkDuplicateOf, act, now); err != nil {
+			if err := linkAgentCases(tx, ws, id, *in.DuplicateOf, AgentCaseLinkDuplicateOf, act, now, "", nil); err != nil {
 				return err
 			}
 		}
@@ -1474,16 +1595,23 @@ func (s *AgentCaseService) RaiseSeverity(ctx context.Context, ws, id, actor uuid
 }
 
 // AgentCaseBundle is the export: the case and everything attached to it.
+// Records are the timeline's §5.1 records (the redacted record and its hash;
+// never a raw body), at most AgentCaseExportRecords (DECISION C5-8).
 type AgentCaseBundle struct {
-	Format   string              `json:"format"`
-	Case     AgentCase           `json:"case"`
-	Alerts   []AgentCaseAlert    `json:"alerts"`
-	Evidence []AgentCaseEvidence `json:"evidence"`
-	Asks     []AgentAskSummary   `json:"asks"`
-	Stops    []AgentCaseStop     `json:"stops"`
-	Notes    []AgentCaseNote     `json:"notes"`
-	Links    []AgentCaseLink     `json:"links"`
-	Log      []AgentCaseLogEntry `json:"log"`
+	Format           string                   `json:"format"`
+	Case             AgentCase                `json:"case"`
+	Attribution      AgentCaseAttribution     `json:"attribution"`
+	Alerts           []AgentCaseAlert         `json:"alerts"`
+	Evidence         []AgentCaseEvidence      `json:"evidence"`
+	Records          []AgentCaseTimelineEntry `json:"records"`
+	RecordsScope     *AgentCaseTimelineScope  `json:"records_scope"`
+	RecordsTruncated bool                     `json:"records_truncated"`
+	Asks             []AgentAskSummary        `json:"asks"`
+	Stops            []AgentCaseStop          `json:"stops"`
+	Fixes            []AgentCaseFix           `json:"fixes"`
+	Notes            []AgentCaseNote          `json:"notes"`
+	Links            []AgentCaseLink          `json:"links"`
+	Log              []AgentCaseLogEntry      `json:"log"`
 }
 
 // AgentCaseExport is POST /cases/:id/export. SHA256 (hex) is over the
@@ -1539,8 +1667,13 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 		if err != nil {
 			return err
 		}
-		raw, err := json.Marshal(AgentCaseBundle{Format: AgentCaseExportFormat, Case: v.AgentCase, Alerts: v.Alerts,
-			Evidence: v.Evidence, Asks: v.Asks, Stops: v.Stops, Notes: v.Notes, Links: v.Links, Log: v.Log})
+		records, scope, more, err := readAgentCaseTimeline(tx, ws, id, nil, uuid.Nil, AgentCaseExportRecords)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(AgentCaseBundle{Format: AgentCaseExportFormat, Case: v.AgentCase, Attribution: v.Attribution,
+			Alerts: v.Alerts, Evidence: v.Evidence, Records: records, RecordsScope: scope, RecordsTruncated: more,
+			Asks: v.Asks, Stops: v.Stops, Fixes: v.Fixes, Notes: v.Notes, Links: v.Links, Log: v.Log})
 		if err != nil {
 			return err
 		}
@@ -1550,7 +1683,7 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 		sum := AgentCaseBundleHash(raw)
 		if err := appendGovEvent(tx, ws, GovEventAgentCaseExported, act.kind, act.id, govEventRefs{},
 			map[string]any{"case_id": id, "sha256": sum, "alerts": len(v.Alerts), "notes": len(v.Notes),
-				"evidence": len(v.Evidence), "bytes": len(raw)}); err != nil {
+				"evidence": len(v.Evidence), "records": len(records), "bytes": len(raw)}); err != nil {
 			return err
 		}
 		out = &AgentCaseExport{Bundle: raw, SHA256: sum, ExportedAt: now, ExportedBy: actor}

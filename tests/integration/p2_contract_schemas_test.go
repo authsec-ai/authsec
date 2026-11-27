@@ -1230,7 +1230,23 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	)),
 	// C3: reach, the action classifier and the crown-jewel tag (260).
 	contractOpt("reach", contractReachCapabilities),
+	// C5: case correlation with confidence (285).
+	contractOpt("case_correlation", contractCaseCorrelationCapabilities),
 )))
+
+// The /capabilities case_correlation block (C5).
+var contractCaseCorrelationCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("strengths", contractArrMin(3, contractEnum("strong", "medium", "weak"))),
+	contractReq("auto_join", contractArrMin(1, contractEnum("strong"))),
+	contractReq("recorded_join", contractArrMin(1, contractEnum("medium"))),
+	contractReq("weak", contractEnum("related_link")),
+	contractReq("split_rule", contractEnum("success_after_attempts")),
+	contractReq("one_per_attacker", contractBool),
+	contractReq("timeline_route", contractNonEmpty), contractReq("reach_route", contractNonEmpty),
+	contractReq("reach_claim", contractEnum("configured_path")),
+	contractReq("export_format", contractEnum("authsec.agent_case.v2")),
+)
 
 // The /capabilities reach block (C3).
 var contractReachCapabilities = contractObj(

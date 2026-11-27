@@ -171,14 +171,16 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_containment": agentContainCapabilities(c, ctl.db()),
 		// Schema gates ({"available", "reason"}): alerts need 150, the rest
 		// of the agent runtime 147-149.
-		"agent_alerts":  services.AgentAlertsCapabilities(ctl.db()),
-		"agent_cases":   services.AgentCasesCapabilities(ctl.db()),
-		"agent_asks":    services.AgentAsksCapabilities(ctl.db()),
-		"agent_runtime": services.AgentRuntimeCapabilities(ctl.db()),
+		"agent_alerts":    services.AgentAlertsCapabilities(ctl.db()),
+		"agent_cases":     services.AgentCasesCapabilities(ctl.db()),
+		"agent_asks":      services.AgentAsksCapabilities(ctl.db()),
+		"agent_runtime":   services.AgentRuntimeCapabilities(ctl.db()),
 		"detection_rules": rules,
 		// C3: reach by configured path, the action classifier and the
 		// crown-jewel tag (migration 260).
 		"reach": services.ReachCapabilities(ctl.db()),
+		// C5: case correlation with confidence, timeline, reach, export.
+		"case_correlation": services.AgentCaseCorrelationCapabilities(ctl.db()),
 	}})
 }
 

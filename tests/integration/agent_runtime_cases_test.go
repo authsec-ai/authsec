@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,14 @@ import (
 // never across workspaces), one case per alert, and every case route with
 // its cross-workspace 404.
 
-// acAlert inserts an alert of ws directly (detection, severity, times).
+// acKey is the access key acAlert gives an identity's alerts, so one
+// identity's alerts share a strong indicator (C5) as they did an identity.
+func acKey(identity uuid.UUID) string {
+	return "AKIA" + strings.ToUpper(strings.ReplaceAll(identity.String(), "-", ""))[:16]
+}
+
+// acAlert inserts an alert of ws directly (detection, severity, times), with
+// the identity's access key (acKey).
 func acAlert(t *testing.T, db *gorm.DB, ws, conn, identity uuid.UUID, workloads []uuid.UUID, det, sev string, first, last time.Time) uuid.UUID {
 	t.Helper()
 	if workloads == nil {
@@ -29,10 +37,13 @@ func acAlert(t *testing.T, db *gorm.DB, ws, conn, identity uuid.UUID, workloads 
 	evID := "ev-" + uuid.NewString()[:12]
 	ev, _ := json.Marshal([]map[string]any{{"event_id": evID, "time": first, "source": "secretsmanager.amazonaws.com", "name": "GetSecretValue"}})
 	var ids []uuid.UUID
+	key := acKey(identity)
 	if err := db.Raw(`INSERT INTO agent_alert (workspace_id, connector_id, identity_id, workload_ids, subject_label, subject_name, detection,
-	                     severity, title, dedupe_key, first_seen, last_seen, event_count, evidence, state)
-	                  VALUES (?, ?, ?, ?::jsonb, 'agent', 'order-agent', ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open') RETURNING id`,
-		ws, conn, identity, string(wl), det, sev, det+": order-agent", identity.String()+"/"+det+"/"+evID, first, last, string(ev)).Scan(&ids).Error; err != nil || len(ids) != 1 {
+	                     severity, title, dedupe_key, first_seen, last_seen, event_count, evidence, state,
+	                     access_key_id, access_key_ids, session_key)
+	                  VALUES (?, ?, ?, ?::jsonb, 'agent', 'order-agent', ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ARRAY[?]::text[], ?) RETURNING id`,
+		ws, conn, identity, string(wl), det, sev, det+": order-agent", identity.String()+"/"+det+"/"+evID, first, last, string(ev),
+		key, key, "key:"+key).Scan(&ids).Error; err != nil || len(ids) != 1 {
 		t.Fatal(err, ids)
 	}
 	return ids[0]
@@ -186,16 +197,25 @@ func TestAgentCasesClusteringRules(t *testing.T) {
 		t.Fatal("an alert inside the window did not join")
 	}
 
-	// A shared workload (the agent) joins two identities; a different one
-	// does not.
-	w := uuid.New()
-	z1 := acAlert(t, db, ws, g.conn, uuid.New(), []uuid.UUID{w}, "D2", "high", t0, t0)
+	// A shared workload (the agent) alone is a weak indicator (C5, §6.6):
+	// two identities' alerts do not join; the second case is linked
+	// "related" (weak_indicator). Nothing shared: no link.
+	w, z1id := uuid.New(), uuid.New()
+	z1 := acAlert(t, db, ws, g.conn, z1id, []uuid.UUID{w}, "D2", "high", t0, t0)
 	acCluster(t, db, ws, t0)
 	z2 := acAlert(t, db, ws, g.conn, uuid.New(), []uuid.UUID{uuid.New(), w}, "D4", "medium", t0.Add(time.Hour), t0.Add(time.Hour))
 	z3 := acAlert(t, db, ws, g.conn, uuid.New(), []uuid.UUID{uuid.New()}, "D4", "medium", t0.Add(time.Hour), t0.Add(time.Hour))
 	acCluster(t, db, ws, t0)
-	if acCaseOf(t, db, ws, z1) != acCaseOf(t, db, ws, z2) || acCaseOf(t, db, ws, z3) == acCaseOf(t, db, ws, z1) {
-		t.Fatal("workload indicator clustering")
+	cz1, cz2, cz3 := acCaseOf(t, db, ws, z1), acCaseOf(t, db, ws, z2), acCaseOf(t, db, ws, z3)
+	if cz1 == uuid.Nil || cz2 == uuid.Nil || cz1 == cz2 || cz3 == cz1 || cz3 == cz2 {
+		t.Fatal("workload indicator clustering: a shared workload must not join")
+	}
+	var weakLinks, z3Links int
+	db.Raw(`SELECT count(*) FROM agent_case_link WHERE workspace_id = ? AND case_id = ? AND other_case_id = ? AND relation = 'related'
+	          AND reason = 'weak_indicator' AND indicators @> ARRAY[?]::text[]`, ws, cz2, cz1, "workload:"+w.String()).Scan(&weakLinks)
+	db.Raw(`SELECT count(*) FROM agent_case_link WHERE workspace_id = ? AND (case_id = ? OR other_case_id = ?)`, ws, cz3, cz3).Scan(&z3Links)
+	if weakLinks != 1 || z3Links != 0 {
+		t.Fatalf("weak links: %d (want 1), unrelated case links: %d (want 0)", weakLinks, z3Links)
 	}
 
 	// A closed case takes no new alert.
@@ -203,7 +223,8 @@ func TestAgentCasesClusteringRules(t *testing.T) {
 		services.AgentCaseClose{Outcome: "benign"}); err != nil {
 		t.Fatal(err)
 	}
-	z4 := acAlert(t, db, ws, g.conn, uuid.New(), []uuid.UUID{w}, "D2", "high", t0.Add(2*time.Hour), t0.Add(2*time.Hour))
+	// z4 has z1's key (a strong indicator), but z1's case is closed.
+	z4 := acAlert(t, db, ws, g.conn, z1id, []uuid.UUID{w}, "D2", "high", t0.Add(2*time.Hour), t0.Add(2*time.Hour))
 	acCluster(t, db, ws, t0)
 	if c := acCaseOf(t, db, ws, z4); c == uuid.Nil || c == acCaseOf(t, db, ws, z1) {
 		t.Fatalf("alert after close: %s", c)

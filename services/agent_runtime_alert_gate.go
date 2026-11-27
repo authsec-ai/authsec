@@ -24,8 +24,10 @@ const (
 	// C4's detections for every principal (271) and GuardDuty findings and
 	// the indicator feed (272).
 	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272"
-	// AgentCasesSchemaHead is the migration cases need (over 150).
-	AgentCasesSchemaHead = "186"
+	// AgentCasesSchemaHead names the migrations cases need (over 150): the
+	// cases (186), the stops' proof state (193), the alerts' credentials
+	// (271) and correlation with confidence (285, SecOps C5).
+	AgentCasesSchemaHead = "186, 193, 271, 285"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -63,7 +65,9 @@ var (
 	agentAlertsGate = &agentSchemaGate{head: AgentAlertsSchemaHead, relations: agentAlertsSchemaRelations,
 		columns: [][2]string{{"agent_alert", "reopen_count"}, {"agent_alert", "suppressed_by"}, {"agent_alert", "access_key_ids"},
 			{"agent_alert", "coverage_state"}}}
-	agentCasesGate   = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations}
+	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
+		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
+			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"}}}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}
 )
@@ -168,6 +172,27 @@ func AgentCasesStatus(db *gorm.DB) (bool, string) { return agentCasesGate.status
 func AgentCasesCapabilities(db *gorm.DB) map[string]any {
 	ok, reason := AgentCasesStatus(db)
 	return map[string]any{"available": ok, "reason": nullable(reason)}
+}
+
+// AgentCaseCorrelationCapabilities is /capabilities' case_correlation block
+// (SecOps C5, §6.6): how alerts join cases, the timeline and reach routes,
+// and the export format. It serves when the cases schema does.
+func AgentCaseCorrelationCapabilities(db *gorm.DB) map[string]any {
+	ok, reason := AgentCasesStatus(db)
+	return map[string]any{
+		"available":        ok,
+		"reason":           nullable(reason),
+		"strengths":        []string{AgentCaseStrengthStrong, AgentCaseStrengthMedium, AgentCaseStrengthWeak},
+		"auto_join":        []string{AgentCaseStrengthStrong},
+		"recorded_join":    []string{AgentCaseStrengthMedium},
+		"weak":             "related_link",
+		"split_rule":       AgentCaseLinkReasonSuccessAfterAttempts,
+		"one_per_attacker": false,
+		"timeline_route":   "/api/iga/v1/agent-runtime/cases/:id/timeline",
+		"reach_route":      "/api/iga/v1/agent-runtime/cases/:id/reach",
+		"reach_claim":      "configured_path",
+		"export_format":    AgentCaseExportFormat,
+	}
 }
 
 // RequireAgentCases is nil while cases can run, else the 503.

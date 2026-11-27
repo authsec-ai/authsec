@@ -715,11 +715,13 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			env.coverage = cov
 		}
 		// Backfill: one alert per detection for this batch's old findings.
-		backfill := map[detect.ID]uuid.UUID{}
+		// C5-1: one per detection and session.
+		backfill := map[string]uuid.UUID{}
 		for _, h := range hits {
 			old := now.Sub(h.e.EventTime) > agentAlertBackfillAge
+			bk := string(h.f.Detection) + "|" + detect.SessionKey(h.e)
 			var into *uuid.UUID
-			if id, ok := backfill[h.f.Detection]; old && ok {
+			if id, ok := backfill[bk]; old && ok {
 				into = &id
 			}
 			id, err := upsertAgentAlert(tx, ws, subj, st, h, window, now, into, env.coverageOf(h.f.Detection))
@@ -727,7 +729,7 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 				return err
 			}
 			if old {
-				backfill[h.f.Detection] = id
+				backfill[bk] = id
 			}
 		}
 		return nil
@@ -920,7 +922,13 @@ type agentAlertOpenRow struct {
 	Severity     string
 	Evidence     json.RawMessage
 	SuppressedBy *uuid.UUID
+	SessionKey   string
 }
+
+// agentAlertStrongSessionSQL is AgentCaseStrongSession over
+// agent_alert.session_key (C5-3): a key, or a session with a name and an
+// issue time.
+const agentAlertStrongSessionSQL = `(session_key LIKE 'key:_%' OR session_key ~ '^sess:.+/[^/]+@[^@]+$')`
 
 // agentAlertDailyCap is the rate cap per (identity, rule) (DECISION C4-12):
 // once this many alerts of one dedupe key opened in the last 24 hours, a
@@ -969,20 +977,26 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	harm := detect.SucceededHarm(h.f, h.e)
 	result := agentEvidenceResult(h.e)
 	keyID, ip := truncate(h.e.AccessKeyID, 128), truncate(strings.TrimSpace(h.e.SourceIP), 512)
+	// C5-1: an alert is one credential's. An event of a complete session
+	// extends only an alert of that session (or one naming no credential).
+	sessKey := truncate(detect.SessionKey(h.e), 2600)
+	evStrong := AgentCaseStrongSession(sessKey)
 	var open []agentAlertOpenRow
 	if into != nil {
-		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by FROM agent_alert
+		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 		                   WHERE workspace_id = ? AND id = ? AND dedupe_key = ? AND state <> 'resolved'
-		                   FOR UPDATE`, ws, *into, key).Scan(&open).Error; err != nil {
+		                     AND (NOT ? OR session_key = ? OR NOT `+agentAlertStrongSessionSQL+`)
+		                   FOR UPDATE`, ws, *into, key, evStrong, sessKey).Scan(&open).Error; err != nil {
 			return uuid.Nil, err
 		}
 	}
 	if len(open) == 0 {
-		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by FROM agent_alert
+		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 		                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved'
 		                     AND last_seen >= ? AND first_seen <= ?
+		                     AND (NOT ? OR session_key = ? OR NOT `+agentAlertStrongSessionSQL+`)
 		                   ORDER BY last_seen DESC LIMIT 1 FOR UPDATE`,
-			ws, key, at.Add(-window), at.Add(window)).Scan(&open).Error; err != nil {
+			ws, key, at.Add(-window), at.Add(window), evStrong, sessKey).Scan(&open).Error; err != nil {
 			return uuid.Nil, err
 		}
 	}
@@ -994,15 +1008,21 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 			return uuid.Nil, err
 		}
 		if recent >= agentAlertDailyCap {
-			if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by FROM agent_alert
+			// The same session's alert first (C5-1).
+			if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 			                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved'
-			                   ORDER BY last_seen DESC LIMIT 1 FOR UPDATE`, ws, key).Scan(&open).Error; err != nil {
+			                   ORDER BY (session_key = ?) DESC, last_seen DESC LIMIT 1 FOR UPDATE`, ws, key, sessKey).Scan(&open).Error; err != nil {
 				return uuid.Nil, err
 			}
 		}
 	}
 	if len(open) == 1 {
 		cur := open[0]
+		// Over the cap, another session's event is counted on the newest
+		// alert without adding its key or address to the alert (C5-1).
+		if evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
+			keyID, ip = "", ""
+		}
 		ev, err := appendAgentAlertEvidence(cur.Evidence, agentAlertRef(h))
 		if err != nil {
 			return uuid.Nil, err
@@ -1072,7 +1092,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		string(h.f.Detection), h.f.Severity, agentAlertTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
 		suppressedBy, AgentAlertLabels[subj.Label], truncate(h.e.PrincipalType, 64),
 		truncate(agentruntime.RedactPrincipalARN(principalARN), 2048), keyID, pq.StringArray(keys),
-		truncate(detect.SessionKey(h.e), 2600), ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),
+		sessKey, ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),
 		result, cov.State, cov.Reason).Scan(&ids).Error; err != nil {
 		return uuid.Nil, err
 	}

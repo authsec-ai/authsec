@@ -21,6 +21,8 @@ import (
 //	GET  /cases                     governance:read or discovery:read
 //	     ?state=&severity=&assignee=<uuid>|none&agent=<identity or workload id>&cursor=&limit=
 //	GET  /cases/:id                 governance:read or discovery:read
+//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5)
+//	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
 //	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?}       tier 1
 //	POST /cases/:id/assign          governance:enforce  {assignee_user_id|null}                tier 1
 //	POST /cases/:id/notes           governance:enforce  {body}                                 tier 1
@@ -65,6 +67,8 @@ func MountAgentRuntimeCaseRoutes(g *gin.RouterGroup, ctl *AgentRuntimeCasesContr
 func RegisterAgentRuntimeCaseRoutes(g gin.IRoutes, ctl *AgentRuntimeCasesController, read, write gin.HandlerFunc) {
 	g.GET("/cases", read, ctl.requireSchema, ctl.ListCases)
 	g.GET("/cases/:id", read, ctl.requireSchema, ctl.GetCase)
+	g.GET("/cases/:id/timeline", read, ctl.requireSchema, ctl.CaseTimeline)
+	g.GET("/cases/:id/reach", read, ctl.requireSchema, ctl.CaseReach)
 	g.POST("/cases", write, ctl.requireSchema, ctl.CreateCase)
 	g.POST("/cases/:id/assign", write, ctl.requireSchema, ctl.AssignCase)
 	g.POST("/cases/:id/notes", write, ctl.requireSchema, ctl.AddNote)
@@ -192,6 +196,53 @@ func (ctl *AgentRuntimeCasesController) GetCase(c *gin.Context) {
 		return
 	}
 	v, err := ctl.svc().Get(c.Request.Context(), ws, id)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": v})
+}
+
+// CaseTimeline handles GET /cases/:id/timeline (C5): the case's §5.1
+// records, oldest first, with each call's result and the rules citing it.
+func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	limit := 0
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 500."))
+			return
+		}
+		limit = n
+	}
+	rows, scope, next, err := ctl.svc().Timeline(c.Request.Context(), ws, id, c.Query("cursor"), limit)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope}})
+}
+
+// CaseReach handles GET /cases/:id/reach (C5): what the case's identities
+// and keys can still reach by configured path, and the stops still active.
+func (ctl *AgentRuntimeCasesController) CaseReach(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	v, err := ctl.svc().Reach(c.Request.Context(), ws, id)
 	if err != nil {
 		govErrorOut(c, err)
 		return

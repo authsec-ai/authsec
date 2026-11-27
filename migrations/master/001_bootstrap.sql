@@ -17188,3 +17188,18 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.crown_jewel_tag_setting');
     END IF;
 END $$;
+
+-- secops c5-cases (285-289)
+-- 285_case_correlation.sql: join strength and matched indicators on case
+-- membership; the system's reason on case links.
+ALTER TABLE public.agent_case_alert ADD COLUMN IF NOT EXISTS join_strength text;
+ALTER TABLE public.agent_case_alert ADD COLUMN IF NOT EXISTS matched text[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.agent_case_alert DROP CONSTRAINT IF EXISTS agent_case_alert_join_strength_chk;
+ALTER TABLE public.agent_case_alert ADD CONSTRAINT agent_case_alert_join_strength_chk
+    CHECK (join_strength IS NULL OR join_strength IN ('opened', 'strong', 'medium', 'manual'));
+
+ALTER TABLE public.agent_case_link ADD COLUMN IF NOT EXISTS reason text;
+ALTER TABLE public.agent_case_link ADD COLUMN IF NOT EXISTS indicators text[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.agent_case_link DROP CONSTRAINT IF EXISTS agent_case_link_reason_chk;
+ALTER TABLE public.agent_case_link ADD CONSTRAINT agent_case_link_reason_chk
+    CHECK (reason IS NULL OR reason IN ('success_after_attempts', 'weak_indicator'));
