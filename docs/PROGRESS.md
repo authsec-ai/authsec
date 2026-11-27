@@ -4,6 +4,24 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-11-27 — SecOps batch 3, a3-ci-session
+
+Branch `secops/a3-ci-session` (from `secops/batch1` @ `84bb1774`, PR #110). Local only, nothing pushed.
+
+- **Merged `origin/authsec-staging`** (PR #111, #113). Staging owns migration 163 (`163_native_tokens_auth_code_family.sql`); the gateway `pending_change` migration moved 163 -> 171 (the first free number before 211, the first migration that alters `pending_change`; nothing in 164-170 uses it). The runner keys `migration_logs` on `(version, name)`: a lab database that applied it as 163 applies it again as 171, which changes nothing (idempotent).
+- **Go CI** (run 45764283607): the TOTP test key was not hex (every config-loading package exited at init, also on staging); the migration flow test hard-coded role `kloudone`. Fixed, then the tests this unmasked: the flow test expected a `clients` table production lacks and tolerated failed migrations; the AD sync tests inserted users into a missing workspace; the groups controller test overwrote `DB_*` with localhost:5432. The workflow now applies all master migrations before `go test`.
+- **IGA isolation** (`tests/igaisolation`, 69 findings in 12 files): restructured the real couplings (four `SELECT id FROM workspaces` and one `roles` join -> `services/workspace_registry.go`; coverage, remediation proof and the approvals inbox stop naming `iga_*` tables, via IGA's GORM models, identity helpers and a history-side approval kind; `pg_catalog` qualified). Declared the SecOps estate that moves with IGA (W7 identity tables rw; agent-runtime tables W9 reads, r; `cloud_policy` r), each with its reason in the script.
+- **Rehearsals** on a private scratch Postgres 16 (`secops_a3*` only):
+  - Production-shaped DB: `origin/authsec-staging` binary boots an empty DB (115 applied, 0 failed), seeded with 2 workspaces, users, connectors, identities, alerts, containments, alert settings, a gateway and audit events.
+  - Upgrade with this branch: found **AS-198** (170 and 243 dropped production's `possible_ai_workload` from `agent_alert.subject_label`; with such a row: 26 applied, 2 failed, backend refuses to start). Fixed (170, 243, bootstrap; 244 repairs lab DBs). After: fresh bootstrap == upgraded production copy (`schema-parity.sh`, 12126 lines, 0 differences); every seeded row byte-identical on the production columns.
+  - Expand-only review of every statement in 164-244 touching a production table: all CHECK changes on production tables are supersets except AS-198 (fixed); the rest add columns with defaults, backfill only new columns (165, 193), widen or rebuild indexes under the same name (`uq_agent_containment_live` gains `target`; old inserts carry `target = ''`, so the old backend's unique-violation check still fires), or add triggers the old backend already satisfies (the audit delete guard admits staging's workspace purge, which sets `authsec.workspace_purge`). `iga_agent_instances.agent_id` loses NOT NULL; the old backend never reads that table's rows.
+  - Backend rollback (rehearsal 4): new backend upgrades, rows written in the new shapes (reopened alert, `low`/`COV-01`/`USAGE-02`, `provider_key` label, `key`-level containment with `proof_state`, gateway `fail_mode`, `ask` decision, W7 agent, `pending_change`, chained audit row); the production binary then starts (0 applied) and serves healthz, readyz, capabilities, agents, alerts list/detail (old and new rows), alert settings, gateways list/detail, cross-workspace 404. Containments answer 503 (no enforcement role on the scratch stack, same as before the upgrade).
+- **AS-182**: the integration harness runs without Docker (`TESTSUPPORT_PG_HOST`). `tests/integration/flows`: 188 passed, 1 skipped, 0 failed; onboarding and flags-off pass.
+- **Split plan** for PR #110: 14 stacked local branches `secops/split-01..14`, each builds, passes migration hygiene and the ratchet (69); the IGA isolation check passes at every step that has IGA files; the tip equals this branch. See `docs/secops-pr110-split.md`.
+- Open: **AS-199** (`TestB9ForeignKeyCatalogGuard`, 25 findings on staging + 23 from SecOps); sqlite-backed unit tests fail on this Windows build (cgo off), not on Linux CI.
+
+---
+
 ## 2026-11-26 — SecOps backend upgrade, batch 2 and wiring (branch `secops/batch1`)
 
 - Built from `secops/batch1` in parallel worktrees, then merged into it (local only, nothing pushed):
