@@ -128,11 +128,21 @@ func (s *agentContainVerifySink) Process(ctx context.Context, ws, connectorID uu
 				if r.Effective != nil || r.VerifiedAt != nil {
 					continue
 				}
-				// C7 (§7.1): only a refusal in the stop's scope, of an action
-				// the subject last performed successfully, proves it.
+				// C7 (§7.1): only a refusal in the stop's scope, after the
+				// cutoff, of an action the principal last performed
+				// successfully, naming the stop's own policy, proves it.
 				p, rejected := containProofFor(tx, ws, c, events)
 				if p == nil {
 					if err := recordSetAsideTx(tx, ws, r, rejected, s.now().UTC()); err != nil {
+						return err
+					}
+					// Refused in scope but the policy is not named: evidence,
+					// and the stop is inconclusive (C7-3 reverted).
+					cur, err := loadContainment(tx, ws, r.ID, false)
+					if err != nil {
+						return err
+					}
+					if err := recordPolicyNotNamedTx(tx, ws, *cur, rejected, s.now().UTC()); err != nil {
 						return err
 					}
 					continue

@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -112,22 +113,94 @@ func containPriorLookup(tx *gorm.DB, ws uuid.UUID) agentcontain.PriorLookup {
 	}
 }
 
-// containProofFor is the proof of one stop by a batch of events, by level:
-// the scoped refusal with the action's earlier success (identity,
-// sessions_before), nothing at the key level (its proof is the read-back),
-// else the named-policy refusal of an action not already failing.
+// containProofFor is the proof of one stop by a batch of events: a refusal
+// in the stop's scope, after the cutoff, of an action the principal last did
+// successfully, naming the stop's own policy (agentcontain.ScopedProof);
+// nothing at the key level (its proof is the read-back).
 func containProofFor(tx *gorm.DB, ws uuid.UUID, c agentcontain.Contained, events []agentruntime.Event) (*agentcontain.ProofEvent, []agentcontain.Rejected) {
-	var p *agentcontain.ProofEvent
-	var rej []agentcontain.Rejected
-	switch {
-	case agentcontain.ReadbackProvable(c.Level):
+	if !agentcontain.RefusalProvable(c.Level) {
 		return nil, nil
-	case agentcontain.ScopedLevel(c.Level):
-		p, rej, _ = agentcontain.ScopedProof(c, events, containPriorLookup(tx, ws))
-	default:
-		p, rej, _ = agentcontain.ProofNotFailingBefore(c, events, containPriorLookup(tx, ws))
 	}
+	p, rej, _ := agentcontain.ScopedProof(c, events, containPriorLookup(tx, ws))
 	return p, rej
+}
+
+// containNotNamed is one entry of verification.refused_policy_not_named.
+type containNotNamed struct {
+	EventID string    `json:"event_id"`
+	Class   string    `json:"class"`
+	At      time.Time `json:"recorded_at"`
+}
+
+// recordPolicyNotNamedTx records the refusals in the stop's scope, of an
+// action that succeeded before, whose message does not name the stop's
+// policy (an unnamed explicit deny, or no reason; C7-3 reverted): they are
+// evidence the stop is attached to ("refused, policy not named"), never
+// proof. The stop becomes inconclusive (unverifiable, not final: a later
+// refusal naming the policy still proves it) and cites the events.
+func recordPolicyNotNamedTx(tx *gorm.DB, ws uuid.UUID, r AgentContainment, rej []agentcontain.Rejected, now time.Time) error {
+	var add []containNotNamed
+	for _, x := range rej {
+		if strings.HasPrefix(x.Why, agentcontain.RejectPolicyNotNamed) {
+			add = append(add, containNotNamed{EventID: x.EventID, Class: strings.TrimPrefix(strings.TrimPrefix(x.Why, agentcontain.RejectPolicyNotNamed), ":"), At: now})
+		}
+	}
+	if len(add) == 0 || r.Effective != nil || r.VerifiedAt != nil {
+		return nil
+	}
+	var v struct {
+		NotNamed []containNotNamed `json:"refused_policy_not_named"`
+	}
+	_ = json.Unmarshal(r.Verification, &v)
+	seen := map[string]bool{}
+	for _, x := range v.NotNamed {
+		seen[x.EventID] = true
+	}
+	ids := append([]string{}, r.ProofEvidenceIDs...)
+	have := map[string]bool{}
+	for _, id := range ids {
+		have[id] = true
+	}
+	var fresh []containNotNamed
+	for _, x := range add {
+		if seen[x.EventID] {
+			continue
+		}
+		seen[x.EventID] = true
+		fresh = append(fresh, x)
+		v.NotNamed = append(v.NotNamed, x)
+		if !have[x.EventID] && len(ids) < maxSetAside {
+			ids = append(ids, x.EventID)
+			have[x.EventID] = true
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	if len(v.NotNamed) > maxSetAside {
+		v.NotNamed = v.NotNamed[len(v.NotNamed)-maxSetAside:]
+	}
+	why := "AWS refused a call in the stop's scope, after the cutoff, of an action that succeeded before, but the error message does not name the stop's policy (refused, policy not named): it cannot be tied to this stop, so the stop is inconclusive. A later refusal naming the policy still proves it."
+	raw, err := json.Marshal(map[string]any{"refused_policy_not_named": v.NotNamed,
+		"unverifiable": map[string]any{"reason": why, "at": now, "final": false}})
+	if err != nil {
+		return err
+	}
+	res := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ? AND effective IS NULL AND verified_at IS NULL", ws, r.ID).
+		Updates(map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "proof_evidence_ids": pq.StringArray(ids),
+			"updated_at": now})
+	if res.Error != nil || res.RowsAffected == 0 {
+		return res.Error
+	}
+	evIDs := make([]string, 0, len(fresh))
+	for _, x := range fresh {
+		evIDs = append(evIDs, x.EventID)
+	}
+	if err := appendGovEvent(tx, ws, GovEventContainmentUnverifiable, models.GovActorSystem, AgentContainVerifySinkName, govEventRefs{},
+		map[string]any{"containment_id": r.ID, "reason": why, "final": false, "refused_policy_not_named": evIDs}); err != nil {
+		return err
+	}
+	return refreshContainProofTx(tx, ws, r.ID, now)
 }
 
 // maxSetAside bounds the refusals kept on a stop as "seen, did not prove it".
@@ -477,12 +550,12 @@ func stopScopeOf(r AgentContainment) *StopScopeView {
 		v.Operation, v.IssuedBefore = StopOpRevokeSessions, &t
 		v.Covers = "Every session of the identity issued before " + t.Format(time.RFC3339) + " (aws:TokenIssueTime)."
 		v.NotCovered = "Sessions issued after it, and an IAM user's long-term access keys: pair with an identity or key stop if needed."
-		v.VerifiedWhen = "A call of a session issued before that time is refused after the cutoff, for an action that session performed successfully before the stop."
+		v.VerifiedWhen = "A call of a session issued before that time is refused after the cutoff naming the stop's own policy, for an action that session performed successfully before the stop."
 	case agentcontain.LevelIdentity:
 		v.Operation = StopOpDenyIdentity
 		v.Covers = "Every call by the identity (all sessions of the role) that a deny can block."
 		v.NotCovered = "Calls an explicit deny cannot block (sts:GetCallerIdentity, calls an AWS service makes on the identity's behalf)."
-		v.VerifiedWhen = "A call by the identity is refused after the cutoff, the error names an explicit deny where AWS reports a reason, and the identity performed that action successfully before the stop."
+		v.VerifiedWhen = "A call by the identity is refused after the cutoff, the error message names the stop's own policy, and the identity performed that action successfully before the stop. A refusal that does not name the policy is recorded and leaves the stop inconclusive."
 	default:
 		return nil
 	}

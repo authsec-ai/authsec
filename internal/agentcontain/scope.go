@@ -29,16 +29,24 @@ import (
 //	                 before the stop (ScopedProof). Inconclusive when no such
 //	                 session acts before token_expiry_at.
 //	identity         every session of one role (or the user). Verified when a
-//	                 call by the identity is refused after the cutoff, the
-//	                 error names an explicit deny where AWS reports a reason,
-//	                 and the identity last performed that action successfully
-//	                 before the stop. Inconclusive when no attributable call
-//	                 is seen before the stated window ends (VerifyGiveUp).
+//	                 call by the identity is refused after the cutoff with an
+//	                 error message naming the stop's own policy, for an action
+//	                 the identity last performed successfully before the stop.
+//	                 Inconclusive when no attributable call is seen before the
+//	                 stated window ends (VerifyGiveUp).
+//	model, chain,    the same rule within their scope: the identity's model
+//	source_identity  calls (model); the role's sessions issued before T or a
+//	                 denied assumer's sts:AssumeRole on the role (chain); a
+//	                 session carrying the agent's SourceIdentity
+//	                 (source_identity: a refusal of the role WITHOUT it is
+//	                 outside the scope).
 //
-// Rules for every stop: only events matching the scope count (same key or
-// session, after the cutoff = the applied time plus the measured skew, an
-// action the stop covers); an action that was failing before the stop never
-// counts; every proof cites the evidence ids.
+// Rules for every stop: proven ONLY when (1) the call is refused and comes
+// from the stopped scope (same key; same session for sessions_before; the
+// agent's SourceIdentity for source_identity), (2) after the cutoff = the
+// applied time plus the measured skew, (3) for an action that principal
+// performed successfully before the stop, and (4) the error message NAMES
+// THE STOP'S OWN containment policy. Every proof cites the evidence ids.
 //
 // DECISION C7-1 (measured skew): the cutoff is contained_at plus
 // ProofAllowance(measured), where measured is the p95 of the connector's
@@ -48,15 +56,18 @@ import (
 // (agent_containment.proof_cutoff_at, proof_skew_ms) so a later skew never
 // moves which events count.
 //
-// DECISION C7-3 (what a refusal must say): the refusal's errorMessage is
-// classified (ClassifyRefusal). It proves the stop when it names one of the
-// stop's own policies, when it reports an explicit deny in an identity-based
-// policy without naming the policy, or when it reports no reason at all
-// (AWS does not report one for every service) -- the last two only together
-// with the action's earlier success by the same identity or session. A
-// message that names another policy, an implicit deny, or another control
-// (SCP, RCP, permissions boundary, session policy, resource policy) never
-// proves the stop. The basis is recorded (agent_containment.proof_basis).
+// DECISION C7-3 (REVERTED by review, 2026-11-27): it let a refusal that
+// reported an explicit deny without naming the policy, or no reason at all,
+// prove a stop together with the action's earlier success. The reviewer
+// kept the PR head's rule (AS-175): only a refusal whose message names the
+// stop's own policy proves it, because an unnamed deny may come from another
+// policy added at the same time and nothing ties it to the stop. Such a
+// refusal from the stop's scope, of an action that succeeded before, is now
+// recorded on the stop as evidence ("refused, policy not named",
+// RejectPolicyNotNamed, with its event id) and leaves the stop inconclusive
+// (unproven); a later refusal naming the policy still proves it. A message
+// naming another policy, an implicit deny or another control (SCP, RCP,
+// boundary, session or resource policy) is set aside as not this stop's.
 //
 // DECISION C7-4 (failing before): an action counts only when its LATEST
 // attempt by the same subject (identity, or session) before the stop was
@@ -82,11 +93,9 @@ func ProofAllowance(measuredSkewMs int64) time.Duration {
 
 // Proof bases (agent_containment.proof_basis).
 const (
-	BasisNamedPolicy       = "refusal_named_policy"
-	BasisExplicitDeny      = "refusal_explicit_deny"
-	BasisReasonNotReported = "refusal_reason_not_reported"
-	BasisReadback          = "readback_no_success"
-	BasisProbe             = "probe"
+	BasisNamedPolicy = "refusal_named_policy"
+	BasisReadback    = "readback_no_success"
+	BasisProbe       = "probe"
 )
 
 // Refusal classes (ClassifyRefusal).
@@ -127,25 +136,14 @@ func ClassifyRefusal(msg string, names []string) (class, policy string) {
 	return RefusalNotReported, ""
 }
 
-// refusalBasis is the proof basis of a counting class ("" when the class
-// never proves).
-func refusalBasis(class string) string {
-	switch class {
-	case RefusalNamedOurs:
-		return BasisNamedPolicy
-	case RefusalExplicitDeny:
-		return BasisExplicitDeny
-	case RefusalNotReported:
-		return BasisReasonNotReported
+// RefusalProvable reports a level proven by a refusal naming one of its own
+// policies (every level with a policy except key).
+func RefusalProvable(level string) bool {
+	switch level {
+	case LevelIdentity, LevelSessionsBefore, LevelModel, LevelChain, LevelSourceIdentity:
+		return true
 	}
-	return ""
-}
-
-// ScopedLevel reports whether a level's proof follows the §7.1 scope rules
-// with the action's earlier outcome (identity, sessions_before), rather than
-// the named-policy refusal alone (Proof).
-func ScopedLevel(level string) bool {
-	return level == LevelIdentity || level == LevelSessionsBefore
+	return false
 }
 
 // ReadbackProvable reports a level proven by read-back and the absence of a
@@ -202,20 +200,40 @@ func (c Contained) IssuedBeforeT() time.Time {
 	return c.ContainedAt
 }
 
-// ScopeCovers reports whether an API call by the contained identity is one
-// the stop covers (its scope): the key (key), a session issued before T
-// (sessions_before), any call a deny can block (identity).
+// inStop reports a call by the stopped principal: the identity, or (chain)
+// one of the denied assumers.
+func (c Contained) inStop(e agentruntime.Event) bool {
+	return c.MatchesIdentity(e) || (c.Level == LevelChain && c.matchesAssumer(e))
+}
+
+// ScopeCovers reports whether a call by the stopped principal is one the stop
+// covers (its scope): the key (key), a session issued before T
+// (sessions_before; chain for the role's own sessions), any call a deny can
+// block (identity), a model call or AgentCore invoke (model), a session
+// carrying the agent's SourceIdentity (source_identity), a denied assumer's
+// sts:AssumeRole on the role (chain).
 func (c Contained) ScopeCovers(e agentruntime.Event) bool {
-	if !e.IsAPICall() || DenyImmune(e) || !c.MatchesIdentity(e) {
+	if !e.IsAPICall() || DenyImmune(e) || !c.inStop(e) {
 		return false
 	}
+	issuedBefore := e.SessionCreatedAt != nil && e.SessionCreatedAt.Before(c.IssuedBeforeT())
 	switch c.Level {
 	case LevelKey:
 		return c.Target != "" && e.AccessKeyID == c.Target
 	case LevelSessionsBefore:
-		return e.SessionCreatedAt != nil && e.SessionCreatedAt.Before(c.IssuedBeforeT())
+		return c.MatchesIdentity(e) && issuedBefore
 	case LevelIdentity:
 		return true
+	case LevelModel:
+		return e.IsModelCall() || e.EventSource == agentruntime.SourceAgentCore
+	case LevelSourceIdentity:
+		return c.agentSession(e)
+	case LevelChain:
+		if c.matchesAssumer(e) && !c.MatchesIdentity(e) {
+			return strings.EqualFold(e.EventSource, "sts.amazonaws.com") && e.EventName == "AssumeRole" &&
+				strings.EqualFold(e.RequestFacts[agentruntime.FactRoleARN], c.IdentityARN)
+		}
+		return issuedBefore
 	}
 	return false
 }
@@ -251,28 +269,33 @@ type Rejected struct {
 
 // Why codes of Rejected.
 const (
-	RejectOutOfScope      = "out_of_scope"          // another key or a session issued after T
-	RejectBeforeCutoff    = "before_cutoff"         // inside the skew allowance
-	RejectClass           = "refusal_not_this_stop" // names another policy, an implicit deny or another control
+	RejectOutOfScope   = "out_of_scope"          // another key or a session issued after T
+	RejectBeforeCutoff = "before_cutoff"         // inside the skew allowance
+	RejectClass        = "refusal_not_this_stop" // names another policy, an implicit deny or another control
+	// RejectPolicyNotNamed: refused in scope, for an action that succeeded
+	// before, but the message does not name the stop's policy (an unnamed
+	// explicit deny, or no reason): evidence, never proof (C7-3 reverted).
+	RejectPolicyNotNamed  = "refused_policy_not_named"
 	RejectNoPrior         = "action_not_seen_before"
 	RejectFailingBefore   = "action_failing_before"
 	RejectPriorUnreadable = "prior_unreadable"
 )
 
-// ScopedProof returns the earliest refusal that proves an identity or
-// sessions_before stop for its scope (DECISIONS C7-3, C7-4), with the
-// refusals it set aside. nil when none proves it. A lookup error sets the
-// candidate aside (fail closed) and is returned when nothing proves it.
+// ScopedProof returns the earliest refusal that proves a stop for its scope
+// (the rules above), with the refusals it set aside and why. nil when none
+// proves it. A lookup error sets the candidate aside (fail closed) and is
+// returned when nothing proves it. The key level is never proven by a
+// refusal (KeyReadbackProof).
 func ScopedProof(c Contained, events []agentruntime.Event, prior PriorLookup) (*ProofEvent, []Rejected, error) {
-	if !ScopedLevel(c.Level) || prior == nil {
+	names := c.ProofPolicyNames()
+	if !RefusalProvable(c.Level) || prior == nil || len(names) == 0 {
 		return nil, nil, nil
 	}
-	names := c.ProofPolicyNames()
 	cut := c.CutOff()
 	var cands []agentruntime.Event
 	var rejected []Rejected
 	for _, e := range events {
-		if !e.IsAPICall() || !e.AuthorizationDenied || !c.MatchesIdentity(e) {
+		if !e.IsAPICall() || !e.AuthorizationDenied || !c.inStop(e) {
 			continue
 		}
 		if !c.ScopeCovers(e) {
@@ -298,8 +321,9 @@ func ScopedProof(c Contained, events []agentruntime.Event, prior PriorLookup) (*
 	before := c.IssuedBeforeT()
 	for _, e := range cands {
 		class, policy := ClassifyRefusal(e.ErrorMessage, names)
-		basis := refusalBasis(class)
-		if basis == "" {
+		switch class {
+		case RefusalNamedOurs, RefusalExplicitDeny, RefusalNotReported:
+		default:
 			rejected = append(rejected, Rejected{EventID: e.EventID, Why: RejectClass + ":" + class})
 			continue
 		}
@@ -318,8 +342,14 @@ func ScopedProof(c Contained, events []agentruntime.Event, prior PriorLookup) (*
 			rejected = append(rejected, Rejected{EventID: e.EventID, Why: RejectFailingBefore})
 			continue
 		}
+		if class != RefusalNamedOurs {
+			// In scope, after the cutoff, an action that succeeded before --
+			// but the stop's policy is not named: evidence, not proof.
+			rejected = append(rejected, Rejected{EventID: e.EventID, Why: RejectPolicyNotNamed + ":" + class})
+			continue
+		}
 		return &ProofEvent{EventID: e.EventID, EventTime: e.EventTime, EventSource: e.EventSource, EventName: e.EventName,
-			ErrorCode: e.ErrorCode, Policy: policy, SessionName: e.SessionName, Region: e.Region, Basis: basis,
+			ErrorCode: e.ErrorCode, Policy: policy, SessionName: e.SessionName, Region: e.Region, Basis: BasisNamedPolicy,
 			PriorEventID: p.EventID, PriorAt: &p.At, EvidenceIDs: []string{e.EventID, p.EventID}}, rejected, nil
 	}
 	return nil, rejected, firstErr
@@ -371,55 +401,4 @@ func KeyReadbackProof(r KeyReadback) (proven bool, why string) {
 		return false, "CloudTrail events up to the read-back have not been received yet"
 	}
 	return true, ""
-}
-
-// ProofNotFailingBefore is Proof for the levels proven by a refusal naming
-// the stop's own policy (model, chain, source_identity) with the rule every
-// stop follows (§7.1, DECISION C7-4): a refused action whose latest attempt
-// by the same identity before the stop was already refused or errored never
-// counts. An earlier success, when recorded, is cited; it is not required at
-// these levels (the spec's success-before rule is the identity and
-// sessions_before rows'). A lookup error sets the refusal aside.
-func ProofNotFailingBefore(c Contained, events []agentruntime.Event, prior PriorLookup) (*ProofEvent, []Rejected, error) {
-	var cands []agentruntime.Event
-	for _, e := range events {
-		if Proof(c, []agentruntime.Event{e}) != nil {
-			cands = append(cands, e)
-		}
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		if !cands[i].EventTime.Equal(cands[j].EventTime) {
-			return cands[i].EventTime.Before(cands[j].EventTime)
-		}
-		return cands[i].EventID < cands[j].EventID
-	})
-	if len(cands) > MaxScopedCandidates {
-		cands = cands[:MaxScopedCandidates]
-	}
-	var rejected []Rejected
-	var firstErr error
-	for _, e := range cands {
-		p := Proof(c, []agentruntime.Event{e})
-		if prior != nil {
-			pr, ok, err := prior(PriorQuery{Subject: c.SubjectOf(e), EventSource: e.EventSource, EventName: e.EventName, Before: c.IssuedBeforeT()})
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				rejected = append(rejected, Rejected{EventID: e.EventID, Why: RejectPriorUnreadable})
-				continue
-			}
-			if ok && pr.Outcome != "success" {
-				rejected = append(rejected, Rejected{EventID: e.EventID, Why: RejectFailingBefore})
-				continue
-			}
-			if ok {
-				at := pr.At
-				p.PriorEventID, p.PriorAt = pr.EventID, &at
-				p.EvidenceIDs = append(p.EvidenceIDs, pr.EventID)
-			}
-		}
-		return p, rejected, nil
-	}
-	return nil, rejected, firstErr
 }

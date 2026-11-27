@@ -12,9 +12,9 @@
 --      moved past a re-application after the key was found Active again).
 --    - proof_window_ends_at: when a stop no evidence has proven is declared
 --      inconclusive (token_expiry_at for sessions_before, a day otherwise).
---    - proof_basis: how it was proven (a refusal naming the stop's policy, an
---      unnamed explicit deny, a refusal whose reason AWS does not report --
---      each with the action's earlier success -- a key read-back with no
+--    - proof_basis: how it was proven (a refusal in the stop's scope naming
+--      the stop's own policy, of an action that succeeded before --
+--      a key read-back with no
 --      success signed by the key, or an active probe).
 --    - proof_evidence_ids: the evidence the proof cites (CloudTrail event ids
 --      of agent_evidence_event; readback:/coverage:/probe: references).
@@ -49,7 +49,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_containment_scoped_proof_chk'
                       AND conrelid = 'public.agent_containment'::regclass) THEN
         ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_scoped_proof_chk CHECK (
-            proof_basis IN ('', 'refusal_named_policy', 'refusal_explicit_deny', 'refusal_reason_not_reported',
+            proof_basis IN ('', 'refusal_named_policy',
                             'readback_no_success', 'probe')
             AND rollback_state IN ('', 'pending', 'verified', 'inconclusive', 'failed')
             AND cardinality(proof_evidence_ids) <= 20 AND cardinality(rollback_evidence_ids) <= 20

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsbroker"
 )
 
 // SecOps C7 (SPEC-authsec-iga-backend §7.1): a stop is proven only by
@@ -99,10 +100,22 @@ func TestScopedProofIdentityNeedsEarlierSuccessOfTheAction(t *testing.T) {
 		len(p.EvidenceIDs) != 2 || p.EvidenceIDs[0] != "deny-named" || p.EvidenceIDs[1] != "ok-before" {
 		t.Fatalf("named refusal of an action that succeeded before: %+v %v", p, err)
 	}
-	// AWS reports no reason: the earlier success carries it.
-	if p, _, _ := ScopedProof(c, []agentruntime.Event{ev("deny-bare", after, "AccessDenied", "Access Denied")}, prior.lookup); p == nil ||
-		p.Basis != BasisReasonNotReported {
-		t.Fatalf("a refusal with no reported reason: %+v", p)
+	// C7-3 reverted: a refusal from the right scope, of an action that
+	// succeeded before, that reports an unnamed explicit deny or no reason is
+	// evidence ("refused, policy not named"), never proof.
+	for _, tc := range []struct{ id, msg, class string }{
+		{"deny-bare", "Access Denied", RefusalNotReported},
+		{"deny-unnamed", "User: x is not authorized to perform: s3:GetObject with an explicit deny in an identity-based policy", RefusalExplicitDeny},
+	} {
+		p, rej, err := ScopedProof(c, []agentruntime.Event{ev(tc.id, after, "AccessDenied", tc.msg)}, prior.lookup)
+		if err != nil || p != nil || len(rej) != 1 || rej[0].EventID != tc.id || rej[0].Why != RejectPolicyNotNamed+":"+tc.class {
+			t.Fatalf("%s: never proof, recorded as policy not named: %+v %+v %v", tc.id, p, rej, err)
+		}
+	}
+	// ...and a later refusal naming the policy still proves it.
+	if p, _, _ := ScopedProof(c, []agentruntime.Event{ev("deny-bare", after, "AccessDenied", "Access Denied"),
+		ev("deny-named-later", after.Add(time.Minute), "AccessDenied", denyMsg(name))}, prior.lookup); p == nil || p.EventID != "deny-named-later" {
+		t.Fatalf("the named refusal after an unnamed one proves it: %+v", p)
 	}
 
 	unrelated := []struct {
@@ -285,21 +298,72 @@ func TestKeyReadbackProof(t *testing.T) {
 	}
 }
 
-func TestProofNotFailingBeforeModelLevel(t *testing.T) {
+func TestScopedProofModelLevel(t *testing.T) {
 	c, ev := scopedFixture(LevelModel)
 	name := ContainPolicyName(c.UniqueID, c.ID)
 	conv := ev("conv", c.CutOff().Add(time.Minute), "AccessDeniedException", denyMsg(name))
 	conv.EventSource, conv.EventName, conv.AuthorizationDenied = agentruntime.SourceBedrock, "Converse", true
 	subj := ProofSubject{IdentityARN: c.IdentityARN}
-	if p, _, _ := ProofNotFailingBefore(c, []agentruntime.Event{conv}, priorTable{}.lookup); p == nil {
-		t.Fatal("no earlier attempt: the named refusal still proves the model stop")
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{conv}, priorTable{}.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectNoPrior {
+		t.Fatalf("no earlier success of the model call: not proof: %+v %+v", p, rej)
 	}
 	failing := priorTable{priorKey(subj, agentruntime.SourceBedrock, "Converse"): {EventID: "conv-denied-before", At: c.IssuedBefore.Add(-time.Hour), Outcome: "denied"}}
-	if p, rej, _ := ProofNotFailingBefore(c, []agentruntime.Event{conv}, failing.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectFailingBefore {
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{conv}, failing.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectFailingBefore {
 		t.Fatalf("a model call already refused before the stop never counts: %+v %+v", p, rej)
 	}
 	ok := priorTable{priorKey(subj, agentruntime.SourceBedrock, "Converse"): {EventID: "conv-ok-before", At: c.IssuedBefore.Add(-time.Hour), Outcome: "success"}}
-	if p, _, _ := ProofNotFailingBefore(c, []agentruntime.Event{conv}, ok.lookup); p == nil || p.PriorEventID != "conv-ok-before" || len(p.EvidenceIDs) != 2 {
+	if p, _, _ := ScopedProof(c, []agentruntime.Event{conv}, ok.lookup); p == nil || p.PriorEventID != "conv-ok-before" || len(p.EvidenceIDs) != 2 {
 		t.Fatalf("the earlier success is cited: %+v", p)
+	}
+	// A refused non-model call is outside the model stop's scope.
+	s3 := ev("s3", c.CutOff().Add(time.Minute), "AccessDenied", denyMsg(name))
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{s3}, ok.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectOutOfScope {
+		t.Fatalf("a refused S3 call does not prove a model stop: %+v %+v", p, rej)
+	}
+}
+
+func TestScopedProofSourceIdentityNeedsTheAgentsSession(t *testing.T) {
+	c, ev := scopedFixture(LevelSourceIdentity)
+	c.Target = "agent-7"
+	name := ContainPolicyName(c.UniqueID, c.ID)
+	prior := priorTable{priorKey(ProofSubject{IdentityARN: c.IdentityARN}, "s3.amazonaws.com", "GetObject"): {EventID: "ok-before", At: c.IssuedBefore.Add(-time.Hour), Outcome: "success"}}
+	after := c.CutOff().Add(time.Minute)
+	// The same role WITHOUT the agent's SourceIdentity (another workload, a
+	// session opened another way): outside the scope, even naming the policy.
+	plain := ev("role-no-source", after, "AccessDenied", denyMsg(name))
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{plain}, prior.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectOutOfScope {
+		t.Fatalf("a refusal of the role without the agent's SourceIdentity: %+v %+v", p, rej)
+	}
+	otherAgent := ev("other-agent", after, "AccessDenied", denyMsg(name))
+	otherAgent.SourceIdentity = awsbroker.BrokerSourceIdentity("0b9c6c2e-1111-4222-8333-444455556666", "agent-8")
+	if p, _, _ := ScopedProof(c, []agentruntime.Event{otherAgent}, prior.lookup); p != nil {
+		t.Fatalf("another agent's session: %+v", p)
+	}
+	mine := ev("agent-session", after, "AccessDenied", denyMsg(name))
+	mine.SourceIdentity = awsbroker.BrokerSourceIdentity("0b9c6c2e-1111-4222-8333-444455556666", "agent-7")
+	if p, _, _ := ScopedProof(c, []agentruntime.Event{mine}, prior.lookup); p == nil || p.EventID != "agent-session" {
+		t.Fatalf("the agent's session refused naming the policy proves it: %+v", p)
+	}
+}
+
+func TestScopedProofChainAssumer(t *testing.T) {
+	c, ev := scopedFixture(LevelChain)
+	c.Assumers = []Assumer{{ARN: "arn:aws:iam::111111111111:role/caller", UniqueID: "AROACALLER0000000001", Enforceable: true}}
+	pol := ChainPolicyName("AROACALLER0000000001", c.ID)
+	caller := ProofSubject{IdentityARN: "arn:aws:iam::111111111111:role/caller"}
+	prior := priorTable{priorKey(caller, "sts.amazonaws.com", "AssumeRole"): {EventID: "assume-ok-before", At: c.IssuedBefore.Add(-time.Hour), Outcome: "success"}}
+	assume := func(id, role string) agentruntime.Event {
+		e := ev(id, c.CutOff().Add(time.Minute), "AccessDenied", denyMsg(pol))
+		e.SessionIssuerARN, e.SessionIssuerPrincipalID = "arn:aws:iam::111111111111:role/caller", "AROACALLER0000000001"
+		e.EventSource, e.EventName = "sts.amazonaws.com", "AssumeRole"
+		e.RequestFacts = map[string]string{agentruntime.FactRoleARN: role}
+		return e
+	}
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{assume("other-role", "arn:aws:iam::111111111111:role/unrelated")}, prior.lookup); p != nil ||
+		len(rej) != 1 || rej[0].Why != RejectOutOfScope {
+		t.Fatalf("the assumer refused on another role: %+v %+v", p, rej)
+	}
+	if p, _, _ := ScopedProof(c, []agentruntime.Event{assume("on-role", c.IdentityARN)}, prior.lookup); p == nil || p.Policy != pol {
+		t.Fatalf("the assumer refused AssumeRole on the role naming the chain deny: %+v", p)
 	}
 }
