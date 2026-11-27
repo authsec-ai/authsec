@@ -48,6 +48,12 @@ import (
 // state (C4 used 30 days): available while any connection's GuardDuty is
 // receiving (or a finding arrived within 7 days), else unavailable. A
 // healthy account with nothing found reads the same way; the reason says so.
+//
+// DECISION A2-8: GuardDuty findings reach AuthSec only through the event
+// stream (C1: a separate EventBridge rule to the same endpoint and secret),
+// so while a connection's stream is off its GuardDuty is silent too (from the
+// revocation), at connection and region level, and R-GUARDDUTY counts only
+// connections whose stream is on.
 
 // Coverage source names.
 const (
@@ -297,10 +303,27 @@ func (c *awsSourceConnector) pollSource(now time.Time) CoverageSource {
 }
 
 // guardDutySource is the connection-level GuardDuty source (any region).
+// Findings arrive only through the event stream (C1's separate EventBridge
+// rule, same endpoint and secret), so a stream that is off makes GuardDuty
+// silent too, from the stream's revocation (DECISION A2-8).
 func (c *awsSourceConnector) guardDutySource(now time.Time) CoverageSource {
 	s := CoverageSource{Source: CoverageSourceGuardDuty, LastReceivedAt: c.gdAt, SilentAfterMinutes: int(guardDutySilent / time.Minute)}
 	s.State, s.SilentSince = regionState(c.gdAt, guardDutySilent, now)
+	s.State, s.SilentSince = c.streamOff(s.State, s.SilentSince)
 	return s
+}
+
+// streamOff turns a receiving state silent while the stream is not active
+// (revoked, or never set up): nothing can arrive through it. since is the
+// revocation when known.
+func (c *awsSourceConnector) streamOff(state string, since *time.Time) (string, *time.Time) {
+	if state != StreamRegionReceiving || c.streamSetup() == AgentEventStreamActive {
+		return state, since
+	}
+	if c.stream != nil && c.stream.RevokedAt != nil {
+		return StreamRegionSilent, utcPtr(c.stream.RevokedAt)
+	}
+	return StreamRegionSilent, since
 }
 
 // trail is what feeds the connection's CloudTrail rules (DECISION A2-2).
@@ -342,18 +365,26 @@ func trailNeed(conns []awsSourceConnector, now time.Time) (string, string) {
 
 // guardDutyNeed is NeedGuardDuty's state (DECISION A2-3).
 func guardDutyNeed(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now time.Time) (string, string, error) {
+	var live []uuid.UUID
 	for i := range conns {
 		if conns[i].guardDutySource(now).State == StreamRegionReceiving {
 			return detect.CoverageAvailable, "", nil
 		}
+		if conns[i].streamSetup() == AgentEventStreamActive {
+			live = append(live, conns[i].ID)
+		}
 	}
-	// A finding recorded without a heartbeat (before 250) still counts.
-	ok, err := existsTx(tx, `SELECT 1 FROM agent_guardduty_finding WHERE workspace_id = ? AND received_at >= ?`, ws, now.Add(-guardDutySilent))
-	if err != nil {
-		return "", "", err
-	}
-	if ok {
-		return detect.CoverageAvailable, "", nil
+	// A finding recorded without a heartbeat (before 250) still counts, but
+	// only from a connection whose stream is on (DECISION A2-8).
+	if len(live) > 0 {
+		ok, err := existsTx(tx, `SELECT 1 FROM agent_guardduty_finding WHERE workspace_id = ? AND received_at >= ? AND connector_id IN ?`,
+			ws, now.Add(-guardDutySilent), live)
+		if err != nil {
+			return "", "", err
+		}
+		if ok {
+			return detect.CoverageAvailable, "", nil
+		}
 	}
 	return detect.CoverageUnavailable, "No GuardDuty finding received in the last 7 days: GuardDuty may be off or the aws.guardduty " +
 		"EventBridge rule absent (an account where GuardDuty found nothing reads the same way).", nil
@@ -469,6 +500,10 @@ func buildCoverageConnector(c awsSourceConnector, skews []coverageSkewRow, now t
 		s := CoverageSource{Source: CoverageSourceStream, State: StreamRegionNeverSeen, SilentAfterMinutes: d.SilentAfterMinutes}
 		if r, ok := streamAt[name]; ok {
 			s.State, s.LastReceivedAt, s.LastEventAt, s.SilentSince, s.SkewMS = r.State, r.LastReceivedAt, r.LastEventAt, r.SilentSince, r.SkewMS
+			if s.State == StreamRegionSilent && s.SilentSince == nil && c.stream != nil && c.stream.RevokedAt != nil {
+				// C1 reads a revoked stream's region silent; since its revocation.
+				s.SilentSince = utcPtr(c.stream.RevokedAt)
+			}
 		}
 		p := CoverageSource{Source: CoverageSourcePoll, State: StreamRegionNeverSeen, SilentAfterMinutes: int(coveragePollFresh / time.Minute)}
 		if r, ok := streamAt[name]; ok {
@@ -483,6 +518,7 @@ func buildCoverageConnector(c awsSourceConnector, skews []coverageSkewRow, now t
 		g := CoverageSource{Source: CoverageSourceGuardDuty, State: StreamRegionNeverSeen, SilentAfterMinutes: int(guardDutySilent / time.Minute)}
 		if r, ok := gdAt[name]; ok {
 			g.State, g.LastReceivedAt, g.LastEventAt, g.SilentSince = r.State, r.LastReceivedAt, r.LastEventAt, r.SilentSince
+			g.State, g.SilentSince = c.streamOff(g.State, g.SilentSince)
 		}
 		reg.Sources = []CoverageSource{s, p, g}
 		out.Regions = append(out.Regions, *reg)
