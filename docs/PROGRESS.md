@@ -4,6 +4,20 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-11-27 — SecOps batch 3, c6-cognito-exposures (branch `secops/c6-cognito-exposures`)
+
+Scope per `SPEC-authsec-iga-backend.md` §6.3 (exposures), §7.1 (Cognito row), §7.2 (fixes). The CloudWatch log-content scanner of the first brief was dropped by the spec change: no AuthSec role reads log content.
+
+- Migrations 265 (Cognito inventory: user pools, identity pools, pool -> role links with audience `anonymous_internet` / `self_signup_users` / `authenticated_users` and the role's `cloud_identity`), 266 (`cloud_s3_public_access`, `exposure_scan_state`, `exposure`), 267 (remediation kinds for the fixes). All under RLS; mirrored at the end of `001_bootstrap.sql`.
+- Discovery template 2026-11-27 (`ExposureReads`): exactly `cognito-idp:ListUserPools`, `DescribeUserPool`, `cognito-identity:ListIdentityPools`, `DescribeIdentityPool`, `GetIdentityPoolRoles`, plus `s3:GetAccountPublicAccessBlock`, `GetBucketPublicAccessBlock`, `GetBucketPolicyStatus`, `GetBucketAcl`, `GetBucketLocation`; `cognito-idp:DescribeUserPoolClient` hard-denied (it returns a client secret). Older stacks: exposure surfaces `not_collected`, nothing called.
+- Remediation template 2026-11-27 gains only `cognito-idp:UpdateUserPool`, `cognito-identity:UpdateIdentityPool`, `SetIdentityPoolRoles`, `iam:PassRole` to `cognito-identity.amazonaws.com` only, `s3:PutBucketPublicAccessBlock`; all of them denied on `authsec:protected=true`.
+- Exposure scan worker (own lease, every 6 h or `POST /exposures/scan`), evaluation of five kinds with what each reaches and the fix: `cognito_unauthenticated_role`, `cognito_self_signup`, `public_s3_bucket`, `old_access_key` (W7 overdue_key or 90 days unused, only on identities reaching a crown jewel), `log_group_searched_for_secrets` (from `R-LOG-SECRET-SEARCH` alerts, labelled observed attacker interest).
+- Routes `/api/iga/v1/exposures` (list with kind/account/severity/status, `/:id`, `/cognito`, `/scans`), `POST /exposures/scan` (tier 1), `/:id/accept` (tier 3, pending change `exposure.accept`), `/:id/reopen` (tier 1). `/capabilities` block `exposures`.
+- W8 kinds `cognito_disable_self_signup`, `cognito_disable_unauthenticated`, `cognito_set_identity_pool_roles`, `s3_block_public_access`, `iam_delete_user` (prepared only; its apply asks a second person, pending change `remediation.approve_prepared`). Each step keeps before-state, readback and a prepared rollback. Sign-up off is proven only by a refused `SignUp` after the change; otherwise applied and inconclusive.
+- Decisions C6-1..C6-10 are in code comments: separate worker (1); partial reads never remove rows (2); per-scan caps, partial beyond (3); BPA semantics (4); UpdateUserPool sends every setting back (5); never delete a user (6); reach fallback over-approximates (7); accepting is tier 3 (8); guests-off is the default identity-pool fix (9); creation evidence shown, not required (10).
+- Checks: `go build` of all non-script packages, `go vet` on touched packages, unit tests (`internal/awsdiscovery`, `internal/awsremediate`, `services -run TestC6`, `routes`) pass; ratchet 69 (baseline 72). Integration tests (`tests/integration/exposures_test.go`, cross-workspace cases) compile but did NOT run: no Postgres credentials were found on this machine. Schema parity not run. Nothing tried on real AWS (AS-185).
+- Depends on: C3 (reach service, `SetExposureReachSource`), C4 (`R-LOG-SECRET-SEARCH` alerts, `SetLogSecretSearchSource`), §5.1 typed Cognito request facts (the SignUp match).
+
 ## 2026-11-26 — SecOps backend upgrade, batch 2 and wiring (branch `secops/batch1`)
 
 - Built from `secops/batch1` in parallel worktrees, then merged into it (local only, nothing pushed):
