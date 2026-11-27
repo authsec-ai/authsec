@@ -993,7 +993,7 @@ func (s *SlackIntegrationService) LinkURL(ws uuid.UUID, team, slackUser string) 
 	if err != nil {
 		return "", ""
 	}
-	return govConsoleLink("/iga/policy/setup/notifications?slack_link=" + url.QueryEscape(tok)), tok
+	return govConsoleLink(ws, "/iga/policy/setup/notifications?slack_link="+url.QueryEscape(tok)), tok
 }
 
 // SlackLinkResult is POST /link/confirm's answer.

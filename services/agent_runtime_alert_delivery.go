@@ -207,13 +207,13 @@ func enqueueAgentAlertDeliveries(tx *gorm.DB, ws, alertID uuid.UUID, st AgentAle
 /*                                   Slack                                    */
 /* ------------------------------------------------------------------------- */
 
-// AgentAlertConsoleLink is the console URL an alert links to ("" without a
-// base URL): the console's alert page.
-func AgentAlertConsoleLink(alertID uuid.UUID) string {
+// AgentAlertConsoleLink is the console URL an alert of workspace ws links to
+// ("" without a console origin; console_link.go): the console's alert page.
+func AgentAlertConsoleLink(ws, alertID uuid.UUID) string {
 	if alertID == uuid.Nil {
 		return ""
 	}
-	return govConsoleLink("/iga/agent-runtime/alerts/" + alertID.String())
+	return govConsoleLink(ws, "/iga/agent-runtime/alerts/"+alertID.String())
 }
 
 func renderAgentAlertNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.UUID) (*GovNotice, error) {
@@ -227,7 +227,7 @@ func renderAgentAlertNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.U
 		return nil, GovNotifyPermanent(errors.New("the alert no longer exists"))
 	}
 	a := rows[0]
-	link := AgentAlertConsoleLink(a.ID)
+	link := AgentAlertConsoleLink(a.WorkspaceID, a.ID)
 	title := fmt.Sprintf("AuthSec alert (%s): %s", a.Severity, a.Title)
 	lines := []string{
 		fmt.Sprintf("Detection %s: %s", a.Detection, detect.Name(detect.ID(a.Detection))),
@@ -324,7 +324,7 @@ func BuildAgentAlertSIEMPayload(a AgentAlert, deliveryID string, now time.Time) 
 		Alert: AgentAlertSIEMAlert{ID: a.ID, WorkspaceID: a.WorkspaceID, ConnectorID: a.ConnectorID, IdentityID: a.IdentityID,
 			WorkloadIDs: wl, SubjectLabel: a.SubjectLabel, SubjectName: a.SubjectName, Detection: a.Detection,
 			DetectionName: detect.Name(detect.ID(a.Detection)), Severity: a.Severity, Title: a.Title, State: a.State,
-			FirstSeen: a.FirstSeen.UTC(), LastSeen: a.LastSeen.UTC(), EventCount: a.EventCount, Link: AgentAlertConsoleLink(a.ID)},
+			FirstSeen: a.FirstSeen.UTC(), LastSeen: a.LastSeen.UTC(), EventCount: a.EventCount, Link: AgentAlertConsoleLink(a.WorkspaceID, a.ID)},
 		Evidence: refs})
 }
 

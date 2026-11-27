@@ -176,9 +176,17 @@ type ExposureView struct {
 	FirstSeenAt   time.Time       `json:"first_seen_at" gorm:"column:first_seen_at"`
 	LastSeenAt    time.Time       `json:"last_seen_at" gorm:"column:last_seen_at"`
 	UpdatedAt     time.Time       `json:"updated_at" gorm:"column:updated_at"`
+	// FixHref is the console page that shows this exposure and its fix, in
+	// its workspace (§5.4 item 4: the IGA console origin + ?ws=; console_link.go). ""
+	// when no console origin is configured. Additive (track a4-console).
+	FixHref     string    `json:"fix_href" gorm:"-"`
+	WorkspaceID uuid.UUID `json:"-" gorm:"column:workspace_id"`
 }
 
-const exposureCols = `id, kind, severity, status, status_reason, connector_id, account_id, region, resource_type, resource_ref, resource_name,
+// ExposureConsolePath is an exposure's console page.
+func ExposureConsolePath(id uuid.UUID) string { return "/iga/exposures/" + id.String() }
+
+const exposureCols = `workspace_id, id, kind, severity, status, status_reason, connector_id, account_id, region, resource_type, resource_ref, resource_name,
 	title, why, evidence::text AS evidence, reaches::text AS reaches, fix::text AS fix, accepted_by, accepted_at, accepted_until,
 	pending_change_id, fixed_at, remediation_id, first_seen_at, last_seen_at, updated_at`
 
@@ -194,6 +202,7 @@ func (r exposureRow) view() ExposureView {
 	v.Evidence, v.Reaches, v.Fix = rawOr(r.EvidenceText, "{}"), rawOr(r.ReachesText, "{}"), rawOr(r.FixText, "{}")
 	v.FirstSeenAt, v.LastSeenAt, v.UpdatedAt = v.FirstSeenAt.UTC(), v.LastSeenAt.UTC(), v.UpdatedAt.UTC()
 	v.AcceptedAt, v.AcceptedUntil, v.FixedAt = utcPtr(v.AcceptedAt), utcPtr(v.AcceptedUntil), utcPtr(v.FixedAt)
+	v.FixHref = ConsoleLink(v.WorkspaceID, ExposureConsolePath(v.ID))
 	return v
 }
 

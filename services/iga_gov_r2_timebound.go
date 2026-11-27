@@ -202,7 +202,7 @@ func init() {
 // is path: the console has no page per R2 grant or revocation, so most link
 // to the Policy area; an access policy's deployment links to its policy.
 func r2Notice(kind, path string, n *models.IGAGovNotification, user *uuid.UUID, title string, doc map[string]any, lines []string) *GovNotice {
-	link := govConsoleLink(path)
+	link := govConsoleLink(n.WorkspaceID, path)
 	doc["type"], doc["version"], doc["workspace_id"] = "iga.policy."+strings.ReplaceAll(kind, "-", "_"), 1, n.WorkspaceID.String()
 	if link != "" {
 		doc["link"] = link
