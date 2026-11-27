@@ -620,6 +620,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		byIdentity[subj.IdentityID] = len(targets)
 		targets = append(targets, agentAlertTarget{subj: subj, events: g.events})
 	}
+	// TENANT-EXEMPT: no statement: without a database (unit tests) there is nothing to write.
 	if len(targets) == 0 || s.db == nil {
 		return first
 	}
@@ -632,6 +633,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		return fmt.Errorf("agent alerts: settings: %w", err)
 	}
 	now := s.now().UTC()
+	// TENANT-EXEMPT: not a statement here: loadAgentDetectEnv reads in its own workspace transaction (the indicator feed is platform data).
 	env, err := loadAgentDetectEnv(ctx, s.db, workspaceID, connectorID, now)
 	if err != nil {
 		return fmt.Errorf("agent alerts: detection context: %w", err)
@@ -639,6 +641,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	for i := range targets {
 		targets[i].own = len(targets[i].events) > 0 && env.isOwn(targets[i].events[0])
 	}
+	// TENANT-EXEMPT: not a statement here: recordAgentChain writes in its own workspace transaction.
 	if env.chain, err = recordAgentChain(ctx, s.db, workspaceID, targets, now); err != nil {
 		return fmt.Errorf("agent alerts: chain: %w", err)
 	}
