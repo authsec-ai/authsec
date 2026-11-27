@@ -3,6 +3,7 @@ package platform
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,8 +18,8 @@ import (
 // hygiene (SPEC-secops-backend-upgrade.md W7). On /api/iga/v1, behind auth,
 // with the §5.2 envelope (as the agent runtime routes):
 //
-//	GET    /agent-identities                       discovery:read
-//	GET    /agent-identities/:id                   discovery:read
+//	GET    /agent-identities                       discovery:read (?provider=aws: the AWS agent list, C2)
+//	GET    /agent-identities/:id                   discovery:read (?provider=aws: one AWS agent, C2)
 //	GET    /agent-identities/:id/responder         discovery:read
 //	POST   /agent-identities/:id/retire            iga:review + verified human (reason)
 //	POST   /agent-identities/:id/merge             iga:review + verified human (reason, merge_into)
@@ -161,8 +162,21 @@ func aidPathID(c *gin.Context, name string) (uuid.UUID, error) {
 	return id, nil
 }
 
-// ListAgents handles GET /agent-identities.
+// ListAgents handles GET /agent-identities. With provider=aws it is the one
+// AWS agent list (SecOps C2, services/agent_inventory_aws.go): every Bedrock
+// agent, AgentCore runtime, classified or suggested agent and AI workload in
+// inventory, active or not, one row per W7 agent id. Without provider the
+// W7 agent rows, unchanged.
+//
+// DECISION C2-1: the AWS view is a view of this endpoint (the product spec's
+// "one agent list from /agent-identities", §6.2), not a new route; its rows
+// have their own shape and cursor, and the default view keeps its contract
+// for today's console (§5.0).
 func (ctl *AgentIdentityController) ListAgents(c *gin.Context) {
+	if _, ok := c.GetQuery("provider"); ok {
+		ctl.listAWSAgents(c)
+		return
+	}
 	arCall(c, func(ws uuid.UUID) (any, any, error) {
 		if err := arOnlyParams(c, "state", "kind", "cursor", "limit"); err != nil {
 			return nil, nil, err
@@ -180,8 +194,17 @@ func (ctl *AgentIdentityController) ListAgents(c *gin.Context) {
 	})
 }
 
-// GetAgent handles GET /agent-identities/:id.
+// GetAgent handles GET /agent-identities/:id: the W7 agent, with its AWS
+// view (aws) when it is an AWS agent in inventory. With provider=aws it is
+// the AWS view itself, by any id the row stands for (an agent, a
+// cloud_workload or iga_workload row, or the identity of an identity-only
+// row), so a suggestion or an AI workload with no agent id yet has a detail
+// too. Another workspace's id is 404 either way.
 func (ctl *AgentIdentityController) GetAgent(c *gin.Context) {
+	if _, ok := c.GetQuery("provider"); ok {
+		ctl.getAWSAgent(c)
+		return
+	}
 	arCall(c, func(ws uuid.UUID) (any, any, error) {
 		id, err := aidPathID(c, "id")
 		if err != nil {
@@ -728,5 +751,69 @@ func (ctl *AgentIdentityController) Handover(c *gin.Context) {
 			return nil, services.GovBadParam("to_group_id", "to_group_id must be a uuid.")
 		}
 		return ctl.groups().Handover(c.Request.Context(), ws, id, actor, to)
+	})
+}
+
+// awsProviderParam accepts provider=aws only: AWS is the one provider this
+// view serves (the spec's scope).
+func awsProviderParam(c *gin.Context) error {
+	if p := c.Query("provider"); p != "aws" {
+		return services.GovBadParam("provider", "provider must be aws.")
+	}
+	return nil
+}
+
+// listAWSAgents is GET /agent-identities?provider=aws.
+func (ctl *AgentIdentityController) listAWSAgents(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		if err := arOnlyParams(c, "provider", "label", "kind", "account", "region", "connector_id", "identity_id",
+			"has_activity", "cursor", "limit"); err != nil {
+			return nil, nil, err
+		}
+		if err := awsProviderParam(c); err != nil {
+			return nil, nil, err
+		}
+		f := services.AWSAgentFilter{Label: c.Query("label"), Kind: c.Query("kind"), Account: c.Query("account"),
+			Region: c.Query("region"), Cursor: c.Query("cursor")}
+		var err error
+		if f.ConnectorID, err = optUUIDParam(c, "connector_id"); err != nil {
+			return nil, nil, err
+		}
+		if f.IdentityID, err = optUUIDParam(c, "identity_id"); err != nil {
+			return nil, nil, err
+		}
+		if raw, ok := c.GetQuery("has_activity"); ok {
+			b, perr := strconv.ParseBool(raw)
+			if perr != nil {
+				return nil, nil, services.GovBadParam("has_activity", "has_activity must be true or false.")
+			}
+			f.HasActivity = &b
+		}
+		if f.Limit, err = limitParam(c); err != nil {
+			return nil, nil, err
+		}
+		items, next, err := ctl.agents().ListAWSAgents(c.Request.Context(), ws, f)
+		if err != nil {
+			return nil, nil, err
+		}
+		return items, gin.H{"next_cursor": next, "provider": "aws"}, nil
+	})
+}
+
+// getAWSAgent is GET /agent-identities/:id?provider=aws.
+func (ctl *AgentIdentityController) getAWSAgent(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		if err := arOnlyParams(c, "provider"); err != nil {
+			return nil, nil, err
+		}
+		if err := awsProviderParam(c); err != nil {
+			return nil, nil, err
+		}
+		id, err := aidPathID(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := ctl.agents().GetAWSAgent(c.Request.Context(), ws, id)
+		return out, gin.H{"provider": "aws"}, err
 	})
 }

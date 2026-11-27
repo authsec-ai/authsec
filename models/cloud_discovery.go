@@ -1663,6 +1663,69 @@ type AWSWorkloadAttrs struct {
 	// replaced by an empty one.
 	GatewayTargets    []AWSGatewayTarget `json:"gateway_targets,omitempty"`
 	TargetsIncomplete bool               `json:"targets_incomplete,omitempty"`
+
+	// Managed agent configuration (SecOps C2, SPEC-authsec-iga-backend.md
+	// §6.2; awsdiscovery/bedrock_config.go). Bedrock agents: guardrail,
+	// session TTL, orchestration, action groups (tools) and knowledge bases.
+	// AgentConfigCollected: the action group and knowledge base lists were
+	// read this run, so an absent list is "none", not unknown. A list whose
+	// read failed is flagged *_incomplete and the previous list is kept
+	// (workloadAttrsMerge). Never an instruction, a prompt or a schema body.
+	AgentConfigCollected          bool                    `json:"agent_config_collected,omitempty"`
+	AgentIdleSessionTTLSeconds    int32                   `json:"agent_idle_session_ttl_seconds,omitempty"`
+	AgentGuardrailID              string                  `json:"agent_guardrail_id,omitempty"`
+	AgentGuardrailVersion         string                  `json:"agent_guardrail_version,omitempty"`
+	AgentOrchestrationType        string                  `json:"agent_orchestration_type,omitempty"`
+	AgentCollaboration            string                  `json:"agent_collaboration,omitempty"`
+	AgentActionGroups             []AWSAgentActionGroup   `json:"agent_action_groups,omitempty"`
+	AgentActionGroupsIncomplete   bool                    `json:"agent_action_groups_incomplete,omitempty"`
+	AgentKnowledgeBases           []AWSAgentKnowledgeBase `json:"agent_knowledge_bases,omitempty"`
+	AgentKnowledgeBasesIncomplete bool                    `json:"agent_knowledge_bases_incomplete,omitempty"`
+	// AgentConfigErrors are "<call> <AWS code>" per configuration call that
+	// failed this run (DECISION C2-2: the agent's, never its surface's).
+	AgentConfigErrors []string `json:"agent_config_errors,omitempty"`
+
+	// AgentCore runtimes: network mode, protocol, inbound authorizer, the
+	// workload identity, and the gateways the runtime's environment names
+	// (ids only, DECISION C2-3).
+	RuntimeConfigCollected     bool     `json:"runtime_config_collected,omitempty"`
+	RuntimeNetworkMode         string   `json:"runtime_network_mode,omitempty"`
+	RuntimeProtocol            string   `json:"runtime_protocol,omitempty"`
+	RuntimeWorkloadIdentityARN string   `json:"runtime_workload_identity_arn,omitempty"`
+	RuntimeInboundAuth         string   `json:"runtime_inbound_auth,omitempty"`
+	RuntimeGatewayIDs          []string `json:"runtime_gateway_ids,omitempty"`
+}
+
+// AWSAgentActionGroup is one Bedrock agent action group: a tool. The schema's
+// source kind and function names only, never its body.
+type AWSAgentActionGroup struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	State             string   `json:"state"`
+	Executor          string   `json:"executor"`
+	ExecutorLambdaARN string   `json:"executor_lambda_arn"`
+	SchemaSource      string   `json:"schema_source"`
+	FunctionNames     []string `json:"function_names"`
+	ParentSignature   string   `json:"parent_signature"`
+	DetailError       string   `json:"detail_error"`
+}
+
+// AWSAgentKnowledgeBase is one knowledge base a Bedrock agent is associated
+// with.
+type AWSAgentKnowledgeBase struct {
+	ID                   string   `json:"id"`
+	AgentState           string   `json:"agent_state"`
+	ARN                  string   `json:"arn"`
+	Name                 string   `json:"name"`
+	Status               string   `json:"status"`
+	Type                 string   `json:"type"`
+	StorageType          string   `json:"storage_type"`
+	RoleARN              string   `json:"role_arn"`
+	DataSourceTypes      []string `json:"data_source_types"`
+	DataSourceCount      int      `json:"data_source_count"`
+	DataSourcesTruncated bool     `json:"data_sources_truncated"`
+	DataSourcesError     string   `json:"data_sources_error"`
+	DetailError          string   `json:"detail_error"`
 }
 
 // AWSGatewayTarget is one AgentCore gateway target: id, name, status and type

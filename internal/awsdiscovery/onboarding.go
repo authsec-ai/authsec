@@ -84,6 +84,11 @@ var CloudFormationTemplate string
 // crown-jewel tag (SPEC-authsec-iga-backend.md §6.3). Stacks on an older
 // version keep working: the resource_tags surface is reported denied with
 // the call and AWS's code, and nothing is classified from tags.
+//
+// Also 2026-11-27 (SecOps C2, AgentConfigTemplateVersion): BedrockAgents
+// grants the action group, knowledge base and data source reads. Stacks on
+// an older version keep working: each agent records the denied call in
+// agent_config_errors and the surface is unaffected (DECISION C2-2).
 const TemplateVersion = "2026-11-27"
 
 // PermissionsVersion is the oldest template version that grants every
@@ -93,12 +98,19 @@ const TemplateVersion = "2026-11-27"
 // reported outdated for permissions they already hold. 2026-10-07 changed the
 // role's permissions (ResourcePolicyTemplateVersion), and so did 2026-11-05
 // (DNSQueryLogTemplateVersion), 2026-11-07 (ActivitySpansTemplateVersion)
-// and 2026-11-27 (ResourceTagsTemplateVersion), so it moves with them.
+// and 2026-11-27 (ResourceTagsTemplateVersion, AgentConfigTemplateVersion;
+// one template version carries every batch 3 statement), so it moves with
+// them.
 const PermissionsVersion = ResourceTagsTemplateVersion
 
 // ResourceTagsTemplateVersion is the oldest template version that grants
 // tag:GetResources (crown jewels from AWS tags, C3).
 const ResourceTagsTemplateVersion = "2026-11-27"
+
+// AgentConfigTemplateVersion is the oldest template version that grants a
+// Bedrock agent's configuration reads: action groups, knowledge bases and
+// their data sources (SecOps C2).
+const AgentConfigTemplateVersion = "2026-11-27"
 
 // ActivitySpansTemplateVersion is the oldest template version that grants the
 // activity timeline's AgentCore span reads (logs:StartQuery on aws/spans).

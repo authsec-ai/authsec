@@ -1235,6 +1235,12 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	// SecOps C1 Connect (170, 250, 251): per-region stream delivery,
 	// GuardDuty findings, backfill progress, Quick Create availability.
 	contractOpt("aws_connect", contractAWSConnectCapabilities),
+	// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
+	contractOpt("agent_inventory", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("providers", contractArrMin(1, contractNonEmpty)),
+		contractReq("config_template_version", contractNonEmpty),
+	)),
 )))
 
 // The /capabilities case_correlation block (C5).

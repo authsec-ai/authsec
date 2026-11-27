@@ -92,9 +92,22 @@ func AdditionalPermissions() []Permission {
 		},
 		{
 			Surface: "bedrock-agents",
-			Actions: []string{"bedrock:ListAgents", "bedrock:GetAgent"},
-			Why: "Discovers AWS-native managed agents and the execution role each " +
-				"one runs as. Agent instructions and prompt text are never read.",
+			Actions: []string{
+				"bedrock:ListAgents",
+				"bedrock:GetAgent",
+				"bedrock:ListAgentActionGroups",
+				"bedrock:GetAgentActionGroup",
+				"bedrock:ListAgentKnowledgeBases",
+				"bedrock:GetKnowledgeBase",
+				"bedrock:ListDataSources",
+				"bedrock:GetDataSource",
+			},
+			Why: "Discovers AWS-native managed agents, the execution role each " +
+				"one runs as, the tools it can call (action groups: the Lambda " +
+				"each runs, the schema's source kind and function names) and the " +
+				"knowledge bases it reads (name, storage type, data source " +
+				"kinds). Agent instructions, prompt text and API schema bodies " +
+				"are never read.",
 			Redundant: true,
 		},
 		{

@@ -238,6 +238,10 @@ type AgentIdentityDetail struct {
 	Deployers      []string                `json:"deployers"`
 	ResponderGroup *ResponderResolution    `json:"responder_group"`
 	PendingChanges []AgentPendingChange    `json:"pending_changes"`
+	// AWS is the agent's AWS inventory view with its full configuration
+	// (SecOps C2, agent_inventory_aws.go); null for an agent with no AWS
+	// workload alias.
+	AWS *AWSAgentView `json:"aws"`
 }
 
 // AgentListFilter is GET /agent-identities's query.
@@ -429,6 +433,11 @@ func (s *AgentIdentityService) GetAgent(ctx context.Context, ws, id uuid.UUID) (
 	if out.PendingChanges == nil {
 		out.PendingChanges = []AgentPendingChange{}
 	}
+	aws, err := s.awsAgentForAgent(ctx, ws, id)
+	if err != nil {
+		return nil, err
+	}
+	out.AWS = aws
 	return &out, nil
 }
 

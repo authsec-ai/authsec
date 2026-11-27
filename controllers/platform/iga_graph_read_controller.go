@@ -185,6 +185,8 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		// findings and backfill progress (170, 250, 251), and whether the
 		// event stream's Quick Create links can be built here.
 		"aws_connect": services.AWSConnectCapabilities(ctl.db()),
+		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
+		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
 	}})
 }
 

@@ -92,6 +92,10 @@ type BedrockReader struct {
 	// whose detail call failed keeps its bare id, and the graph constructs the
 	// ARN from the connector instead.
 	partition, region, account string
+
+	// kbCache holds the knowledge bases this reader has read, so one shared
+	// by several agents costs one GetKnowledgeBase (bedrock_config.go).
+	kbCache map[string]AgentKnowledgeBase
 }
 
 // NewBedrockReader constructs a reader over the given clients.
@@ -199,6 +203,10 @@ func (r *BedrockReader) agentDetail(
 	}
 	built.SourceAPI = "bedrock:GetAgent"
 	// a.Instruction is deliberately not read -- see this file's header.
+	// Action groups, knowledge bases, guardrail and session settings (C2):
+	// a failure there is recorded on the agent, never counted against the
+	// surface (DECISION C2-2, bedrock_config.go).
+	built.AgentConfig = r.agentConfig(ctx, agentID, a)
 	return built, true
 }
 
@@ -281,6 +289,9 @@ func (r *BedrockReader) runtimeDetail(ctx context.Context, runtimeID string, w *
 		w.Status = s
 	}
 	w.SourceAPI = "bedrock-agentcore:GetAgentRuntime"
+	// Network mode, protocol, inbound authorizer and the gateways its
+	// environment names (C2, bedrock_config.go); never a variable's value.
+	w.RuntimeConfig = runtimeConfig(detail)
 }
 
 // GatewayTarget is one backend a Gateway exposes as an MCP tool. An ATTRIBUTE

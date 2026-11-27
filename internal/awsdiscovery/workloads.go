@@ -135,6 +135,12 @@ type Workload struct {
 	// failed, so an empty list is unknown rather than "no targets".
 	Targets           []GatewayTarget
 	TargetsIncomplete bool
+
+	// AgentConfig is a Bedrock agent's configuration and RuntimeConfig an
+	// AgentCore runtime's (SecOps C2, bedrock_config.go); nil for every other
+	// kind and when the detail call failed.
+	AgentConfig   *AgentConfig
+	RuntimeConfig *RuntimeConfig
 }
 
 // WorkloadARN returns nativeID when it is already an ARN, and otherwise the

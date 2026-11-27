@@ -213,11 +213,23 @@ Resources:
               # Bedrock Agents - the AWS-native managed agent surface.
               # ListAgents gives id, name and status; the execution role and
               # foundation model need the per-agent GetAgent call.
+              #
+              # Tools and knowledge (template 2026-11-27): an agent's action
+              # groups (the Lambda each one runs, the schema's SOURCE KIND and
+              # function names - never the schema body) and the knowledge
+              # bases it reads (name, storage type, data source kinds).
+              # Instructions and prompt text are never read.
               - Sid: BedrockAgents
                 Effect: Allow
                 Action:
                   - bedrock:ListAgents
                   - bedrock:GetAgent
+                  - bedrock:ListAgentActionGroups
+                  - bedrock:GetAgentActionGroup
+                  - bedrock:ListAgentKnowledgeBases
+                  - bedrock:GetKnowledgeBase
+                  - bedrock:ListDataSources
+                  - bedrock:GetDataSource
                 Resource: '*'
 
               # Bedrock AgentCore. List-only on the CREDENTIAL PROVIDERS: the
