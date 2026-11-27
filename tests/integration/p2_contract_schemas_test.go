@@ -706,6 +706,95 @@ var contractPermissions = contractDetail(
 	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
 )
 
+/* ---------------------------------- reach ---------------------------------- */
+
+// GET /identities/:id/reach (C3, SPEC-authsec-iga-backend.md §6.3): what the
+// identity reaches by configured path, never "proven access".
+var (
+	contractReachClass  = contractEnum("unknown", "read", "write", "delete", "permissions", "credentials")
+	contractReachState  = contractEnum("configured", "denied", "outside_boundary", "restricted")
+	contractReachPolicy = contractObj(contractReq("ref", contractRef("policy")), contractReq("name", contractNonEmpty),
+		contractReq("kind", contractNonEmpty))
+	contractReachGroup = contractObj(contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty),
+		contractReq("claim", contractRef("relationship")))
+	contractReachStep = contractObj(
+		contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty),
+		contractReq("kind", contractIdentityKind), contractReq("edge", contractEnum("start", "can_assume")),
+		contractOpt("claim", contractRef("relationship")), contractOpt("mechanism", contractNonEmpty),
+		contractOpt("via", contractEnum("names_principal", "resolved_principal", "account_trust")),
+		contractOpt("permitted_by", contractRef("statement")),
+	)
+	contractReachAction = contractObj(contractReq("action", contractNonEmpty), contractReq("class", contractReachClass),
+		contractReq("source", contractEnum("service_reference", "curated", "service_reference+curated", "none")))
+	contractReachPath = contractObj(
+		contractReq("principal", contractRef("identity")),
+		contractReq("steps", contractArrMin(1, contractReachStep)),
+		contractReq("via_group", contractNullable(contractReachGroup)),
+		contractReq("grant", contractRef("grant")),
+		contractReq("policy", contractReachPolicy),
+		contractReq("statement", contractObj(
+			contractReq("ref", contractRef("statement")), contractReq("sid", contractStr),
+			contractReq("index", contractNullable(contractInt)), contractReq("conditional", contractBool),
+			contractReq("negated", contractBool), contractReq("condition", contractAnyValue),
+		)),
+		contractReq("actions", contractArrMin(1, contractReachAction)),
+		contractReq("state", contractEnum("configured", "denied", "outside_boundary")),
+		contractReq("denies", contractArr(contractObj(
+			contractReq("statement", contractRef("statement")), contractReq("policy", contractReachPolicy),
+			contractReq("covers", contractEnum("all", "some")), contractReq("conditional", contractBool),
+		))),
+		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
+			contractReq("allows", contractEnum("inside", "partly", "outside"))))),
+		contractReq("target", contractNonEmpty),
+	)
+	contractReachResource = contractObj(
+		contractReq("ref", contractNullable(contractRef("resource"))),
+		contractReq("text", contractNonEmpty), contractReq("kind", contractStr), contractReq("service", contractStr),
+		contractReq("account", contractStr), contractReq("selector", contractBool),
+		contractReq("matched_by", contractEnum("exact", "selector")), contractOpt("selectors", contractArrMin(1, contractNonEmpty)),
+		contractReq("classification", contractNullable(contractObj(
+			contractReq("crown_jewel", contractBool), contractReq("sensitivity", contractEnum("low", "med", "high")),
+			contractReq("sensitivity_source", contractNonEmpty), contractReq("data_category", contractStr),
+			contractReq("residency", contractStr),
+		))),
+		contractReq("class", contractReachClass), contractReq("highlight", contractBool),
+		contractReq("class_counts", contractAnyValue),
+		contractReq("actions", contractArrMin(1, contractReachAction)),
+		contractReq("state", contractReachState), contractReq("conditional", contractBool),
+		contractReq("paths", contractArrMin(1, contractReachPath)), contractReq("paths_more", contractInt),
+	)
+	contractReach = contractDetail(
+		contractObj(
+			contractReq("identity", contractIdentitySubject),
+			contractReq("access_key", contractNullable(contractObj(contractReq("id", contractNonEmpty),
+				contractReq("lifecycle", contractNonEmpty), contractReq("last_used_at", contractNullable(contractTime))))),
+			contractReq("claim", contractConst("configured_path")),
+			contractReq("claim_text", contractNonEmpty),
+			contractReq("assume_hops", contractInt),
+			contractReq("principals", contractArrMin(1, contractObj(
+				contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty),
+				contractReq("kind", contractIdentityKind), contractReq("arn", contractNonEmpty),
+				contractReq("account", contractStr), contractReq("depth", contractInt),
+				contractReq("path", contractArrMin(1, contractReachStep)),
+				contractReq("groups", contractArr(contractReachGroup)),
+				contractReq("boundary", contractNullable(contractReachPolicy)),
+			))),
+			contractReq("resources", contractArr(contractReachResource)),
+			contractReq("summary", contractObj(
+				contractReq("resources", contractInt), contractReq("crown_jewels", contractInt),
+				contractReq("highlighted", contractInt), contractReq("by_class", contractAnyValue),
+				contractReq("denied", contractInt), contractReq("outside_boundary", contractInt),
+				contractReq("restricted", contractInt),
+			)),
+			contractReq("truncated", contractNullable(contractObj(contractReq("bound_by",
+				contractEnum("assume_hops", "nodes", "resources", "time"))))),
+			contractReq("limitations", contractArrMin(1, contractObj(contractReq("code", contractNonEmpty),
+				contractReq("text", contractNonEmpty)))),
+		),
+		contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
+	)
+)
+
 /* ---------------------------- external principals -------------------------- */
 
 // A recorded resolution (§2.12, §5.3; D-87): the same object on the detail
@@ -1125,7 +1214,21 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("remediation", contractRemediationCapabilities),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
+	// C3: reach, the action classifier and the crown-jewel tag (260).
+	contractOpt("reach", contractReachCapabilities),
 )))
+
+// The /capabilities reach block (C3).
+var contractReachCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("route", contractNonEmpty), contractReq("claim", contractEnum("configured_path")),
+	contractReq("action_classes", contractArrMin(6, contractEnum("unknown", "read", "write", "delete", "permissions", "credentials"))),
+	contractReq("action_reference", contractNonEmpty), contractReq("assume_hops_max", contractInt),
+	contractReq("crown_jewel_tag", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("default", contractNonEmpty), contractReq("source", contractEnum("aws_tag")),
+	)),
+)
 
 // A /capabilities source: one delivering source and its silence state (W1).
 var contractSourceHeartbeat = contractObj(
