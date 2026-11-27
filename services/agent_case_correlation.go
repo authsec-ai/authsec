@@ -26,10 +26,15 @@ import (
 //     credentials (DECISION C5-2);
 //   - weak: the same identity (role or user) or the same workload only.
 //
-// Joining: only strong joins automatically; medium joins with its confidence
-// recorded on the membership (agent_case_alert.join_strength = 'medium');
-// weak never joins: the alert opens its own case, linked "related" to the
-// other (agent_case_link.reason = 'weak_indicator'). Every membership records
+// Joining: only strong joins automatically. Medium never joins by itself
+// (§6.6 as revised): the alert opens its own case and the tie is recorded as
+// a suggested link between the other case and the alert
+// (agent_case_suggestion, migration 286, with the matched indicators as its
+// reason), which an operator accepts (the alert joins that case,
+// join_strength 'medium', added_by the operator) or rejects (never suggested
+// again for the pair). Weak never joins: the alert opens its own case, linked
+// "related" to the other (agent_case_link.reason = 'weak_indicator'). Every
+// membership records
 // the indicators that matched (agent_case_alert.matched), so the case shows
 // why each alert is in it. The success-after-attempts split stays (a success
 // joining an attempts-only case opens a new one, linked related, reason
@@ -53,13 +58,19 @@ import (
 //   - C5-3: a session key is strong only when complete: "key:<id>", or
 //     "sess:<issuer>/<name>@<issue time>" with a name and an issue time. A
 //     principal ARN alone ("principal:", "unknown") is the identity: weak.
-//   - C5-4: of several candidates the strongest wins, then the most recently
-//     active; a new case links "related" to at most agentCaseWeakLinks weak
-//     candidates (the most recently active).
-//   - C5-5: the case's confidence is the weakest automatic join among its
-//     alerts: medium if any alert joined on medium, unrecorded if any alert
-//     was placed before 285 (none medium), else strong. A person's move is
-//     the person's decision and does not lower it.
+//   - C5-4: the most recently active strong candidate is joined; without
+//     one, the alert opens a case that is suggested to at most
+//     agentCaseWeakLinks medium candidates and linked "related" to at most
+//     agentCaseWeakLinks weak ones (the most recently active).
+//   - C5-5: the case's confidence is the weakest join among its alerts:
+//     medium if any alert joined through an accepted medium suggestion,
+//     unrecorded if any alert was placed before 285 (none medium), else
+//     strong. A person's plain move is the person's decision and does not
+//     lower it.
+//   - C5-9: a suggestion is per (case, alert) pair and decided once; a
+//     rejected pair is never suggested again (UNIQUE in 286). Accepting moves
+//     the alert from the case it opened; a case the move leaves empty is
+//     closed as a duplicate of the accepting case by the operator.
 
 // Join strengths (agent_case_alert.join_strength) and indicator strengths.
 const (
@@ -299,7 +310,7 @@ func AgentCaseWhy(joinStrength string, matched []string) string {
 		what = "a shared indicator"
 	}
 	if joinStrength == AgentCaseJoinMedium {
-		return fmt.Sprintf("Joined with medium confidence: %s.", what)
+		return fmt.Sprintf("Joined with medium confidence, a suggested link an operator accepted: %s.", what)
 	}
 	return fmt.Sprintf("Joined on a strong indicator: %s.", what)
 }
@@ -358,20 +369,21 @@ func bestAgentCaseMatches(a agentCaseSignals, cands []agentCaseCandidate, member
 }
 
 // chooseAgentCaseMatch picks the case an alert joins (DECISION C5-4): the
-// most recently active strong candidate, else the most recently active
-// medium one; and the weak candidates a new case links to.
-func chooseAgentCaseMatch(ms []agentCaseCandidateMatch) (join *agentCaseCandidateMatch, weak []agentCaseCandidateMatch) {
-	for _, want := range []string{AgentCaseStrengthStrong, AgentCaseStrengthMedium} {
-		for i := range ms {
-			if ms[i].Strength == want {
-				return &ms[i], nil
-			}
+// most recently active strong candidate. Without one, the medium candidates
+// the new case is suggested to and the weak ones it links to.
+func chooseAgentCaseMatch(ms []agentCaseCandidateMatch) (join *agentCaseCandidateMatch, medium, weak []agentCaseCandidateMatch) {
+	for i := range ms {
+		if ms[i].Strength == AgentCaseStrengthStrong {
+			return &ms[i], nil, nil
 		}
 	}
 	for _, m := range ms {
-		if m.Strength == AgentCaseStrengthWeak && len(weak) < agentCaseWeakLinks {
+		switch {
+		case m.Strength == AgentCaseStrengthMedium && len(medium) < agentCaseWeakLinks:
+			medium = append(medium, m)
+		case m.Strength == AgentCaseStrengthWeak && len(weak) < agentCaseWeakLinks:
 			weak = append(weak, m)
 		}
 	}
-	return nil, weak
+	return nil, medium, weak
 }

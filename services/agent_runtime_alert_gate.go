@@ -26,8 +26,9 @@ const (
 	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
-	// (271) and correlation with confidence (285, SecOps C5).
-	AgentCasesSchemaHead = "186, 193, 271, 285"
+	// (271), correlation with confidence (285) and suggested links (286,
+	// SecOps C5).
+	AgentCasesSchemaHead = "186, 193, 271, 285, 286"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -45,7 +46,7 @@ var agentAlertsSchemaRelations = []string{"agent_alert", "agent_alert_siem_endpo
 	"agent_alert_transition", "agent_alert_suppression", "agent_detect_state", "agent_guardduty_finding", "agent_indicator_feed"}
 
 var agentCasesSchemaRelations = []string{"agent_alert", "agent_case", "agent_case_alert", "agent_case_link",
-	"agent_case_note", "agent_case_evidence"}
+	"agent_case_note", "agent_case_evidence", "agent_case_suggestion"}
 
 var agentRuntimeSchemaRelations = []string{"cloud_trail_cursor", "cloud_trail_seen_event", "agent_suggestion", "agent_finding",
 	"agent_event_stream", "agent_event_seen"}
@@ -180,18 +181,20 @@ func AgentCasesCapabilities(db *gorm.DB) map[string]any {
 func AgentCaseCorrelationCapabilities(db *gorm.DB) map[string]any {
 	ok, reason := AgentCasesStatus(db)
 	return map[string]any{
-		"available":        ok,
-		"reason":           nullable(reason),
-		"strengths":        []string{AgentCaseStrengthStrong, AgentCaseStrengthMedium, AgentCaseStrengthWeak},
-		"auto_join":        []string{AgentCaseStrengthStrong},
-		"recorded_join":    []string{AgentCaseStrengthMedium},
-		"weak":             "related_link",
-		"split_rule":       AgentCaseLinkReasonSuccessAfterAttempts,
-		"one_per_attacker": false,
-		"timeline_route":   "/api/iga/v1/agent-runtime/cases/:id/timeline",
-		"reach_route":      "/api/iga/v1/agent-runtime/cases/:id/reach",
-		"reach_claim":      "configured_path",
-		"export_format":    AgentCaseExportFormat,
+		"available":         ok,
+		"reason":            nullable(reason),
+		"strengths":         []string{AgentCaseStrengthStrong, AgentCaseStrengthMedium, AgentCaseStrengthWeak},
+		"auto_join":         []string{AgentCaseStrengthStrong},
+		"suggested_link":    []string{AgentCaseStrengthMedium},
+		"suggestion_states": []string{AgentCaseSuggestionPending, AgentCaseSuggestionAccepted, AgentCaseSuggestionRejected},
+		"suggestions_route": "/api/iga/v1/agent-runtime/cases/:id/suggestions",
+		"weak":              "related_link",
+		"split_rule":        AgentCaseLinkReasonSuccessAfterAttempts,
+		"one_per_attacker":  false,
+		"timeline_route":    "/api/iga/v1/agent-runtime/cases/:id/timeline",
+		"reach_route":       "/api/iga/v1/agent-runtime/cases/:id/reach",
+		"reach_claim":       "configured_path",
+		"export_format":     AgentCaseExportFormat,
 	}
 }
 
