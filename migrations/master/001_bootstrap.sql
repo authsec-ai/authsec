@@ -16868,3 +16868,27 @@ CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_conta
 
 -- 244: agent_alert.subject_label admits 'possible_ai_workload' again (170 and
 -- 243 above carry it; nothing further to apply on a fresh database).
+
+-- ============================================================================
+-- 245: workspace-qualified keys for iga_agent_instances.cloud_identity_id and
+-- iga_snapshot_hold.release_approval_id (AS-199). Mirrored from
+-- migrations/master/245_secops_workspace_keys.sql (no rows to backfill here).
+-- ============================================================================
+ALTER TABLE public.iga_agent_instances ADD COLUMN IF NOT EXISTS connector_id uuid;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_agent_instances'::regclass
+                      AND conname = 'iga_agent_instances_cloud_identity_fkey') THEN
+        ALTER TABLE public.iga_agent_instances ADD CONSTRAINT iga_agent_instances_cloud_identity_fkey
+            FOREIGN KEY (workspace_id, connector_id, cloud_identity_id)
+            REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (cloud_identity_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_snapshot_hold'::regclass
+                      AND conname = 'iga_snapshot_hold_release_approval_fkey') THEN
+        ALTER TABLE public.iga_snapshot_hold ADD CONSTRAINT iga_snapshot_hold_release_approval_fkey
+            FOREIGN KEY (workspace_id, release_approval_id)
+            REFERENCES public.iga_history_approval (workspace_id, id);
+    END IF;
+END $$;
