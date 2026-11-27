@@ -12,6 +12,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/agentcontain"
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsbroker"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -534,5 +535,81 @@ func TestC7CutoffTakesTheMeasuredSkew(t *testing.T) {
 	w.post(t, c7Denied(c4Rec("c7-skew-late", got.ProofCutoffAt.Add(time.Minute), "s3.amazonaws.com", "GetObject", sess, nil), c7DenyMsg(policy)))
 	if v := l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofProven {
 		t.Fatalf("after the measured cutoff: proven, got %s", v.ProofState)
+	}
+}
+
+/* --------------------- C7-3 reverted: the policy must be named --------------------- */
+
+// A refusal from the right scope, after the cutoff, of an action the role did
+// successfully before, that reports an explicit deny WITHOUT naming the
+// stop's policy, or no reason at all, never proves the stop: it is recorded
+// on the stop ("refused, policy not named", with its evidence id) and the
+// stop is inconclusive; a later refusal naming the policy still proves it.
+func TestC7RefusalNotNamingThePolicyLeavesTheStopInconclusive(t *testing.T) {
+	w := c7Setup(t, "c7-not-named")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	sess := w.roleSession(a.roleARN, a.roleID, "worker", "ASIAC7NOTNAMED000001", now.Add(-2*time.Hour))
+	w.post(t, c4Rec("c7-nn-get-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "GetObject", sess, nil))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelIdentity, Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	w.post(t,
+		c7Denied(c4Rec("c7-nn-unnamed", after, "s3.amazonaws.com", "GetObject", sess, nil),
+			"User: x is not authorized to perform: s3:GetObject with an explicit deny in an identity-based policy"),
+		c7Denied(c4Rec("c7-nn-no-reason", after.Add(time.Second), "s3.amazonaws.com", "GetObject", sess, nil), "Access Denied"))
+	v := l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofUnproven || v.VerifiedAt != nil || v.Scope.Result != services.ScopeInconclusive {
+		t.Fatalf("not proof: inconclusive, got %s %s", v.ProofState, v.Scope.Result)
+	}
+	ids := strings.Join(v.ProofEvidenceIDs, ",")
+	if !strings.Contains(ids, "c7-nn-unnamed") || !strings.Contains(ids, "c7-nn-no-reason") ||
+		!strings.Contains(string(v.Verification), `"refused_policy_not_named"`) {
+		t.Fatalf("the refusals are recorded on the stop with their evidence ids: %s %s", ids, v.Verification)
+	}
+	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	w.post(t, c7Denied(c4Rec("c7-nn-named", after.Add(time.Minute), "s3.amazonaws.com", "GetObject", sess, nil), c7DenyMsg(policy)))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofProven || strings.Join(v.ProofEvidenceIDs, ",") != "c7-nn-named,c7-nn-get-ok" {
+		t.Fatalf("a later refusal naming the policy proves it: %s %v", v.ProofState, v.ProofEvidenceIDs)
+	}
+}
+
+// A refusal of the role WITHOUT the agent's SourceIdentity never proves a
+// source_identity stop, even when it names the stop's policy; the agent's
+// own session refused naming it does.
+func TestC7SourceIdentityStopNeedsTheAgentsSession(t *testing.T) {
+	w := c7Setup(t, "c7-source")
+	l, a, ctx := w.l, w.a, context.Background()
+	p3exec(t, l.db, `INSERT INTO iga_gov_runtime_broker_role (workspace_id, connector_id, account_id, role_arn, created_by)
+		VALUES (?, ?, '111111111111', ?, ?)`, a.g.ws, a.g.conn, a.roleARN, a.g.author)
+	now := time.Now().UTC()
+	plain := w.roleSession(a.roleARN, a.roleID, "workload", "ASIAC7PLAINSESSION01", now.Add(-2*time.Hour))
+	agent := w.roleSession(a.roleARN, a.roleID, "authsec-agent", "ASIAC7AGENTSESSION01", now.Add(-2*time.Hour))
+	agent["sessionContext"].(map[string]any)["sourceIdentity"] = awsbroker.BrokerSourceIdentity(a.g.author.String(), "agent-c7")
+	w.post(t, c4Rec("c7-si-get-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "GetObject", agent, nil))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelSourceIdentity, Target: "agent-c7", Reason: "agent misbehaving"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateContained || got.ProofState != agentcontain.ProofApplied {
+		t.Fatalf("applied: %s %s %s", got.State, got.ProofState, got.StateReason)
+	}
+	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	w.post(t, c7Denied(c4Rec("c7-si-plain-denied", after, "s3.amazonaws.com", "GetObject", plain, nil), c7DenyMsg(policy)))
+	v := l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofApplied || !strings.Contains(string(v.Verification), "out_of_scope") {
+		t.Fatalf("a refusal of the role without the agent's SourceIdentity proved the stop: %s %s", v.ProofState, v.Verification)
+	}
+	w.post(t, c7Denied(c4Rec("c7-si-agent-denied", after.Add(time.Minute), "s3.amazonaws.com", "GetObject", agent, nil), c7DenyMsg(policy)))
+	if v = l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofProven || v.ProofEvidenceIDs[0] != "c7-si-agent-denied" {
+		t.Fatalf("the agent's session refused naming the policy proves it: %s %v", v.ProofState, v.ProofEvidenceIDs)
 	}
 }

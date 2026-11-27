@@ -395,6 +395,8 @@ func TestContainW2NarrowReleasesTheWiderOnceProven(t *testing.T) {
 	if len(nv.Holds) != 1 || nv.Holds[0].CaseID != caseA {
 		t.Fatalf("the narrower one takes over the holds: %+v", nv.Holds)
 	}
+	// C7: the model call succeeded for the role before the stop.
+	l.priorSuccess(a.g.ws, narrow.ID, "model-ok-before", agentruntime.SourceBedrock, "Converse")
 	l.refusal(a.g.ws, narrow.ID, agentcontain.ContainPolicyName(a.roleID, narrow.ID), "model-denied", got.ContainedAt.Add(8*time.Minute),
 		agentruntime.SourceBedrock, "Converse")
 	if nv = l.get(a.g.ws, narrow.ID); nv.ProofState != agentcontain.ProofProven {
