@@ -907,7 +907,8 @@ func mergeByAgent(rows []*AWSAgentView) []*AWSAgentView {
 			out = append(out, r)
 			continue
 		}
-		if r.rank > lead.rank {
+		if r.rank > lead.rank || (r.rank == lead.rank && len(r.cwIDs) > 0 && len(lead.cwIDs) > 0 &&
+			r.cwIDs[0].String() < lead.cwIDs[0].String()) {
 			// The stronger row leads; keep the merged list's slot.
 			*lead, *r = *r, *lead
 		}
@@ -1020,10 +1021,13 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 	default:
 		v.Label = agentruntime.LabelPossibleAIWorkload
 	}
-	// Which row leads a merged agent: the provider's own agent, then a
-	// classified workload, then anything else.
+	// Which row leads a merged agent: a Bedrock agent, an AgentCore runtime,
+	// then a classified workload, then anything else; equal ranks by the
+	// lower cloud_workload id, so the lead never depends on read order.
 	switch {
-	case providerNativeKind(w.RuntimeKind):
+	case w.RuntimeKind == models.WorkloadBedrockAgent:
+		v.rank = 4
+	case w.RuntimeKind == models.WorkloadBedrockAgentCoreRT:
 		v.rank = 3
 	case w.isAgent():
 		v.rank = 2
