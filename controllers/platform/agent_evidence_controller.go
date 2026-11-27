@@ -32,7 +32,7 @@ import (
 //	POST /agent-runtime/azure/connectors/:id/ingest   (secret shown once)      discovery:admin
 //	DELETE /agent-runtime/azure/connectors/:id/ingest                          discovery:admin
 //	GET  /coverage/capabilities?scope=&capability=&state=                      read
-//	GET  /coverage/sources                                                     read
+//	GET  /coverage/sources   (data: heartbeats; aws: per connection/region/source; rules)  read
 //	PUT  /coverage/capabilities/:id/declare  {reason}                          governance:enforce (tier 3 request)
 //	POST /coverage/declarations/:id/approve  {reason}                          governance:approve (second person)
 //	POST /coverage/declarations/:id/reject   {reason}                          governance:approve (second person)
@@ -397,18 +397,23 @@ func (ctl *AgentEvidenceController) ListCapabilities(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": rows})
 }
 
-// ListSources handles GET /coverage/sources.
+// ListSources handles GET /coverage/sources: the unified coverage read
+// (SecOps A2, DECISION A2-1). data is W1's heartbeat list, unchanged; aws is
+// every AWS connection's sources per region (state and measured skew) and
+// rules every detection rule's state with the reason, each with its own
+// available/reason. One workspace transaction.
 func (ctl *AgentEvidenceController) ListSources(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	rows, err := services.NewAgentCoverageService(ctl.db()).Sources(c.Request.Context(), ws)
+	// TENANT-EXEMPT: not a statement: the report runs every statement in the token workspace's RLS transaction.
+	rep, err := services.SourceCoverageReport(c.Request.Context(), ctl.db(), ws, time.Now().UTC())
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows})
+	c.JSON(http.StatusOK, gin.H{"data": rep.Heartbeats, "aws": rep.AWS, "rules": rep.Rules})
 }
 
 type coverageReasonBody struct {
