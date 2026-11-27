@@ -55,8 +55,9 @@ func EventStreamStackParameters(endpointURL, placeholder string, connectorID uui
 // the template and in the create/rotate response.
 func EventStreamNotes() []string {
 	return []string{
-		"Deploy the stack in every region to watch (a StackSet works) and in us-east-1, where IAM, STS and other global-service events arrive.",
-		"A CloudTrail trail must log management events (read and write) in each region: set CreateTrail=true in ONE region's stack (the trail is multi-region), or keep your own trail. In a StackSet, CreateTrail=true in every region creates a duplicate, separately charged trail per region: deploy with false and override it in one region.",
+		"Deploy the stack in every region to watch and in us-east-1, where IAM, STS and other global-service events arrive; the StackSet option (variant=stackset) does this from one launch.",
+		"A CloudTrail trail must log management events (read and write) in each region: set CreateTrail=true in EXACTLY ONE region's stack (the trail is multi-region), or keep your own trail. Every other stack with CreateTrail=true creates a duplicate, separately charged trail. The StackSet option creates the one trail itself and deploys every region with CreateTrail=false.",
+		"GuardDuty findings are optional (ForwardGuardDutyFindings=true): a separate rule forwards them to the same endpoint; GuardDuty must be enabled in the region.",
 		"Read-only calls such as Converse, InvokeModel and GetSecretValue reach EventBridge only because the rule's state is ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS.",
 		"Data events (Bedrock agents runtime, bedrock-mantle, AgentCore, S3) are off by default and charged by CloudTrail per event; S3 object events can be the largest cost. On your own trail, add the selectors yourself.",
 		"The bedrock-mantle event source and data resource type are UNVERIFIED: the stack takes both as parameters.",
@@ -71,6 +72,9 @@ func EventStreamNotes() []string {
 
 // EventStreamTemplateDoc is GET .../event-stream/template.
 type EventStreamTemplateDoc struct {
+	// Variant is region (one region's stack, the default) or stackset (the
+	// launcher deploying it to every enabled region).
+	Variant         string         `json:"variant"`
 	TemplateVersion string         `json:"template_version"`
 	FileName        string         `json:"file_name"`
 	Template        string         `json:"template"`
@@ -78,16 +82,44 @@ type EventStreamTemplateDoc struct {
 	Notes           []string       `json:"notes"`
 }
 
-// EventStreamTemplate returns the stack with the connector's parameters (the
-// secret as a placeholder).
+// ErrEventStreamVariant is an unknown ?variant=.
+var ErrEventStreamVariant = errors.New("variant must be region or stackset")
+
+// EventStreamTemplate returns the per-region stack with the connector's
+// parameters (the secret as a placeholder).
 func EventStreamTemplate(connectorID uuid.UUID) EventStreamTemplateDoc {
-	return EventStreamTemplateDoc{
-		TemplateVersion: awsdiscovery.AgentRuntimeTemplateVersion,
-		FileName:        awsdiscovery.AgentEventStreamTemplateFile,
-		Template:        awsdiscovery.AgentEventStreamTemplate,
-		Parameters:      EventStreamStackParameters(AgentEventIngestURL(), "", connectorID),
-		Notes:           EventStreamNotes(),
+	doc, _ := EventStreamTemplateVariant(connectorID, awsdiscovery.EventStreamVariantRegion)
+	return doc
+}
+
+// EventStreamTemplateVariant returns a variant's template with the
+// connector's parameters (the secret as a placeholder). "" is region.
+func EventStreamTemplateVariant(connectorID uuid.UUID, variant string) (EventStreamTemplateDoc, error) {
+	switch strings.ToLower(strings.TrimSpace(variant)) {
+	case "", awsdiscovery.EventStreamVariantRegion:
+		return EventStreamTemplateDoc{
+			Variant:         awsdiscovery.EventStreamVariantRegion,
+			TemplateVersion: awsdiscovery.AgentEventStreamTemplateVersion,
+			FileName:        awsdiscovery.AgentEventStreamTemplateFile,
+			Template:        awsdiscovery.AgentEventStreamTemplate,
+			Parameters:      EventStreamStackParameters(AgentEventIngestURL(), "", connectorID),
+			Notes:           EventStreamNotes(),
+		}, nil
+	case awsdiscovery.EventStreamVariantStackSet:
+		member := ""
+		if cfg, err := LoadAWSCallbackConfig(); err == nil {
+			member = cfg.EventStreamTemplateURLFor(awsdiscovery.EventStreamVariantRegion)
+		}
+		return EventStreamTemplateDoc{
+			Variant:         awsdiscovery.EventStreamVariantStackSet,
+			TemplateVersion: awsdiscovery.AgentEventStreamTemplateVersion,
+			FileName:        awsdiscovery.AgentEventStreamStackSetTemplateFile,
+			Template:        awsdiscovery.AgentEventStreamStackSetTemplate,
+			Parameters:      EventStreamStackSetParameters(AgentEventIngestURL(), member, "", connectorID),
+			Notes:           EventStreamDeployNotes(),
+		}, nil
 	}
+	return EventStreamTemplateDoc{}, ErrEventStreamVariant
 }
 
 /* --------------------------- tag-gated model access ----------------------- */

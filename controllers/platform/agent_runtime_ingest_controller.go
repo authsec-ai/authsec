@@ -36,6 +36,11 @@ import (
 //	GET    /authsec/discovery/aws/connectors/:id/event-stream           discovery:read
 //	DELETE /authsec/discovery/aws/connectors/:id/event-stream           discovery:admin
 //	GET    /authsec/discovery/aws/connectors/:id/event-stream/template  discovery:read
+//
+// SecOps C1 extends these (no parallel API): GET and POST .../event-stream
+// carry a deploy block (Quick Create links for the StackSet launcher and the
+// single-region stack, ?launch_region=, default us-east-1) and GET carries
+// the per-region delivery state; .../template takes ?variant=region|stackset.
 //	GET    /authsec/discovery/aws/templates/model-access?mode=&form=    discovery:read
 //
 // Another workspace's connector is 404, like an absent one.
@@ -212,6 +217,11 @@ func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 		d := time.Duration(*body.SilentAfterMinutes) * time.Minute
 		silentAfter = &d
 	}
+	launch, lerr := services.NormalizeLaunchRegion(c.Query("launch_region"))
+	if lerr != nil {
+		awsP2Error(c, http.StatusUnprocessableEntity, "invalid_parameter", lerr.Error(), gin.H{"parameter": "launch_region"})
+		return
+	}
 	view, secret, rotated, err := ctl.svc.EnableOrRotate(c.Request.Context(), ws, id, actor, silentAfter)
 	if err != nil {
 		eventStreamError(c, err)
@@ -225,7 +235,12 @@ func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 	auditAdminMutation(c, ws.String(), action, "cloud_connector", id.String(), http.StatusOK, nil, view)
 
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, eventStreamCreatedBody(view, secret, rotated, id, time.Now().UTC()))
+	resp := eventStreamCreatedBody(view, secret, rotated, id, time.Now().UTC())
+	// The deploy links carry no secret; their parameter list names the
+	// secret by the same placeholder as the rest of this response.
+	resp["data"].(gin.H)["cloudformation"].(gin.H)["deploy"] =
+		services.BuildEventStreamDeploy(id, launch, services.EventStreamSecretInResponse)
+	c.JSON(http.StatusOK, resp)
 }
 
 // eventStreamCreatedBody is the create/rotate response. The secret is in
@@ -251,11 +266,26 @@ func eventStreamCreatedBody(view services.AgentEventStreamView, secret string, r
 	}
 }
 
+// eventStreamRead is GET .../event-stream: the stream's view (its fields
+// unchanged at the top level), the per-region delivery state and the deploy
+// links (SecOps C1).
+type eventStreamRead struct {
+	services.AgentEventStreamView
+	Delivery services.StreamDelivery    `json:"delivery"`
+	Deploy   services.EventStreamDeploy `json:"deploy"`
+}
+
 // GetEventStream handles GET .../aws/connectors/:id/event-stream: the
-// stream's state, counters and whether it is silent (and since when).
+// stream's state, counters and whether it is silent (and since when), each
+// region's delivery state, and how to deploy it (?launch_region=).
 func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 	ws, id, _, ok := ctl.eventStreamTarget(c)
 	if !ok {
+		return
+	}
+	launch, lerr := services.NormalizeLaunchRegion(c.Query("launch_region"))
+	if lerr != nil {
+		awsP2Error(c, http.StatusUnprocessableEntity, "invalid_parameter", lerr.Error(), gin.H{"parameter": "launch_region"})
 		return
 	}
 	view, err := ctl.svc.Get(c.Request.Context(), ws, id)
@@ -263,7 +293,14 @@ func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 		eventStreamError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": view, "meta": gin.H{"as_of": time.Now().UTC()}})
+	delivery, err := ctl.svc.Delivery(c.Request.Context(), ws, id)
+	if err != nil {
+		eventStreamError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": eventStreamRead{
+		AgentEventStreamView: view, Delivery: delivery, Deploy: services.BuildEventStreamDeploy(id, launch, ""),
+	}, "meta": gin.H{"as_of": time.Now().UTC()}})
 }
 
 // RevokeEventStream handles DELETE .../aws/connectors/:id/event-stream: the
@@ -296,7 +333,11 @@ func (ctl *AgentRuntimeIngestController) GetEventStreamTemplate(c *gin.Context) 
 		eventStreamError(c, err)
 		return
 	}
-	doc := services.EventStreamTemplate(id)
+	doc, verr := services.EventStreamTemplateVariant(id, c.Query("variant"))
+	if verr != nil {
+		awsP2Error(c, http.StatusUnprocessableEntity, "invalid_parameter", verr.Error(), gin.H{"parameter": "variant"})
+		return
+	}
 	if strings.EqualFold(c.Query("format"), "yaml") {
 		c.Header("Content-Disposition", `attachment; filename="`+doc.FileName+`"`)
 		c.Data(http.StatusOK, "application/x-yaml; charset=utf-8", []byte(doc.Template))

@@ -13,6 +13,12 @@ package services
 //   - W3 cases pin their evidence in W1's store (pin_count), so retention
 //     keeps it.
 //   - W2's platform stop raises an ask (see recordContainment).
+//
+// Batch 3 (secops/b3-integration):
+//
+//   - C1's stream ingest hands GuardDuty findings to C4's processor
+//     (SetGuardDutyFindingSink <- NewGuardDutyFindingSink; installed only
+//     here, the ingest has no other GuardDuty consumer).
 
 import (
 	"strings"
@@ -28,6 +34,7 @@ func InstallSecOpsWiring(db *gorm.DB) {
 	SetGatewayHoldAsker(secopsGatewayHoldAsks{})
 	SetRemediationGatewayRules(secopsGatewayRules{svc: AgentGatewayServiceFor(db)})
 	SetAgentCaseEvidencePinner(secopsCaseEvidencePins{})
+	SetGuardDutyFindingSink(NewGuardDutyFindingSink(db))
 }
 
 // secopsAskChoices turns plain choice labels into ask choices with stable ids.

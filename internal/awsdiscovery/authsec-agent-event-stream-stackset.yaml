@@ -1,0 +1,649 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  AuthSec agent runtime event stream, every region from one launch - deploys
+  the AuthSec event stream stack (authsec-agent-event-stream.yaml) to every
+  enabled region of this account through a self-managed StackSet, and
+  optionally creates the one multi-region CloudTrail trail the stream needs.
+  It reads nothing and changes nothing in your account beyond the resources
+  below and the stack instances the StackSet creates.
+
+# HOW IT WORKS. Launch this stack ONCE, in one region (us-east-1 is a good
+# choice: global-service events such as IAM and STS reach EventBridge there).
+#   1. A small Lambda function (AuthSecStreamRegionPlan) lists the regions
+#      enabled in this account (ec2:DescribeRegions; opt-in regions you have
+#      not enabled are not listed), or checks the list you give in Regions.
+#      The launch region is always included. It runs only when this stack is
+#      created or updated.
+#   2. Two IAM roles let CloudFormation run the StackSet in this account
+#      (self-managed permissions): an administration role that may only
+#      assume the execution role, and an execution role that may only create,
+#      change and delete the event stream's own resources.
+#   3. The StackSet deploys the event stream stack to every planned region,
+#      with CreateTrail=false in EVERY region: the trail, when you ask for one,
+#      is created here, once, in the launch region (no duplicate trails).
+#
+# EXISTING PER-REGION STACKS. A region where you already deployed the event
+# stream stack yourself (same connector) already has the rule
+# AuthSecAgentRuntime-<connector>; the StackSet's instance in that region
+# fails with a name conflict while every other region is deployed (the
+# failure tolerance is 100%). Delete the old stack in that region, then
+# update this stack, or leave that region out with Regions.
+#
+# NEW REGIONS. A region you enable later is not added by itself: update this
+# stack (for example with the same parameters and RegionsRevision changed) to
+# plan again.
+#
+# THE SECRET. EventSecret is the aev_ secret AuthSec showed once when you
+# turned the stream on. It is NoEcho and never part of the launch link: paste
+# it into the parameter in the CloudFormation console. The StackSet passes it
+# to every region's stack (also NoEcho there).
+#
+# DELIVERY TIME. AuthSec measures how long events take to arrive, per region
+# (Coverage). This template promises no delivery time.
+#
+# COST: as the event stream stack (EventBridge API destination invocations,
+# CloudTrail data events if chosen, one dead-letter queue and alarm per
+# region), plus this stack's Lambda function, invoked once per create or
+# update.
+
+Metadata:
+  AuthSec:
+    TemplateVersion: '2026-11-27'
+    Kind: agent-event-stream-stackset
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Filled in by AuthSec - do not change
+        Parameters:
+          - EndpointUrl
+          - ConnectorId
+          - MemberTemplateUrl
+      - Label:
+          default: The event secret (paste it; never in the link)
+        Parameters:
+          - EventSecret
+      - Label:
+          default: Regions
+        Parameters:
+          - Regions
+          - RegionsRevision
+      - Label:
+          default: Trail (created once, in this region)
+        Parameters:
+          - CreateTrail
+          - DataEventsBedrockAgents
+          - DataEventsAgentCore
+          - DataEventsS3
+      - Label:
+          default: Delivery
+        Parameters:
+          - ForwardAllManagementEvents
+          - ForwardGuardDutyFindings
+          - InvocationRateLimit
+          - MantleEventSource
+
+Parameters:
+
+  EndpointUrl:
+    Type: String
+    Description: >-
+      The AuthSec ingest endpoint (https://.../authsec/ingest/aws/events).
+      Filled in by AuthSec.
+    AllowedPattern: '^https://[^\s]+/authsec/ingest/aws/events$'
+    ConstraintDescription: must be the https endpoint shown in the AuthSec console.
+
+  EventSecret:
+    Type: String
+    NoEcho: true
+    Description: >-
+      The event secret AuthSec showed when you turned the stream on (starts
+      with aev_). Paste it here; it is never part of the launch link.
+    AllowedPattern: '^aev_[A-Za-z0-9_-]{43}$'
+    ConstraintDescription: must be the aev_ secret shown in the AuthSec console.
+
+  ConnectorId:
+    Type: String
+    Description: The AuthSec connector this account is connected as. Used in names and tags only.
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be the connector id shown in the AuthSec console.
+
+  MemberTemplateUrl:
+    Type: String
+    Description: >-
+      The S3 URL of the per-region event stream template the StackSet
+      deploys. Filled in by AuthSec.
+    AllowedPattern: '^https://[A-Za-z0-9.-]*s3[A-Za-z0-9.-]*\.amazonaws\.com/[^\s]+\.yaml$'
+    ConstraintDescription: must be the https S3 URL of the AuthSec event stream template.
+
+  Regions:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Empty (recommended): every region enabled in this account. Or a comma
+      separated list of regions; each must be enabled in this account. The
+      launch region is always included.
+
+  RegionsRevision:
+    Type: String
+    Default: '1'
+    AllowedPattern: '^[A-Za-z0-9._-]{1,32}$'
+    Description: >-
+      Change it (for example 1 -> 2) on a stack update to list the enabled
+      regions again, after you enabled a new region.
+
+  CreateTrail:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' creates ONE multi-region trail (and its S3 bucket), here, logging
+      all management events plus the data events chosen below. 'false' reuses
+      a trail you already have, which must log management events (read and
+      write) in every region. The StackSet never creates a trail in another
+      region.
+
+  DataEventsBedrockAgents:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Log Bedrock agents runtime data events on the created trail. Charged per
+      event by CloudTrail.
+
+  DataEventsAgentCore:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Log Bedrock AgentCore data events on the created trail. Charged per
+      event by CloudTrail.
+
+  DataEventsS3:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Log S3 object-level data events for every bucket on the created trail.
+      This can be by far the most expensive option on a busy account.
+
+  ForwardAllManagementEvents:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Passed to every region's stack: 'true' forwards every CloudTrail
+      management event; 'false' only the model endpoints and the calls
+      AuthSec's detections read.
+
+  ForwardGuardDutyFindings:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Passed to every region's stack: 'true' adds the separate rule
+      forwarding GuardDuty findings (needs GuardDuty enabled in the region).
+
+  InvocationRateLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 300
+    Description: The most events per second each region's EventBridge sends to AuthSec.
+
+  # UNVERIFIED, as in the per-region template.
+  MantleEventSource:
+    Type: String
+    Default: bedrock-mantle.amazonaws.com
+    AllowedPattern: '^[a-z0-9.-]+\.amazonaws\.com$'
+    Description: The eventSource of bedrock-mantle calls in CloudTrail (UNVERIFIED default).
+
+Conditions:
+
+  CreateTrailCond: !Equals [!Ref CreateTrail, 'true']
+  BedrockAgentsCond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsBedrockAgents, 'true']]
+  AgentCoreCond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsAgentCore, 'true']]
+  S3Cond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsS3, 'true']]
+
+Resources:
+
+  # ------------------------------------------------------------------ trail
+  # The ONE trail, in the launch region. Same shape as the per-region
+  # template's trail (which every StackSet instance leaves off).
+
+  AuthSecTrailBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateTrailCond
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTrailLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  AuthSecTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateTrailCond
+    Properties:
+      Bucket: !Ref AuthSecTrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuthSecTrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/AuthSecAgentRuntime-${ConnectorId}'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${AuthSecTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/AuthSecAgentRuntime-${ConnectorId}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AuthSecTrailBucket.Arn
+              - !Sub '${AuthSecTrailBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  AuthSecTrail:
+    Type: AWS::CloudTrail::Trail
+    Condition: CreateTrailCond
+    DependsOn: AuthSecTrailBucketPolicy
+    Properties:
+      TrailName: !Sub 'AuthSecAgentRuntime-${ConnectorId}'
+      S3BucketName: !Ref AuthSecTrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      AdvancedEventSelectors:
+        - Name: Management events
+          FieldSelectors:
+            - Field: eventCategory
+              Equals: [Management]
+        - !If
+          - BedrockAgentsCond
+          - Name: Bedrock agent aliases
+            FieldSelectors:
+              - Field: eventCategory
+                Equals: [Data]
+              - Field: resources.type
+                Equals: ['AWS::Bedrock::AgentAlias']
+          - !Ref AWS::NoValue
+        - !If
+          - BedrockAgentsCond
+          - Name: Bedrock knowledge bases
+            FieldSelectors:
+              - Field: eventCategory
+                Equals: [Data]
+              - Field: resources.type
+                Equals: ['AWS::Bedrock::KnowledgeBase']
+          - !Ref AWS::NoValue
+        - !If
+          - AgentCoreCond
+          - Name: AgentCore runtimes
+            FieldSelectors:
+              - Field: eventCategory
+                Equals: [Data]
+              - Field: resources.type
+                Equals: ['AWS::BedrockAgentCore::Runtime']
+          - !Ref AWS::NoValue
+        - !If
+          - S3Cond
+          - Name: S3 objects
+            FieldSelectors:
+              - Field: eventCategory
+                Equals: [Data]
+              - Field: resources.type
+                Equals: ['AWS::S3::Object']
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ----------------------------------------------------------- region plan
+
+  # May list the account's regions and write its own logs, nothing else.
+  AuthSecStreamRegionPlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets the AuthSec region planner list the account's enabled regions, and nothing else.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ListEnabledRegions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeRegions
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*'
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # Answers the custom resource with the regions to deploy to: the enabled
+  # regions (or the given ones, each checked enabled), always with the launch
+  # region, sorted. Waits a few seconds after answering is decided so the
+  # StackSet roles created just before are usable (IAM is eventually
+  # consistent). Delete is always answered SUCCESS: it changes nothing.
+  AuthSecStreamRegionPlanFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: AuthSec - plans the regions of the event stream StackSet
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 128
+      Role: !GetAtt AuthSecStreamRegionPlanRole.Arn
+      Code:
+        ZipFile: |
+          import os, time, re
+          import boto3, cfnresponse
+          PAT = re.compile(r'^[a-z]{2}(-[a-z]+)+-[0-9]+$')
+          def plan(props, home):
+              wanted = sorted({r.strip() for r in props.get('Regions') or [] if r.strip()})
+              enabled = sorted(r['RegionName'] for r in boto3.client('ec2').describe_regions(AllRegions=False)['Regions'])
+              if wanted:
+                  bad = [r for r in wanted if not PAT.match(r) or r not in enabled]
+                  if bad:
+                      raise ValueError('not enabled in this account: ' + ','.join(bad))
+                  regions = set(wanted)
+              else:
+                  regions = set(enabled)
+              regions.add(home)
+              return sorted(regions)
+          def handler(event, context):
+              status, data, reason = cfnresponse.SUCCESS, {}, None
+              try:
+                  if event['RequestType'] in ('Create', 'Update'):
+                      regions = plan(event['ResourceProperties'], os.environ['AWS_REGION'])
+                      data = {'Regions': ','.join(regions), 'Count': str(len(regions))}
+                      time.sleep(15)
+              except Exception as e:
+                  status, reason = cfnresponse.FAILED, str(e)[:200]
+              cfnresponse.send(event, context, status, data, 'authsec-region-plan', reason=reason)
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  AuthSecStreamRegionPlan:
+    Type: Custom::AuthSecRegionPlan
+    DependsOn:
+      - AuthSecStackSetAdministrationRole
+      - AuthSecStackSetExecutionRole
+    Properties:
+      ServiceToken: !GetAtt AuthSecStreamRegionPlanFunction.Arn
+      ServiceTimeout: 300
+      Regions: !Ref Regions
+      Revision: !Ref RegionsRevision
+
+  # --------------------------------------------------- StackSet permissions
+
+  # Self-managed StackSet, administration side: CloudFormation in this
+  # account assumes it, and it may only assume the execution role below.
+  AuthSecStackSetAdministrationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'AuthSecStreamAdmin-${ConnectorId}'
+      Description: AuthSec event stream StackSet administration role; may only assume the AuthSec execution role.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: AssumeAuthSecStreamExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AuthSecStreamExec-${ConnectorId}'
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # Self-managed StackSet, execution side: creates, changes and deletes the
+  # event stream stack's resources in each region, and nothing else. The
+  # per-region stacks are named StackSet-AuthSecEventStream-<connector>-<id>;
+  # resources CloudFormation names after them start with that prefix.
+  AuthSecStackSetExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'AuthSecStreamExec-${ConnectorId}'
+      Description: AuthSec event stream StackSet execution role; manages only the event stream stack's resources.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt AuthSecStackSetAdministrationRole.Arn
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuthSecEventStreamResources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StackInstances
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/StackSet-AuthSecEventStream-${ConnectorId}-*'
+              - Sid: Template
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: '*'
+              - Sid: Rules
+                Effect: Allow
+                Action:
+                  - events:PutRule
+                  - events:DeleteRule
+                  - events:DescribeRule
+                  - events:EnableRule
+                  - events:DisableRule
+                  - events:PutTargets
+                  - events:RemoveTargets
+                  - events:ListTargetsByRule
+                  - events:TagResource
+                  - events:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
+              - Sid: ConnectionAndDestination
+                Effect: Allow
+                Action:
+                  - events:CreateConnection
+                  - events:UpdateConnection
+                  - events:DeleteConnection
+                  - events:DescribeConnection
+                  - events:CreateApiDestination
+                  - events:UpdateApiDestination
+                  - events:DeleteApiDestination
+                  - events:DescribeApiDestination
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:connection/*'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/*'
+              # EventBridge keeps the connection's API key in a secret it
+              # creates with the caller's permissions.
+              - Sid: ConnectionSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:UpdateSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:events!connection/*'
+              - Sid: InvokeRole
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/StackSet-AuthSecEventStream-*'
+              - Sid: PassInvokeRoleToEventBridge
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/StackSet-AuthSecEventStream-*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: events.amazonaws.com
+              - Sid: DeadLetterQueue
+                Effect: Allow
+                Action:
+                  - sqs:CreateQueue
+                  - sqs:DeleteQueue
+                  - sqs:GetQueueAttributes
+                  - sqs:SetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:TagQueue
+                  - sqs:UntagQueue
+                  - sqs:ListQueueTags
+                Resource: !Sub 'arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:StackSet-AuthSecEventStream-*'
+              - Sid: DeadLetterAlarm
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:StackSet-AuthSecEventStream-*'
+              - Sid: DescribeAlarms
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: '*'
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ---------------------------------------------------------------- StackSet
+
+  AuthSecEventStreamStackSet:
+    Type: AWS::CloudFormation::StackSet
+    DependsOn: AuthSecStreamRegionPlan
+    Properties:
+      StackSetName: !Sub 'AuthSecEventStream-${ConnectorId}'
+      Description: AuthSec agent runtime event stream, one stack per region of this account
+      PermissionModel: SELF_MANAGED
+      AdministrationRoleARN: !GetAtt AuthSecStackSetAdministrationRole.Arn
+      ExecutionRoleName: !Ref AuthSecStackSetExecutionRole
+      TemplateURL: !Ref MemberTemplateUrl
+      Capabilities:
+        - CAPABILITY_IAM
+      ManagedExecution:
+        Active: true
+      # One region failing (a name conflict with an old per-region stack, a
+      # service missing in a region) never rolls back the others. AuthSec's
+      # per-region delivery state shows which regions actually deliver.
+      OperationPreferences:
+        RegionConcurrencyType: PARALLEL
+        MaxConcurrentPercentage: 100
+        FailureTolerancePercentage: 100
+      Parameters:
+        - ParameterKey: EndpointUrl
+          ParameterValue: !Ref EndpointUrl
+        - ParameterKey: EventSecret
+          ParameterValue: !Ref EventSecret
+        - ParameterKey: ConnectorId
+          ParameterValue: !Ref ConnectorId
+        # Never a trail per region: the one trail is above.
+        - ParameterKey: CreateTrail
+          ParameterValue: 'false'
+        - ParameterKey: ForwardAllManagementEvents
+          ParameterValue: !Ref ForwardAllManagementEvents
+        - ParameterKey: ForwardGuardDutyFindings
+          ParameterValue: !Ref ForwardGuardDutyFindings
+        - ParameterKey: InvocationRateLimit
+          ParameterValue: !Ref InvocationRateLimit
+        - ParameterKey: MantleEventSource
+          ParameterValue: !Ref MantleEventSource
+      StackInstancesGroup:
+        - DeploymentTargets:
+            Accounts:
+              - !Ref AWS::AccountId
+          Regions: !Split [',', !GetAtt AuthSecStreamRegionPlan.Regions]
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+Outputs:
+  TemplateVersion:
+    Description: The AuthSec template version of this stack.
+    Value: '2026-11-27'
+  StackSetId:
+    Description: The StackSet deploying the event stream to every region.
+    Value: !Ref AuthSecEventStreamStackSet
+  Regions:
+    Description: The regions the StackSet deploys the event stream to.
+    Value: !GetAtt AuthSecStreamRegionPlan.Regions
+  TrailArn:
+    Condition: CreateTrailCond
+    Description: The one trail this stack created.
+    Value: !GetAtt AuthSecTrail.Arn

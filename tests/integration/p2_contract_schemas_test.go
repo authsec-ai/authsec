@@ -1232,6 +1232,9 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("reach", contractReachCapabilities),
 	// C5: case correlation with confidence (285).
 	contractOpt("case_correlation", contractCaseCorrelationCapabilities),
+	// SecOps C1 Connect (170, 250, 251): per-region stream delivery,
+	// GuardDuty findings, backfill progress, Quick Create availability.
+	contractOpt("aws_connect", contractAWSConnectCapabilities),
 )))
 
 // The /capabilities case_correlation block (C5).
@@ -1258,6 +1261,15 @@ var contractReachCapabilities = contractObj(
 		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
 		contractReq("default", contractNonEmpty), contractReq("source", contractEnum("aws_tag")),
 	)),
+)
+
+// The /capabilities aws_connect block (SecOps C1).
+var contractAWSConnectCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("event_stream_quick_create", contractAgentSchemaCapabilities),
+	contractReq("event_stream_variants", contractArrMin(1, contractNonEmpty)),
+	contractReq("guardduty_findings", contractAgentSchemaCapabilities),
+	contractReq("default_scan_interval_minutes", contractInt),
 )
 
 // A /capabilities source: one delivering source and its silence state (W1).

@@ -63,6 +63,10 @@ func c4Setup(t *testing.T, db *gorm.DB) *arResolver {
 	// Evidence first, as cmd/main.go registers it.
 	agentruntime.RegisterSink(services.NewAgentEvidenceSink(db))
 	agentruntime.RegisterSink(services.NewAgentAlertSink(db))
+	// GuardDuty findings reach C4 through C1's sink hook, as cmd/main.go
+	// installs it.
+	services.SetGuardDutyFindingSink(services.NewGuardDutyFindingSink(db))
+	t.Cleanup(func() { services.SetGuardDutyFindingSink(nil) })
 	return r
 }
 

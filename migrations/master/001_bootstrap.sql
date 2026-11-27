@@ -16867,6 +16867,118 @@ END $$;
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
 
 -- ============================================================================
+-- secops c1-connect (250-254)
+-- ============================================================================
+
+-- 250_aws_connect_guardduty_source.sql
+--
+-- SecOps C1 (Connect, SPEC-authsec-iga-backend.md §6.1): GuardDuty findings
+-- forwarded by the event stream's separate EventBridge rule are their own
+-- delivering source. source_heartbeat admits the kind 'aws_guardduty' (one
+-- row per connector and region, ref "connector/<id>/region/<region>").
+--
+-- The event stream's per-region rows use the existing kind 'aws_stream'
+-- (ref "connector/<id>/region/<region>"); they need no schema change.
+--
+-- Expand only (the CHECK admits one more value). Idempotent.
+-- 001_bootstrap.sql carries the same statements at its end.
+
+ALTER TABLE public.source_heartbeat DROP CONSTRAINT IF EXISTS source_heartbeat_source_kind_check;
+ALTER TABLE public.source_heartbeat ADD CONSTRAINT source_heartbeat_source_kind_check
+    CHECK (source_kind IN ('aws_stream', 'cloudtrail_poll', 'trail_backfill', 'azure_diag', 'k8s_audit',
+                           'gateway', 'other', 'aws_guardduty'));
+
+-- 251_trail_backfill_progress.sql
+--
+-- SecOps C1 (Connect, SPEC-authsec-iga-backend.md §6.1 "batch history"): a
+-- trail-bucket backfill reports its progress while it runs, so the console
+-- can show it per connector.
+--
+--   units_total   (region, day) prefixes the run will read; 0 until known
+--   units_done    prefixes read so far
+--   progress_ref  the prefix being read ("<region>/YYYY/MM/DD"), '' when none
+--   progress_at   when the progress was last written
+--
+-- objects_read and events_read (170) are now also written while the run is
+-- in progress, not only at its end. How a backfill writes evidence is
+-- unchanged.
+--
+-- Expand only. Idempotent. 001_bootstrap.sql carries the same statements at
+-- its end.
+
+ALTER TABLE public.agent_trail_backfill ADD COLUMN IF NOT EXISTS units_total  integer NOT NULL DEFAULT 0;
+ALTER TABLE public.agent_trail_backfill ADD COLUMN IF NOT EXISTS units_done   integer NOT NULL DEFAULT 0;
+ALTER TABLE public.agent_trail_backfill ADD COLUMN IF NOT EXISTS progress_ref text    NOT NULL DEFAULT '';
+ALTER TABLE public.agent_trail_backfill ADD COLUMN IF NOT EXISTS progress_at  timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_trail_backfill_progress_chk') THEN
+        ALTER TABLE public.agent_trail_backfill ADD CONSTRAINT agent_trail_backfill_progress_chk
+            CHECK (units_total >= 0 AND units_done >= 0 AND length(progress_ref) <= 200);
+    END IF;
+END $$;
+
+-- The per-connector progress read: a connector's newest backfills.
+CREATE INDEX IF NOT EXISTS idx_agent_trail_backfill_ws_connector
+    ON public.agent_trail_backfill (workspace_id, connector_id, created_at DESC);
+
+-- ============================================================================
+-- secops c3-exposure (260-264)
+-- ============================================================================
+
+-- ============================================================================
+-- 260: mirrored verbatim from migrations/master/260_crown_jewel_aws_tag.sql.
+-- ============================================================================
+-- 260: crown jewels from AWS tags (SPEC-authsec-iga-backend.md §6.3, C3).
+--
+-- 1. cloud_resource.sensitivity_source admits 'aws_tag': the AWS scan reads
+--    each selected region's tagged resources (Resource Groups Tagging API,
+--    tag:GetResources) and a resource carrying the workspace's crown-jewel
+--    tag becomes crown_jewel = true, sensitivity high, with this source. A
+--    customer classification (customer_classification) is never stamped
+--    over; a tag removed is followed only after a complete tag read.
+-- 2. crown_jewel_tag_setting: the tag, per workspace. No row means the
+--    default authsec:crown-jewel = true. Changing it is tier 3 (resources
+--    carrying the old tag lose crown_jewel at the next scan): it waits in
+--    agent_pending_change as kind crown_jewel_tag_change for a second person.
+-- 3. agent_pending_change.kind admits crown_jewel_tag_change.
+--
+-- Expand only. Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_sensitivity_source_chk;
+ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_sensitivity_source_chk
+    CHECK (sensitivity_source IN
+        ('heuristic_service', 'provider_metadata', 'customer_classification', 'unknown', 'aws_tag'));
+
+CREATE TABLE IF NOT EXISTS public.crown_jewel_tag_setting (
+    workspace_id uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    -- An AWS tag key and value: keys 1..128, values 0..256 characters
+    -- (AWS's own limits). Matched exactly, as the Tagging API matches them.
+    tag_key      text        NOT NULL CHECK (length(tag_key) BETWEEN 1 AND 128),
+    tag_value    text        NOT NULL CHECK (length(tag_value) <= 256),
+    updated_by   uuid        NOT NULL,
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    -- The pending change that applied it (NULL: the first setting equal to
+    -- the default needed none).
+    pending_change_id uuid,
+    CONSTRAINT crown_jewel_tag_setting_pkey PRIMARY KEY (workspace_id)
+);
+
+ALTER TABLE public.agent_pending_change DROP CONSTRAINT IF EXISTS agent_pending_change_kind_chk;
+ALTER TABLE public.agent_pending_change ADD CONSTRAINT agent_pending_change_kind_chk CHECK (kind IN
+    ('agent_risk_class_lower', 'resource_classification_lower', 'crown_jewel_tag_change'));
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.crown_jewel_tag_setting');
+    END IF;
+END $$;
+
+-- ============================================================================
 -- secops c4-detect (270-279)
 -- ============================================================================
 
@@ -17131,61 +17243,6 @@ DO $$
 BEGIN
     IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
         PERFORM public.tenancy_enable_rls('public.agent_guardduty_finding');
-    END IF;
-END $$;
-
--- ============================================================================
--- secops c3-exposure (260-264)
--- ============================================================================
-
--- ============================================================================
--- 260: mirrored verbatim from migrations/master/260_crown_jewel_aws_tag.sql.
--- ============================================================================
--- 260: crown jewels from AWS tags (SPEC-authsec-iga-backend.md §6.3, C3).
---
--- 1. cloud_resource.sensitivity_source admits 'aws_tag': the AWS scan reads
---    each selected region's tagged resources (Resource Groups Tagging API,
---    tag:GetResources) and a resource carrying the workspace's crown-jewel
---    tag becomes crown_jewel = true, sensitivity high, with this source. A
---    customer classification (customer_classification) is never stamped
---    over; a tag removed is followed only after a complete tag read.
--- 2. crown_jewel_tag_setting: the tag, per workspace. No row means the
---    default authsec:crown-jewel = true. Changing it is tier 3 (resources
---    carrying the old tag lose crown_jewel at the next scan): it waits in
---    agent_pending_change as kind crown_jewel_tag_change for a second person.
--- 3. agent_pending_change.kind admits crown_jewel_tag_change.
---
--- Expand only. Idempotent: safe to run again.
--- 001_bootstrap.sql carries the same block at its end.
--- ============================================================================
-
-ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_sensitivity_source_chk;
-ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_sensitivity_source_chk
-    CHECK (sensitivity_source IN
-        ('heuristic_service', 'provider_metadata', 'customer_classification', 'unknown', 'aws_tag'));
-
-CREATE TABLE IF NOT EXISTS public.crown_jewel_tag_setting (
-    workspace_id uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
-    -- An AWS tag key and value: keys 1..128, values 0..256 characters
-    -- (AWS's own limits). Matched exactly, as the Tagging API matches them.
-    tag_key      text        NOT NULL CHECK (length(tag_key) BETWEEN 1 AND 128),
-    tag_value    text        NOT NULL CHECK (length(tag_value) <= 256),
-    updated_by   uuid        NOT NULL,
-    updated_at   timestamptz NOT NULL DEFAULT now(),
-    -- The pending change that applied it (NULL: the first setting equal to
-    -- the default needed none).
-    pending_change_id uuid,
-    CONSTRAINT crown_jewel_tag_setting_pkey PRIMARY KEY (workspace_id)
-);
-
-ALTER TABLE public.agent_pending_change DROP CONSTRAINT IF EXISTS agent_pending_change_kind_chk;
-ALTER TABLE public.agent_pending_change ADD CONSTRAINT agent_pending_change_kind_chk CHECK (kind IN
-    ('agent_risk_class_lower', 'resource_classification_lower', 'crown_jewel_tag_change'));
-
-DO $$
-BEGIN
-    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
-        PERFORM public.tenancy_enable_rls('public.crown_jewel_tag_setting');
     END IF;
 END $$;
 

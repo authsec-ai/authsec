@@ -313,3 +313,17 @@ func ListGuardDutyFindings(ctx context.Context, db *gorm.DB, ws uuid.UUID, acces
 	}
 	return rows, nil
 }
+
+// NewGuardDutyFindingSink is the GuardDuty consumer the stream ingest hands
+// new findings to (C1's SetGuardDutyFindingSink): each finding is stored and
+// raised as an R-GUARDDUTY alert by ProcessGuardDutyFindings, which is
+// idempotent by (finding id, updatedAt). cmd/main.go installs it once.
+func NewGuardDutyFindingSink(db *gorm.DB) GuardDutyFindingSink {
+	return func(ctx context.Context, ws, connectorID uuid.UUID, findings []GuardDutyFinding) error {
+		typed := make([]agentruntime.GuardDutyFinding, 0, len(findings))
+		for _, f := range findings {
+			typed = append(typed, f.Finding)
+		}
+		return ProcessGuardDutyFindings(ctx, db, ws, connectorID, typed, time.Now())
+	}
+}
