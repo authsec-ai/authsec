@@ -111,7 +111,7 @@ func Boot(opts ...BootOption) (*Env, error) {
 		os.Setenv("DB_PORT", pg.Port)
 		os.Setenv("DB_USER", pgUser)
 		os.Setenv("DB_PASSWORD", pgPassword)
-		os.Setenv("DB_NAME", "authtest_work")
+		os.Setenv("DB_NAME", workingName)
 		os.Setenv("DB_SCHEMA", "public")
 
 		// Allow MCP discovery to reach httptest servers on loopback.
