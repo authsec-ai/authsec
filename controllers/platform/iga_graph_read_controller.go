@@ -155,10 +155,12 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		rules = services.DetectionRulesCapabilities(c.Request.Context(), ctl.db(), ws)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"sources":          sources,
-		"capabilities":     scopes,
-		"agent_evidence":   services.AgentEvidenceCapabilities(ctl.db()),
-		"remediation":      services.RemediationCapabilities(ctl.db()),
+		"sources":        sources,
+		"capabilities":   scopes,
+		"agent_evidence": services.AgentEvidenceCapabilities(ctl.db()),
+		"remediation":    services.RemediationCapabilities(ctl.db()),
+		// Exposures (track c6, migrations 265-267).
+		"exposures":        services.ExposureCapabilities(ctl.db()),
 		"graph_projection": mode,
 		"reason":           nullIfEmpty(reason),
 		"features":         graphFeatures(mode == services.GraphProjectionOn),

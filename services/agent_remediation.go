@@ -920,6 +920,10 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 	case RemediationRevertSnapshot:
 		return s.planRevertDB(tx, ws, p)
 	}
+	// Exposure fixes (track c6) find their own account (a bucket ARN names none).
+	if isExposureFixKind(p.kind) {
+		return s.planExposureFixDB(tx, ws, p)
+	}
 	// AWS targets by ARN.
 	if p.targetProvider != "aws" {
 		return s.planNonAWSGrant(p)
@@ -1414,6 +1418,9 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 		}
 		return govErr(http.StatusBadGateway, EnfCodeDiscoveryUnavailable, "The target could not be read through the discovery role.", nil)
 	}
+	if isExposureFixKind(p.kind) {
+		return s.planExposureFixLive(ctx, r, p)
+	}
 	switch p.kind {
 	case RemediationRemoveGrant:
 		if p.targetProvider != "aws" {
@@ -1810,5 +1817,6 @@ func (s *RemediationService) decideMode(ctx context.Context, ws uuid.UUID, p *re
 		return nil
 	}
 	p.mode = RemediationModeWrite
+	exposureFixMode(p, b)
 	return nil
 }

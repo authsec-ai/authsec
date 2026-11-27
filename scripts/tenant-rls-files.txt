@@ -196,3 +196,10 @@ services/agent_runtime_detect_context.go
 services/agent_rule_coverage.go
 services/agent_guardduty.go
 services/agent_access_keys.go
+# SecOps C6 (exposures): every statement in a workspace transaction.
+services/exposure.go
+services/exposure_scan.go
+services/exposure_reach.go
+services/exposure_log_search.go
+services/agent_remediation_exposure.go
+controllers/platform/exposure_controller.go

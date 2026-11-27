@@ -16979,6 +16979,312 @@ BEGIN
 END $$;
 
 -- ============================================================================
+-- secops c6-cognito-exposures (265-269): mirrored verbatim from
+-- migrations/master/265_cognito_inventory.sql, 266_exposures.sql and
+-- 267_remediation_exposure_fixes.sql.
+-- ============================================================================
+
+-- 265_cognito_inventory.sql
+--
+-- Cognito inventory (SPEC-authsec-iga-backend.md §6.3 "Open doors"; SecOps
+-- batch 3, track c6). Read through the DISCOVERY role only, with exactly
+-- cognito-idp:ListUserPools, cognito-idp:DescribeUserPool,
+-- cognito-identity:ListIdentityPools, cognito-identity:DescribeIdentityPool
+-- and cognito-identity:GetIdentityPoolRoles (discovery template 2026-11-27).
+-- No app client, user or credential is ever read.
+--
+-- 1. cloud_cognito_user_pool: one user pool, with whether anyone may sign
+--    themselves up (NOT AdminCreateUserConfig.AllowAdminCreateUserOnly) and
+--    its MFA setting.
+-- 2. cloud_cognito_identity_pool: one identity pool, with whether it hands
+--    out credentials to unauthenticated (guest) identities, its classic
+--    flow, its linked providers (user pools, OIDC, SAML, social, developer)
+--    and its role mappings, as DescribeIdentityPool and GetIdentityPoolRoles
+--    return them.
+-- 3. cloud_cognito_identity_pool_role: the IAM roles an identity pool hands
+--    out, and to whom (audience): anonymous_internet (the unauthenticated
+--    role of a pool that allows guests), self_signup_users (the
+--    authenticated or a rule-mapped role of a pool linked to a user pool
+--    anyone may sign up to) or authenticated_users. identity_id is the
+--    cloud_identity row of the role when discovery has it (resolved by ARN
+--    at write time; the graph decoration and the exposures re-resolve by
+--    ARN, so a role discovered later is still linked).
+--
+-- Rows of a connector are replaced by each exposure scan of that connector
+-- (inventory, not history). Every table is under row-level security.
+--
+-- Expand only; idempotent. 001_bootstrap.sql carries the same objects.
+
+CREATE TABLE IF NOT EXISTS public.cloud_cognito_user_pool (
+    id                  uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id        uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id        uuid        NOT NULL,
+    account_id          text        NOT NULL CHECK (account_id ~ '^[0-9]{12}$'),
+    region              text        NOT NULL CHECK (region ~ '^[a-z0-9-]{1,32}$'),
+    pool_id             text        NOT NULL CHECK (length(pool_id) BETWEEN 1 AND 128),
+    arn                 text        NOT NULL CHECK (arn LIKE 'arn:%' AND length(arn) <= 2048),
+    name                text        NOT NULL DEFAULT '' CHECK (length(name) <= 256),
+    -- true: AdminCreateUserConfig.AllowAdminCreateUserOnly is false, so
+    -- anyone holding an app client id can call SignUp.
+    self_sign_up        boolean     NOT NULL,
+    mfa_configuration   text        NOT NULL DEFAULT '' CHECK (mfa_configuration IN ('', 'OFF', 'ON', 'OPTIONAL')),
+    estimated_users     integer     CHECK (estimated_users IS NULL OR estimated_users >= 0),
+    deletion_protection text        NOT NULL DEFAULT '' CHECK (length(deletion_protection) <= 32),
+    -- Non-secret settings worth showing (auto-verified attributes, username
+    -- attributes, whether a pre sign-up trigger is configured, status).
+    attrs               jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(attrs) = 'object'),
+    first_seen_at       timestamptz NOT NULL DEFAULT now(),
+    last_seen_at        timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT cloud_cognito_user_pool_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT cloud_cognito_user_pool_arn_key UNIQUE (workspace_id, arn),
+    CONSTRAINT cloud_cognito_user_pool_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_cognito_user_pool_conn
+    ON public.cloud_cognito_user_pool (workspace_id, connector_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_cognito_user_pool_pool
+    ON public.cloud_cognito_user_pool (workspace_id, pool_id);
+
+CREATE TABLE IF NOT EXISTS public.cloud_cognito_identity_pool (
+    id                       uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id             uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id             uuid        NOT NULL,
+    account_id               text        NOT NULL CHECK (account_id ~ '^[0-9]{12}$'),
+    region                   text        NOT NULL CHECK (region ~ '^[a-z0-9-]{1,32}$'),
+    pool_id                  text        NOT NULL CHECK (length(pool_id) BETWEEN 1 AND 128),
+    arn                      text        NOT NULL CHECK (arn LIKE 'arn:%' AND length(arn) <= 2048),
+    name                     text        NOT NULL DEFAULT '' CHECK (length(name) <= 256),
+    allow_unauthenticated    boolean     NOT NULL,
+    allow_classic_flow       boolean     NOT NULL DEFAULT false,
+    authenticated_role_arn   text        NOT NULL DEFAULT '' CHECK (length(authenticated_role_arn) <= 2048),
+    unauthenticated_role_arn text        NOT NULL DEFAULT '' CHECK (length(unauthenticated_role_arn) <= 2048),
+    -- [{kind: user_pool|oidc|saml|login|developer, name, client_id?, user_pool_id?, user_pool_arn?}]
+    providers                jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(providers) = 'array'),
+    -- [{provider, type: Token|Rules, ambiguous_role_resolution, role_arns: [...]}]
+    role_mappings            jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(role_mappings) = 'array'),
+    -- GetIdentityPoolRoles could not be read (the role fields are then
+    -- unknown, never "no role").
+    roles_error              text        NOT NULL DEFAULT '' CHECK (length(roles_error) <= 512),
+    first_seen_at            timestamptz NOT NULL DEFAULT now(),
+    last_seen_at             timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT cloud_cognito_identity_pool_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT cloud_cognito_identity_pool_arn_key UNIQUE (workspace_id, arn),
+    CONSTRAINT cloud_cognito_identity_pool_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_cognito_identity_pool_conn
+    ON public.cloud_cognito_identity_pool (workspace_id, connector_id);
+
+CREATE TABLE IF NOT EXISTS public.cloud_cognito_identity_pool_role (
+    id                   uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id         uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id         uuid        NOT NULL,
+    identity_pool_row_id uuid        NOT NULL,
+    role_kind            text        NOT NULL CHECK (role_kind IN ('authenticated', 'unauthenticated', 'rule')),
+    role_arn             text        NOT NULL CHECK (role_arn LIKE 'arn:%' AND length(role_arn) <= 2048),
+    audience             text        NOT NULL CHECK (audience IN ('anonymous_internet', 'self_signup_users', 'authenticated_users')),
+    -- The user pools whose self sign-up makes the audience self_signup_users.
+    via_user_pools       jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(via_user_pools) = 'array'),
+    identity_id          uuid,
+    first_seen_at        timestamptz NOT NULL DEFAULT now(),
+    last_seen_at         timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT cloud_cognito_identity_pool_role_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT cloud_cognito_identity_pool_role_key UNIQUE (workspace_id, identity_pool_row_id, role_kind, role_arn),
+    CONSTRAINT cloud_cognito_identity_pool_role_pool_fkey FOREIGN KEY (workspace_id, identity_pool_row_id)
+        REFERENCES public.cloud_cognito_identity_pool (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT cloud_cognito_identity_pool_role_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_cognito_identity_pool_role_arn
+    ON public.cloud_cognito_identity_pool_role (workspace_id, role_arn);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.cloud_cognito_user_pool');
+        PERFORM public.tenancy_enable_rls('public.cloud_cognito_identity_pool');
+        PERFORM public.tenancy_enable_rls('public.cloud_cognito_identity_pool_role');
+    END IF;
+END $$;
+
+-- 266_exposures.sql
+--
+-- Exposures: the open doors of an AWS estate before any attack
+-- (SPEC-authsec-iga-backend.md §6.3; SecOps batch 3, track c6).
+--
+-- 1. cloud_s3_public_access: one S3 bucket's public posture, read through
+--    the DISCOVERY role (s3:GetAccountPublicAccessBlock,
+--    s3:GetBucketPublicAccessBlock, s3:GetBucketPolicyStatus,
+--    s3:GetBucketAcl, s3:GetBucketPolicy, s3:GetBucketLocation): the
+--    account's and the bucket's Block Public Access settings, whether S3
+--    itself reports the policy public, whether the ACL grants AllUsers or
+--    AuthenticatedUsers, and the effective verdict. Never an object.
+-- 2. exposure_scan_state: one row per AWS connector: the exposure scan's
+--    lease (one replica at a time), when it last ran and what it could read
+--    (coverage per surface and region).
+-- 3. exposure: one open door, of one kind, on one resource:
+--      cognito_self_signup            a user pool anyone may sign up to,
+--                                     linked to an identity pool whose
+--                                     role reaches resources;
+--      cognito_unauthenticated_role   an identity pool handing a role to
+--                                     anonymous (guest) identities;
+--      public_s3_bucket               Block Public Access off and a public
+--                                     policy or ACL;
+--      old_access_key                 a key unrotated or unused for 90 days
+--                                     on an identity that reaches a crown
+--                                     jewel (from the W7 overdue_key finding
+--                                     and the key's last use);
+--      log_group_searched_for_secrets a log group an identity searched for
+--                                     credential-like strings (alert rule
+--                                     R-LOG-SECRET-SEARCH): observed
+--                                     attacker interest, never a claim that
+--                                     the log group holds a secret.
+--    Each carries why, its evidence, what it reaches (configured path,
+--    never proven access), the fix that closes it, and its status: open,
+--    fixed (no longer observed) or accepted (a second person agreed,
+--    pending change exposure.accept). fingerprint is the kind's stable key
+--    of the resource (an ARN, an access key id).
+--
+-- connector_id and remediation_id carry no foreign key on exposure on
+-- purpose (as agent_alert, 150): an exposure is a record that outlives the
+-- connector row and is closed by evaluation, not by a cascade.
+--
+-- Expand only; idempotent. 001_bootstrap.sql carries the same objects.
+
+CREATE TABLE IF NOT EXISTS public.cloud_s3_public_access (
+    id                    uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id          uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id          uuid        NOT NULL,
+    account_id            text        NOT NULL CHECK (account_id ~ '^[0-9]{12}$'),
+    region                text        NOT NULL DEFAULT '' CHECK (length(region) <= 32),
+    bucket_name           text        NOT NULL CHECK (length(bucket_name) BETWEEN 1 AND 255),
+    bucket_arn            text        NOT NULL CHECK (bucket_arn LIKE 'arn:%' AND length(bucket_arn) <= 2048),
+    -- {configured, block_public_acls, ignore_public_acls, block_public_policy, restrict_public_buckets, known}
+    account_block         jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(account_block) = 'object'),
+    bucket_block          jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(bucket_block) = 'object'),
+    -- NULL: GetBucketPolicyStatus could not be read (unknown, never "not public").
+    policy_public         boolean,
+    acl_public_read       boolean     NOT NULL DEFAULT false,
+    acl_public_write      boolean     NOT NULL DEFAULT false,
+    -- Allow actions of the bucket policy's statements whose principal is "*".
+    public_policy_actions jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(public_policy_actions) = 'array'),
+    effective_public      boolean     NOT NULL DEFAULT false,
+    -- ["policy", "acl"]: which door is open after Block Public Access.
+    public_via            jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(public_via) = 'array'),
+    access                text        NOT NULL DEFAULT '' CHECK (access IN ('', 'read', 'write')),
+    -- ["s3:GetBucketAcl AccessDenied", ...]
+    read_errors           jsonb       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(read_errors) = 'array'),
+    first_seen_at         timestamptz NOT NULL DEFAULT now(),
+    last_seen_at          timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT cloud_s3_public_access_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT cloud_s3_public_access_arn_key UNIQUE (workspace_id, bucket_arn),
+    CONSTRAINT cloud_s3_public_access_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_s3_public_access_conn
+    ON public.cloud_s3_public_access (workspace_id, connector_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_s3_public_access_public
+    ON public.cloud_s3_public_access (workspace_id) WHERE effective_public;
+
+CREATE TABLE IF NOT EXISTS public.exposure_scan_state (
+    workspace_id     uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id     uuid        NOT NULL,
+    lease_until      timestamptz,
+    lease_holder     text        NOT NULL DEFAULT '' CHECK (length(lease_holder) <= 128),
+    requested_at     timestamptz,
+    last_started_at  timestamptz,
+    last_finished_at timestamptz,
+    -- {cognito: [{region, state, call, code, ...}], s3_public: {...}}
+    coverage         jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(coverage) = 'object'),
+    error            text        NOT NULL DEFAULT '' CHECK (length(error) <= 2000),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT exposure_scan_state_pkey PRIMARY KEY (workspace_id, connector_id),
+    CONSTRAINT exposure_scan_state_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_exposure_scan_state_due
+    ON public.exposure_scan_state (last_finished_at);
+
+CREATE TABLE IF NOT EXISTS public.exposure (
+    id                uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id      uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id      uuid,
+    kind              text        NOT NULL CHECK (kind IN ('cognito_self_signup', 'cognito_unauthenticated_role',
+                                                           'public_s3_bucket', 'old_access_key',
+                                                           'log_group_searched_for_secrets')),
+    fingerprint       text        NOT NULL CHECK (btrim(fingerprint) <> '' AND length(fingerprint) <= 2048),
+    severity          text        NOT NULL CHECK (severity IN ('critical', 'high', 'medium', 'low')),
+    account_id        text        NOT NULL DEFAULT '' CHECK (length(account_id) <= 64),
+    region            text        NOT NULL DEFAULT '' CHECK (length(region) <= 32),
+    resource_type     text        NOT NULL CHECK (resource_type ~ '^[a-z0-9_]{1,64}$'),
+    resource_ref      text        NOT NULL CHECK (btrim(resource_ref) <> '' AND length(resource_ref) <= 2048),
+    resource_name     text        NOT NULL DEFAULT '' CHECK (length(resource_name) <= 512),
+    title             text        NOT NULL CHECK (btrim(title) <> '' AND length(title) <= 500),
+    why               text        NOT NULL CHECK (btrim(why) <> '' AND length(why) <= 4000),
+    evidence          jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(evidence) = 'object'),
+    reaches           jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(reaches) = 'object'),
+    fix               jsonb       NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(fix) = 'object'),
+    status            text        NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'fixed', 'accepted')),
+    status_reason     text        NOT NULL DEFAULT '' CHECK (length(status_reason) <= 2000),
+    accepted_by       uuid,
+    accepted_at       timestamptz,
+    accepted_until    timestamptz,
+    pending_change_id uuid,
+    fixed_at          timestamptz,
+    remediation_id    uuid,
+    first_seen_at     timestamptz NOT NULL DEFAULT now(),
+    last_seen_at      timestamptz NOT NULL DEFAULT now(),
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    updated_at        timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT exposure_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT exposure_fingerprint_key UNIQUE (workspace_id, kind, fingerprint),
+    CONSTRAINT exposure_fixed_chk CHECK ((status = 'fixed') = (fixed_at IS NOT NULL)),
+    CONSTRAINT exposure_accepted_chk CHECK ((status = 'accepted') = (accepted_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_exposure_ws_status
+    ON public.exposure (workspace_id, status, severity, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_exposure_ws_kind
+    ON public.exposure (workspace_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_exposure_ws_account
+    ON public.exposure (workspace_id, account_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.cloud_s3_public_access');
+        PERFORM public.tenancy_enable_rls('public.exposure_scan_state');
+        PERFORM public.tenancy_enable_rls('public.exposure');
+    END IF;
+END $$;
+
+-- 267_remediation_exposure_fixes.sql
+--
+-- The fixes that close exposures (SPEC-authsec-iga-backend.md §7.2; SecOps
+-- batch 3, track c6) are remediation kinds (W8, 230):
+--
+--   cognito_disable_self_signup      UpdateUserPool: admin-only sign-up
+--   cognito_disable_unauthenticated  UpdateIdentityPool: no guest identities
+--   cognito_set_identity_pool_roles  SetIdentityPoolRoles: replace or remove
+--                                    the roles an identity pool hands out
+--   s3_block_public_access           PutPublicAccessBlock on one bucket
+--   iam_delete_user                  delete a user an attacker created:
+--                                    always a prepared change, approved by
+--                                    a second person; AuthSec never deletes
+--
+-- The kind CHECK of agent_remediation is widened to admit them. Expand only
+-- (every existing kind stays); idempotent. 001_bootstrap.sql carries the
+-- same statement.
+--
+-- MERGE NOTE: another batch-3 track that widens the same CHECK must keep the
+-- union of both lists; the constraint is replaced as a whole.
+
+ALTER TABLE public.agent_remediation DROP CONSTRAINT IF EXISTS agent_remediation_kind_check;
+ALTER TABLE public.agent_remediation ADD CONSTRAINT agent_remediation_kind_check CHECK (kind IN (
+    'remove_grant', 'rotate_secret', 'rotate_iam_key', 'rotate_provider_key', 'retire_agent', 'revert_snapshot',
+    'cognito_disable_self_signup', 'cognito_disable_unauthenticated', 'cognito_set_identity_pool_roles',
+    's3_block_public_access', 'iam_delete_user'));
+
+-- ============================================================================
 -- secops c4-detect (270-279)
 -- ============================================================================
 

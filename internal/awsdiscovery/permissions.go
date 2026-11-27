@@ -213,6 +213,16 @@ func AdditionalPermissions() []Permission {
 				"and nothing is tagged. SecurityAudit may already grant it.",
 			Redundant: true,
 		},
+		{
+			Surface: "exposures",
+			Actions: append(CognitoReadActions(), S3PublicReadActions()...),
+			Why: "Finds open doors before any attack (template 2026-11-27): Cognito " +
+				"user pools anyone may sign up to, identity pools that hand AWS " +
+				"credentials to guests and the IAM roles they hand out, and S3 " +
+				"buckets whose Block Public Access leaves a public policy or ACL " +
+				"effective. Settings only: no Cognito app client, user or S3 object " +
+				"is read.",
+		},
 	}
 }
 
@@ -295,6 +305,7 @@ func HardDenies() []Permission {
 				"secretsmanager:BatchGetSecretValue",
 				"ssm:GetParameter", "ssm:GetParameters",
 				"ssm:GetParametersByPath", "ssm:GetParameterHistory",
+				"cognito-idp:DescribeUserPoolClient",
 			},
 			Why: "AuthSec records the existence, age and last use of a secret. It " +
 				"never reads one.",

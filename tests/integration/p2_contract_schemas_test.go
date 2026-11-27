@@ -1241,6 +1241,8 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("providers", contractArrMin(1, contractNonEmpty)),
 		contractReq("config_template_version", contractNonEmpty),
 	)),
+	// Exposures (track c6, migrations 265-267).
+	contractOpt("exposures", contractExposureCapabilities),
 )))
 
 // The /capabilities case_correlation block (C5).
@@ -1276,6 +1278,15 @@ var contractAWSConnectCapabilities = contractObj(
 	contractReq("event_stream_variants", contractArrMin(1, contractNonEmpty)),
 	contractReq("guardduty_findings", contractAgentSchemaCapabilities),
 	contractReq("default_scan_interval_minutes", contractInt),
+)
+
+// The /capabilities exposures block.
+var contractExposureCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("kinds", contractArrMin(1, contractNonEmpty)), contractReq("reach_source", contractNonEmpty),
+	contractReq("log_secret_search", contractObj(contractReq("available", contractBool),
+		contractReq("reason", contractNullable(contractNonEmpty)), contractReq("rule", contractNonEmpty))),
+	contractReq("fixes", contractMap(contractNonEmpty)),
 )
 
 // A /capabilities source: one delivering source and its silence state (W1).

@@ -89,6 +89,14 @@ var CloudFormationTemplate string
 // grants the action group, knowledge base and data source reads. Stacks on
 // an older version keep working: each agent records the denied call in
 // agent_config_errors and the surface is unaffected (DECISION C2-2).
+//
+// Also 2026-11-27 (SecOps C6, ExposureReadsTemplateVersion): ExposureReads
+// grants the five Cognito reads (CognitoReadActions) and the public-S3 reads
+// (S3PublicReadActions), and NeverReadSecretValues also denies
+// cognito-idp:DescribeUserPoolClient (it returns a client secret). Stacks on
+// an older version keep working: the exposure scan records Cognito and
+// public S3 not_collected ("discovery template update needed") and calls
+// nothing.
 const TemplateVersion = "2026-11-27"
 
 // PermissionsVersion is the oldest template version that grants every
@@ -98,9 +106,9 @@ const TemplateVersion = "2026-11-27"
 // reported outdated for permissions they already hold. 2026-10-07 changed the
 // role's permissions (ResourcePolicyTemplateVersion), and so did 2026-11-05
 // (DNSQueryLogTemplateVersion), 2026-11-07 (ActivitySpansTemplateVersion)
-// and 2026-11-27 (ResourceTagsTemplateVersion, AgentConfigTemplateVersion;
-// one template version carries every batch 3 statement), so it moves with
-// them.
+// and 2026-11-27 (ResourceTagsTemplateVersion, AgentConfigTemplateVersion,
+// ExposureReadsTemplateVersion; one template version carries every batch 3
+// statement), so it moves with them.
 const PermissionsVersion = ResourceTagsTemplateVersion
 
 // ResourceTagsTemplateVersion is the oldest template version that grants
@@ -111,6 +119,16 @@ const ResourceTagsTemplateVersion = "2026-11-27"
 // Bedrock agent's configuration reads: action groups, knowledge bases and
 // their data sources (SecOps C2).
 const AgentConfigTemplateVersion = "2026-11-27"
+
+// ExposureReadsTemplateVersion is the oldest template version that grants
+// the exposure reads (Cognito and public S3, statement ExposureReads).
+const ExposureReadsTemplateVersion = "2026-11-27"
+
+// GrantsExposureReads reports whether a connector's recorded template grants
+// the exposure reads ("" -- unknown vintage -- is older, as every gate reads it).
+func GrantsExposureReads(recorded string) bool {
+	return recorded != "" && recorded >= ExposureReadsTemplateVersion
+}
 
 // ActivitySpansTemplateVersion is the oldest template version that grants the
 // activity timeline's AgentCore span reads (logs:StartQuery on aws/spans).

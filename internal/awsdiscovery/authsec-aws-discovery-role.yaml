@@ -416,6 +416,27 @@ Resources:
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:aws/spans'
                   - !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:aws/spans:*'
+              # Exposures (template 2026-11-27, SPEC-authsec-iga-backend.md
+              # §6.3): which Cognito user pools let anyone sign up, which
+              # identity pools hand AWS credentials to guests and which IAM
+              # roles they hand out; and each S3 bucket's Block Public Access,
+              # policy status and ACL. Settings only: no Cognito app client
+              # (DescribeUserPoolClient returns a client secret and is denied
+              # below), no Cognito user and no S3 object is ever read.
+              - Sid: ExposureReads
+                Effect: Allow
+                Action:
+                  - cognito-idp:ListUserPools
+                  - cognito-idp:DescribeUserPool
+                  - cognito-identity:ListIdentityPools
+                  - cognito-identity:DescribeIdentityPool
+                  - cognito-identity:GetIdentityPoolRoles
+                  - s3:GetAccountPublicAccessBlock
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetBucketPolicyStatus
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                Resource: '*'
               - Sid: DnsQueryLogInsightsResults
                 Effect: Allow
                 Action:
@@ -457,6 +478,7 @@ Resources:
                   - ssm:GetParameters
                   - ssm:GetParametersByPath
                   - ssm:GetParameterHistory
+                  - cognito-idp:DescribeUserPoolClient
                 Resource: '*'
 
               - Sid: NeverDecrypt

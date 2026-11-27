@@ -381,6 +381,12 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Exposures (track c6): Cognito and public-S3 reads through each
+	// connector's discovery role every 6 h (or on request), and the
+	// evaluation of every exposure kind
+	// (AUTHSEC_DISABLE_EXPOSURE_WORKER=true stops the worker on a replica).
+	services.InstallExposures(config.DB)
+	go services.RunExposureWorker(context.Background(), config.DB)
 	// SecOps cross-workstream hooks (secops_wiring.go): remediation and gateway
 	// hold asks (W4), gateway rule removal on retire (W6), case evidence pins (W1).
 	services.InstallSecOpsWiring(config.DB)

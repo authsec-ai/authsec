@@ -161,16 +161,16 @@ var govActions = map[string]GovAction{
 	"resource_classification.set":    gt03,
 	// C3: the crown-jewel AWS tag; every change can lower classifications.
 	"classification.crown_jewel_tag.set": gt3,
-	"responder_group.create":         gt1,
-	"responder_group.update":         gt1,
-	"responder_group.delete":         gt1,
-	"responder_group.member.add":     gt1,
-	"responder_group.member.remove":  gt1,
-	"responder_group.accept":         gt1,
-	"responder_group.delegate":       gt1,
-	"responder_group.scope.add":      gt1,
-	"responder_group.scope.remove":   gt1,
-	"responder_group.handover":       gt1,
+	"responder_group.create":             gt1,
+	"responder_group.update":             gt1,
+	"responder_group.delete":             gt1,
+	"responder_group.member.add":         gt1,
+	"responder_group.member.remove":      gt1,
+	"responder_group.accept":             gt1,
+	"responder_group.delegate":           gt1,
+	"responder_group.scope.add":          gt1,
+	"responder_group.scope.remove":       gt1,
+	"responder_group.handover":           gt1,
 
 	// History (W9).
 	"history.hold.place":        gt1, // keeps more
@@ -232,6 +232,12 @@ var govActions = map[string]GovAction{
 	"remediation.binding.verify": gt1,
 	"remediation.binding.revoke": gt1,
 	GovActionRemediationApply:    gt4,
+
+	// Exposures (track c6): scanning reads only; accepting a risk is a
+	// suppression (tier 3, a second person); reopening tightens.
+	"exposure.scan":   gt1,
+	"exposure.accept": gt3,
+	"exposure.reopen": gt1,
 }
 
 const (
@@ -383,6 +389,10 @@ var govRouteActions = map[string]string{
 	"POST " + igaV1 + "/remediations/bindings":            "remediation.binding.set",
 	"POST " + igaV1 + "/remediations/bindings/:id/verify": "remediation.binding.verify",
 	"DELETE " + igaV1 + "/remediations/bindings/:id":      "remediation.binding.revoke",
+
+	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
+	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",
+	"POST " + igaV1 + "/exposures/:id/reopen": "exposure.reopen",
 }
 
 // GovTieredSurfaces are the path prefixes of the tiered surfaces: every write
@@ -407,6 +417,7 @@ var GovTieredSurfaces = []string{
 	igaV1 + "/directory/",
 	igaV1 + "/agent-hygiene/",
 	igaV1 + "/remediations",
+	igaV1 + "/exposures",
 	igaV1 + "/integrations/ticketing",
 	igaV1 + "/integrations/paging",
 }
