@@ -14,11 +14,10 @@ package services
 //     keeps it.
 //   - W2's platform stop raises an ask (see recordContainment).
 //
-// Batch 3 (secops/b3-integration):
-//
-//   - C1's stream ingest hands GuardDuty findings to C4's processor
-//     (SetGuardDutyFindingSink <- NewGuardDutyFindingSink; installed only
-//     here, the ingest has no other GuardDuty consumer).
+// Batch 3 (secops/b3-integration): secops_b3_wiring.go -- C3's classifier
+// in C4's detections, C3's reach in C6's exposures, C4's log-search alerts
+// in C6's exposures, C1's GuardDuty findings to C4 (the ingest has no other
+// GuardDuty consumer).
 
 import (
 	"strings"
@@ -34,7 +33,7 @@ func InstallSecOpsWiring(db *gorm.DB) {
 	SetGatewayHoldAsker(secopsGatewayHoldAsks{})
 	SetRemediationGatewayRules(secopsGatewayRules{svc: AgentGatewayServiceFor(db)})
 	SetAgentCaseEvidencePinner(secopsCaseEvidencePins{})
-	SetGuardDutyFindingSink(NewGuardDutyFindingSink(db))
+	installSecOpsBatch3Wiring(db)
 }
 
 // secopsAskChoices turns plain choice labels into ask choices with stable ids.

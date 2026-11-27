@@ -469,6 +469,7 @@ func (s *AgentRuntimeIngestService) Delivery(ctx context.Context, ws, connectorI
 	if err != nil {
 		return StreamDelivery{}, err
 	}
+	// TENANT-EXEMPT: the 170/250/251 schema check reads the Postgres catalog only.
 	if ok, reason := AWSConnectStatus(s.db); !ok {
 		return StreamDelivery{Available: false, Reason: reason, Step: StreamStepPending,
 			ExpectedRegions: []string{}, Regions: []StreamRegionState{}, GuardDuty: []StreamRegionState{}}, nil

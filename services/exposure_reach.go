@@ -26,8 +26,9 @@ import (
 // conditions, permission boundaries, SCPs and explicit denies are NOT
 // evaluated; a NotAction statement reads as every class. The result says
 // "configured path, not proven access" and names its source, so a reader
-// never mistakes it for C3's answer. TODO(c3): install C3's source in
-// cmd/main.go once it merges; the exposure model does not change.
+// never mistakes it for C3's answer. Batch 3 installs C3's source
+// (secops_b3_wiring.go, NewC3ExposureReachSource); the fallback still serves
+// an identity the graph has no row for, or whose graph read is unavailable.
 
 // Action classes (§6.3: never default to read).
 const (
@@ -386,8 +387,8 @@ var credentialActions = map[string]bool{
 
 // classifyActionFallback gives an IAM action its classes (§6.3): read, write,
 // delete, permissions, credentials, unknown -- never read by default. A
-// wildcard gives every class the service can have. Fallback classifier
-// until C3's lands (TODO(c3)).
+// wildcard gives every class the service can have. The fallback reach's
+// classifier; C3's reach classes with internal/awsactions.
 func classifyActionFallback(action string) []string {
 	a := strings.TrimSpace(action)
 	if a == "*" {

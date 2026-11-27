@@ -203,3 +203,10 @@ services/exposure_reach.go
 services/exposure_log_search.go
 services/agent_remediation_exposure.go
 controllers/platform/exposure_controller.go
+# SecOps C1 (Connect): every statement in the ingest's or a read's workspace
+# transaction; the catalog check carries its TENANT-EXEMPT reason.
+services/aws_connect.go
+# SecOps batch 3 wiring: the reach and log-search sources run on the
+# exposure scan's workspace transaction; C3's reach opens its own under RLS.
+services/secops_b3_wiring.go
+services/secops_b3_logsearch.go

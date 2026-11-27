@@ -22,9 +22,11 @@ import (
 // The alerts come from C4, read through LogSecretSearchSource. The default
 // source reads agent_alert rows whose detection is R-LOG-SECRET-SEARCH and
 // takes the log group from their evidence (log_group_arn / log_group /
-// request_facts.log_group_arn). TODO(c4): when C4 merges, install its own
-// source if its alert shape differs; until its migration admits the rule
-// id, the default source finds nothing and /capabilities says so.
+// request_facts.log_group_arn). C4's alerts cite event ids only, so batch 3
+// installs C4LogSecretSearchSource (secops_b3_logsearch.go), which reads the
+// log group from the cited evidence records; this default stays for a
+// server without the wiring, and finds nothing where the rule id is not
+// admitted (/capabilities says so).
 
 // LogSecretSearchRule is the rule id of C4's detection.
 const LogSecretSearchRule = "R-LOG-SECRET-SEARCH"
