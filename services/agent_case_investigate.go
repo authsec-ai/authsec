@@ -574,12 +574,14 @@ func (s *AgentCaseService) Reach(ctx context.Context, ws, id uuid.UUID) (*AgentC
 			sub.State, sub.Reason = AgentCaseReachSessionKey,
 				"A temporary session key: what it reaches is its role's, listed under the role."
 		case t.kind == "access_key":
+			// TENANT-EXEMPT: not a statement here: C3's reach reads one published graph snapshot under RLS for ws (igaread.Reader.Read).
 			view, err = AccessKeyReach(ctx, s.db, ws, t.ref, igaread.ReachOptions{})
 		case t.identity == uuid.Nil:
 			sub.State, sub.Reason = AgentCaseReachNotInInventory, "The published graph holds no identity with this ARN."
 		case reached[igaread.R(igaread.RefIdentity, t.identity)]:
 			continue // already walked through its key
 		default:
+			// TENANT-EXEMPT: not a statement here: C3's reach reads one published graph snapshot under RLS for ws (igaread.Reader.Read).
 			view, err = IdentityReach(ctx, s.db, ws, t.identity, igaread.ReachOptions{})
 		}
 		var ge *igaread.Error

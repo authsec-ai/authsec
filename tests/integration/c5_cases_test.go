@@ -461,12 +461,13 @@ func TestC5CaseReachConfiguredPath(t *testing.T) {
 	if code, body := c4Post(t, c4Engine(l.db), secret, envs...); code != http.StatusAccepted {
 		t.Fatalf("stream ingest: %d %s", code, body)
 	}
-	var caseID uuid.UUID
-	l.db.Raw(`SELECT ca.case_id FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	           WHERE a.workspace_id = ? AND a.access_key_ids @> ARRAY[?]::text[] LIMIT 1`, l.ws, c3DevKey).Scan(&caseID)
-	if caseID == uuid.Nil {
-		t.Fatal("no case for the key's alerts")
+	var caseIDs []uuid.UUID
+	l.db.Raw(`SELECT DISTINCT ca.case_id FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+	           WHERE a.workspace_id = ? AND a.access_key_ids @> ARRAY[?]::text[]`, l.ws, c3DevKey).Scan(&caseIDs)
+	if len(caseIDs) != 1 {
+		t.Fatalf("the key's alerts are in %d cases, want 1", len(caseIDs))
 	}
+	caseID := caseIDs[0]
 	reach, err := services.NewAgentCaseService(l.db).Reach(context.Background(), l.ws, caseID)
 	if err != nil {
 		t.Fatal(err)
