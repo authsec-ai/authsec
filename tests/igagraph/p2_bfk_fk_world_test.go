@@ -231,10 +231,11 @@ func bfkSeedSide(t *testing.T, db *sql.DB, name string, ws, conn uuid.UUID, acct
 		{"wc", func() bfkRow { return s.classification() }},
 		{"ep", func() bfkRow { return s.externalPrincipal() }},
 		{"rel", func() bfkRow { return s.relationship() }},
-		// PR #110 (SecOps): the W7 agent an instance's agent_ref names, and
-		// the W9 history approval an export or a hold release names
-		{"w7agent", func() bfkRow { return s.secopsAgent() }},
+		// PR #110 (SecOps, 201): the history approval an export or a hold
+		// release names
 		{"happr", func() bfkRow { return s.historyApproval() }},
+		// PR #110 (SecOps, 177): the W7 agent an instance's agent_ref names
+		{"w7agent", func() bfkRow { return s.secopsAgent() }},
 	} {
 		s.put(t, db, p.key, p.row())
 	}

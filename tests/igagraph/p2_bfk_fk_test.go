@@ -236,20 +236,23 @@ var bfkNoForeignKey = map[string]string{
 	// record that is evidence or history. It must outlive the user (a user's
 	// hard delete keeps their audit history, AS-111), and users is a platform
 	// table outside the IGA estate (the reason 029's decided_by_user_id has).
-	"cloud_remediation_binding.consented_by": bfkActor + " (230: who consented to the remediation role)",
-	"cloud_resource.classified_by":           bfkActor + " (179: who set the sensitivity or crown-jewel flag)",
-	"iga_export.requested_by":                bfkActor + " (201: who asked for the bulk export)",
-	"iga_history_approval.requested_by":      bfkActor + " (201: the requester of a tier-3 history change)",
-	"iga_history_approval.decided_by":        bfkActor + " (201: the second person who decided it)",
-	"iga_history_approval.reviewed_by":       bfkActor + " (201: the break-glass reviewer)",
-	"iga_snapshot.redacted_by":               bfkActor + " (200: who redacted the snapshot row)",
-	"iga_snapshot_hold.placed_by":            bfkActor + " (200: who placed the legal hold)",
-	"iga_snapshot_hold.released_by":          bfkActor + " (200: who released it)",
-	"iga_snapshot_setting.updated_by":        bfkActor + " (200: who last changed retention)",
+	// 200-201 (W9)
+	"iga_snapshot.redacted_by":          bfkActor + " (200: who redacted the snapshot row)",
+	"iga_snapshot_hold.placed_by":       bfkActor + " (200: who placed the legal hold)",
+	"iga_snapshot_hold.released_by":     bfkActor + " (200: who released it)",
+	"iga_snapshot_setting.updated_by":   bfkActor + " (200: who last changed retention)",
+	"iga_history_approval.requested_by": bfkActor + " (201: the requester of a tier-3 history change)",
+	"iga_history_approval.decided_by":   bfkActor + " (201: the second person who decided it)",
+	"iga_history_approval.reviewed_by":  bfkActor + " (201: the break-glass reviewer)",
+	"iga_export.requested_by":           bfkActor + " (201: who asked for the bulk export)",
 	// Polymorphic by action (iga_history_approval_subject_chk).
 	"iga_history_approval.subject_id": "201 polymorphic (action, subject_id): an iga_snapshot_hold id for " +
 		"hold_release, an iga_snapshot id for snapshot_redact, NULL for bulk_export; the applying code re-reads it " +
 		"in its own workspace",
+	// 179 (W7)
+	"cloud_resource.classified_by": bfkActor + " (179: who set the sensitivity or crown-jewel flag)",
+	// 230 (W8)
+	"cloud_remediation_binding.consented_by": bfkActor + " (230: who consented to the remediation role)",
 }
 
 const bfkActor = "actor user id on an evidence or history record: outlives the user (AS-111); users is outside " +
@@ -991,11 +994,16 @@ func TestB9ForeignKeyCatalogGuard(t *testing.T) {
 	// The ratchet's own non-vacuity: a line on a table created after staging,
 	// and a list longer than its baseline, are both refused.
 	t.Run("a_staging_exemption_on_a_new_table_is_refused", func(t *testing.T) {
+		// Plant a line for a real key and pretend its table is one migration
+		// newer than staging, so the probe works at every step of the stack.
+		const planted = "cloud_scan_run_connector_fkey"
+		origins := bfkTableOrigins(t)
+		origins[fks[planted].table] = bfkStagingLastMigration + 1
 		saved := bfkStagingEntries
 		defer func() { bfkStagingEntries = saved }()
-		bfkStagingEntries = append(slices.Clone(saved), bfkStagingEntry{"no-case", "iga_export_approval_fkey", "planted"})
-		probs := bfkStagingProblems(fks, bfkTableOrigins(t), len(saved))
-		if !bfkMentions(probs, "iga_export_approval_fkey", "after staging's") {
+		bfkStagingEntries = append(slices.Clone(saved), bfkStagingEntry{"no-case", planted, "planted"})
+		probs := bfkStagingProblems(fks, origins, len(saved))
+		if !bfkMentions(probs, planted, "after staging's") {
 			t.Error("the ratchet did not refuse a line on a table created after staging")
 		}
 		if !bfkMentions(probs, "may only shrink") {
