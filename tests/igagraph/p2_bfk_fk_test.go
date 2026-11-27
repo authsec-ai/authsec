@@ -141,6 +141,12 @@ var bfkCloudTables = map[string]bfkCloudTable{
 	"cloud_dns_cursor":          {false, "153 (agent runtime)"},
 	"cloud_trail_seen_event":    {false, "160 (agent runtime)"},
 	"cloud_remediation_binding": {false, "230 (SecOps W8)"},
+	// SecOps batch 3 (C6 exposures), composite keys from the start; 296 keys
+	// the pool role's identity.
+	"cloud_cognito_user_pool":          {false, "265 (SecOps C6)"},
+	"cloud_cognito_identity_pool":      {false, "265 (SecOps C6)"},
+	"cloud_cognito_identity_pool_role": {false, "265 (SecOps C6), 296"},
+	"cloud_s3_public_access":           {false, "266 (SecOps C6)"},
 }
 
 // Reasons shared by the exemptions below. Each proposal keeps the key's

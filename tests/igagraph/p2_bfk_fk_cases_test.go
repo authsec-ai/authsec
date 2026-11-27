@@ -553,4 +553,33 @@ var bfkCases = []bfkCase{
 	{fk: "cloud_remediation_binding_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.remediationBinding("connector_id", p.conn)
 	}},
+	// ---------------- SecOps batch 3 ---------------------------------------
+	// 265 (C6): Cognito inventory
+	bfkAnchorCase("cloud_cognito_user_pool_workspace_id_fkey", (*bfkSide).cognitoUserPool),
+	{fk: "cloud_cognito_user_pool_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoUserPool("connector_id", p.conn)
+	}},
+	bfkAnchorCase("cloud_cognito_identity_pool_workspace_id_fkey", (*bfkSide).cognitoIdentityPool),
+	{fk: "cloud_cognito_identity_pool_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoIdentityPool("connector_id", p.conn)
+	}},
+	bfkAnchorCase("cloud_cognito_identity_pool_role_workspace_id_fkey", (*bfkSide).cognitoPoolRole),
+	{fk: "cloud_cognito_identity_pool_role_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("connector_id", p.conn)
+	}},
+	{fk: "cloud_cognito_identity_pool_role_pool_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("identity_pool_row_id", p.id("cip"))
+	}},
+	// 296: the role's identity is a collection fact (B20).
+	{fk: "cloud_cognito_identity_pool_role_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("identity_id", p.id("cuser"))
+	}},
+	// 266 (C6): S3 public posture and the exposure scan's state
+	bfkAnchorCase("cloud_s3_public_access_workspace_id_fkey", (*bfkSide).s3PublicAccess),
+	{fk: "cloud_s3_public_access_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.s3PublicAccess("connector_id", p.conn)
+	}},
+	{fk: "exposure_scan_state_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.exposureScanState("connector_id", p.conn)
+	}},
 }

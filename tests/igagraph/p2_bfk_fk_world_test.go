@@ -236,6 +236,8 @@ func bfkSeedSide(t *testing.T, db *sql.DB, name string, ws, conn uuid.UUID, acct
 		{"happr", func() bfkRow { return s.historyApproval() }},
 		// PR #110 (SecOps, 177): the W7 agent an instance's agent_ref names
 		{"w7agent", func() bfkRow { return s.secopsAgent() }},
+		// SecOps batch 3 (C6, 265): the identity pool a pool role names
+		{"cip", func() bfkRow { return s.cognitoIdentityPool() }},
 	} {
 		s.put(t, db, p.key, p.row())
 	}
@@ -654,6 +656,39 @@ func (s *bfkSide) ingestSecret(set ...any) bfkRow {
 func (s *bfkSide) remediationBinding(set ...any) bfkRow {
 	return bfkRowOf("cloud_remediation_binding", []any{"id", uuid.New(), "workspace_id", s.ws,
 		"connector_id", s.conn, "account_ref", s.acct, "consented_by", uuid.New()}, set)
+}
+
+/* ------------------ builders: SecOps batch 3 (C6) tables ------------------ */
+
+func (s *bfkSide) cognitoUserPool(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_user_pool", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "pool_id", bfkFresh("up"),
+		"arn", "arn:aws:cognito-idp:us-east-1:" + s.acct + ":userpool/" + uuid.NewString(), "self_sign_up", false}, set)
+}
+
+func (s *bfkSide) cognitoIdentityPool(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_identity_pool", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "pool_id", bfkFresh("ip"),
+		"arn", "arn:aws:cognito-identity:us-east-1:" + s.acct + ":identitypool/" + uuid.NewString(),
+		"allow_unauthenticated", false}, set)
+}
+
+func (s *bfkSide) cognitoPoolRole(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_identity_pool_role", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"identity_pool_row_id", s.id("cip"), "role_kind", "authenticated", "role_arn", s.arn("role"),
+		"audience", "authenticated_users"}, set)
+}
+
+func (s *bfkSide) s3PublicAccess(set ...any) bfkRow {
+	name := bfkFresh("bucket")
+	return bfkRowOf("cloud_s3_public_access", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "bucket_name", name, "bucket_arn", "arn:aws:s3:::" + name}, set)
+}
+
+// exposureScanState's key is (workspace_id, connector_id): one row per
+// integration, and the seed writes none.
+func (s *bfkSide) exposureScanState(set ...any) bfkRow {
+	return bfkRowOf("exposure_scan_state", []any{"workspace_id", s.ws, "connector_id", s.conn}, set)
 }
 
 func (s *bfkSide) historyApproval(set ...any) bfkRow {
