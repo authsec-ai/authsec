@@ -185,8 +185,9 @@ func (ctl *ApprovalsController) ListReviews(c *gin.Context) {
 
 // Review handles POST /approvals/reviews/:kind/:id: the review of a
 // break-glass change by a second person. Coverage declarations, audit
-// changes and history changes are reviewed by their own handlers (same
-// rule, their own audit records); the other kinds here.
+// changes, history changes and containment releases are reviewed by their
+// own handlers or services (same rule, their own audit records); the other
+// kinds here.
 func (ctl *ApprovalsController) Review(c *gin.Context) {
 	kind := c.Param("kind")
 	if !services.IsApprovalKind(kind) {
@@ -236,6 +237,20 @@ func (ctl *ApprovalsController) Review(c *gin.Context) {
 			govErrorOut(c, services.GovBadParam("body", `The body must be JSON: {"note": "..."}.`))
 			return
 		}
+	}
+	if kind == services.ApprovalKindContainmentRelease {
+		// A break-glass containment release: W2's own review (the same rule,
+		// its own event containment.release_reviewed and review_note).
+		// TENANT-EXEMPT: not a statement here: the service reads and writes in workspace transactions under RLS (tenancy.InWorkspace).
+		rr, err := services.NewAgentContain(ctl.db()).ReviewReleaseRequest(c.Request.Context(), ws, reviewer, id,
+			services.AgentContainDecisionRequest{Reason: body.Note})
+		if err != nil {
+			govErrorOut(c, err)
+			return
+		}
+		auditAdminMutation(c, ws.String(), "approvals.break_glass_review", kind, id.String(), http.StatusOK, nil, rr)
+		c.JSON(http.StatusOK, gin.H{"data": rr})
+		return
 	}
 	out, err := ctl.svc().ReviewBreakGlass(c.Request.Context(), ws, kind, id, reviewer, body.Note)
 	if err != nil {

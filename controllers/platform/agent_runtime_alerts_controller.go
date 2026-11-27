@@ -23,11 +23,13 @@ import (
 //	       ?state=&severity=&detection=&identity_id=&suppressed=&access_key_id=&session_key=&cursor=&limit=
 //	GET    /alerts/:id                   governance:read or discovery:read
 //	POST   /alerts/:id/acknowledge       governance:enforce   {reason?}
-//	POST   /alerts/:id/resolve           governance:enforce   {outcome, reason?}
+//	POST   /alerts/:id/resolve           governance:enforce   {outcome?, reason?}
+//	                                     no outcome (today's console): recorded as not_recorded (§5.0)
 //	POST   /alerts/:id/reopen            governance:enforce   {reason}
 //	GET    /alert-settings               governance:read or discovery:read
 //	PUT    /alert-settings               governance:enforce   proposes a rule version:
 //	                                     200 applied, 202 waiting for a second person
+//	                                     {data: ACTIVE settings, pending_version?, change}
 //	GET    /alert-settings/versions      governance:read or discovery:read  ?state=&limit=
 //	POST   /alert-settings/versions/:id/approve  governance:approve  {reason?}
 //	POST   /alert-settings/versions/:id/reject   governance:approve, or the proposer {reason}
@@ -286,7 +288,9 @@ func (ctl *AgentRuntimeAlertsController) AcknowledgeAlert(c *gin.Context) {
 	ctl.transition(c, services.AgentAlertAcknowledged)
 }
 
-// ResolveAlert handles POST /alerts/:id/resolve ({outcome, reason?}).
+// ResolveAlert handles POST /alerts/:id/resolve ({outcome?, reason?}). A
+// resolve without an outcome (today's console) records "not_recorded"
+// (SPEC-authsec-iga-backend.md §5.0, DECISION A1-1).
 func (ctl *AgentRuntimeAlertsController) ResolveAlert(c *gin.Context) {
 	ctl.transition(c, services.AgentAlertResolved)
 }
@@ -313,7 +317,11 @@ func (ctl *AgentRuntimeAlertsController) GetSettings(c *gin.Context) {
 // PutSettings handles PUT /alert-settings (omitted fields keep their value):
 // it proposes a detection rule version. data stays the ACTIVE settings (as
 // before F6); change says whether this request applied (200) or waits for a
-// second person (202).
+// second person (202). Release compatibility (SPEC-authsec-iga-backend.md
+// §5.0, DECISION A1-2): on 202, data is the STILL-ACTIVE settings (today's
+// console, which treats any 2xx as saved, shows the unchanged values, never
+// the pending ones) and pending_version, beside it, is the version waiting
+// for a second person.
 func (ctl *AgentRuntimeAlertsController) PutSettings(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -348,7 +356,11 @@ func (ctl *AgentRuntimeAlertsController) PutSettings(c *gin.Context) {
 	}
 	auditAdminMutation(c, ws.String(), "agent_alert.settings_propose", "agent_detection_rule_version", target, status,
 		map[string]any{"settings": before}, ch)
-	c.JSON(status, gin.H{"data": ch.Settings, "change": ch})
+	body := gin.H{"data": ch.Settings, "change": ch}
+	if ch.Pending && ch.Version != nil {
+		body["pending_version"] = ch.Version
+	}
+	c.JSON(status, body)
 }
 
 // ListRuleVersions handles GET /alert-settings/versions.

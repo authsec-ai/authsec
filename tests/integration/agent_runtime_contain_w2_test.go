@@ -104,7 +104,7 @@ func TestContainW2ProofStates(t *testing.T) {
 	if v.ProofState != agentcontain.ProofProven || v.ProvenByEventID == nil || *v.ProvenByEventID != "deny-w2" || v.SkewMs == nil || *v.SkewMs < 0 {
 		t.Fatalf("proven by the event with its skew: %s %v %v", v.ProofState, v.ProvenByEventID, v.SkewMs)
 	}
-	// No other approver: the release applies alone (break-glass).
+	// The author is the only approver: the release applies alone (break-glass).
 	out, err := l.svc.Release(ctx, a.g.ws, a.g.author, c.ID, services.AgentContainReleaseRequest{Reason: "rotated"})
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestContainW2HoldsNeedASecondPerson(t *testing.T) {
 		t.Fatalf("one pending request per hold: %v", err)
 	}
 	// The author cannot approve; a member without governance:approve cannot.
-	if _, err := l.svc.ApproveRelease(ctx, a.g.ws, a.g.author, c.ID, r1.Request.ID, services.AgentContainDecisionRequest{}); govCode(err) != services.GovCodeSecondPersonRequired {
+	if _, err := l.svc.ApproveRelease(ctx, a.g.ws, a.g.author, c.ID, r1.Request.ID, services.AgentContainDecisionRequest{}); govCode(err) != services.GovCodeSelfApproval {
 		t.Fatalf("author approving: %v", err)
 	}
 	if _, err := l.svc.ApproveRelease(ctx, a.g.ws, a.g.approver, c.ID, r1.Request.ID, services.AgentContainDecisionRequest{}); govStatus(err) != http.StatusForbidden {

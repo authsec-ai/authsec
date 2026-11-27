@@ -148,10 +148,16 @@ func TestAgentAlertTransitions(t *testing.T) {
 	if ValidAgentAlertOutcome("fixed") || ValidAgentAlertOutcome("") {
 		t.Error("free text accepted as an outcome")
 	}
-	// Resolve without an outcome is refused before any database access.
+	// not_recorded is what a resolve WITHOUT an outcome records (A1-1); it is
+	// not a code a client may name, and it is refused before any database
+	// access. (The no-outcome path itself is tested against a database in
+	// tests/integration/a1_compat_inbox_test.go.)
+	if ValidAgentAlertOutcome(AgentAlertOutcomeNotRecorded) {
+		t.Error("not_recorded accepted as a named outcome")
+	}
 	s := NewAgentAlertService(nil)
-	if _, err := s.Resolve(t.Context(), uuid.New(), uuid.New(), uuid.New(), "", "done"); err == nil || !strings.Contains(err.Error(), "outcome") {
-		t.Fatalf("resolve without outcome: %v", err)
+	if _, err := s.Resolve(t.Context(), uuid.New(), uuid.New(), uuid.New(), AgentAlertOutcomeNotRecorded, "done"); err == nil || !strings.Contains(err.Error(), "outcome") {
+		t.Fatalf("resolve naming not_recorded: %v", err)
 	}
 	if _, err := s.Resolve(t.Context(), uuid.New(), uuid.New(), uuid.New(), "fixed", ""); err == nil {
 		t.Fatal("resolve with a free-text outcome")

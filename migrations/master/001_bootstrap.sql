@@ -17552,6 +17552,17 @@ BEGIN
     END IF;
 END $$;
 
+-- secops a1-compat-inbox (280-284)
+-- 280: agent_alert outcome 'not_recorded' (release compatibility, §5.0).
+
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_outcome_check;
+ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded'));
+
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_outcome_check;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded'));
+
 -- secops c5-cases (285-289)
 -- 285_case_correlation.sql: join strength and matched indicators on case
 -- membership; the system's reason on case links.

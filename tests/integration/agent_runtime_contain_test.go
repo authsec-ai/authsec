@@ -247,6 +247,13 @@ func (l *acLab) tenant(name string) *acTenant {
 	p3exec(l.t, l.db, `INSERT INTO cloud_enforcement_binding (workspace_id, connector_id, account_id, role_arn, template_version, state,
 		capabilities, consented_by, verified_at) VALUES (?, ?, '111111111111', 'arn:aws:iam::111111111111:role/AuthSecEnforcement-x', ?, 'verified', ?::jsonb, ?, now())`,
 		g.ws, g.conn, awsdiscovery.EnforcementTemplateVersionV2, caps, g.author)
+	// The author is the workspace's only holder of governance:approve, so
+	// their releases apply alone as break-glass (the shared second-person
+	// rule, DECISION A1-4); a test that wants a second person adds one.
+	p3exec(l.t, l.db, `INSERT INTO role_permissions (role_id, permission_id)
+		SELECT m.role_id, p.id FROM workspace_memberships m, permissions p
+		 WHERE m.workspace_id = ? AND m.user_id = ? AND p.workspace_id IS NULL AND p.resource = 'governance' AND p.action = 'approve'
+		ON CONFLICT DO NOTHING`, g.ws, g.author)
 	reserved := int32(7)
 	l.fake.mu.Lock()
 	l.fake.lambda[tn.fnARN] = &reserved

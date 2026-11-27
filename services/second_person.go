@@ -22,6 +22,7 @@ import (
 //	audit_governance_change        (F7, audit_governance*.go)
 //	agent_pending_change           (W7, agent_identity.go)
 //	iga_history_approval           (W9, iga_history_changes.go)
+//	agent_containment_release_request (W2, agent_runtime_contain_holds.go; A1-4)
 //
 // Each keeps its own table; this file is the rule they all apply:
 //

@@ -16,9 +16,16 @@ import (
 	"github.com/authsec-ai/authsec/models"
 )
 
-// One approvals inbox (SPEC-secops-backend-upgrade.md P3, W5) over the seven
+// One approvals inbox (SPEC-secops-backend-upgrade.md P3, W5) over the
 // second-person mechanisms, each of which keeps its own table and its own
-// approve / reject routes (second_person.go lists them):
+// approve / reject routes (second_person.go lists them). Containment release
+// requests joined in A1 (SPEC-authsec-iga-backend.md §5.0, DECISION A1-5)
+// once their path was traced: producer AgentContain.RequestRelease (POST
+// /containments/:id/release and /holds/:case/release write
+// agent_containment_release_request), authorization requireApproverTx
+// (CheckApprover since A1-4), and the queries below. Case holds are not a
+// kind: adding a hold is a one-person tier-1 action, and RELEASING one is a
+// release request (subkind hold_release). Gateway holds are out of scope.
 //
 //	GET  /api/iga/v1/approvals                    pending requests of every kind
 //	GET  /api/iga/v1/approvals/reviews            break-glass changes whose review is due or overdue
@@ -40,6 +47,11 @@ const (
 	ApprovalKindAuditChange     = "audit_change"
 	ApprovalKindAgentChange     = "agent_change"
 	ApprovalKindHistoryChange   = "history_change"
+	// ApprovalKindContainmentRelease is agent_containment_release_request
+	// (W2, migration 194): subkind containment_release (no case holds the
+	// stop) or hold_release (one case's hold). Its routes are under the
+	// containment, so its links name both ids.
+	ApprovalKindContainmentRelease = "containment_release"
 )
 
 // Events of the inbox and the worker.
@@ -141,19 +153,39 @@ var approvalKinds = map[string]approvalKindSpec{
 		               FROM iga_history_approval WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/history-approvals/%s/approve", reject: "/history-approvals/%s/reject",
 	},
+	ApprovalKindContainmentRelease: {
+		table: "agent_containment_release_request", requester: "requested_by",
+		pending: `SELECT 'containment_release' AS kind, CASE WHEN case_id IS NULL THEN 'containment_release' ELSE 'hold_release' END AS subkind,
+		                 id, containment_id::text AS target, reason, requested_by, requested_at, NULL::timestamptz AS expires_at,
+		                 containment_id AS parent_id, case_id
+		            FROM agent_containment_release_request WHERE workspace_id = ? AND state = 'pending' AND ?::timestamptz IS NOT NULL`,
+		breakGlass: `SELECT 'containment_release' AS kind, CASE WHEN case_id IS NULL THEN 'containment_release' ELSE 'hold_release' END AS subkind,
+		                    id, containment_id::text AS target, reason, requested_by, requested_at, review_due_at,
+		                    containment_id AS parent_id, case_id
+		               FROM agent_containment_release_request WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
+		approve: "/agent-runtime/containments/%c/release-requests/%s/approve",
+		reject:  "/agent-runtime/containments/%c/release-requests/%s/reject",
+	},
 }
 
 // approvalKindOrder is the order kinds are read in (stable output).
 var approvalKindOrder = []string{ApprovalKindPendingChange, ApprovalKindRuleVersion, ApprovalKindSuppression,
-	ApprovalKindCoverageDeclare, ApprovalKindAuditChange, ApprovalKindAgentChange, ApprovalKindHistoryChange}
+	ApprovalKindCoverageDeclare, ApprovalKindAuditChange, ApprovalKindAgentChange, ApprovalKindHistoryChange,
+	ApprovalKindContainmentRelease}
 
 // ApprovalKinds lists the inbox's kinds.
 func ApprovalKinds() []string { return append([]string(nil), approvalKindOrder...) }
 
 const approvalsBase = "/api/iga/v1"
 
-func approvalLink(pattern string, id uuid.UUID) string {
-	return approvalsBase + strings.Replace(pattern, "%s", id.String(), 1)
+// approvalLink fills a kind's route pattern: %s is the item's id, %c its
+// parent's (a release request's containment).
+func approvalLink(pattern string, id uuid.UUID, parent *uuid.UUID) string {
+	out := strings.Replace(pattern, "%s", id.String(), 1)
+	if parent != nil {
+		out = strings.Replace(out, "%c", parent.String(), 1)
+	}
+	return approvalsBase + out
 }
 
 // ApprovalReviewLink is the shared review route of a break-glass item.
@@ -170,29 +202,36 @@ type ApprovalLinks struct {
 
 // ApprovalItem is a pending second-person request in the inbox.
 type ApprovalItem struct {
-	Kind        string        `json:"kind"`
-	Subkind     string        `json:"subkind"`
-	ID          uuid.UUID     `json:"id"`
-	Target      string        `json:"target"`
-	Reason      string        `json:"reason"`
-	RequestedBy *uuid.UUID    `json:"requested_by"`
-	RequestedAt time.Time     `json:"requested_at"`
-	ExpiresAt   *time.Time    `json:"expires_at"`
-	Links       ApprovalLinks `json:"links"`
+	Kind        string     `json:"kind"`
+	Subkind     string     `json:"subkind"`
+	ID          uuid.UUID  `json:"id"`
+	Target      string     `json:"target"`
+	Reason      string     `json:"reason"`
+	RequestedBy *uuid.UUID `json:"requested_by"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ExpiresAt   *time.Time `json:"expires_at"`
+	// ContainmentID and CaseID name a containment release request's stop and
+	// the case whose hold it releases (kind containment_release only).
+	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
+	CaseID        *uuid.UUID    `json:"case_id,omitempty"`
+	Links         ApprovalLinks `json:"links"`
 }
 
 // BreakGlassReviewItem is a break-glass change awaiting its review.
 type BreakGlassReviewItem struct {
-	Kind        string        `json:"kind"`
-	Subkind     string        `json:"subkind"`
-	ID          uuid.UUID     `json:"id"`
-	Target      string        `json:"target"`
-	Reason      string        `json:"reason"`
-	RequestedBy *uuid.UUID    `json:"requested_by"`
-	RequestedAt time.Time     `json:"requested_at"`
-	ReviewDueAt time.Time     `json:"review_due_at"`
-	Overdue     bool          `json:"overdue"`
-	Links       ApprovalLinks `json:"links"`
+	Kind        string     `json:"kind"`
+	Subkind     string     `json:"subkind"`
+	ID          uuid.UUID  `json:"id"`
+	Target      string     `json:"target"`
+	Reason      string     `json:"reason"`
+	RequestedBy *uuid.UUID `json:"requested_by"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ReviewDueAt time.Time  `json:"review_due_at"`
+	Overdue     bool       `json:"overdue"`
+	// ContainmentID and CaseID: as on ApprovalItem.
+	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
+	CaseID        *uuid.UUID    `json:"case_id,omitempty"`
+	Links         ApprovalLinks `json:"links"`
 }
 
 type approvalRow struct {
@@ -205,6 +244,8 @@ type approvalRow struct {
 	RequestedAt time.Time
 	ExpiresAt   *time.Time
 	ReviewDueAt *time.Time
+	ParentID    *uuid.UUID
+	CaseID      *uuid.UUID
 }
 
 // ApprovalsService reads the inbox and records reviews.
@@ -263,7 +304,8 @@ func (s *ApprovalsService) Pending(ctx context.Context, ws uuid.UUID, kind strin
 		spec := approvalKinds[r.Kind]
 		out = append(out, ApprovalItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ExpiresAt: utcPtr(r.ExpiresAt),
-			Links: ApprovalLinks{Approve: approvalLink(spec.approve, r.ID), Reject: approvalLink(spec.reject, r.ID)}})
+			ContainmentID: r.ParentID, CaseID: r.CaseID,
+			Links: ApprovalLinks{Approve: approvalLink(spec.approve, r.ID, r.ParentID), Reject: approvalLink(spec.reject, r.ID, r.ParentID)}})
 	}
 	return out, nil
 }
@@ -306,17 +348,18 @@ func (s *ApprovalsService) Reviews(ctx context.Context, ws uuid.UUID, kind strin
 		}
 		out = append(out, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ReviewDueAt: r.ReviewDueAt.UTC(), Overdue: overdue,
+			ContainmentID: r.ParentID, CaseID: r.CaseID,
 			Links: ApprovalLinks{Review: ApprovalReviewLink(r.Kind, r.ID)}})
 	}
 	return out, nil
 }
 
 // ReviewKindHasOwnRoute reports whether a kind's break-glass review is
-// recorded by its own service (coverage, audit, history), which the shared
-// route delegates to.
+// recorded by its own service (coverage, audit, history, containment
+// release), which the shared route delegates to.
 func ReviewKindHasOwnRoute(kind string) bool {
 	switch kind {
-	case ApprovalKindCoverageDeclare, ApprovalKindAuditChange, ApprovalKindHistoryChange:
+	case ApprovalKindCoverageDeclare, ApprovalKindAuditChange, ApprovalKindHistoryChange, ApprovalKindContainmentRelease:
 		return true
 	}
 	return false

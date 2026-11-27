@@ -20,7 +20,8 @@ import (
 //	POST /api/iga/v1/agent-runtime/containments              governance:enforce  (+ governance:emergency for level identity)
 //	GET  /api/iga/v1/agent-runtime/containments?state=&limit= governance:read
 //	GET  /api/iga/v1/agent-runtime/containments/:id          governance:read
-//	POST /api/iga/v1/agent-runtime/containments/:id/release  governance:enforce  tier 3: a release request (409 held_by_cases while held)
+//	POST /api/iga/v1/agent-runtime/containments/:id/release  governance:enforce  tier 3: a release request (409 held_by_cases while held);
+//	                                                         {data: containment, release_request, applied} (§5.0)
 //	POST .../containments/:id/holds                          governance:enforce  {case_id}: another case holds the stop
 //	POST .../containments/:id/holds/:case/release            governance:enforce  tier 3: a release request for that case's hold
 //	POST .../containments/:id/release-requests/:rid/approve  governance:approve  a DIFFERENT user applies it
@@ -187,24 +188,53 @@ func (ctl *IGAGovPolicyController) GetContainment(c *gin.Context) {
 	})
 }
 
-// ReleaseContainment handles POST /containments/:id/release.
+// ReleaseContainment handles POST /containments/:id/release: a tier-3
+// release request (applied at once only as break-glass).
+//
+// Release compatibility (SPEC-authsec-iga-backend.md §5.0, DECISION A1-3):
+// today's console reads data as a Containment, so data stays the
+// containment (after the request) and the request's outcome sits beside it:
+//
+//	{"data": <containment>, "release_request": <request>, "applied": bool, "meta": {}}
+//
+// applied is false while the request waits for a second person: the
+// containment is then still in force (its state unchanged). Nothing is
+// released without a second person, or break-glass by the workspace's only
+// approver.
 func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
-	ctl.govMutation(c, http.StatusOK, func(ws, actor uuid.UUID) (any, *audited, error) {
-		id, err := uuidParam(c, "id")
-		if err != nil {
-			return nil, nil, err
-		}
-		var req services.AgentContainReleaseRequest
-		if err := bindBody(c, &req, "{reason}"); err != nil {
-			return nil, nil, err
-		}
-		out, err := ctl.contain().Release(c.Request.Context(), ws, actor, id, req)
-		if err != nil {
-			return nil, nil, err
-		}
-		return out, &audited{"agent_containment_release", "agent_containment", id.String(), nil, gin.H{"reason": req.Reason,
-			"release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass}}, nil
-	})
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	actor, ok := ctl.mutationActor(c, ws)
+	if !ok {
+		return
+	}
+	id, err := uuidParam(c, "id")
+	if err != nil {
+		govError(c, err)
+		return
+	}
+	var req services.AgentContainReleaseRequest
+	if err := bindBody(c, &req, "{reason}"); err != nil {
+		govError(c, err)
+		return
+	}
+	out, err := ctl.contain().Release(c.Request.Context(), ws, actor, id, req)
+	if err != nil {
+		govError(c, err)
+		return
+	}
+	auditAdminMutation(c, ws.String(), "agent_containment_release", "agent_containment", id.String(), http.StatusOK, nil,
+		gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass})
+	c.JSON(http.StatusOK, ReleaseCompatBody(out))
+}
+
+// ReleaseCompatBody is the answer of POST /containments/:id/release (see
+// ReleaseContainment): data is the containment, release_request and applied
+// are its siblings.
+func ReleaseCompatBody(out *services.AgentContainReleaseOutcome) gin.H {
+	return gin.H{"data": out.Containment, "release_request": out.Request, "applied": out.Applied, "meta": gin.H{}}
 }
 
 // AddContainmentHold handles POST /containments/:id/holds.

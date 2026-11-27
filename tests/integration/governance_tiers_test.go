@@ -35,7 +35,11 @@ func w5Seed(t *testing.T, db *gorm.DB, ws, requester uuid.UUID, breakGlass bool,
 	p3exec(t, db, `INSERT INTO agent_capability_state (id, workspace_id, estate_scope, scope_kind, capability, state, gap_kind)
 		VALUES (?, ?, ?, 'account', 'C3', 'off', 'broken')`, state, ws, "aws:"+state.String()[:12])
 	hash := strings.Repeat("a", 64)
+	// A containment release request (A1) names a live containment of ws.
+	contain := w5Containment(t, db, ws, requester)
 	if !breakGlass {
+		p3exec(t, db, `INSERT INTO agent_containment_release_request (id, workspace_id, containment_id, reason, requested_by)
+			VALUES (?, ?, ?, 'rotated the key', ?)`, ids[services.ApprovalKindContainmentRelease], ws, contain, requester)
 		p3exec(t, db, `INSERT INTO pending_change (id, workspace_id, kind, target_ref, reason, requested_by, expires_at)
 			VALUES (?, ?, 'agent_gateway.runtime', 'agent_gateway:x', 'loosen', ?, now() + interval '7 days')`, ids[services.ApprovalKindPendingChange], ws, requester)
 		p3exec(t, db, `INSERT INTO agent_detection_rule_version (id, workspace_id, version_no, state, proposed_by, proposed_at, reason)
@@ -66,7 +70,27 @@ func w5Seed(t *testing.T, db *gorm.DB, ws, requester uuid.UUID, breakGlass bool,
 		VALUES (?, ?, 'agent_risk_class_lower', gen_random_uuid(), 'narrowed', ?, 'applied', ?, now(), true, ?)`, ids[services.ApprovalKindAgentChange], ws, requester, requester, due)
 	p3exec(t, db, `INSERT INTO iga_history_approval (id, workspace_id, action, params_hash, reason, requested_by, expires_at, state, decided_by, decided_at, break_glass, review_due_at)
 		VALUES (?, ?, 'bulk_export', ?, 'audit request', ?, now(), 'applied', ?, now(), true, ?)`, ids[services.ApprovalKindHistoryChange], ws, hash, requester, requester, due)
+	p3exec(t, db, `INSERT INTO agent_containment_release_request (id, workspace_id, containment_id, reason, state, requested_by, decided_by, decided_at, break_glass, review_due_at)
+		VALUES (?, ?, ?, 'rotated the key', 'approved', ?, ?, now(), true, ?)`, ids[services.ApprovalKindContainmentRelease], ws, contain, requester, requester, due)
 	return ids
+}
+
+// w5Containment inserts a contained IAM role of ws (its identity and
+// connector) for a release request to name.
+func w5Containment(t *testing.T, db *gorm.DB, ws, by uuid.UUID) uuid.UUID {
+	t.Helper()
+	var conns []uuid.UUID
+	if err := db.Raw(`SELECT id FROM cloud_connector WHERE workspace_id = ? ORDER BY created_at LIMIT 1`, ws).Scan(&conns).Error; err != nil || len(conns) == 0 {
+		t.Fatalf("connector of %s: %v", ws, err)
+	}
+	identity, contain := uuid.New(), uuid.New()
+	arn := "arn:aws:iam::111111111111:role/w5-" + identity.String()[:8]
+	p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name) VALUES (?, ?, ?, 'iam_role', ?, 'w5-role')`,
+		identity, ws, conns[0], arn)
+	p3exec(t, db, `INSERT INTO agent_containment (id, workspace_id, connector_id, identity_id, identity_kind, identity_arn, unique_id,
+		level, state, reason, created_by, contained_at) VALUES (?, ?, ?, ?, 'iam_role', ?, 'AROAW5', 'model', 'contained',
+		'stop it', ?, now())`, contain, ws, conns[0], identity, arn, by)
+	return contain
 }
 
 func w5Items(t *testing.T, code int, out map[string]any) []map[string]any {
@@ -125,6 +149,7 @@ const w5Scopes = "governance:read governance:author governance:approve governanc
 // reject routes; expired requests are left out; another workspace sees none of
 // them, and acting on them from there is 404.
 func TestApprovalsInboxListsEveryKindAndIsolates(t *testing.T) {
+	a1ContainOn(t) // containment release requests are a kind (A1)
 	e := agSetup(t)
 	a, b := e.gov("w5-inbox-a"), e.gov("w5-inbox-b")
 	e.grant(a, a.approver, "governance:approve")
@@ -158,6 +183,13 @@ func TestApprovalsInboxListsEveryKindAndIsolates(t *testing.T) {
 		links := it["links"].(map[string]any)
 		if !strings.HasSuffix(links["approve"].(string), id.String()+"/approve") || !strings.HasSuffix(links["reject"].(string), id.String()+"/reject") {
 			t.Errorf("%s links: %v", kind, links)
+		}
+		if kind == services.ApprovalKindContainmentRelease {
+			cid, _ := it["containment_id"].(string)
+			if it["subkind"] != "containment_release" || cid == "" || it["target"] != cid ||
+				links["approve"] != w5Base+"/agent-runtime/containments/"+cid+"/release-requests/"+id.String()+"/approve" {
+				t.Errorf("containment release item: %v", it)
+			}
 		}
 		if it["requested_by"] != a.author.String() || it["requested_at"] == nil {
 			t.Errorf("%s requester: %v", kind, it)
@@ -199,6 +231,7 @@ func TestApprovalsInboxListsEveryKindAndIsolates(t *testing.T) {
 // item, once; a second person reviews each kind through the shared route;
 // the requester and another workspace cannot.
 func TestBreakGlassReviewsOverdueWorkerAndSharedReview(t *testing.T) {
+	a1ContainOn(t) // containment release requests are a kind (A1)
 	e := agSetup(t)
 	a, b := e.gov("w5-review-a"), e.gov("w5-review-b")
 	e.grant(a, a.approver, "governance:approve")
