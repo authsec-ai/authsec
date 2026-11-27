@@ -335,9 +335,16 @@ type AgentCaseStop struct {
 	CreatedAt   time.Time  `json:"created_at" gorm:"column:created_at"`
 	ContainedAt *time.Time `json:"contained_at" gorm:"column:contained_at"`
 	ReleasedAt  *time.Time `json:"released_at" gorm:"column:released_at"`
-	// LinkedBy is "hold" (the case holds the stop) or "identity" (the stop
-	// is on an identity or workload of the case's alerts).
+	// LinkedBy is "hold" (the case holds the stop), "origin" (the stop was
+	// started from this case or one of its alerts, C7) or "identity" (the
+	// stop is on an identity or workload of the case's alerts).
 	LinkedBy string `json:"linked_by" gorm:"-"`
+	// C7 (migration 290): the alert or case the stop was started from, and
+	// its scope block (what the stop covers and where its proof stands; nil
+	// for levels without one, or before 290).
+	OriginAlertID *uuid.UUID     `json:"origin_alert_id" gorm:"-"`
+	OriginCaseID  *uuid.UUID     `json:"origin_case_id" gorm:"-"`
+	Scope         *StopScopeView `json:"scope" gorm:"-"`
 }
 
 // AgentCaseView is GET /cases/:id.
@@ -1124,6 +1131,40 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 			out = append(out, h)
 		}
 	}
+	// C7: stops started from this case or one of its alerts (290).
+	var originCols int64
+	// TENANT-EXEMPT: Postgres catalog (information_schema), whether 290's origin columns are there.
+	if err := tx.Raw(`SELECT count(*) FROM information_schema.columns
+	                   WHERE table_schema = 'public' AND table_name = 'agent_containment'
+	                     AND column_name IN ('origin_alert_id', 'origin_case_id')`).Scan(&originCols).Error; err != nil {
+		return nil, err
+	}
+	scoped := originCols == 2
+	if scoped {
+		alertIDs := make([]string, 0, len(alerts))
+		for _, a := range alerts {
+			alertIDs = append(alertIDs, a.ID.String())
+		}
+		var orig []AgentCaseStop
+		if err := tx.Raw(cols+` WHERE workspace_id = ? AND (origin_case_id = ? OR origin_alert_id = ANY(?::uuid[]))
+		                   ORDER BY created_at DESC, id LIMIT ?`, ws, caseID, pq.StringArray(alertIDs), agentCaseStopsLimit).
+			Scan(&orig).Error; err != nil {
+			return nil, err
+		}
+		for _, o := range orig {
+			if seen[o.ID] {
+				continue
+			}
+			o.LinkedBy = "origin"
+			seen[o.ID] = true
+			out = append(out, o)
+		}
+	}
+	defer func() {
+		if scoped && len(out) > 0 {
+			agentCaseStopScopes(tx, ws, out)
+		}
+	}()
 	var identities, workloads []string
 	keys := agentCaseAttributionOf(alerts).AccessKeys
 	idSeen := map[string]bool{}
@@ -1159,6 +1200,29 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// agentCaseStopScopes fills each stop's C7 origin and scope block from its
+// containment row (best effort: a read failure leaves the blocks empty, the
+// stop list itself stands).
+func agentCaseStopScopes(tx *gorm.DB, ws uuid.UUID, stops []AgentCaseStop) {
+	ids := make([]uuid.UUID, 0, len(stops))
+	for _, st := range stops {
+		ids = append(ids, st.ID)
+	}
+	var rows []AgentContainment
+	if err := tx.Where("workspace_id = ? AND id IN ?", ws, ids).Find(&rows).Error; err != nil {
+		return
+	}
+	by := map[uuid.UUID]AgentContainment{}
+	for _, r := range rows {
+		by[r.ID] = r
+	}
+	for i := range stops {
+		if r, ok := by[stops[i].ID]; ok {
+			stops[i].OriginAlertID, stops[i].OriginCaseID, stops[i].Scope = r.OriginAlertID, r.OriginCaseID, stopScopeOf(r)
+		}
+	}
 }
 
 // AgentCaseCreate is POST /cases.

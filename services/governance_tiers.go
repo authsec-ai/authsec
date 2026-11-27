@@ -361,6 +361,10 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/containments/:id/release-requests/:rid/review":  "agent_containment.release_request.review",
 	"POST " + arV1 + "/containments/:id/probe":                         "agent_containment.probe",
 	"POST " + arV1 + "/containments/:id/narrow":                        "agent_containment.narrow",
+	// C7 (§7.3): a stop from an alert or a case is a containment request
+	// (tier 1; the identity scope is tier 2, checked by the handler).
+	"POST " + arV1 + "/alerts/:id/stops": "agent_containment.create",
+	"POST " + arV1 + "/cases/:id/stops":  "agent_containment.create",
 
 	"POST " + arV1 + "/asks":                                "agent_ask.create",
 	"POST " + arV1 + "/asks/:id/answer":                     "agent_ask.answer",

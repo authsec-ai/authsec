@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -56,9 +57,12 @@ type containVerification struct {
 // containedOf is the verifier's view of one containment.
 func containedOf(r AgentContainment) agentcontain.Contained {
 	c := agentcontain.Contained{ID: r.ID, Level: r.Level, IdentityARN: r.IdentityARN, UniqueID: r.UniqueID, Target: r.Target,
-		TokenExpiry: r.TokenExpiryAt}
+		TokenExpiry: r.TokenExpiryAt, IssuedBefore: r.CreatedAt.UTC().Truncate(time.Second)}
 	if r.ContainedAt != nil {
 		c.ContainedAt = *r.ContainedAt
+	}
+	if r.ProofCutoffAt != nil {
+		c.CutoffAt = r.ProofCutoffAt.UTC()
 	}
 	if r.Level == agentcontain.LevelChain {
 		var p agentcontain.Preview
@@ -121,7 +125,29 @@ func (s *agentContainVerifySink) Process(ctx context.Context, ws, connectorID uu
 			c := containedOf(r)
 			late := agentcontain.Late(c, events)
 			if len(late) == 0 {
-				if err := s.prove(tx, ws, r, agentcontain.Proof(c, events)); err != nil {
+				if r.Effective != nil || r.VerifiedAt != nil {
+					continue
+				}
+				// C7 (§7.1): only a refusal in the stop's scope, after the
+				// cutoff, of an action the principal last performed
+				// successfully, naming the stop's own policy, proves it.
+				p, rejected := containProofFor(tx, ws, c, events)
+				if p == nil {
+					if err := recordSetAsideTx(tx, ws, r, rejected, s.now().UTC()); err != nil {
+						return err
+					}
+					// Refused in scope but the policy is not named: evidence,
+					// and the stop is inconclusive (C7-3 reverted).
+					cur, err := loadContainment(tx, ws, r.ID, false)
+					if err != nil {
+						return err
+					}
+					if err := recordPolicyNotNamedTx(tx, ws, *cur, rejected, s.now().UTC()); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := s.prove(tx, ws, r, p); err != nil {
 					return err
 				}
 				continue
@@ -155,6 +181,19 @@ func (s *agentContainVerifySink) Process(ctx context.Context, ws, connectorID uu
 				return err
 			}
 		}
+		// C7: a released identity stop's rollback is verified by a permitted
+		// call that succeeds after release.
+		var released []AgentContainment
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("workspace_id = ? AND connector_id = ? AND rollback_state = ? AND released_at IS NOT NULL", ws, connectorID, RollbackPending).
+			Find(&released).Error; err != nil {
+			return err
+		}
+		for _, r := range released {
+			if err := containRollbackTx(tx, ws, r, events, s.now().UTC()); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
@@ -173,6 +212,14 @@ func (s *agentContainVerifySink) prove(tx *gorm.DB, ws uuid.UUID, r AgentContain
 	if err != nil {
 		return err
 	}
+	ids := p.EvidenceIDs
+	if len(ids) == 0 {
+		ids = []string{p.EventID}
+	}
+	basis := p.Basis
+	if basis == "" {
+		basis = agentcontain.BasisNamedPolicy
+	}
 	// skew: how late the proving event reached AuthSec (P4).
 	skew := now.Sub(p.EventTime).Milliseconds()
 	if skew < 0 {
@@ -180,6 +227,7 @@ func (s *agentContainVerifySink) prove(tx *gorm.DB, ws uuid.UUID, r AgentContain
 	}
 	res := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ? AND effective IS NULL AND verified_at IS NULL", ws, r.ID).
 		Updates(map[string]any{"verified_at": now, "effective": true, "updated_at": now, "proven_by_event_id": p.EventID, "skew_ms": skew,
+			"proof_basis": basis, "proof_evidence_ids": pq.StringArray(ids),
 			"verification": gorm.Expr("(verification - 'unverifiable') || ?::jsonb", string(raw))})
 	if res.Error != nil || res.RowsAffected == 0 {
 		return res.Error
@@ -189,5 +237,6 @@ func (s *agentContainVerifySink) prove(tx *gorm.DB, ws uuid.UUID, r AgentContain
 	}
 	return appendGovEvent(tx, ws, GovEventContainmentVerified, models.GovActorSystem, AgentContainVerifySinkName, govEventRefs{},
 		map[string]any{"containment_id": r.ID, "level": r.Level, "identity_arn": r.IdentityARN, "evidence": "refusal", "proof": p,
-			"note": "AWS refused a call by the contained identity after the grace period, naming the containment's policy; a later successful call can still mark it not effective."})
+			"basis": basis, "evidence_ids": ids,
+			"note": "AWS refused a call in the stop's scope after the cutoff (the applied time plus the measured skew), for an action not already failing before; a later successful call can still mark it not effective."})
 }

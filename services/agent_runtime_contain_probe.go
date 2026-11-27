@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentcontain"
@@ -182,6 +183,8 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 		switch res.Result {
 		case "proven":
 			set["verified_at"], set["effective"], set["proven_by_event_id"], set["skew_ms"] = now, true, "probe:"+req.SessionName, int64(0)
+			// C7: the proof cites the probe (AuthSec's own call; no CloudTrail id yet).
+			set["proof_basis"], set["proof_evidence_ids"] = agentcontain.BasisProbe, pq.StringArray{"probe:" + req.SessionName}
 			pr, _ := json.Marshal(map[string]any{"evidence": "probe", "proof": pl})
 			set["verification"] = gorm.Expr("(verification - 'unverifiable') || ?::jsonb", string(pr))
 			q = q.Where("effective IS NULL AND verified_at IS NULL")
@@ -207,4 +210,3 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	res.Containment = *v
 	return res, nil
 }
-
