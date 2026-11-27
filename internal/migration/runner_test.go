@@ -318,16 +318,15 @@ func TestMasterMigrations_Flow(t *testing.T) {
 
 	runner := NewMasterMigrationRunner(masterDir, db, nil)
 
-	err := runner.RunMigrations()
-	// Master permissions migrations may have known conflicts with base schema.
-	// We verify the schema is correct regardless.
-	if err != nil {
-		t.Logf("Master migrations had partial failures (expected for permissions migrations): %v", err)
-	}
+	// Every migration must apply on an empty database: the backend refuses to
+	// start when one fails (cmd/main.go), so a partial failure is a failure.
+	require.NoError(t, runner.RunMigrations(), "master migrations must apply cleanly on an empty database")
 
-	// Single master DB, workspace-only model: no `tenants` table.
+	// Single master DB, workspace-only model: no `tenants` table. (No
+	// `clients` either: OAuth clients are mcp_oauth_clients; production has
+	// no clients table. The check only ran once CI could reach Postgres.)
 	coreTables := []string{
-		"workspaces", "users", "roles", "permissions", "clients",
+		"workspaces", "users", "roles", "permissions", "mcp_oauth_clients",
 		"migration_logs", "role_bindings", "oauth_scopes",
 		"delegation_policies", "delegation_tokens",
 	}
