@@ -449,8 +449,10 @@ func TestHistoryMetricsSeededAndUnavailable(t *testing.T) {
 	if m := histMetric(t, post.Metrics, services.PostureNoResponder); m.Status != services.MetricUnavailable {
 		t.Fatalf("responder groups are W7: %+v", m)
 	}
-	if m := histMetric(t, post.Metrics, services.PostureCrownJewelReach); m.Status != services.MetricUnavailable {
-		t.Fatalf("crown jewels are W7: %+v", m)
+	// C3-1: the classification is on cloud_resource (179), so the metric is
+	// available; nothing is classified crown jewel in this seed.
+	if m := histMetric(t, post.Metrics, services.PostureCrownJewelReach); m.Status != services.MetricAvailable || m.Value == nil || *m.Value != 0 {
+		t.Fatalf("crown-jewel reach: %+v", m)
 	}
 	postB, _ := svc.Posture(ctx, b.ws, nil)
 	if m := histMetric(t, postB.Metrics, services.PostureAgentsLabelled); *m.Value != 0 {
