@@ -407,11 +407,11 @@ type postureVariants struct {
 
 func probePosture(p SchemaProbe) postureVariants {
 	return postureVariants{
-		responder:     p.Has("agent", "workspace_id", "responder_group_id"),
-		agentEnded:    p.Has("agent", "ended_at"),
+		responder:  p.Has("agent", "workspace_id", "responder_group_id"),
+		agentEnded: p.Has("agent", "ended_at"),
 		// The classification lives on cloud_resource (179), never on the
 		// canonical iga_resources row (DECISION C3-1).
-		crownJewel: p.Has("cloud_resource", "crown_jewel", "native_id"),
+		crownJewel:    p.Has("cloud_resource", "crown_jewel", "native_id"),
 		capability:    p.Has("agent_capability_state", "capability", "state"),
 		tempGrant:     p.Has("iga_gov_temp_grant", "identity_account_id", "state"),
 		findings:      p.Has("iga_gov_finding", "status", "excepted_until"),
