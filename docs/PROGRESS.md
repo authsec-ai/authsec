@@ -4,6 +4,20 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-11-27 — SecOps batch 3, integration (branch `secops/b3-integration`; in progress)
+
+From `secops/c5-attacker-cases-b3` (PR #110 head 84bb1774 + C4 + C3 + C5). Local commits only, nothing pushed.
+
+- **Merged** (one `--no-ff` commit each, conflicts and resolutions in the messages): `secops/c1-connect` (250-251), `secops/c2-agents`, `secops/c6-cognito-exposures` (265-267), `secops/a1-compat-inbox` (280). `001_bootstrap.sql` is rebuilt at every merge as the 84bb1774 bootstrap plus each track's block, byte-identical and in migration order (250, 260, 265, 270, 280, 285).
+- **GuardDuty (C1 + C4).** Both tracks built a GuardDuty ingest path; C1's is kept (connect-gated, per-region heartbeats, `SetGuardDutyFindingSink`) and classifies with C4's parser; the seen mark is C4's finding key `guardduty:<id>:<updatedAt>`; C4's own consumer field is gone; `NewGuardDutyFindingSink` (C4's `ProcessGuardDutyFindings`) is the only consumer, installed by `InstallSecOpsWiring`.
+- **Templates.** One discovery role 2026-11-27 with C3's ResourceTags, C2's Bedrock configuration reads and C6's ExposureReads (+ the DescribeUserPoolClient deny); `TemplateVersion` 2026-11-27 and `PermissionsVersion` = the shared 2026-11-27 (`ResourceTagsTemplateVersion`, `AgentConfigTemplateVersion`, `ExposureReadsTemplateVersion` all kept). Event stream 2026-11-27 carries C4's forwarded calls and C1's GuardDuty rule and StackSet launcher; the template test now lists C4's Cognito sources (it failed on the base). Remediation template is C6's alone.
+- **Renames.** C6's fallback `ClassifyAction` -> `classifyActionFallback` (collided with C3's). C6's AS-185 -> AS-190.
+- **Wiring** (`services/secops_b3_wiring.go`, `secops_b3_logsearch.go`): C3's classifier in C4's detections (DECISION B3-1: C3 wins where it knows the action, else C4's minimal class); C3's reach as C6's exposure reach (B3-2: only configured rows count; 404 = unknown; no graph row or graph unavailable = C6's fallback); C4's R-LOG-SECRET-SEARCH alerts as C6's log-search source, reading the log group from the cited evidence records (C4's alert evidence names none, so C6's default found nothing); C1's GuardDuty sink. Tests `services` TestB3*, integration TestB3ExposureReachUsesC3DeniesAndBoundaries and TestB3LogSearchExposureFromC4Alerts.
+- **CHECK unions.** 271 now keeps `possible_ai_workload` in `agent_alert.subject_label` (152 admitted it; A3's 244 repairs 170/243). Every other CHECK replaced whole in 163-289 verified as a union (list in the commit).
+- **Checks so far.** `go build ./...`, `go vet ./...` clean; `internal/awsdiscovery`, `internal/awsremediate`, `internal/agentruntime/...`, `controllers/platform`, `routes`, services TestB3*/C2/C6/A1/GuardDuty pass; integration (scratch Postgres 16 :55250, `secops_int` from `001_bootstrap.sql`) TestB3*, TestAWSConnect*, TestC4GuardDutyThroughStream, TestC4ARTEX*, TestC3IdentityReach, TestExposure* pass. Ratchet 69 (baseline 72): C1's `aws_connect.go` and the wiring files are RLS files. IGA isolation check fails on the base already (74 FAIL lines at 6cb9a5ac); the merged tree has 82 (+7 C2 `agent_inventory_aws.go`, +1 A1 `governance_approvals.go` naming `agent_containment_release_request`); A3 restructures the check.
+- **Found, not fixed.** `agent_alert_suppression.detection` (166) still admits D1-D8 only while `detect.Valid` accepts C4's R-* rules: suppressing an R-* rule passes validation and fails the INSERT (C4).
+- **Next.** C7 (`secops/c7-stops-proof`, after its C7-3 revert) and A3 (`secops/a3-ci-session`, after AS-199) when the lead says; then the full verification (unit, full integration, flows via `TESTSUPPORT_PG_HOST`, schema parity on `secops_int_*`, isolation check). The first attempt to merge C7 was refused by the session's permission check.
+
 ## 2026-11-27 — SecOps batch 3, a1-compat-inbox (branch `secops/a1-compat-inbox`)
 
 Scope as narrowed by SPEC-authsec-iga-backend.md §5.0 and §7.3 (AWS only; the agent gateway out of scope). Migration 280 (block 280-284). Local commits only, nothing pushed.
