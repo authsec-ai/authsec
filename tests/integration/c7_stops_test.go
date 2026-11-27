@@ -1,0 +1,538 @@
+package integration
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+
+	"github.com/authsec-ai/authsec/internal/agentcontain"
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/services"
+)
+
+// SecOps C7 (SPEC-authsec-iga-backend §7.1, §7.3, §8 "Scoped containment"):
+// each stop operation (key, sessions_before, identity) reaches applied, and
+// proven ONLY by evidence in its scope; a deliberately unrelated denial
+// (another key, another session, another action, an action already failing
+// before, a refusal by another control) never proves it; release and
+// rollback behave as specified. Every CloudTrail record enters through the
+// REAL event-stream endpoint (POST /authsec/ingest/aws/events) and reaches the
+// evidence store and the containment verify sink as cmd/main.go registers
+// them; AWS is the containment test harness's fake account. Nothing here ran
+// against real AWS. Needs IGA_TEST_DSN.
+
+// c7World is a containment lab tenant with an event stream.
+type c7World struct {
+	l      *acLab
+	a      *acTenant
+	secret string
+	eng    *gin.Engine
+}
+
+func c7Setup(t *testing.T, name string) *c7World {
+	t.Helper()
+	l := newACLab(t)
+	if ok, why := services.AgentEvidenceStatus(l.db); !ok {
+		t.Skipf("evidence schema not present: %s", why)
+	}
+	agentruntime.ResetSinks()
+	t.Cleanup(agentruntime.ResetSinks)
+	// As cmd/main.go: evidence first, then the verify sink.
+	agentruntime.RegisterSink(services.NewAgentEvidenceSink(l.db))
+	agentruntime.RegisterSink(services.NewAgentContainVerifySink(l.db))
+	a := l.tenant(name)
+	_, secret, _, err := services.NewAgentRuntimeIngestService(l.db).EnableOrRotate(context.Background(), a.g.ws, a.g.conn, a.g.author.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &c7World{l: l, a: a, secret: secret, eng: c4Engine(l.db)}
+}
+
+// post sends records through the stream endpoint.
+func (w *c7World) post(t *testing.T, recs ...map[string]any) {
+	t.Helper()
+	var envs []map[string]any
+	for _, r := range recs {
+		envs = append(envs, c4Envelope(r))
+	}
+	if code, body := c4Post(t, w.eng, w.secret, envs...); code != http.StatusOK && code != http.StatusAccepted {
+		t.Fatalf("ingest: %d %s", code, body)
+	}
+}
+
+// roleSession is a session of the tenant's role (or another role).
+func (w *c7World) roleSession(roleARN, roleID, sessName, key string, issued time.Time) map[string]any {
+	name := roleARN[strings.LastIndex(roleARN, "/")+1:]
+	return map[string]any{"type": "AssumedRole", "arn": "arn:aws:sts::111111111111:assumed-role/" + name + "/" + sessName,
+		"principalId": roleID + ":" + sessName, "accountId": c4Account, "accessKeyId": key,
+		"sessionContext": map[string]any{"attributes": map[string]any{"creationDate": issued.UTC().Format(time.RFC3339), "mfaAuthenticated": "false"},
+			"sessionIssuer": map[string]any{"type": "Role", "arn": roleARN, "principalId": roleID, "accountId": c4Account, "userName": name}}}
+}
+
+func c7Denied(rec map[string]any, msg string) map[string]any {
+	rec["errorCode"], rec["errorMessage"] = "AccessDenied", msg
+	return rec
+}
+
+func c7DenyMsg(policy string) string {
+	return "User: x is not authorized to perform: y with an explicit deny in an identity-based policy: arn:aws:iam::111111111111:policy/authsec/" + policy
+}
+
+func c7SetAside(v *services.AgentContainmentView) string { return string(v.Verification) }
+
+/* --------------------------------- identity -------------------------------- */
+
+func TestC7IdentityStopProvenOnlyInScopeAndRollbackVerified(t *testing.T) {
+	w := c7Setup(t, "c7-identity")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	issued := now.Add(-2 * time.Hour)
+	sessA := w.roleSession(a.roleARN, a.roleID, "worker", "ASIAC7SESSIONA000001", issued)
+	// Before the stop: GetObject succeeded; PutObject was already refused.
+	w.post(t,
+		c4Rec("c7-id-get-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "GetObject", sessA, nil),
+		c7Denied(c4Rec("c7-id-put-denied", now.Add(-3*time.Minute), "s3.amazonaws.com", "PutObject", sessA, nil), "Access Denied"))
+
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelIdentity, Reason: "compromised role"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateContained || got.ProofState != agentcontain.ProofApplied || got.ProofCutoffAt == nil ||
+		got.ProofSkewMs == nil || got.ProofCutoffAt.Before(got.ContainedAt.Add(agentcontain.VerifyGrace)) {
+		t.Fatalf("applied with a cutoff of at least the grace: %s %s cutoff %v skew %v", got.State, got.ProofState, got.ProofCutoffAt, got.ProofSkewMs)
+	}
+	v := l.get(a.g.ws, c.ID)
+	if v.Scope == nil || v.Scope.Operation != services.StopOpDenyIdentity || v.Scope.Result != services.ScopeApplied {
+		t.Fatalf("scope view: %+v", v.Scope)
+	}
+	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	other := w.roleSession("arn:aws:iam::111111111111:role/someone-else", "AROAC7OTHERROLE000001", "x", "ASIAC7OTHER000000001", issued)
+	// Deliberately unrelated denials: another role, an action already failing
+	// before, an action never performed before, a refusal by an SCP, a
+	// refusal inside the skew allowance.
+	del := c7Denied(c4Rec("c7-id-delete-denied", after, "s3.amazonaws.com", "DeleteObject", sessA, nil), c7DenyMsg(policy))
+	w.post(t,
+		c7Denied(c4Rec("c7-id-other-role", after, "s3.amazonaws.com", "GetObject", other, nil), c7DenyMsg(policy)),
+		c7Denied(c4Rec("c7-id-put-again", after, "s3.amazonaws.com", "PutObject", sessA, nil), c7DenyMsg(policy)),
+		del,
+		c7Denied(c4Rec("c7-id-scp", after, "s3.amazonaws.com", "GetObject", sessA, nil), "User: x is not authorized to perform: s3:GetObject with an explicit deny in a service control policy"),
+		c7Denied(c4Rec("c7-id-early", got.ContainedAt.Add(time.Minute), "s3.amazonaws.com", "GetObject", sessA, nil), c7DenyMsg(policy)))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofApplied || v.VerifiedAt != nil {
+		t.Fatalf("an unrelated denial proved the identity stop: %s %s", v.ProofState, v.Verification)
+	}
+	for _, want := range []string{`"c7-id-put-again"`, "action_failing_before", `"c7-id-delete-denied"`, "action_not_seen_before",
+		"refusal_not_this_stop:other_control", "before_cutoff"} {
+		if !strings.Contains(c7SetAside(v), want) {
+			t.Errorf("set aside should say %s: %s", want, v.Verification)
+		}
+	}
+	if strings.Contains(c7SetAside(v), "c7-id-other-role") {
+		t.Error("another role's refusal is not even this stop's evidence")
+	}
+	// In scope: GetObject, which the role did successfully before, refused
+	// naming the stop's policy.
+	w.post(t, c7Denied(c4Rec("c7-id-get-denied", after.Add(time.Minute), "s3.amazonaws.com", "GetObject", sessA, nil), c7DenyMsg(policy)))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofProven || v.ProofBasis != agentcontain.BasisNamedPolicy ||
+		strings.Join(v.ProofEvidenceIDs, ",") != "c7-id-get-denied,c7-id-get-ok" || v.Scope.Result != services.ScopeVerified {
+		t.Fatalf("proven by the in-scope refusal citing it and the earlier success: %s %s %v", v.ProofState, v.ProofBasis, v.ProofEvidenceIDs)
+	}
+
+	// Rollback: release (the only approver: break-glass, recorded) removes
+	// the deny-all; it is verified by a permitted call that succeeds after.
+	if _, err := l.svc.Release(ctx, a.g.ws, a.g.author, c.ID, services.AgentContainReleaseRequest{Reason: "role rotated"}); err != nil {
+		t.Fatal(err)
+	}
+	got = l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateReleased || got.RollbackState != services.RollbackPending || got.ReleasedBy == nil ||
+		*got.ReleasedBy != a.g.author || got.ReleaseReason != "role rotated" {
+		t.Fatalf("released, rollback pending, who and why recorded: %s %q %v %q", got.State, got.RollbackState, got.ReleasedBy, got.ReleaseReason)
+	}
+	for arn, p := range l.fake.policies {
+		if strings.HasSuffix(arn, "/"+policy) && p.attached["agent-"+a.g.ws.String()[:8]] {
+			t.Fatal("the deny-all is still attached after release")
+		}
+	}
+	newSess := w.roleSession(a.roleARN, a.roleID, "worker2", "ASIAC7SESSIONB000001", got.ReleasedAt.Add(time.Minute))
+	// A refusal by an old session (the revocation it keeps) decides nothing.
+	w.post(t, c7Denied(c4Rec("c7-id-old-after-release", got.ReleasedAt.Add(10*time.Minute), "s3.amazonaws.com", "GetObject", sessA, nil),
+		c7DenyMsg(agentcontain.RevokePolicyName(a.roleID, c.ID))))
+	if v = l.get(a.g.ws, c.ID); v.RollbackState != services.RollbackPending {
+		t.Fatalf("the kept revocation refusing an old session decides nothing: %s", v.RollbackState)
+	}
+	w.post(t, c4Rec("c7-id-permitted", got.ReleasedAt.Add(11*time.Minute), "s3.amazonaws.com", "GetObject", newSess, nil))
+	v = l.get(a.g.ws, c.ID)
+	if v.RollbackState != services.RollbackVerified || strings.Join(v.RollbackEvidenceIDs, ",") != "c7-id-permitted" {
+		t.Fatalf("rollback verified by the permitted call: %s %v", v.RollbackState, v.RollbackEvidenceIDs)
+	}
+	var n int64
+	l.db.Table("iga_gov_event").Where("workspace_id = ? AND event = ?", a.g.ws, services.GovEventContainmentRollbackVerified).Count(&n)
+	if n != 1 {
+		t.Fatalf("rollback verified recorded once: %d", n)
+	}
+}
+
+func TestC7IdentityRollbackInconclusiveAfterTheWindow(t *testing.T) {
+	w := c7Setup(t, "c7-rollback-window")
+	l, a, ctx := w.l, w.a, context.Background()
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelIdentity, Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.run(a.g.ws, c.ID)
+	if _, err := l.svc.Release(ctx, a.g.ws, a.g.author, c.ID, services.AgentContainReleaseRequest{Reason: "false positive"}); err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.RollbackState != services.RollbackPending {
+		t.Fatalf("pending: %s", got.RollbackState)
+	}
+	l.clock = got.ReleasedAt.Add(services.RollbackWindow + time.Minute)
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.RollbackState != services.RollbackInconclusive || got.RollbackDecidedAt == nil {
+		t.Fatalf("no call within the window: inconclusive, got %s", got.RollbackState)
+	}
+}
+
+/* ------------------------------ sessions_before ---------------------------- */
+
+func TestC7SessionsBeforeProvenOnlyByThatSession(t *testing.T) {
+	w := c7Setup(t, "c7-sessions")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	old := w.roleSession(a.roleARN, a.roleID, "attacker", "ASIAC7OLDSESSION0001", now.Add(-2*time.Hour))
+	otherOld := w.roleSession(a.roleARN, a.roleID, "ci", "ASIAC7OTHERSESS00001", now.Add(-2*time.Hour))
+	w.post(t,
+		c4Rec("c7-sb-old-get-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "GetObject", old, nil),
+		c4Rec("c7-sb-other-list-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "ListBuckets", otherOld, nil))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelSessionsBefore, Reason: "stolen session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateContained || got.ProofState != agentcontain.ProofApplied || got.ProofWindowEndsAt == nil ||
+		got.TokenExpiryAt == nil || !got.ProofWindowEndsAt.Equal(*got.TokenExpiryAt) {
+		t.Fatalf("applied; inconclusive only after token_expiry_at: %s %s %v %v", got.State, got.ProofState, got.ProofWindowEndsAt, got.TokenExpiryAt)
+	}
+	v := l.get(a.g.ws, c.ID)
+	if v.Scope == nil || v.Scope.IssuedBefore == nil || !v.Scope.IssuedBefore.Equal(c.CreatedAt.Truncate(time.Second)) {
+		t.Fatalf("the scope names T: %+v", v.Scope)
+	}
+	revoke := agentcontain.RevokePolicyName(a.roleID, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	fresh := w.roleSession(a.roleARN, a.roleID, "fresh", "ASIAC7NEWSESSION0001", got.ContainedAt.Add(time.Minute))
+	w.post(t,
+		// A session issued after T: not refused by the stop.
+		c7Denied(c4Rec("c7-sb-new-denied", after, "s3.amazonaws.com", "GetObject", fresh, nil), c7DenyMsg(revoke)),
+		// The old session refused for an action only ANOTHER session did before.
+		c7Denied(c4Rec("c7-sb-old-list-denied", after, "s3.amazonaws.com", "ListBuckets", old, nil), c7DenyMsg(revoke)),
+		// A new session's success is outside the scope: not a failed stop.
+		c4Rec("c7-sb-new-ok", after, "s3.amazonaws.com", "GetObject", fresh, nil))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofApplied || v.Effective != nil {
+		t.Fatalf("unrelated sessions proved or failed the stop: %s %v %s", v.ProofState, v.Effective, v.Verification)
+	}
+	if !strings.Contains(c7SetAside(v), "out_of_scope") || !strings.Contains(c7SetAside(v), "action_not_seen_before") {
+		t.Fatalf("set aside with why: %s", v.Verification)
+	}
+	w.post(t, c7Denied(c4Rec("c7-sb-old-get-denied", after.Add(time.Minute), "s3.amazonaws.com", "GetObject", old, nil), c7DenyMsg(revoke)))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofProven || strings.Join(v.ProofEvidenceIDs, ",") != "c7-sb-old-get-denied,c7-sb-old-get-ok" {
+		t.Fatalf("proven by the old session's refusal of what it did before: %s %v", v.ProofState, v.ProofEvidenceIDs)
+	}
+	// Release removes the revocation at once, recording who and why.
+	if _, err := l.svc.Release(ctx, a.g.ws, a.g.author, c.ID, services.AgentContainReleaseRequest{Reason: "session expired anyway"}); err != nil {
+		t.Fatal(err)
+	}
+	got = l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateReleased || got.PendingRestoreAt != nil || got.ReleaseReason != "session expired anyway" ||
+		got.ReleasedBy == nil || len(l.fake.policies) != 0 {
+		t.Fatalf("released, the policy removed: %s pending %v policies %d", got.State, got.PendingRestoreAt, len(l.fake.policies))
+	}
+}
+
+func TestC7SessionsBeforeInconclusiveWhenNoOldSessionActs(t *testing.T) {
+	w := c7Setup(t, "c7-sessions-quiet")
+	l, a, ctx := w.l, w.a, context.Background()
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelSessionsBefore, Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	// A day later the sessions may still be live (token_expiry_at not reached
+	// for a user; 13 h for a role): reached here, nothing acted.
+	l.clock = got.TokenExpiryAt.Add(time.Minute)
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.ProofState != agentcontain.ProofUnproven || got.VerifiedAt != nil {
+		t.Fatalf("no old session acted before token_expiry_at: inconclusive (unproven), got %s", got.ProofState)
+	}
+	if v := l.get(a.g.ws, c.ID); v.Scope.Result != services.ScopeInconclusive {
+		t.Fatalf("the product says inconclusive: %s", v.Scope.Result)
+	}
+}
+
+/* ------------------------------------ key ---------------------------------- */
+
+// c7KeyTenant adds an IAM user with two active keys to the lab tenant.
+func c7KeyTenant(t *testing.T, w *c7World) (uuid.UUID, string, *w2KeyAWS) {
+	t.Helper()
+	user := uuid.New()
+	name := "leaky-" + w.a.g.ws.String()[:8]
+	p3exec(t, w.l.db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs)
+		VALUES (?, ?, ?, 'iam_user', ?, ?, jsonb_build_object('unique_id', 'AIDAC7LEAKY000000001'::text, 'path', '/'))`,
+		user, w.a.g.ws, w.a.g.conn, "arn:aws:iam::111111111111:user/"+name, name)
+	fake := &w2KeyAWS{acAWS: w.l.fake, keys: map[string]map[string]bool{name: {"AKIAC7LEAKED00000001": true, "AKIAC7OTHERKEY000001": true}}}
+	services.SetAgentContainAccess(&w2Access{aws: fake})
+	return user, name, fake
+}
+
+func c7UserIdent(name, key string) map[string]any {
+	return map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::111111111111:user/" + name, "principalId": "AIDAC7LEAKY000000001",
+		"accountId": c4Account, "accessKeyId": key, "userName": name}
+}
+
+func TestC7KeyStopProvenByReadbackAndNoSuccess(t *testing.T) {
+	w := c7Setup(t, "c7-key")
+	l, a, ctx := w.l, w.a, context.Background()
+	user, name, fake := c7KeyTenant(t, w)
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: user.String(), Level: agentcontain.LevelKey,
+		Target: "AKIAC7LEAKED00000001", Reason: "key on GitHub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateContained || got.ProofState != agentcontain.ProofApplied || fake.keys[name]["AKIAC7LEAKED00000001"] {
+		t.Fatalf("applied: ListAccessKeys reads the key Inactive: %s %s %+v", got.State, got.ProofState, fake.keys)
+	}
+	cut := *got.ProofCutoffAt
+	// Another key of the user succeeding, and the stopped key refused (AWS
+	// may log it): neither fails the stop; the read-back is the evidence.
+	w.post(t,
+		c4Rec("c7-key-other-ok", cut.Add(time.Minute), "s3.amazonaws.com", "ListBuckets", c7UserIdent(name, "AKIAC7OTHERKEY000001"), nil),
+		c7Denied(c4Rec("c7-key-refused", cut.Add(2*time.Minute), "sts.amazonaws.com", "GetSessionToken", c7UserIdent(name, "AKIAC7LEAKED00000001"), nil),
+			"The security token included in the request is invalid."),
+		// CloudTrail received up to the next read-back.
+		c4Rec("c7-key-coverage", cut.Add(30*time.Minute), "s3.amazonaws.com", "ListBuckets", c7UserIdent(name, "AKIAC7OTHERKEY000001"), nil))
+	if v := l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofApplied {
+		t.Fatalf("no proof before a read-back: %s", v.ProofState)
+	}
+	// The next read-back, after the cutoff, holds.
+	l.clock = cut.Add(15 * time.Minute)
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.ProofState != agentcontain.ProofProven || got.ProofBasis != agentcontain.BasisReadback || got.Effective == nil || !*got.Effective {
+		t.Fatalf("proven by the read-back with no success signed by the key: %s %s %s", got.ProofState, got.ProofBasis, got.Verification)
+	}
+	ids := strings.Join(got.ProofEvidenceIDs, ",")
+	if !strings.HasPrefix(ids, "readback:") || !strings.Contains(ids, "coverage:event_stream@") || !strings.Contains(ids, "c7-key-refused") ||
+		strings.Contains(ids, "c7-key-other") {
+		t.Fatalf("the proof cites the read-back, the coverage and the key's own refused call only: %s", ids)
+	}
+	// Release never reactivates the key.
+	if _, err := l.svc.Release(ctx, a.g.ws, a.g.author, c.ID, services.AgentContainReleaseRequest{Reason: "rotated"}); err != nil {
+		t.Fatal(err)
+	}
+	got = l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateReleased || got.ProofState != agentcontain.ProofKept || fake.keys[name]["AKIAC7LEAKED00000001"] {
+		t.Fatalf("released, key left Inactive: %s %s", got.State, got.ProofState)
+	}
+}
+
+func TestC7KeyStopFailsOnASuccessAndIsInconclusiveOnDrift(t *testing.T) {
+	w := c7Setup(t, "c7-key-fail")
+	l, a, ctx := w.l, w.a, context.Background()
+	user, name, fake := c7KeyTenant(t, w)
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: user.String(), Level: agentcontain.LevelKey,
+		Target: "AKIAC7LEAKED00000001", Reason: "key on GitHub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	cut := *got.ProofCutoffAt
+
+	// The key is found Active again (undone outside AuthSec): inconclusive,
+	// re-applied; the window restarts.
+	fake.mu.Lock()
+	fake.keys[name]["AKIAC7LEAKED00000001"] = true
+	fake.mu.Unlock()
+	l.clock = cut.Add(15 * time.Minute)
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.ProofState != agentcontain.ProofUnproven || got.ProofWindowFrom == nil || !got.ProofWindowFrom.After(cut) ||
+		fake.keys[name]["AKIAC7LEAKED00000001"] {
+		t.Fatalf("drift: inconclusive, window restarted, key re-deactivated: %s %v %+v", got.ProofState, got.ProofWindowFrom, fake.keys)
+	}
+	// A success signed by the key after the cutoff: the stop failed.
+	w.post(t, c4Rec("c7-key-used", cut.Add(5*time.Minute), "s3.amazonaws.com", "GetObject", c7UserIdent(name, "AKIAC7LEAKED00000001"), nil),
+		c4Rec("c7-key-cov", cut.Add(2*time.Hour), "s3.amazonaws.com", "ListBuckets", c7UserIdent(name, "AKIAC7OTHERKEY000001"), nil))
+	v := l.get(a.g.ws, c.ID)
+	if v.Effective == nil || *v.Effective || v.Scope.Result != services.ScopeFailed || !strings.Contains(string(v.Verification), "c7-key-used") {
+		t.Fatalf("a success after the change: the stop failed: %v %s %s", v.Effective, v.Scope.Result, v.Verification)
+	}
+	// A later holding read-back never turns a failed stop into proven.
+	l.clock = cut.Add(time.Hour)
+	if got = l.runOnly(a.g.ws, c.ID); got.ProofState == agentcontain.ProofProven {
+		t.Fatal("a failed key stop was proven by a later read-back")
+	}
+}
+
+/* ---------------------- stops from an alert or a case ---------------------- */
+
+func c7Alert(t *testing.T, w *c7World, identity uuid.UUID, label, key string, keys []string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	now := time.Now().UTC()
+	p3exec(t, w.l.db, `INSERT INTO agent_alert (id, workspace_id, connector_id, identity_id, subject_label, detection, severity, title, dedupe_key,
+		first_seen, last_seen, principal_arn, access_key_id, access_key_ids, session_key)
+		VALUES (?, ?, ?, ?, ?, 'R-KEY-NEW-PLACE', 'high', 'Leaked key used from a new place', ?, ?, ?, 'arn:aws:iam::111111111111:user/x', ?, ?::text[], ?)`,
+		id, w.a.g.ws, w.a.g.conn, identity, label, "c7:"+id.String(), now, now, key, "{"+strings.Join(keys, ",")+"}", "key:"+key)
+	return id
+}
+
+func TestC7StopsFromAlertAndCaseWithExplicitScope(t *testing.T) {
+	w := c7Setup(t, "c7-from")
+	l, a, ctx := w.l, w.a, context.Background()
+	user, _, _ := c7KeyTenant(t, w)
+	alert := c7Alert(t, w, user, "identity", "AKIAC7LEAKED00000001", []string{"AKIAC7LEAKED00000001"})
+
+	opts, err := l.svc.StopScopesFor(ctx, a.g.ws, "alert", alert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyOpt *services.StopScopeOption
+	for i := range opts.Options {
+		if opts.Options[i].Scope == services.StopScopeKey {
+			keyOpt = &opts.Options[i]
+		}
+	}
+	if len(opts.Options) != 3 || keyOpt == nil || !keyOpt.Offered || strings.Join(keyOpt.AccessKeyIDs, ",") != "AKIAC7LEAKED00000001" ||
+		len(keyOpt.PairWith) != 1 || keyOpt.PairWith[0] != services.StopScopeSessionsBefore {
+		t.Fatalf("three scopes, the key prefilled, sessions_before offered alongside: %+v", opts.Options)
+	}
+	// The scope is never defaulted.
+	if _, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "alert", alert, services.StopFromRequest{Reason: "x"}); govCode(err) != services.GovCodeStopScopeRequired {
+		t.Fatalf("no scope: %v", err)
+	}
+	// A key the alert does not cite is refused.
+	if _, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "alert", alert, services.StopFromRequest{Scope: "key", AccessKeyID: "AKIAC7OTHERKEY000001",
+		Reason: "x"}); govCode(err) != services.GovCodeStopKeyNotCited {
+		t.Fatalf("uncited key: %v", err)
+	}
+	v, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "alert", alert, services.StopFromRequest{Scope: "key", Reason: "leaked key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Level != agentcontain.LevelKey || v.Target != "AKIAC7LEAKED00000001" || v.OriginAlertID == nil || *v.OriginAlertID != alert ||
+		v.Scope == nil || v.Scope.Operation != services.StopOpDeactivateKey {
+		t.Fatalf("a key stop from the alert: %+v", v.AgentContainment)
+	}
+
+	// From a case: the case holds the stop.
+	caseID := w2Case(t, l, a.g.ws)
+	p3exec(t, l.db, `INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, added_by) VALUES (?, ?, ?, 'system')`, a.g.ws, caseID,
+		c7Alert(t, w, a.identity, "agent", "", nil))
+	sv, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "case", caseID, services.StopFromRequest{Scope: "sessions_before", Reason: "case 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := l.get(a.g.ws, sv.ID)
+	if sv.Level != agentcontain.LevelSessionsBefore || sv.IdentityID != a.identity || sv.OriginCaseID == nil || *sv.OriginCaseID != caseID ||
+		len(full.Holds) != 1 || full.Holds[0].CaseID != caseID {
+		t.Fatalf("sessions_before from the case, held by it: %+v holds %+v", sv.AgentContainment, full.Holds)
+	}
+	// An alert on a principal the inventory does not hold offers nothing.
+	unresolved := c7Alert(t, w, uuid.New(), "unresolved", "AKIAC7UNKNOWN0000001", []string{"AKIAC7UNKNOWN0000001"})
+	if _, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "alert", unresolved, services.StopFromRequest{Scope: "identity", Reason: "x"}); govCode(err) != services.GovCodeStopSubjectUnknown {
+		t.Fatalf("unresolved principal: %v", err)
+	}
+
+	// Isolation: workspace B can neither read A's alert's scopes nor stop
+	// from A's alert or case (404), and nothing B tries creates a stop in A.
+	b := l.tenant("c7-from-b")
+	var before int64
+	l.db.Table("agent_containment").Where("workspace_id = ?", a.g.ws).Count(&before)
+	if _, err := l.svc.StopScopesFor(ctx, b.g.ws, "alert", alert); govStatus(err) != http.StatusNotFound {
+		t.Errorf("B reading A's alert's scopes: %v, want 404", err)
+	}
+	if _, err := l.svc.StopFrom(ctx, b.g.ws, b.g.author, "alert", alert, services.StopFromRequest{Scope: "identity", Reason: "x"}); govStatus(err) != http.StatusNotFound {
+		t.Errorf("B stopping from A's alert: %v, want 404", err)
+	}
+	if _, err := l.svc.StopFrom(ctx, b.g.ws, b.g.author, "case", caseID, services.StopFromRequest{Scope: "identity", Reason: "x"}); govStatus(err) != http.StatusNotFound {
+		t.Errorf("B stopping from A's case: %v, want 404", err)
+	}
+	var after, inB int64
+	l.db.Table("agent_containment").Where("workspace_id = ?", a.g.ws).Count(&after)
+	l.db.Table("agent_containment").Where("workspace_id = ?", b.g.ws).Count(&inB)
+	if after != before || inB != 0 {
+		t.Fatalf("B's attempts created stops: A %d -> %d, B %d", before, after, inB)
+	}
+}
+
+func TestC7EvidenceOfAnotherWorkspaceNeverProvesAStop(t *testing.T) {
+	w := c7Setup(t, "c7-iso-a")
+	l, a, ctx := w.l, w.a, context.Background()
+	// Workspace B: same fake account id, its own stream.
+	b := l.tenant("c7-iso-b")
+	_, bsecret, _, err := services.NewAgentRuntimeIngestService(l.db).EnableOrRotate(ctx, b.g.ws, b.g.conn, b.g.author.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	sess := w.roleSession(a.roleARN, a.roleID, "worker", "ASIAC7ISO00000000001", now.Add(-2*time.Hour))
+	w.post(t, c4Rec("c7-iso-get-ok", now.Add(-3*time.Minute), "s3.amazonaws.com", "GetObject", sess, nil))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelIdentity, Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	// The proving refusal delivered to workspace B's stream proves nothing in A.
+	rec := c7Denied(c4Rec("c7-iso-denied-in-b", got.ProofCutoffAt.Add(time.Minute), "s3.amazonaws.com", "GetObject", sess, nil), c7DenyMsg(policy))
+	if code, body := c4Post(t, w.eng, bsecret, c4Envelope(rec)); code != http.StatusOK && code != http.StatusAccepted {
+		t.Fatalf("ingest B: %d %s", code, body)
+	}
+	if v := l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofApplied {
+		t.Fatalf("B's evidence proved A's stop: %s", v.ProofState)
+	}
+}
+
+// The cutoff takes the connector's measured evidence skew (DECISION C7-1):
+// evidence delivered 20 minutes late moves it to about 20 minutes after the
+// change, so a refusal 10 minutes after the change is inside the allowance.
+func TestC7CutoffTakesTheMeasuredSkew(t *testing.T) {
+	w := c7Setup(t, "c7-skew")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	sess := w.roleSession(a.roleARN, a.roleID, "worker", "ASIAC7SKEW0000000001", now.Add(-2*time.Hour))
+	w.post(t, c4Rec("c7-skew-get-ok", now.Add(-20*time.Minute), "s3.amazonaws.com", "GetObject", sess, nil))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelIdentity, Reason: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.ProofSkewMs == nil || *got.ProofSkewMs < int64(19*time.Minute/time.Millisecond) ||
+		got.ProofCutoffAt.Sub(*got.ContainedAt) < 19*time.Minute {
+		t.Fatalf("cutoff = contained_at + measured skew: skew %v cutoff %v contained %v", got.ProofSkewMs, got.ProofCutoffAt, got.ContainedAt)
+	}
+	policy := agentcontain.ContainPolicyName(a.roleID, c.ID)
+	w.post(t, c7Denied(c4Rec("c7-skew-early", got.ContainedAt.Add(10*time.Minute), "s3.amazonaws.com", "GetObject", sess, nil), c7DenyMsg(policy)))
+	if v := l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofApplied || !strings.Contains(string(v.Verification), "before_cutoff") {
+		t.Fatalf("a refusal inside the measured skew proves nothing: %s %s", v.ProofState, v.Verification)
+	}
+	w.post(t, c7Denied(c4Rec("c7-skew-late", got.ProofCutoffAt.Add(time.Minute), "s3.amazonaws.com", "GetObject", sess, nil), c7DenyMsg(policy)))
+	if v := l.get(a.g.ws, c.ID); v.ProofState != agentcontain.ProofProven {
+		t.Fatalf("after the measured cutoff: proven, got %s", v.ProofState)
+	}
+}
