@@ -278,8 +278,11 @@ func (s *RemediationService) authSecProof(ctx context.Context, ws uuid.UUID, r *
 				ID         int64
 				OccurredAt time.Time
 			}
-			if err := tx.Raw(`SELECT id, occurred_at FROM iga_gov_event WHERE workspace_id = ? AND event = ? AND payload->>'agent_id' = ?
-			    AND occurred_at >= ? ORDER BY id LIMIT 1`, ws, GovEventAgentRetired, row.Target, since).Scan(&evs).Error; err != nil {
+			// IGA's change log through its own model: remediation is SecOps
+			// code and names no IGA table in SQL (ci-iga-isolation-check.sh).
+			if err := tx.Model(&models.IGAGovEvent{}).Select("id, occurred_at").
+				Where("workspace_id = ? AND event = ? AND payload->>'agent_id' = ? AND occurred_at >= ?", ws, GovEventAgentRetired, row.Target, since).
+				Order("id").Limit(1).Scan(&evs).Error; err != nil {
 				return err
 			}
 			if len(evs) > 0 {

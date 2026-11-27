@@ -70,11 +70,16 @@ package igagraph_test
 // run (setupSchema). Nothing here edits a migration.
 
 import (
+	"bufio"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -130,6 +135,12 @@ var bfkCloudTables = map[string]bfkCloudTable{
 	"cloud_workload":          {false, "015"},
 	"cloud_usage":             {false, "016"},
 	"cloud_scan_checkpoint":   {false, "017"},
+	// Written after §2.9, with composite keys from the start.
+	"cloud_scan_schedule":       {false, "139 (AWS auto-scan)"},
+	"cloud_trail_cursor":        {false, "147 (agent runtime)"},
+	"cloud_dns_cursor":          {false, "153 (agent runtime)"},
+	"cloud_trail_seen_event":    {false, "160 (agent runtime)"},
+	"cloud_remediation_binding": {false, "230 (SecOps W8)"},
 }
 
 // Reasons shared by the exemptions below. Each proposal keeps the key's
@@ -219,7 +230,33 @@ var bfkNoForeignKey = map[string]string{
 		"(workspace_id, id)",
 	"iga_pipeline_lease.scan_run_id": "027: SPEC QUESTION: no key at all, so a barrier can name another " +
 		"workspace's run or none (§2.9)",
+
+	// PR #110 (SecOps): PERMANENT, by design (AS-199). Not the staging debt in
+	// b9_staging_exemptions.txt. Actor ids: the user who did something, on a
+	// record that is evidence or history. It must outlive the user (a user's
+	// hard delete keeps their audit history, AS-111), and users is a platform
+	// table outside the IGA estate (the reason 029's decided_by_user_id has).
+	// 200-201 (W9)
+	"iga_snapshot.redacted_by":          bfkActor + " (200: who redacted the snapshot row)",
+	"iga_snapshot_hold.placed_by":       bfkActor + " (200: who placed the legal hold)",
+	"iga_snapshot_hold.released_by":     bfkActor + " (200: who released it)",
+	"iga_snapshot_setting.updated_by":   bfkActor + " (200: who last changed retention)",
+	"iga_history_approval.requested_by": bfkActor + " (201: the requester of a tier-3 history change)",
+	"iga_history_approval.decided_by":   bfkActor + " (201: the second person who decided it)",
+	"iga_history_approval.reviewed_by":  bfkActor + " (201: the break-glass reviewer)",
+	"iga_export.requested_by":           bfkActor + " (201: who asked for the bulk export)",
+	// Polymorphic by action (iga_history_approval_subject_chk).
+	"iga_history_approval.subject_id": "201 polymorphic (action, subject_id): an iga_snapshot_hold id for " +
+		"hold_release, an iga_snapshot id for snapshot_redact, NULL for bulk_export; the applying code re-reads it " +
+		"in its own workspace",
+	// 179 (W7)
+	"cloud_resource.classified_by": bfkActor + " (179: who set the sensitivity or crown-jewel flag)",
+	// 230 (W8)
+	"cloud_remediation_binding.consented_by": bfkActor + " (230: who consented to the remediation role)",
 }
+
+const bfkActor = "actor user id on an evidence or history record: outlives the user (AS-111); users is outside " +
+	"the IGA estate"
 
 /* -------------------------------- catalog --------------------------------- */
 
@@ -503,7 +540,7 @@ func bfkCoverageProblems(fks map[string]bfkFK) []string {
 		}
 	}
 	for name, fk := range fks {
-		if !seen[name] {
+		if !seen[name] && !bfkStagingExempt("no-case", name) {
 			out = append(out, fmt.Sprintf("%s on %s(%s) has no subtest: add a bfkCases entry",
 				name, fk.table, strings.Join(fk.cols, ",")))
 		}
@@ -521,7 +558,7 @@ func bfkSingleColumnProblems(fks map[string]bfkFK) []string {
 		if len(fk.cols) != 1 || !fk.refScoped {
 			continue
 		}
-		if _, exempt := bfkLegacySingleColumn[name]; !exempt {
+		if _, exempt := bfkLegacySingleColumn[name]; !exempt && !bfkStagingExempt("single-column", name) {
 			out = append(out, fmt.Sprintf("§2.9: %s is a single-column reference %s(%s) -> %s(%s), "+
 				"and %s is workspace-scoped", name, fk.table, fk.cols[0], fk.refTable, fk.refCols[0], fk.refTable))
 		}
@@ -554,7 +591,8 @@ func bfkQualificationProblems(fks map[string]bfkFK) []string {
 		if _, legacy := bfkLegacySingleColumn[name]; legacy {
 			continue
 		}
-		if (fk.refTable == "cloud_identity" || fk.refTable == "cloud_policy") && bfkShape(fk) != bfkIntegration {
+		if (fk.refTable == "cloud_identity" || fk.refTable == "cloud_policy") && bfkShape(fk) != bfkIntegration &&
+			!bfkStagingExempt("b20", name) {
 			out = append(out, fmt.Sprintf("%s: a reference to a %s row must be (workspace_id, connector_id, id) (B20), "+
 				"got (%s)", name, fk.refTable, strings.Join(fk.cols, ",")))
 		}
@@ -762,6 +800,146 @@ func bfkMentions(problems []string, parts ...string) bool {
 	return false
 }
 
+/* ------------------------- staging exemptions (AS-199) --------------------- */
+
+// bfkStagingLastMigration is the highest migration on authsec-staging when
+// PR #110 was reviewed. Only a table created at or below it may be listed in
+// b9_staging_exemptions.txt: those tables have production rows, so their keys
+// come in a later migration of their own (orphans cleaned, ADD CONSTRAINT ...
+// NOT VALID, VALIDATE CONSTRAINT), not in this PR.
+const bfkStagingLastMigration = 163
+
+type bfkStagingEntry struct{ check, name, reason string }
+
+var bfkStagingChecks = []string{"no-case", "single-column", "b20"}
+
+// bfkStagingEntries is b9_staging_exemptions.txt, read once.
+var bfkStagingEntries = func() []bfkStagingEntry {
+	f, err := os.Open("b9_staging_exemptions.txt")
+	if err != nil {
+		panic(fmt.Sprintf("bfk: read b9_staging_exemptions.txt: %v", err))
+	}
+	defer f.Close()
+	var out []bfkStagingEntry
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		head, reason, _ := strings.Cut(line, "|")
+		e := bfkStagingEntry{reason: strings.TrimSpace(reason)}
+		if parts := strings.Fields(head); len(parts) == 2 {
+			e.check, e.name = parts[0], parts[1]
+		}
+		out = append(out, e)
+	}
+	return out
+}()
+
+func bfkStagingExempt(check, name string) bool {
+	for _, e := range bfkStagingEntries {
+		if e.check == check && e.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+var bfkCreateTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:public\.)?([a-z_][a-z0-9_]*)\s*\(`)
+
+// bfkTableOrigins maps each table to the first numbered migration that
+// creates it (001_bootstrap.sql excluded: it mirrors them all).
+func bfkTableOrigins(t *testing.T) map[string]int {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join("..", "..", "migrations", "master", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob migrations: %v (%d files)", err, len(files))
+	}
+	sort.Strings(files)
+	out := map[string]int{}
+	for _, f := range files {
+		base := filepath.Base(f)
+		n, err := strconv.Atoi(strings.SplitN(base, "_", 2)[0])
+		if err != nil || n == 1 {
+			continue
+		}
+		body, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", base, err)
+		}
+		for _, m := range bfkCreateTable.FindAllStringSubmatch(string(body), -1) {
+			if _, seen := out[m[1]]; !seen {
+				out[m[1]] = n
+			}
+		}
+	}
+	return out
+}
+
+// bfkStagingProblems: the list is well formed, no longer than its baseline,
+// names only tables production already has, and every line still exempts a
+// finding (a fixed reference's line must go).
+func bfkStagingProblems(fks map[string]bfkFK, origins map[string]int, baseline int) []string {
+	var out []string
+	if len(bfkStagingEntries) > baseline {
+		out = append(out, fmt.Sprintf("b9_staging_exemptions.txt has %d lines, baseline %d: the list may only "+
+			"shrink (a new table gets its key and its case, not a line)", len(bfkStagingEntries), baseline))
+	}
+	seen := map[string]bool{}
+	for _, e := range bfkStagingEntries {
+		key := e.check + " " + e.name
+		if !slices.Contains(bfkStagingChecks, e.check) || e.name == "" {
+			out = append(out, fmt.Sprintf("staging exemption %q: want <check> <constraint> | <reason>", key))
+			continue
+		}
+		if e.reason == "" {
+			out = append(out, fmt.Sprintf("staging exemption %s has no reason", key))
+		}
+		if seen[key] {
+			out = append(out, fmt.Sprintf("staging exemption %s is listed twice", key))
+		}
+		seen[key] = true
+		fk, ok := fks[e.name]
+		if !ok {
+			out = append(out, fmt.Sprintf("staging exemption %s names no foreign key in the schema: remove it", key))
+			continue
+		}
+		if n, ok := origins[fk.table]; !ok || n > bfkStagingLastMigration {
+			out = append(out, fmt.Sprintf("staging exemption %s is on %s, created by migration %d, after staging's %d: "+
+				"give it its key and its case instead", key, fk.table, n, bfkStagingLastMigration))
+		}
+		var still bool
+		switch e.check {
+		case "no-case":
+			still = !slices.ContainsFunc(bfkCases, func(c bfkCase) bool { return c.fk == e.name })
+		case "single-column":
+			still = len(fk.cols) == 1 && fk.refScoped
+		case "b20":
+			still = (fk.refTable == "cloud_identity" || fk.refTable == "cloud_policy") && bfkShape(fk) != bfkIntegration
+		}
+		if !still {
+			out = append(out, fmt.Sprintf("staging exemption %s no longer matches the schema: remove it "+
+				"and lower b9_staging_exemptions.baseline", key))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func bfkStagingBaseline(t *testing.T) int {
+	t.Helper()
+	b, err := os.ReadFile("b9_staging_exemptions.baseline")
+	if err != nil {
+		t.Fatalf("read b9_staging_exemptions.baseline: %v", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatalf("b9_staging_exemptions.baseline: %v", err)
+	}
+	return n
+}
+
 // TestB9ForeignKeyCatalogGuard is what makes B9's "every composite FK" true:
 // the subtests above cover exactly what the catalog holds, and the rule
 // they test holds for every key in scope.
@@ -795,6 +973,44 @@ func TestB9ForeignKeyCatalogGuard(t *testing.T) {
 			t.Error(p)
 		}
 	})
+	// AS-199: production references exempted until their own migration. A
+	// ratchet: the list only shrinks and names only tables staging has.
+	t.Run("staging_exemptions_ratchet", func(t *testing.T) {
+		baseline := bfkStagingBaseline(t)
+		for _, p := range bfkStagingProblems(fks, bfkTableOrigins(t), baseline) {
+			t.Error(p)
+		}
+		if len(bfkStagingEntries) < baseline {
+			t.Errorf("b9_staging_exemptions.txt has %d lines: lower b9_staging_exemptions.baseline from %d to %d",
+				len(bfkStagingEntries), baseline, len(bfkStagingEntries))
+		}
+		names := make([]string, 0, len(bfkStagingEntries))
+		for _, e := range bfkStagingEntries {
+			names = append(names, e.check+" "+e.name)
+		}
+		t.Logf("NOT DEMONSTRATED for production references (b9_staging_exemptions.txt, %d): %s",
+			len(names), strings.Join(names, ", "))
+	})
+	// The ratchet's own non-vacuity: a line on a table created after staging,
+	// and a list longer than its baseline, are both refused.
+	t.Run("a_staging_exemption_on_a_new_table_is_refused", func(t *testing.T) {
+		// Plant a line for a real key and pretend its table is one migration
+		// newer than staging, so the probe works at every step of the stack.
+		const planted = "cloud_scan_run_connector_fkey"
+		origins := bfkTableOrigins(t)
+		origins[fks[planted].table] = bfkStagingLastMigration + 1
+		saved := bfkStagingEntries
+		defer func() { bfkStagingEntries = saved }()
+		bfkStagingEntries = append(slices.Clone(saved), bfkStagingEntry{"no-case", planted, "planted"})
+		probs := bfkStagingProblems(fks, origins, len(saved))
+		if !bfkMentions(probs, planted, "after staging's") {
+			t.Error("the ratchet did not refuse a line on a table created after staging")
+		}
+		if !bfkMentions(probs, "may only shrink") {
+			t.Error("the ratchet did not refuse a list longer than its baseline")
+		}
+	})
+
 	// What a green run does NOT show (header: WHAT A GREEN RUN DOES NOT SHOW).
 	// SKIP, not PASS, while any exemption stands, naming every one grouped, so
 	// evidence written from this run cannot claim that §2.9 holds. A statement

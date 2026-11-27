@@ -2,7 +2,7 @@
 -- 211: one second-person rule for every tier-3 mechanism
 -- (SPEC-secops-backend-upgrade.md P3, decision 4; W5, services/second_person.go).
 --
--- 1. Break-glass reviews. pending_change (163), agent_detection_rule_version
+-- 1. Break-glass reviews. pending_change (171), agent_detection_rule_version
 --    (164) and agent_alert_suppression (166) recorded break_glass and
 --    review_due_at but had nowhere to record the review, so a break-glass
 --    change stayed due forever. They get reviewed_by / reviewed_at, like

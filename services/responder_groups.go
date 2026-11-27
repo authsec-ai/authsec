@@ -266,12 +266,19 @@ func ensureDefaultResponderGroup(tx *gorm.DB, ws uuid.UUID) error {
 	if len(gid) == 0 {
 		return nil // a group of that name exists already: an admin named one so
 	}
-	if err := tx.Exec(`INSERT INTO responder_group_member (workspace_id, group_id, user_id, role, state, accepted_at)
-	        SELECT DISTINCT m.workspace_id, ?::uuid, m.user_id, 'lead', 'accepted', now()
-	          FROM workspace_memberships m JOIN roles r ON r.id = m.role_id
-	         WHERE m.workspace_id = ? AND m.status = 'active' AND m.user_id IS NOT NULL AND LOWER(r.name) IN ?
-	        ON CONFLICT (workspace_id, group_id, user_id) DO NOTHING`, gid[0], ws, workspaceAdminRoles).Error; err != nil {
+	// The admins come from workspaceAdmins (workspace_registry.go), the one reader
+	// of memberships and role names: the identity code names no platform
+	// roles table (scripts/ci-iga-isolation-check.sh).
+	admins, err := workspaceAdmins(tx, ws)
+	if err != nil {
 		return err
+	}
+	for _, uid := range admins {
+		if err := tx.Exec(`INSERT INTO responder_group_member (workspace_id, group_id, user_id, role, state, accepted_at)
+		        VALUES (?, ?, ?, 'lead', 'accepted', now())
+		        ON CONFLICT (workspace_id, group_id, user_id) DO NOTHING`, ws, gid[0], uid).Error; err != nil {
+			return err
+		}
 	}
 	return appendGovEvent(tx, ws, GovEventResponderGroupCreated, models.GovActorSystem, "", govEventRefs{},
 		map[string]any{"group_id": gid[0], "name": DefaultResponderGroupName, "default": true})

@@ -660,9 +660,17 @@ func gatherCoverage(tx *gorm.DB, ws uuid.UUID, hbs []SourceHeartbeat, now time.T
 				}
 			}
 			s.DNSRead, s.DNSError = dns > 0, dnsErr > 0
-			if s.BrokerRoles, err = countIf(tx, "iga_gov_runtime_broker_role",
-				`SELECT count(*) FROM iga_gov_runtime_broker_role WHERE workspace_id = ? AND connector_id = ? AND state = 'active'`, ws, id); err != nil {
+			// R3's broker roles through IGA's own model (as containBrokeredTx
+			// does): coverage is SecOps code and names no IGA table in SQL
+			// (scripts/ci-iga-isolation-check.sh).
+			if ok, err := relExists(tx, models.IGAGovRuntimeBrokerRole{}.TableName()); err != nil {
 				return nil, w, err
+			} else if ok {
+				if err := tx.Model(&models.IGAGovRuntimeBrokerRole{}).
+					Where("workspace_id = ? AND connector_id = ? AND state = ?", ws, id, "active").
+					Count(&s.BrokerRoles).Error; err != nil {
+					return nil, w, err
+				}
 			}
 			if ok, err := relExists(tx, "cloud_enforcement_binding"); err != nil {
 				return nil, w, err
@@ -1239,10 +1247,7 @@ const (
 
 // coverageWorkspaces lists the workspaces the coverage worker visits.
 func coverageWorkspaces(ctx context.Context, db *gorm.DB) ([]uuid.UUID, error) {
-	var ids []uuid.UUID
-	// TENANT-EXEMPT: the coverage worker runs across workspaces (no request tenant) and lists workspace ids from the tenant registry only; every statement after runs in that workspace's RLS transaction.
-	err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&ids).Error
-	return ids, err
+	return listWorkspaceIDs(ctx, db)
 }
 
 // RunAgentCoverageWorker runs the evidence and coverage passes: every minute

@@ -31,7 +31,10 @@ jobs:
       DB_USER: postgres
       DB_PASSWORD: postgres
       DB_SSL_MODE: disable
-      TOTP_ENCRYPTION_KEY: test-totp-key-for-ci-only
+      # A fixed, public test value (64 hex chars = 32 bytes, the format
+      # config/webauthn_config.go requires). The old non-hex value made every
+      # package that loads config exit at init ("encoding/hex: invalid byte").
+      TOTP_ENCRYPTION_KEY: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,6 +46,16 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+      # Tests that read DB_* (controllers/shared, the evidence-path tests)
+      # expect the schema the backend runs on: every master migration, in
+      # order, each file in one transaction, as the runner applies them.
+      - name: Migrate the test database
+        run: |
+          for f in migrations/master/*.sql; do
+            PGPASSWORD=postgres psql -h localhost -U postgres -d authsec \
+              -v ON_ERROR_STOP=1 -1 -f "$f" >/dev/null
+          done
 
       - name: Test
         run: go test ./...
@@ -103,12 +116,7 @@ jobs:
         env:
           IGA_TEST_DSN: postgres://postgres:postgres@localhost:5432/authsec?sslmode=disable
         run: |
-          # The integration harness expects a migrated schema; apply every
-          # migration in order, each file in one transaction (006 needs it).
-          for f in migrations/master/0*.sql; do
-            PGPASSWORD=postgres psql -h localhost -U postgres -d authsec \
-              -v ON_ERROR_STOP=1 -1 -f "$f" >/dev/null
-          done
+          # The database was migrated before the Test step (all of master).
           # Just the two tests that prove the qualified-subject evidence path.
           # The full integration suite runs in the opt-in job in pr-checks.yml,
           # which carries one known-failing, unrelated checkpoint test.

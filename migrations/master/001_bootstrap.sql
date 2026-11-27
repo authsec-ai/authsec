@@ -1839,7 +1839,7 @@ CREATE TABLE public.native_tokens (
     jti uuid PRIMARY KEY,
     iss text NOT NULL,                       -- = OAUTH_ISSUER_URL; keeps table honest with revoked_tokens(iss,…)
     workspace_id uuid NOT NULL,
-    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba')),
+    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba', 'auth_code')),
     subject_type text NOT NULL,              -- 'user' | 'service_account'
     subject_id uuid NOT NULL,
     actor_client_id text,                    -- XAA/CIBA: the acting agent client
@@ -1848,8 +1848,8 @@ CREATE TABLE public.native_tokens (
     resource_server_id uuid NOT NULL,
     aud text NOT NULL,                       -- = resource_servers.resource_uri
     scope text NOT NULL,
-    source_grant_jti text,                   -- XAA: the redeemed ID-JAG jti
-    source_grant_iss text,                   -- XAA: iss of the redeemed ID-JAG (for issuer bulk-revoke)
+    source_grant_jti text,                   -- XAA: the redeemed ID-JAG jti; auth_code: SHA-256 of the Hydra refresh token
+    source_grant_iss text,                   -- XAA: iss of the redeemed ID-JAG (for issuer bulk-revoke); auth_code: 'urn:authsec:hydra-refresh-token'
     rar_id uuid,                             -- CIBA: server-side RAR reference (RFC 9396)
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
@@ -13995,7 +13995,7 @@ BEGIN
     END IF;
 END $$;
 
--- 163: per-gateway fail mode and cache cap; pending_change (two-person changes, AS-174).
+-- 171 (was 163): per-gateway fail mode and cache cap; pending_change (two-person changes, AS-174).
 ALTER TABLE agent_gateway ADD COLUMN IF NOT EXISTS fail_mode text NOT NULL DEFAULT 'auto'
   CHECK (fail_mode IN ('closed','auto','open'));
 ALTER TABLE agent_gateway ADD COLUMN IF NOT EXISTS cache_ttl_seconds integer NOT NULL DEFAULT 30
@@ -14870,7 +14870,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_coverage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection = 'COV-01' AND state <> 'resolved';
 
@@ -16761,7 +16761,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source', 'provider_key'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_usage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection IN ('USAGE-02', 'USAGE-03') AND state <> 'resolved';
 
@@ -16865,6 +16865,33 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
+
+-- 244: agent_alert.subject_label admits 'possible_ai_workload' again (170 and
+-- 243 above carry it; nothing further to apply on a fresh database).
+
+-- ============================================================================
+-- 245: workspace-qualified keys for iga_agent_instances.cloud_identity_id and
+-- iga_snapshot_hold.release_approval_id (AS-199). Mirrored from
+-- migrations/master/245_secops_workspace_keys.sql (no rows to backfill here).
+-- ============================================================================
+ALTER TABLE public.iga_agent_instances ADD COLUMN IF NOT EXISTS connector_id uuid;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_agent_instances'::regclass
+                      AND conname = 'iga_agent_instances_cloud_identity_fkey') THEN
+        ALTER TABLE public.iga_agent_instances ADD CONSTRAINT iga_agent_instances_cloud_identity_fkey
+            FOREIGN KEY (workspace_id, connector_id, cloud_identity_id)
+            REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (cloud_identity_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_snapshot_hold'::regclass
+                      AND conname = 'iga_snapshot_hold_release_approval_fkey') THEN
+        ALTER TABLE public.iga_snapshot_hold ADD CONSTRAINT iga_snapshot_hold_release_approval_fkey
+            FOREIGN KEY (workspace_id, release_approval_id)
+            REFERENCES public.iga_history_approval (workspace_id, id);
+    END IF;
+END $$;
 
 -- ============================================================================
 -- secops c1-connect (250-254)

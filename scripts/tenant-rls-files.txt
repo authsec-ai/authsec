@@ -212,3 +212,6 @@ services/aws_connect.go
 # exposure scan's workspace transaction; C3's reach opens its own under RLS.
 services/secops_b3_wiring.go
 services/secops_b3_logsearch.go
+# Tenant-registry reads for IGA and SecOps code: workspaceAdmins runs on the caller's
+# workspace transaction; listWorkspaceIDs carries its own TENANT-EXEMPT reason.
+services/workspace_registry.go

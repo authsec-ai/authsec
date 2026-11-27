@@ -641,9 +641,8 @@ func remWorkloadsOn(tx *gorm.DB, ws uuid.UUID, identityID uuid.UUID, arn string)
 	}
 	var agents []uuid.UUID
 	if remHasRelation(tx, "agent_alias") {
-		if err := tx.Raw(`SELECT DISTINCT al.agent_id FROM agent_alias al
-		    JOIN iga_workload w ON w.workspace_id = al.workspace_id AND al.source_table = 'iga_workload' AND al.source_id = w.id::text
-		   WHERE al.workspace_id = ? AND w.execution_role_arn = ? ORDER BY al.agent_id`, ws, arn).Scan(&agents).Error; err != nil {
+		var err error
+		if agents, err = agentsByExecutionRole(tx, ws, arn); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -653,7 +652,7 @@ func remWorkloadsOn(tx *gorm.DB, ws uuid.UUID, identityID uuid.UUID, arn string)
 func remHasRelation(tx *gorm.DB, rel string) bool {
 	var n int64
 	// TENANT-EXEMPT: reads the Postgres catalog only (to_regclass), no workspace data.
-	_ = tx.Raw(`SELECT count(*) FROM pg_class WHERE oid = to_regclass(?)`, "public."+rel).Scan(&n).Error
+	_ = tx.Raw(`SELECT count(*) FROM pg_catalog.pg_class WHERE oid = to_regclass(?)`, "public."+rel).Scan(&n).Error
 	return n > 0
 }
 
@@ -1194,10 +1193,8 @@ func (s *RemediationService) planRetireDB(tx *gorm.DB, ws uuid.UUID, p *remPlan)
 	}
 	p.agentID, p.targetKind = &aid, "agent"
 	arns := map[string]bool{}
-	var execARNs []string
-	if err := tx.Raw(`SELECT DISTINCT w.execution_role_arn FROM agent_alias al
-	    JOIN iga_workload w ON w.workspace_id = al.workspace_id AND al.source_table = 'iga_workload' AND al.source_id = w.id::text
-	   WHERE al.workspace_id = ? AND al.agent_id = ? AND w.execution_role_arn <> ''`, ws, aid).Scan(&execARNs).Error; err != nil {
+	execARNs, err := agentExecutionRoleARNs(tx, ws, aid)
+	if err != nil {
 		return err
 	}
 	for _, a := range execARNs {

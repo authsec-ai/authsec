@@ -342,9 +342,9 @@ func RunAgentIdentityWorker(ctx context.Context, db *gorm.DB) {
 		return
 	}
 	for {
-		var wss []uuid.UUID
-		// TENANT-EXEMPT: the sweep runs across workspaces (no request tenant) and lists workspace ids only; each workspace is swept in its own workspace-bound transaction (tenancy.InWorkspace).
-		if err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil && ctx.Err() == nil {
+		// Each workspace is swept in its own workspace-bound transaction (tenancy.InWorkspace).
+		wss, err := listWorkspaceIDs(ctx, db)
+		if err != nil && ctx.Err() == nil {
 			log.Printf("[agent-identity] list workspaces: %v", err)
 		}
 		for _, ws := range wss {

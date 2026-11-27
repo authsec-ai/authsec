@@ -632,9 +632,9 @@ func (s *HistoryService) Purge(ctx context.Context, ws uuid.UUID) (*PurgeResult,
 
 // RunDaily snapshots and purges every workspace once.
 func (s *HistoryService) RunDaily(ctx context.Context) error {
-	var wss []uuid.UUID
 	// TENANT-EXEMPT: the snapshot job runs across workspaces (no request tenant) and lists workspace ids only; each workspace is snapshotted and purged in its own workspace_id-bound transaction under RLS (tenancy.InWorkspace).
-	if err := s.db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil {
+	wss, err := listWorkspaceIDs(ctx, s.db)
+	if err != nil {
 		return err
 	}
 	var first error

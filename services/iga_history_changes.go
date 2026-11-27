@@ -725,3 +725,17 @@ func (s *HistoryService) DownloadExport(ctx context.Context, ws, actor, id uuid.
 	}
 	return &meta, content, nil
 }
+
+// historyApprovalKind is how the approvals inbox (governance_approvals.go)
+// reads W9's history approvals: kept here, with the IGA history code, so the
+// inbox names no iga_* table.
+var historyApprovalKind = approvalKindSpec{
+	table: "iga_history_approval", requester: "requested_by",
+	pending: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
+	                 requested_at, expires_at
+	            FROM iga_history_approval WHERE workspace_id = ? AND state = 'pending' AND expires_at > ?`,
+	breakGlass: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
+	                    requested_at, review_due_at
+	               FROM iga_history_approval WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
+	approve: "/history-approvals/%s/approve", reject: "/history-approvals/%s/reject",
+}
