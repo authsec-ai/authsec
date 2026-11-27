@@ -1125,6 +1125,20 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("remediation", contractRemediationCapabilities),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
+	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
+	// telemetry contract and its coverage state for the workspace.
+	contractOpt("detection_rules", contractObj(
+		contractReq("available", contractBool),
+		contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("rules", contractArr(contractObj(
+			contractReq("id", contractNonEmpty), contractReq("name", contractNonEmpty),
+			contractReq("state", contractEnum("available", "degraded", "unavailable")),
+			contractReq("reason", contractAnyValue), contractReq("producer", contractNonEmpty),
+			contractReq("detail_type", contractNonEmpty), contractReq("selectors", contractNonEmpty),
+			contractReq("fields", contractAnyValue), contractReq("missing_state", contractNonEmpty),
+			contractReq("confirm", contractBool), contractReq("verification", contractNonEmpty),
+		))),
+	)),
 )))
 
 // A /capabilities source: one delivering source and its silence state (W1).
