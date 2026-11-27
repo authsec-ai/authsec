@@ -90,6 +90,10 @@ func cursorKeyFromEnv() []byte {
 	return k
 }
 
+// DBFunc is the controller's database provider (the write-recovery store
+// shares it: MountIGAOperationRoutes).
+func (ctl *IGAGraphReadController) DBFunc() func() *gorm.DB { return ctl.db }
+
 // Reader returns the process's graph reader, built on first use.
 func (ctl *IGAGraphReadController) Reader() *igaread.Reader {
 	ctl.readerOnce.Do(func() { ctl.reader = igaread.NewReader(ctl.db(), ctl.key) })
@@ -189,6 +193,9 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"aws_connect": services.AWSConnectCapabilities(ctl.db()),
 		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
+		// SecOps a4-console (SPEC-authsec-iga-backend §5.4): the contracts
+		// the IGA console relies on (write recovery, 300).
+		"console": consoleCapabilities(ctl.db()),
 	}})
 }
 

@@ -106,6 +106,10 @@ func SetupIGARoutes(r gin.IRouter, igaController *platformCtrl.IGAController, ig
 		// (open doors with what they reach and the fix; accept is tier 3)
 		// (exposure_controller.go).
 		platformCtrl.MountExposureRoutes(r, platformCtrl.NewExposureControllerFor(igaGraphRead), middlewares.AuthMiddleware(), middlewares.Require)
+		// Write recovery (SPEC-authsec-iga-backend.md §5.4 item 1, track a4):
+		// GET /api/iga/v1/operations/:key, and the store TierGuard keeps
+		// Idempotency-Key answers in (iga_operations_controller.go).
+		platformCtrl.MountIGAOperationRoutes(r, igaGraphRead.DBFunc(), middlewares.AuthMiddleware())
 		iga.GET("/classification-candidates", middlewares.Require("iga", "review"), igaController.ListCandidates)
 
 		// Governance decisions. Both require an expected version, so a

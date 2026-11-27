@@ -57,7 +57,9 @@ func TierGuard() gin.HandlerFunc {
 		if !RequireTier(c, action) {
 			return
 		}
-		c.Next()
+		// Write recovery (§5.4 item 1): a write carrying Idempotency-Key
+		// runs once; a repeat answers the kept result (iga_operations_controller.go).
+		runWithOperation(c, action)
 	}
 }
 

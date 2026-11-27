@@ -210,3 +210,5 @@ services/aws_connect.go
 # exposure scan's workspace transaction; C3's reach opens its own under RLS.
 services/secops_b3_wiring.go
 services/secops_b3_logsearch.go
+# SecOps a4-console: write recovery (Idempotency-Key operations).
+services/iga_operations.go
