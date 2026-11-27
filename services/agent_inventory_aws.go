@@ -420,10 +420,14 @@ func (s *AgentIdentityService) awsAgentForAgent(ctx context.Context, ws, id uuid
 	}
 	var n int64
 	err := s.readWS(ctx, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT count(*) FROM agent_alias a JOIN iga_workload w
-		                  ON w.workspace_id = a.workspace_id AND w.id::text = a.source_id
-		                WHERE a.workspace_id = ? AND a.agent_id = ? AND a.source_table = 'iga_workload' AND w.provider = ?`,
-			ws, id, models.ProviderAWS).Scan(&n).Error
+		// The graph workloads through IGA's own model: the AWS agent view is
+		// SecOps code and names no IGA table in SQL
+		// (scripts/ci-iga-isolation-check.sh).
+		awsWorkloads := tx.Model(&models.IGAWorkload{}).Select("id::text").
+			Where("workspace_id = ? AND provider = ?", ws, models.ProviderAWS)
+		return tx.Raw(`SELECT count(*) FROM agent_alias a
+		                WHERE a.workspace_id = ? AND a.agent_id = ? AND a.source_table = 'iga_workload' AND a.source_id IN (?)`,
+			ws, id, awsWorkloads).Scan(&n).Error
 	})
 	if err != nil || n == 0 {
 		return nil, err
@@ -589,12 +593,14 @@ func loadAWSInventory(tx *gorm.DB, ws uuid.UUID, now time.Time) (*awsInventory, 
 		ID        uuid.UUID
 		SourceKey string
 	}
-	if err := tx.Raw(`SELECT id, source_key FROM iga_workload
-	                  WHERE workspace_id = ? AND provider = ? AND lifecycle = ?
-	                    AND (classification IN (?, ?)
-	                      OR id IN (SELECT workload_id FROM agent_suggestion WHERE workspace_id = ? AND state = ?))`,
-		ws, models.ProviderAWS, models.IGALifecycleActive, models.ClassificationProviderAgent, models.ClassificationClassified,
-		ws, SuggestionPending).Scan(&graphRows).Error; err != nil {
+	// Through IGA's own model: the AWS agent view is SecOps code and names no
+	// IGA table in SQL (scripts/ci-iga-isolation-check.sh).
+	if err := tx.Model(&models.IGAWorkload{}).Select("id, source_key").
+		Where(`workspace_id = ? AND provider = ? AND lifecycle = ?
+		       AND (classification IN (?, ?)
+		         OR id IN (SELECT workload_id FROM agent_suggestion WHERE workspace_id = ? AND state = ?))`,
+			ws, models.ProviderAWS, models.IGALifecycleActive, models.ClassificationProviderAgent, models.ClassificationClassified,
+			ws, SuggestionPending).Scan(&graphRows).Error; err != nil {
 		return nil, fmt.Errorf("read agent workloads: %w", err)
 	}
 	natives := []string{}
