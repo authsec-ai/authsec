@@ -231,6 +231,10 @@ func bfkSeedSide(t *testing.T, db *sql.DB, name string, ws, conn uuid.UUID, acct
 		{"wc", func() bfkRow { return s.classification() }},
 		{"ep", func() bfkRow { return s.externalPrincipal() }},
 		{"rel", func() bfkRow { return s.relationship() }},
+		// PR #110 (SecOps): the W7 agent an instance's agent_ref names, and
+		// the W9 history approval an export or a hold release names
+		{"w7agent", func() bfkRow { return s.secopsAgent() }},
+		{"happr", func() bfkRow { return s.historyApproval() }},
 	} {
 		s.put(t, db, p.key, p.row())
 	}
@@ -623,4 +627,64 @@ func (s *bfkSide) lifecycleEvent(set ...any) bfkRow {
 	return bfkRowOf("iga_lifecycle_event", []any{"id", uuid.New(), "workspace_id", s.ws, "rev", s.rev,
 		"scan_run_id", s.id("run"), "occurred_at", time.Now(), "event", "first_seen",
 		"identity_account_id", s.id("ident")}, set)
+}
+
+/* ------------------- builders: PR #110 (SecOps) tables -------------------- */
+
+// bfkHex is a 64-hex value for the hash columns' CHECKs.
+const bfkHex = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// bfkDay is a date no seeded snapshot day uses (iga_snapshot_day's key is
+// (workspace_id, snapshot_date)).
+func bfkDay() time.Time {
+	return time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(bfkRevSeq.Add(1)))
+}
+
+// secopsAgent is W7's agent record (177), not iga_agents.
+func (s *bfkSide) secopsAgent(set ...any) bfkRow {
+	return bfkRowOf("agent", []any{"id", uuid.New(), "workspace_id", s.ws}, set)
+}
+
+func (s *bfkSide) ingestSecret(set ...any) bfkRow {
+	return bfkRowOf("agent_ingest_secret", []any{"workspace_id", s.ws, "connector_id", s.conn,
+		"kind", "azure_diag", "secret_hash", bfkHex, "secret_prefix", "bfk"}, set)
+}
+
+func (s *bfkSide) remediationBinding(set ...any) bfkRow {
+	return bfkRowOf("cloud_remediation_binding", []any{"id", uuid.New(), "workspace_id", s.ws,
+		"connector_id", s.conn, "account_ref", s.acct, "consented_by", uuid.New()}, set)
+}
+
+func (s *bfkSide) historyApproval(set ...any) bfkRow {
+	return bfkRowOf("iga_history_approval", []any{"id", uuid.New(), "workspace_id", s.ws,
+		"action", "bulk_export", "params_hash", bfkHex, "reason", "bfk", "requested_by", uuid.New(),
+		"expires_at", time.Now().Add(time.Hour)}, set)
+}
+
+// export names this side's approval: iga_export_approval_key admits one export
+// per approval, and the seed writes none.
+func (s *bfkSide) export(set ...any) bfkRow {
+	return bfkRowOf("iga_export", []any{"id", uuid.New(), "workspace_id", s.ws, "approval_id", s.id("happr"),
+		"requested_by", uuid.New(), "sha256", bfkHex, "size_bytes", 0, "item_count", 0,
+		"expires_at", time.Now().Add(time.Hour)}, set)
+}
+
+func (s *bfkSide) snapshot(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot", []any{"id", uuid.New(), "workspace_id", s.ws, "snapshot_date", bfkDay(),
+		"kind", "inventory", "stable_id", bfkFresh("st"), "hash", bfkHex, "body", "{}", "chain_hash", bfkHex}, set)
+}
+
+func (s *bfkSide) snapshotDay(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_day", []any{"workspace_id", s.ws, "snapshot_date", bfkDay(),
+		"content_hash", bfkHex, "chain_hash", bfkHex}, set)
+}
+
+func (s *bfkSide) snapshotHold(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_hold", []any{"id", uuid.New(), "workspace_id", s.ws, "from_date", bfkDay(),
+		"to_date", time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), "kinds", pq.Array([]string{"inventory"}),
+		"reason", "bfk", "placed_by", uuid.New()}, set)
+}
+
+func (s *bfkSide) snapshotSetting(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_setting", []any{"workspace_id", s.ws}, set)
 }
