@@ -65,10 +65,10 @@ func (r RuleCoverage) MarshalJSON() ([]byte, error) {
 
 // Lookbacks of the coverage facts.
 const (
-	ruleCoverageTrailLookback  = 8 * 24 * time.Hour
-	ruleCoverageS3Lookback     = 7 * 24 * time.Hour
-	ruleCoverageRareLookback   = 30 * 24 * time.Hour
-	ruleCoverageCacheFor       = 5 * time.Minute
+	ruleCoverageTrailLookback = 8 * 24 * time.Hour
+	ruleCoverageS3Lookback    = 7 * 24 * time.Hour
+	ruleCoverageRareLookback  = 30 * 24 * time.Hour
+	ruleCoverageCacheFor      = 5 * time.Minute
 )
 
 // ruleCoverageFacts are the needs' states for one workspace.
@@ -280,16 +280,20 @@ func RuleCoverageList(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 // schema verifies.
 func DetectionRulesCapabilities(ctx context.Context, db *gorm.DB, ws uuid.UUID) map[string]any {
 	ok, reason := AgentAlertsStatus(db)
+	// Rule states are computed from the evidence store (170): without it the
+	// block is unavailable with that reason, never available with no rules
+	// (SecOps A2).
+	if evOK, evReason := AgentEvidenceStatus(db); ok && !evOK {
+		ok, reason = false, evReason
+	}
 	out := map[string]any{"available": ok, "reason": nullable(reason), "rules": []RuleCoverage{}}
 	if !ok || ws == uuid.Nil {
 		return out
 	}
-	if ok, _ := AgentEvidenceStatus(db); !ok {
-		return out
-	}
 	rules, err := RuleCoverageList(ctx, db, ws, time.Now().UTC())
 	if err != nil {
-		out["reason"] = fmt.Sprintf("rule coverage could not be read: %v", err)
+		// Never available with no rules: a failed read reads unavailable.
+		out["available"], out["reason"] = false, fmt.Sprintf("rule coverage could not be read: %v", err)
 		return out
 	}
 	out["rules"] = rules

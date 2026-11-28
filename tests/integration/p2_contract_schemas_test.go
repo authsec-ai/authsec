@@ -1216,18 +1216,7 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
 	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
 	// telemetry contract and its coverage state for the workspace.
-	contractOpt("detection_rules", contractObj(
-		contractReq("available", contractBool),
-		contractReq("reason", contractNullable(contractNonEmpty)),
-		contractReq("rules", contractArr(contractObj(
-			contractReq("id", contractNonEmpty), contractReq("name", contractNonEmpty),
-			contractReq("state", contractEnum("available", "degraded", "unavailable")),
-			contractReq("reason", contractAnyValue), contractReq("producer", contractNonEmpty),
-			contractReq("detail_type", contractNonEmpty), contractReq("selectors", contractNonEmpty),
-			contractReq("fields", contractAnyValue), contractReq("missing_state", contractNonEmpty),
-			contractReq("confirm", contractBool), contractReq("verification", contractNonEmpty),
-		))),
-	)),
+	contractOpt("detection_rules", contractDetectionRulesCapabilities),
 	// C3: reach, the action classifier and the crown-jewel tag (260).
 	contractOpt("reach", contractReachCapabilities),
 	// C5: case correlation with confidence (285).
@@ -1243,7 +1232,66 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	)),
 	// Exposures (track c6, migrations 265-267).
 	contractOpt("exposures", contractExposureCapabilities),
+	// SecOps A2: the unified coverage read, the overview and the approvals
+	// inbox, each with its own schema state.
+	contractOpt("coverage", contractCoverageCapabilities),
+	contractOpt("overview", contractOverviewCapabilities),
+	contractOpt("approvals", contractApprovalsCapabilities),
 )))
+
+// A detection rule's telemetry contract row and its coverage state (C4, §5.2):
+// reason is null exactly when the rule is available (SecOps A2).
+var contractRuleCoverage = contractFunc(func(path string, v any, errs *[]string) {
+	contractObj(
+		contractReq("id", contractNonEmpty), contractReq("name", contractNonEmpty),
+		contractReq("state", contractEnum("available", "degraded", "unavailable")),
+		contractReq("reason", contractNullable(contractNonEmpty)), contractReq("producer", contractNonEmpty),
+		contractReq("detail_type", contractNonEmpty), contractReq("selectors", contractNonEmpty),
+		contractReq("fields", contractArr(contractNonEmpty)), contractReq("missing_state", contractNonEmpty),
+		contractReq("confirm", contractBool), contractReq("verification", contractNonEmpty),
+	).check(path, v, errs)
+	if m, ok := v.(map[string]any); ok && (m["state"] == "available") != (m["reason"] == nil) {
+		contractFail(errs, path, "reason must be null exactly when the rule is available (state %v, reason %v)", m["state"], m["reason"])
+	}
+})
+
+// The /capabilities detection_rules block (C4).
+var contractDetectionRulesCapabilities = contractObj(
+	contractReq("available", contractBool),
+	contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("rules", contractArr(contractRuleCoverage)),
+)
+
+// The /capabilities coverage block (SecOps A2): the unified coverage read.
+var contractCoverageCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("route", contractConst("/api/iga/v1/coverage/sources")),
+	contractReq("rules", contractAgentSchemaCapabilities),
+	contractReq("sources", contractArrMin(3, contractEnum("aws_stream", "cloudtrail_poll", "aws_guardduty"))),
+	contractReq("source_states", contractArrMin(3, contractEnum("receiving", "silent", "never_seen"))),
+	contractReq("rule_states", contractArrMin(3, contractEnum("available", "degraded", "unavailable"))),
+	contractReq("silent_after_minutes", contractObj(contractReq("cloudtrail_poll", contractInt), contractReq("aws_guardduty", contractInt))),
+)
+
+// The /capabilities overview block (SecOps A2): available while any part is,
+// and each part's own state.
+var contractOverviewCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("route", contractConst("/api/iga/v1/overview")),
+	contractReq("parts", contractObj(
+		contractReq("cases", contractAgentSchemaCapabilities), contractReq("stops", contractAgentSchemaCapabilities),
+		contractReq("approvals", contractAgentSchemaCapabilities), contractReq("exposures", contractAgentSchemaCapabilities),
+		contractReq("sources", contractAgentSchemaCapabilities), contractReq("rules", contractAgentSchemaCapabilities),
+	)),
+	contractReq("new_exposure_days", contractInt),
+)
+
+// The /capabilities approvals block (SecOps A2): the inbox and its kinds.
+var contractApprovalsCapabilities = contractObj(
+	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	contractReq("route", contractConst("/api/iga/v1/approvals")),
+	contractReq("kinds", contractArrMin(8, contractNonEmpty)),
+)
 
 // The /capabilities case_correlation block (C5).
 var contractCaseCorrelationCapabilities = contractObj(
