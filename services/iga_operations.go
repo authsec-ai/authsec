@@ -109,7 +109,8 @@ func OperationsCapabilities(db *gorm.DB) map[string]any {
 		"abandoned_after_seconds": int(OperationStaleAfter.Seconds()),
 		"concurrent_duplicate":    OpCodeInProgress,
 		"conflict":                OpCodeConflict,
-		"routes":                  "every write route of the tier map under /api/iga/v1"}
+		"routes":                  "every write route of the tier map (governance_tiers.go)",
+		"not_covered":             OperationsNotCovered}
 }
 
 // OperationSecretActions are the tiered actions whose answer carries a
@@ -128,6 +129,21 @@ var OperationSecretActions = map[string]bool{
 	"model_provider.rotate":              true,
 	"agent_event_stream.enable":          true,
 	"agent_event_stream.rotate":          true,
+}
+
+// OperationsNotCovered are the /api/iga/v1 write route prefixes outside the
+// tier map, so outside write recovery (DECISION A4-12): the Policy product
+// (Phase 3), the GitHub integration routes and their webhook, and the Phase 2
+// review queue's decisions. A request to them with Idempotency-Key runs as
+// without it. Second pass: tier them (routes/a4_write_recovery_test.go pins
+// the list).
+var OperationsNotCovered = []string{
+	"/api/iga/v1/policy/",
+	"/api/iga/v1/integrations",
+	"/api/iga/v1/webhooks/github/",
+	"/api/iga/v1/classification-candidates/",
+	"/api/iga/v1/ownership-candidates/",
+	"/api/iga/v1/workloads/",
 }
 
 // Why a completed operation's answer was not kept.
