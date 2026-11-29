@@ -254,6 +254,7 @@ type IGAOperations struct{ db *gorm.DB }
 func NewIGAOperations(db *gorm.DB) *IGAOperations { return &IGAOperations{db: db} }
 
 // Status is OperationsStatus over the store's database.
+// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
 func (s *IGAOperations) Status() (bool, string) { return OperationsStatus(s.db) }
 
 const operationCols = `workspace_id, actor, idempotency_key, method, route, path, action, request_hash, state, attempts,

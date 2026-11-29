@@ -1243,6 +1243,27 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	)),
 	// Exposures (track c6, migrations 265-267).
 	contractOpt("exposures", contractExposureCapabilities),
+	// SecOps a4-console (§5.4): the contracts the IGA console relies on.
+	contractOpt("console", contractObj(
+		contractReq("write_recovery", contractObj(
+			contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+			contractReq("header", contractEnum("Idempotency-Key")), contractReq("replayed_header", contractNonEmpty),
+			contractReq("read", contractNonEmpty), contractReq("scope", contractNonEmpty),
+			contractReq("retention_seconds", contractInt), contractReq("abandoned_after_seconds", contractInt),
+			contractReq("concurrent_duplicate", contractEnum("idempotency_in_progress")),
+			contractReq("conflict", contractEnum("idempotency_conflict")),
+			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
+		)),
+		contractReq("pending_answers", contractAnyValue),
+		contractReq("links", contractObj(
+			contractReq("available", contractBool), contractReq("origin_source", contractNullable(contractNonEmpty)),
+			contractReq("workspace_param", contractEnum("ws")), contractReq("origin_env", contractEnum("IGA_UI_ORIGIN")),
+		)),
+		contractReq("event_stream_setup", contractAnyValue),
+		contractReq("alert_attribution", contractAnyValue),
+		contractReq("fix_progress", contractAnyValue),
+		contractReq("pending_contracts", contractArrMin(1, contractNonEmpty)),
+	)),
 )))
 
 // The /capabilities case_correlation block (C5).

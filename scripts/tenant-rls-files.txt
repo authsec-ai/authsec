@@ -210,5 +210,8 @@ services/aws_connect.go
 # exposure scan's workspace transaction; C3's reach opens its own under RLS.
 services/secops_b3_wiring.go
 services/secops_b3_logsearch.go
-# SecOps a4-console: write recovery (Idempotency-Key operations).
+# SecOps a4-console: write recovery (Idempotency-Key operations), the event
+# stream setup read, the alert attribution (every statement on a workspace tx).
 services/iga_operations.go
+services/agent_event_stream_setup.go
+services/agent_alert_attribution.go

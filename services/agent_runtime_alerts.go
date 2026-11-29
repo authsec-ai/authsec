@@ -1322,6 +1322,7 @@ func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAl
 		if v.Transitions == nil {
 			v.Transitions = []AgentAlertTransition{}
 		}
+		// TENANT-EXEMPT: not a statement here: s.db only feeds the schema gates (Postgres catalog); every read is on tx (RLS, ws).
 		att, err := alertAttribution(tx, s.db, ws, v.AgentAlert, s.now())
 		if err != nil {
 			return err
