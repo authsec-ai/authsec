@@ -319,6 +319,11 @@ type RemediationView struct {
 	Steps           []RemediationStepView `json:"steps,omitempty"`
 	// Progress: the steps' outcome (§5.4 item 8); with steps only.
 	Progress *RemediationProgress `json:"progress,omitempty"`
+	// PreviewRevision / PreviewExpiresAt: the revision of this fix's
+	// preview (its plan) while it is a write-mode draft (§5.4 item 2,
+	// preview_revision.go); apply may send it back. Absent otherwise.
+	PreviewRevision  *string    `json:"preview_revision,omitempty"`
+	PreviewExpiresAt *time.Time `json:"preview_expires_at,omitempty"`
 }
 
 type remediationRow struct {
@@ -544,6 +549,7 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 			v.Steps = append(v.Steps, st.view())
 		}
 		decorateRemediation(&v)
+		attachRemediationRevision(ws, &v, r.PlanHash, s.now())
 		return nil
 	})
 	if err != nil {
@@ -860,6 +866,7 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 			v.Steps = append(v.Steps, st.view())
 		}
 		decorateRemediation(&v)
+		attachRemediationRevision(ws, &v, r.PlanHash, s.now())
 		out = &v
 		return nil
 	})

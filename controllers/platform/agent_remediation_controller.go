@@ -192,6 +192,30 @@ func (ctl *RemediationController) reasonBody(c *gin.Context) (string, error) {
 	return *b.Reason, nil
 }
 
+type remediationApplyBody struct {
+	Reason          *string `json:"reason"`
+	PreviewRevision *string `json:"preview_revision"`
+}
+
+// applyBody reads apply's optional {reason, preview_revision} (§5.4 item 2).
+func (ctl *RemediationController) applyBody(c *gin.Context) (string, string, error) {
+	if c.Request.ContentLength == 0 {
+		return "", "", nil
+	}
+	var b remediationApplyBody
+	if err := decodeARBody(c, &b, "reason", "preview_revision"); err != nil {
+		return "", "", err
+	}
+	note, rev := "", ""
+	if b.Reason != nil {
+		note = *b.Reason
+	}
+	if b.PreviewRevision != nil {
+		rev = *b.PreviewRevision
+	}
+	return note, rev, nil
+}
+
 // Apply handles POST /remediations/:id/apply.
 func (ctl *RemediationController) Apply(c *gin.Context) {
 	arCall(c, func(ws uuid.UUID) (any, any, error) {
@@ -207,11 +231,11 @@ func (ctl *RemediationController) Apply(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		note, err := ctl.reasonBody(c)
+		note, revision, err := ctl.applyBody(c)
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := ctl.svc().Apply(c.Request.Context(), ws, id, actor, note)
+		res, err := ctl.svc().ApplyRevision(c.Request.Context(), ws, id, actor, note, revision)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -81,6 +81,14 @@ func holdsRemediate(tx *gorm.DB, ws, user uuid.UUID) (bool, error) {
 // is opened at once (its review is the second person). A prepared
 // remediation cannot be applied by AuthSec.
 func (s *RemediationService) Apply(ctx context.Context, ws, id, actor uuid.UUID, note string) (*RemediationApplyResult, error) {
+	return s.ApplyRevision(ctx, ws, id, actor, note, "")
+}
+
+// ApplyRevision is Apply with the preview revision the person saw (§5.4
+// item 2; "" = none, as today's console). A revision of another plan, or an
+// expired one, is 409 preview_stale with the remediation as it is now and
+// its new revision (preview_revision.go, DECISION A4-14).
+func (s *RemediationService) ApplyRevision(ctx context.Context, ws, id, actor uuid.UUID, note, revision string) (*RemediationApplyResult, error) {
 	// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
 	if err := RequireRemediation(s.db); err != nil {
 		return nil, err
@@ -97,6 +105,11 @@ func (s *RemediationService) Apply(ctx context.Context, ws, id, actor uuid.UUID,
 		r, err := readRemediation(tx, ws, id, true)
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(revision) != "" {
+			if err := checkRemediationRevision(tx, ws, r, revision, now); err != nil {
+				return err
+			}
 		}
 		ok, err := holdsRemediate(tx, ws, actor)
 		if err != nil {

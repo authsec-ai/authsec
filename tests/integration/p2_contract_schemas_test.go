@@ -1262,7 +1262,9 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("event_stream_setup", contractAnyValue),
 		contractReq("alert_attribution", contractAnyValue),
 		contractReq("fix_progress", contractAnyValue),
-		contractReq("pending_contracts", contractArrMin(1, contractNonEmpty)),
+		contractReq("preview_revision", contractAnyValue),
+		contractReq("stop_state", contractAnyValue),
+		contractReq("pending_contracts", contractArr(contractNonEmpty)),
 	)),
 )))
 

@@ -24,9 +24,12 @@ import (
 //	event_stream_setup  item 5: enable / rotate routes and GET's setup stages
 //	alert_attribution   item 6: the alert detail's attribution block
 //	fix_progress        item 8: step status, readback errors, recovery
+//	preview_revision    item 2: stop and fix previews carry a revision;
+//	                    apply with a stale one is 409 preview_stale
+//	stop_state          item 7: effect, proof and approval, each with its status
 //
-// Not yet (second pass, after C7): preview revisions (item 2) and the
-// three-part stop state (item 7); listed under "pending_contracts".
+// pending_contracts lists what is not served yet (empty since the second
+// pass).
 func consoleCapabilities(db *gorm.DB) gin.H {
 	return gin.H{
 		"write_recovery": services.OperationsCapabilities(db),
@@ -44,7 +47,18 @@ func consoleCapabilities(db *gorm.DB) gin.H {
 			"counts":        []string{"succeeded", "refused", "failed"}},
 		"fix_progress": gin.H{"step_statuses": []string{services.RemStepAppliedConfirmed, services.RemStepAppliedNotConfirmed, services.RemStepFailed},
 			"recovery": services.RemediationRecoveryOps()},
-		"pending_contracts": []string{"preview_revision", "stop_state_three_part"},
+		"preview_revision": gin.H{"available": services.PreviewRevisionsAvailable(),
+			"ttl_seconds": int(services.PreviewRevisionTTL.Seconds()), "required": false,
+			"previews": []string{"POST /api/iga/v1/agent-runtime/containments/preview", "POST /api/iga/v1/remediations", "GET /api/iga/v1/remediations/{id}"},
+			"applies":  []string{"POST /api/iga/v1/agent-runtime/containments", "POST /api/iga/v1/remediations/{id}/apply"},
+			"stale":    services.GovCodePreviewStale},
+		"stop_state": gin.H{"field": "stop_state", "parts": []string{"effect", "proof", "approval"},
+			"effect": []string{services.StopEffectRequested, services.StopEffectApplying, services.StopEffectApplied, services.StopEffectPartial,
+				services.StopEffectFailed, services.StopEffectReleasing, services.StopEffectReleased},
+			"proof": []string{services.ScopeRequested, services.ScopeApplied, services.ScopeVerified, services.ScopeInconclusive,
+				services.ScopeFailed, services.ScopeKept},
+			"approval": []string{services.StopApprovalNone, "pending", "approved", "rejected", "withdrawn"}},
+		"pending_contracts": []string{},
 	}
 }
 
