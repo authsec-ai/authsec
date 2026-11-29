@@ -210,3 +210,7 @@ services/aws_connect.go
 # exposure scan's workspace transaction; C3's reach opens its own under RLS.
 services/secops_b3_wiring.go
 services/secops_b3_logsearch.go
+# SecOps A2: the coverage read and the overview run every statement in one
+# tenancy.InWorkspaceRead transaction for the token's workspace.
+services/secops_coverage.go
+services/secops_overview.go
