@@ -15,6 +15,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 )
 
 // Investigate a case (SecOps C5, SPEC-authsec-iga-backend.md §6.6 items 4-6):
@@ -516,10 +517,12 @@ func agentCaseReachTargets(tx *gorm.DB, ws, id uuid.UUID) ([]agentCaseReachTarge
 	sort.Strings(list)
 	for _, arn := range list {
 		var ids []uuid.UUID
-		if err := tx.Raw(`SELECT id FROM iga_identity_accounts
-		                   WHERE workspace_id = ? AND provider = 'aws' AND source_key = ?
-		                   ORDER BY (lifecycle = 'active') DESC, last_seen_at DESC LIMIT 1`,
-			ws, igagraph.IdentityARNKey(arn)).Scan(&ids).Error; err != nil {
+		// The graph identity through IGA's own model: cases are SecOps code
+		// and name no IGA table in SQL (scripts/ci-iga-isolation-check.sh).
+		if err := tx.Model(&models.IGAIdentityAccount{}).
+			Where("workspace_id = ? AND provider = 'aws' AND source_key = ?", ws, igagraph.IdentityARNKey(arn)).
+			Order("(lifecycle = 'active') DESC, last_seen_at DESC").Limit(1).
+			Pluck("id", &ids).Error; err != nil {
 			return nil, nil, nil, err
 		}
 		t := agentCaseReachTarget{kind: "identity", ref: arn}

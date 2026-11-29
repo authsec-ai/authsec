@@ -402,8 +402,10 @@ func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv 
 			if err := tx.Exec(`INSERT INTO cloud_cognito_identity_pool_role (workspace_id, connector_id, identity_pool_row_id, role_kind, role_arn,
 			        audience, via_user_pools, identity_id, first_seen_at, last_seen_at)
 			    SELECT ?, ?, ?, ?, ?, ?, ?::jsonb,
-			        (SELECT ci.id FROM cloud_identity ci WHERE ci.workspace_id = ? AND ci.native_id = ? LIMIT 1), ?, ?`,
-				ws, c.ID, rowID, l.kind, l.arn, l.audience, jsonOf(nonNilStrings(via)), ws, l.arn, now, now).Error; err != nil {
+			        (SELECT ci.id FROM cloud_identity ci WHERE ci.workspace_id = ? AND ci.connector_id = ? AND ci.native_id = ? LIMIT 1), ?, ?`,
+				// Only this connector's identity (migration 296's integration-
+				// qualified key); the readers re-resolve a NULL link by ARN.
+				ws, c.ID, rowID, l.kind, l.arn, l.audience, jsonOf(nonNilStrings(via)), ws, c.ID, l.arn, now, now).Error; err != nil {
 				return err
 			}
 		}

@@ -606,6 +606,17 @@ func (j *containJob) apply(ctx context.Context) error {
 		default:
 			set["state_reason"] = "no change could be applied"
 		}
+		if outcome == agentcontain.StateContained || outcome == agentcontain.StatePartial {
+			// C7-1: the cutoff (applied time plus the measured skew) and the
+			// inconclusive deadline, fixed now.
+			scope, err := containScopeAtContainTx(tx, j.ws, j.row, now)
+			if err != nil {
+				return err
+			}
+			for k, v := range scope {
+				set[k] = v
+			}
+		}
 		if err := j.moveTx(tx, agentcontain.StateContaining, outcome, set); err != nil {
 			return err
 		}
@@ -711,6 +722,13 @@ func (j *containJob) check(ctx context.Context) error {
 			if isLeaseErr(err) {
 				return err
 			}
+			// C7 (§7.1 key row): a failed read-back leaves a key stop
+			// inconclusive until a later window proves it.
+			if ferr := j.run.InTx(ctx, func(tx *gorm.DB) error {
+				return containKeyReadbackFailedTx(tx, j.ws, j.row, now, "the read-back failed: "+truncateReason(err.Error()))
+			}); ferr != nil && isLeaseErr(ferr) {
+				return ferr
+			}
 			return PolicyJobRetryLater(containCheckEvery, "read-back failed: "+err.Error())
 		}
 		if !in {
@@ -719,12 +737,29 @@ func (j *containJob) check(ctx context.Context) error {
 		}
 	}
 	if len(drift) > 0 {
+		if err := j.run.InTx(ctx, func(tx *gorm.DB) error {
+			return containKeyReadbackFailedTx(tx, j.ws, j.row, now, "the key was found Active again (undone outside AuthSec)")
+		}); err != nil {
+			return j.settled(err)
+		}
 		return j.reapply(ctx, eng, drifted, drift, now)
 	}
 	raw, _ := json.Marshal(map[string]any{"drift": []any{}, "read_back_at": now})
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
-		return tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ?", j.ws, j.row.ID).
-			Updates(map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}).Error
+		if err := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ?", j.ws, j.row.ID).
+			Updates(map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}).Error; err != nil {
+			return err
+		}
+		if j.row.Level != agentcontain.LevelKey {
+			return nil
+		}
+		// C7 (§7.1 key row): the read-back holds; proven when no call
+		// signed by the key succeeded up to a read-back CloudTrail covers.
+		row, err := loadContainment(tx, j.ws, j.row.ID, true)
+		if err != nil {
+			return err
+		}
+		return containKeyReadbackTx(tx, j.ws, row, now)
 	})
 	if err != nil {
 		return err
@@ -1170,8 +1205,14 @@ func (j *containJob) release(ctx context.Context) error {
 	if !done {
 		return PolicyJobRetryLater(5*time.Minute, "release not complete")
 	}
+	rollback := rollbackVerifiedLevel(j.row.Level) && j.row.ContainedAt != nil
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
 		set := map[string]any{"released_at": now, "state_reason": "", "pending_restore_at": next}
+		if rollback {
+			// C7 (§7.1 identity row): the rollback is verified by a
+			// permitted call that succeeds after release.
+			set["rollback_state"] = RollbackPending
+		}
 		if err := j.moveTx(tx, agentcontain.StateReleasing, agentcontain.StateReleased, set); err != nil {
 			return err
 		}
@@ -1188,17 +1229,38 @@ func (j *containJob) release(ctx context.Context) error {
 	if next != nil {
 		return PolicyJobRetryLater(time.Until(*next)+time.Second, "session revocation removed at "+next.Format(time.RFC3339))
 	}
+	if rollback {
+		return PolicyJobRetryLater(RollbackWindow+time.Second, "rollback: waiting for a permitted call by the identity")
+	}
 	return nil
 }
 
 // deferred removes the session revocation of a released containment at its time.
 func (j *containJob) deferred(ctx context.Context) error {
+	now := j.now()
+	// C7: a pending rollback is declared inconclusive once its window ends.
+	var rollbackNext *time.Time
+	if j.row.RollbackState == RollbackPending {
+		if err := j.run.InTx(ctx, func(tx *gorm.DB) error {
+			var err error
+			rollbackNext, err = containRollbackWindowTx(tx, j.ws, j.row, now)
+			return err
+		}); err != nil {
+			return j.settled(err)
+		}
+	}
 	if j.row.PendingRestoreAt == nil {
+		if rollbackNext != nil {
+			return PolicyJobRetryLater(rollbackNext.Sub(now)+time.Second, "rollback: waiting for a permitted call by the identity")
+		}
 		return nil
 	}
-	now := j.now()
 	if now.Before(*j.row.PendingRestoreAt) {
-		return PolicyJobRetryLater(j.row.PendingRestoreAt.Sub(now)+time.Second, "deferred restore not due yet")
+		wait := j.row.PendingRestoreAt.Sub(now)
+		if rollbackNext != nil && rollbackNext.Sub(now) < wait {
+			wait = rollbackNext.Sub(now)
+		}
+		return PolicyJobRetryLater(wait+time.Second, "deferred restore not due yet")
 	}
 	steps, err := j.steps(ctx)
 	if err != nil {
@@ -1232,6 +1294,9 @@ func (j *containJob) deferred(ctx context.Context) error {
 	}
 	if next != nil {
 		return PolicyJobRetryLater(next.Sub(now)+time.Second, "next deferred restore")
+	}
+	if rollbackNext != nil {
+		return PolicyJobRetryLater(rollbackNext.Sub(now)+time.Second, "rollback: waiting for a permitted call by the identity")
 	}
 	return nil
 }

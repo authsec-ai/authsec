@@ -936,15 +936,6 @@ func resolveAskRoute(tx *gorm.DB, ws uuid.UUID, subj askSubject, hint *uuid.UUID
 	return r, nil
 }
 
-// workspaceAdmins are the active members holding an admin role.
-func workspaceAdmins(tx *gorm.DB, ws uuid.UUID) ([]uuid.UUID, error) {
-	var ids []uuid.UUID
-	err := tx.Raw(`SELECT DISTINCT m.user_id FROM workspace_memberships m JOIN roles r ON r.id = m.role_id
-	        WHERE m.workspace_id = ? AND m.status = 'active' AND m.user_id IS NOT NULL AND LOWER(r.name) IN ?`,
-		ws, workspaceAdminRoles).Scan(&ids).Error
-	return ids, err
-}
-
 // buildAskPath is the escalation chain: named deciders, the group, its leads
 // (when the group has other members too), the default group, the admins.
 func buildAskPath(tx *gorm.DB, ws uuid.UUID, route askRoute, named []uuid.UUID, now time.Time) ([]AskStep, error) {

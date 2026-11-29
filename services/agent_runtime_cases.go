@@ -128,6 +128,9 @@ const (
 	GovEventAgentCaseClosed         = "case.closed"
 	GovEventAgentCaseReopened       = "case.reopened"
 	GovEventAgentCaseExported       = "case.exported"
+	// C5 (286): a medium tie suggested, and an operator's decision.
+	GovEventAgentCaseLinkSuggested     = "case.link_suggested"
+	GovEventAgentCaseSuggestionDecided = "case.suggestion_decided"
 )
 
 // AgentCaseActionTier is each case action's tier (SPEC P3), for W5's static
@@ -267,6 +270,9 @@ type AgentCase struct {
 	// Confidence is the weakest automatic join among the case's alerts
 	// (C5, DECISION C5-5): strong, medium or unrecorded.
 	Confidence string `json:"confidence" gorm:"column:confidence"`
+	// PendingSuggestions counts the suggested links (286) waiting for an
+	// operator's decision to add an alert to this case.
+	PendingSuggestions int `json:"pending_suggestions" gorm:"column:pending_suggestions"`
 }
 
 // AgentCaseAlert is an alert of a case with its membership: how it joined
@@ -335,9 +341,16 @@ type AgentCaseStop struct {
 	CreatedAt   time.Time  `json:"created_at" gorm:"column:created_at"`
 	ContainedAt *time.Time `json:"contained_at" gorm:"column:contained_at"`
 	ReleasedAt  *time.Time `json:"released_at" gorm:"column:released_at"`
-	// LinkedBy is "hold" (the case holds the stop) or "identity" (the stop
-	// is on an identity or workload of the case's alerts).
+	// LinkedBy is "hold" (the case holds the stop), "origin" (the stop was
+	// started from this case or one of its alerts, C7) or "identity" (the
+	// stop is on an identity or workload of the case's alerts).
 	LinkedBy string `json:"linked_by" gorm:"-"`
+	// C7 (migration 290): the alert or case the stop was started from, and
+	// its scope block (what the stop covers and where its proof stands; nil
+	// for levels without one, or before 290).
+	OriginAlertID *uuid.UUID     `json:"origin_alert_id" gorm:"-"`
+	OriginCaseID  *uuid.UUID     `json:"origin_case_id" gorm:"-"`
+	Scope         *StopScopeView `json:"scope" gorm:"-"`
 }
 
 // AgentCaseView is GET /cases/:id.
@@ -351,6 +364,9 @@ type AgentCaseView struct {
 	// Asks are the case's asks (W4: agent_ask.case_id).
 	Asks  []AgentAskSummary `json:"asks"`
 	Stops []AgentCaseStop   `json:"stops"`
+	// Suggestions are the case's suggested links (C5, 286): medium ties an
+	// operator accepts or rejects, into this case or for its alerts.
+	Suggestions []AgentCaseSuggestion `json:"suggestions"`
 	// Fixes are the remediations requested for the case (W8:
 	// agent_remediation.case_id).
 	Fixes []AgentCaseFix      `json:"fixes"`
@@ -403,7 +419,9 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at,
 	(SELECT CASE WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
 	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
-	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS confidence
+	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS confidence,
+	(SELECT count(*) FROM agent_case_suggestion sg
+	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions
 	FROM agent_case c`
 
 // getAgentCase reads one case of ws (404 when absent or another workspace's).
@@ -708,9 +726,10 @@ type agentCaseCandidate struct {
 // clusterAgentAlert places a case-less alert of ws (the case lock held), by
 // indicator strength (C5, agent_case_correlation.go): it joins the most
 // recently active open case within the window tied to it by a strong
-// indicator, else by a medium one (recorded), unless a success would join an
-// attempts-only case; else it opens a case, linked "related" to the cases
-// tied to it only weakly. It returns the case.
+// indicator, unless a success would join an attempts-only case; else it
+// opens a case, suggested to the cases tied to it by a medium indicator
+// (agent_case_suggestion, an operator decides) and linked "related" to the
+// cases tied to it only weakly. It returns the case.
 func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.UUID, error) {
 	rows, err := loadAgentCaseAlerts(tx, ws, []uuid.UUID{alertID})
 	if err != nil {
@@ -764,15 +783,11 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		}
 		matches = bestAgentCaseMatches(sig, cands, members)
 	}
-	join, weak := chooseAgentCaseMatch(matches)
+	join, medium, weak := chooseAgentCaseMatch(matches)
 	var related *agentCaseCandidateMatch
 	if join != nil {
 		if !(AgentAlertOutcomeClass(a.Detection) == AgentAlertClassSuccess && join.HasAttempt && !join.HasSuccess) {
-			strength := AgentCaseJoinStrong
-			if join.Strength == AgentCaseStrengthMedium {
-				strength = AgentCaseJoinMedium
-			}
-			return join.ID, addAlertToAgentCase(tx, ws, join.ID, a, nil, act, now, strength, join.Matched)
+			return join.ID, addAlertToAgentCase(tx, ws, join.ID, a, nil, act, now, AgentCaseJoinStrong, join.Matched)
 		}
 		related = join // a success breaks the group
 	}
@@ -788,6 +803,13 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		extra["weakly_related_to"] = to
 		extra["reason"] = AgentCaseLinkReasonWeakIndicator
 	}
+	if len(medium) > 0 {
+		to := make([]uuid.UUID, 0, len(medium))
+		for _, m := range medium {
+			to = append(to, m.ID)
+		}
+		extra["suggested_to"] = to
+	}
 	caseID, _, err := openAgentCase(tx, ws, a.Title, a.Severity, nil, act, now, extra)
 	if err != nil {
 		return uuid.Nil, err
@@ -798,6 +820,11 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 	if related != nil {
 		if err := linkAgentCases(tx, ws, caseID, related.ID, AgentCaseLinkRelated, act, now,
 			AgentCaseLinkReasonSuccessAfterAttempts, related.Matched); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	for _, m := range medium {
+		if err := suggestAgentCaseLink(tx, ws, m.ID, a.ID, caseID, m.Matched, act, now); err != nil {
 			return uuid.Nil, err
 		}
 	}
@@ -985,12 +1012,12 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 }
 
 type agentCaseMemberRow struct {
-	AlertID      uuid.UUID
-	Indicators   pq.StringArray
-	AddedBy      string
-	AddedAt      time.Time
-	JoinStrength *string
-	Matched      pq.StringArray
+	AlertID      uuid.UUID      `gorm:"column:alert_id"`
+	Indicators   pq.StringArray `gorm:"column:indicators;type:text[]"`
+	AddedBy      string         `gorm:"column:added_by"`
+	AddedAt      time.Time      `gorm:"column:added_at"`
+	JoinStrength *string        `gorm:"column:join_strength"`
+	Matched      pq.StringArray `gorm:"column:matched;type:text[]"`
 }
 
 // readAgentCaseView reads a case with everything attached; forExport leaves
@@ -1070,6 +1097,9 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 		return nil, err
 	}
 	v.Attribution = agentCaseAttributionOf(v.Alerts)
+	if v.Suggestions, err = readAgentCaseSuggestions(tx, ws, id, ""); err != nil {
+		return nil, err
+	}
 	entries, err := readAgentCaseLog(tx, ws, id, forExport)
 	if err != nil {
 		return nil, err
@@ -1124,6 +1154,40 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 			out = append(out, h)
 		}
 	}
+	// C7: stops started from this case or one of its alerts (290).
+	var originCols int64
+	// TENANT-EXEMPT: Postgres catalog (information_schema), whether 290's origin columns are there.
+	if err := tx.Raw(`SELECT count(*) FROM information_schema.columns
+	                   WHERE table_schema = 'public' AND table_name = 'agent_containment'
+	                     AND column_name IN ('origin_alert_id', 'origin_case_id')`).Scan(&originCols).Error; err != nil {
+		return nil, err
+	}
+	scoped := originCols == 2
+	if scoped {
+		alertIDs := make([]string, 0, len(alerts))
+		for _, a := range alerts {
+			alertIDs = append(alertIDs, a.ID.String())
+		}
+		var orig []AgentCaseStop
+		if err := tx.Raw(cols+` WHERE workspace_id = ? AND (origin_case_id = ? OR origin_alert_id = ANY(?::uuid[]))
+		                   ORDER BY created_at DESC, id LIMIT ?`, ws, caseID, pq.StringArray(alertIDs), agentCaseStopsLimit).
+			Scan(&orig).Error; err != nil {
+			return nil, err
+		}
+		for _, o := range orig {
+			if seen[o.ID] {
+				continue
+			}
+			o.LinkedBy = "origin"
+			seen[o.ID] = true
+			out = append(out, o)
+		}
+	}
+	defer func() {
+		if scoped && len(out) > 0 {
+			agentCaseStopScopes(tx, ws, out)
+		}
+	}()
 	var identities, workloads []string
 	keys := agentCaseAttributionOf(alerts).AccessKeys
 	idSeen := map[string]bool{}
@@ -1159,6 +1223,29 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// agentCaseStopScopes fills each stop's C7 origin and scope block from its
+// containment row (best effort: a read failure leaves the blocks empty, the
+// stop list itself stands).
+func agentCaseStopScopes(tx *gorm.DB, ws uuid.UUID, stops []AgentCaseStop) {
+	ids := make([]uuid.UUID, 0, len(stops))
+	for _, st := range stops {
+		ids = append(ids, st.ID)
+	}
+	var rows []AgentContainment
+	if err := tx.Where("workspace_id = ? AND id IN ?", ws, ids).Find(&rows).Error; err != nil {
+		return
+	}
+	by := map[uuid.UUID]AgentContainment{}
+	for _, r := range rows {
+		by[r.ID] = r
+	}
+	for i := range stops {
+		if r, ok := by[stops[i].ID]; ok {
+			stops[i].OriginAlertID, stops[i].OriginCaseID, stops[i].Scope = r.OriginAlertID, r.OriginCaseID, stopScopeOf(r)
+		}
+	}
 }
 
 // AgentCaseCreate is POST /cases.
@@ -1608,6 +1695,7 @@ type AgentCaseBundle struct {
 	RecordsTruncated bool                     `json:"records_truncated"`
 	Asks             []AgentAskSummary        `json:"asks"`
 	Stops            []AgentCaseStop          `json:"stops"`
+	Suggestions      []AgentCaseSuggestion    `json:"suggestions"`
 	Fixes            []AgentCaseFix           `json:"fixes"`
 	Notes            []AgentCaseNote          `json:"notes"`
 	Links            []AgentCaseLink          `json:"links"`
@@ -1673,7 +1761,7 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 		}
 		raw, err := json.Marshal(AgentCaseBundle{Format: AgentCaseExportFormat, Case: v.AgentCase, Attribution: v.Attribution,
 			Alerts: v.Alerts, Evidence: v.Evidence, Records: records, RecordsScope: scope, RecordsTruncated: more,
-			Asks: v.Asks, Stops: v.Stops, Fixes: v.Fixes, Notes: v.Notes, Links: v.Links, Log: v.Log})
+			Asks: v.Asks, Stops: v.Stops, Suggestions: v.Suggestions, Fixes: v.Fixes, Notes: v.Notes, Links: v.Links, Log: v.Log})
 		if err != nil {
 			return err
 		}

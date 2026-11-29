@@ -1839,7 +1839,7 @@ CREATE TABLE public.native_tokens (
     jti uuid PRIMARY KEY,
     iss text NOT NULL,                       -- = OAUTH_ISSUER_URL; keeps table honest with revoked_tokens(iss,…)
     workspace_id uuid NOT NULL,
-    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba')),
+    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba', 'auth_code')),
     subject_type text NOT NULL,              -- 'user' | 'service_account'
     subject_id uuid NOT NULL,
     actor_client_id text,                    -- XAA/CIBA: the acting agent client
@@ -1848,8 +1848,8 @@ CREATE TABLE public.native_tokens (
     resource_server_id uuid NOT NULL,
     aud text NOT NULL,                       -- = resource_servers.resource_uri
     scope text NOT NULL,
-    source_grant_jti text,                   -- XAA: the redeemed ID-JAG jti
-    source_grant_iss text,                   -- XAA: iss of the redeemed ID-JAG (for issuer bulk-revoke)
+    source_grant_jti text,                   -- XAA: the redeemed ID-JAG jti; auth_code: SHA-256 of the Hydra refresh token
+    source_grant_iss text,                   -- XAA: iss of the redeemed ID-JAG (for issuer bulk-revoke); auth_code: 'urn:authsec:hydra-refresh-token'
     rar_id uuid,                             -- CIBA: server-side RAR reference (RFC 9396)
     issued_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
@@ -13995,7 +13995,7 @@ BEGIN
     END IF;
 END $$;
 
--- 163: per-gateway fail mode and cache cap; pending_change (two-person changes, AS-174).
+-- 171 (was 163): per-gateway fail mode and cache cap; pending_change (two-person changes, AS-174).
 ALTER TABLE agent_gateway ADD COLUMN IF NOT EXISTS fail_mode text NOT NULL DEFAULT 'auto'
   CHECK (fail_mode IN ('closed','auto','open'));
 ALTER TABLE agent_gateway ADD COLUMN IF NOT EXISTS cache_ttl_seconds integer NOT NULL DEFAULT 30
@@ -14870,7 +14870,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_coverage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection = 'COV-01' AND state <> 'resolved';
 
@@ -16761,7 +16761,7 @@ ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_detection_chk
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_check;
 ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_subject_label_chk;
 ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_subject_label_chk
-    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'source', 'provider_key'));
+    CHECK (subject_label IN ('ai_workload', 'suggested_agent', 'agent', 'possible_ai_workload', 'source', 'provider_key'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_usage_open
     ON public.agent_alert (workspace_id, dedupe_key) WHERE detection IN ('USAGE-02', 'USAGE-03') AND state <> 'resolved';
 
@@ -16865,6 +16865,33 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agent_containment_hold_case ON public.agent_containment_hold (workspace_id, case_id);
+
+-- 244: agent_alert.subject_label admits 'possible_ai_workload' again (170 and
+-- 243 above carry it; nothing further to apply on a fresh database).
+
+-- ============================================================================
+-- 245: workspace-qualified keys for iga_agent_instances.cloud_identity_id and
+-- iga_snapshot_hold.release_approval_id (AS-199). Mirrored from
+-- migrations/master/245_secops_workspace_keys.sql (no rows to backfill here).
+-- ============================================================================
+ALTER TABLE public.iga_agent_instances ADD COLUMN IF NOT EXISTS connector_id uuid;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_agent_instances'::regclass
+                      AND conname = 'iga_agent_instances_cloud_identity_fkey') THEN
+        ALTER TABLE public.iga_agent_instances ADD CONSTRAINT iga_agent_instances_cloud_identity_fkey
+            FOREIGN KEY (workspace_id, connector_id, cloud_identity_id)
+            REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (cloud_identity_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_snapshot_hold'::regclass
+                      AND conname = 'iga_snapshot_hold_release_approval_fkey') THEN
+        ALTER TABLE public.iga_snapshot_hold ADD CONSTRAINT iga_snapshot_hold_release_approval_fkey
+            FOREIGN KEY (workspace_id, release_approval_id)
+            REFERENCES public.iga_history_approval (workspace_id, id);
+    END IF;
+END $$;
 
 -- ============================================================================
 -- secops c1-connect (250-254)
@@ -17580,6 +17607,199 @@ ALTER TABLE public.agent_case_link ADD COLUMN IF NOT EXISTS indicators text[] NO
 ALTER TABLE public.agent_case_link DROP CONSTRAINT IF EXISTS agent_case_link_reason_chk;
 ALTER TABLE public.agent_case_link ADD CONSTRAINT agent_case_link_reason_chk
     CHECK (reason IS NULL OR reason IN ('success_after_attempts', 'weak_indicator'));
+
+-- 286_case_suggested_links.sql: medium indicators become suggested links an
+-- operator accepts or rejects.
+CREATE TABLE IF NOT EXISTS public.agent_case_suggestion (
+    id              uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id    uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    case_id         uuid        NOT NULL,
+    alert_id        uuid        NOT NULL,
+    strength        text        NOT NULL DEFAULT 'medium' CHECK (strength IN ('medium')),
+    indicators      text[]      NOT NULL DEFAULT '{}',
+    reason          text        NOT NULL CHECK (btrim(reason) <> '' AND char_length(reason) <= 2000),
+    state           text        NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'accepted', 'rejected')),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    decided_by      uuid,
+    decided_at      timestamptz,
+    decision_reason text        NOT NULL DEFAULT '' CHECK (char_length(decision_reason) <= 1000),
+    UNIQUE (workspace_id, id),
+    -- A pair is suggested once: a rejected pair is never suggested again.
+    UNIQUE (workspace_id, case_id, alert_id),
+    CONSTRAINT agent_case_suggestion_decided_chk
+        CHECK ((state = 'pending') = (decided_at IS NULL) AND (decided_at IS NULL) = (decided_by IS NULL)),
+    FOREIGN KEY (workspace_id, case_id) REFERENCES public.agent_case (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, alert_id) REFERENCES public.agent_alert (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_case_suggestion_case
+    ON public.agent_case_suggestion (workspace_id, case_id, state);
+CREATE INDEX IF NOT EXISTS idx_agent_case_suggestion_alert
+    ON public.agent_case_suggestion (workspace_id, alert_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_case_suggestion');
+    END IF;
+END $$;
+
+-- ============================================================================
+-- secops c7-stops (290-294)
+-- ============================================================================
+
+-- ============================================================================
+-- 290: mirrored verbatim from migrations/master/290_containment_scoped_proof.sql.
+-- ============================================================================
+-- 290: stops with a scope and a proof per operation (SPEC-authsec-iga-backend
+-- §7.1, §7.3; SecOps C7).
+--
+-- 1. agent_containment carries the proof of its scope:
+--    - proof_cutoff_at / proof_skew_ms: the time after which an event counts
+--      for or against the stop (contained_at plus the connector's measured
+--      evidence skew, at least the propagation grace), fixed when the stop is
+--      contained (DECISION C7-1). NULL for stops contained before 290: they
+--      keep contained_at plus the grace.
+--    - proof_window_from: a key stop's read-back window start (the cutoff,
+--      moved past a re-application after the key was found Active again).
+--    - proof_window_ends_at: when a stop no evidence has proven is declared
+--      inconclusive (token_expiry_at for sessions_before, a day otherwise).
+--    - proof_basis: how it was proven (a refusal in the stop's scope naming
+--      the stop's own policy, of an action that succeeded before --
+--      a key read-back with no
+--      success signed by the key, or an active probe).
+--    - proof_evidence_ids: the evidence the proof cites (CloudTrail event ids
+--      of agent_evidence_event; readback:/coverage:/probe: references).
+-- 2. Rollback of an identity stop is verified by a permitted call that
+--    succeeds after release: rollback_state ('' when not applicable,
+--    pending, verified, inconclusive, failed), its evidence and when it was
+--    decided.
+-- 3. A stop started from an alert or a case records it (origin_alert_id,
+--    origin_case_id): a same-workspace reference that is cleared, never
+--    cascaded, when the alert or case is purged.
+--
+-- Expand only. Idempotent: safe to run again. No new table (agent_containment
+-- is already under row-level security).
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.agent_containment
+    ADD COLUMN IF NOT EXISTS proof_cutoff_at       timestamptz,
+    ADD COLUMN IF NOT EXISTS proof_skew_ms         bigint,
+    ADD COLUMN IF NOT EXISTS proof_window_from     timestamptz,
+    ADD COLUMN IF NOT EXISTS proof_window_ends_at  timestamptz,
+    ADD COLUMN IF NOT EXISTS proof_basis           text   NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS proof_evidence_ids    text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS rollback_state        text   NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS rollback_evidence_ids text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS rollback_decided_at   timestamptz,
+    ADD COLUMN IF NOT EXISTS origin_alert_id       uuid,
+    ADD COLUMN IF NOT EXISTS origin_case_id        uuid;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_containment_scoped_proof_chk'
+                      AND conrelid = 'public.agent_containment'::regclass) THEN
+        ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_scoped_proof_chk CHECK (
+            proof_basis IN ('', 'refusal_named_policy',
+                            'readback_no_success', 'probe')
+            AND rollback_state IN ('', 'pending', 'verified', 'inconclusive', 'failed')
+            AND cardinality(proof_evidence_ids) <= 20 AND cardinality(rollback_evidence_ids) <= 20
+            AND (proof_skew_ms IS NULL OR proof_skew_ms >= 0));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_containment_origin_alert_fk'
+                      AND conrelid = 'public.agent_containment'::regclass) THEN
+        ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_origin_alert_fk
+            FOREIGN KEY (workspace_id, origin_alert_id) REFERENCES public.agent_alert (workspace_id, id)
+            ON DELETE SET NULL (origin_alert_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_containment_origin_case_fk'
+                      AND conrelid = 'public.agent_containment'::regclass) THEN
+        ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_origin_case_fk
+            FOREIGN KEY (workspace_id, origin_case_id) REFERENCES public.agent_case (workspace_id, id)
+            ON DELETE SET NULL (origin_case_id);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_agent_containment_origin_alert
+    ON public.agent_containment (workspace_id, origin_alert_id) WHERE origin_alert_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_containment_origin_case
+    ON public.agent_containment (workspace_id, origin_case_id) WHERE origin_case_id IS NOT NULL;
+-- The verify sink reads released identity stops whose rollback is pending.
+CREATE INDEX IF NOT EXISTS idx_agent_containment_rollback_pending
+    ON public.agent_containment (workspace_id, connector_id) WHERE rollback_state = 'pending';
+
+COMMENT ON COLUMN public.agent_containment.proof_cutoff_at IS
+    'contained_at plus the measured evidence skew (at least the propagation grace): events after it count for or against the stop (C7-1).';
+COMMENT ON COLUMN public.agent_containment.proof_evidence_ids IS
+    'The evidence the proof cites: CloudTrail event ids (agent_evidence_event.event_id), readback:/coverage:/probe: references.';
+
+-- ============================================================================
+-- secops b3-integration (295-299)
+-- ============================================================================
+
+-- ============================================================================
+-- 295: mirrored verbatim from migrations/master/295_alert_suppression_detections.sql.
+-- ============================================================================
+-- 295_alert_suppression_detections.sql
+--
+-- agent_alert_suppression.detection (166) admitted D1-D8 only, while the
+-- suppression route validates against every detection the code raises
+-- (detect.All: D1-D8 and C4's R-* rules, 271). A suppression naming an R-*
+-- rule passed validation and then failed the INSERT. The CHECK now admits
+-- exactly detect.All (the same detection ids as agent_alert's own CHECK, 271,
+-- without the coverage and usage alerts, which are not detections). Whether a
+-- detection may be suppressed at all (never one that records a succeeded
+-- harmful outcome) stays the route's rule (detect.HarmfulOnSuccess).
+--
+-- Expand only: the CHECK accepts more values; no row changes. A previous
+-- backend never writes the new values. The constraint keeps 166's name.
+-- Idempotent. 001_bootstrap.sql carries the same statements at its end.
+
+ALTER TABLE public.agent_alert_suppression DROP CONSTRAINT IF EXISTS agent_alert_suppression_detection_check;
+ALTER TABLE public.agent_alert_suppression ADD CONSTRAINT agent_alert_suppression_detection_check
+    CHECK (detection IN ('D1','D2','D3','D4','D5','D6','D7','D8',
+                         'R-REFUSED-SWEEP','R-LOG-SECRET-SEARCH','R-SECRET-SWEEP','R-COGNITO-CHAIN','R-ANON-S3',
+                         'R-WRITE-DELETE','R-RHYTHM','R-FAST-PIVOT','R-KEY-NEW-PLACE','R-OFF-AWS-ROLE-CREDS',
+                         'R-XACCOUNT','R-MODEL-THEN-ACT','R-INDICATOR','R-GUARDDUTY'));
+
+-- ============================================================================
+-- 296: mirrored verbatim from migrations/master/296_cognito_role_identity_key.sql.
+-- ============================================================================
+-- 296_cognito_role_identity_key.sql
+--
+-- cloud_cognito_identity_pool_role.identity_id (265) names the cloud identity
+-- of the role an identity pool hands out, with no key: a row could name
+-- another workspace's identity (SPEC-iga-phase2-graph.md §2.9;
+-- tests/igagraph TestB9ForeignKeyCatalogGuard). A cloud_identity row is a
+-- collection fact keyed per integration (035, cloud_identity_scope_key), so
+-- the reference is (workspace_id, connector_id, identity_id) (B20), on the
+-- connector that read the pool. The exposure scan links only an identity of
+-- that connector; the readers already re-resolve a NULL link by role ARN
+-- (services/exposure.go), so a role held by another integration still shows.
+-- ON DELETE SET NULL (identity_id): a rescan that drops the identity leaves
+-- the pool's role row, as 245 does for agent instances.
+--
+-- Rows exist only on SecOps lab and scratch databases (none in production):
+-- a link to another integration's identity is cleared, then the key is added
+-- VALID. Idempotent. 001_bootstrap.sql carries the same block at its end.
+
+UPDATE public.cloud_cognito_identity_pool_role r
+   SET identity_id = NULL
+ WHERE r.identity_id IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM public.cloud_identity ci
+                    WHERE ci.workspace_id = r.workspace_id AND ci.connector_id = r.connector_id
+                      AND ci.id = r.identity_id);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.cloud_cognito_identity_pool_role'::regclass
+                      AND conname = 'cloud_cognito_identity_pool_role_identity_fkey') THEN
+        ALTER TABLE public.cloud_cognito_identity_pool_role ADD CONSTRAINT cloud_cognito_identity_pool_role_identity_fkey
+            FOREIGN KEY (workspace_id, connector_id, identity_id)
+            REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (identity_id);
+    END IF;
+END $$;
 
 -- secops a4-console (300-304)
 -- 300_iga_operations.sql: Idempotency-Key operations of the IGA console (§5.4 item 1).

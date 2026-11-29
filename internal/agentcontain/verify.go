@@ -50,9 +50,16 @@ const VerifyGrace = 5 * time.Minute
 const VerifyGiveUp = 24 * time.Hour
 
 // CutOff is the time after which a successful call counts against the
-// containment and a refused call can prove it: contained_at plus the
-// delivery, propagation and clock-skew allowance (VerifyGrace).
-func (c Contained) CutOff() time.Time { return c.ContainedAt.Add(VerifyGrace) }
+// containment and a refused call can prove it: the stop's recorded cutoff
+// (agent_containment.proof_cutoff_at: contained_at plus the measured skew,
+// DECISION C7-1), else contained_at plus the propagation and clock-skew
+// allowance (VerifyGrace) for a stop contained before migration 290.
+func (c Contained) CutOff() time.Time {
+	if !c.CutoffAt.IsZero() {
+		return c.CutoffAt
+	}
+	return c.ContainedAt.Add(VerifyGrace)
+}
 
 // Unverifiable reports a containment whose effect no event can prove. The
 // workload level attaches no AuthSec policy (it sets Lambda concurrency and
@@ -109,8 +116,15 @@ type Contained struct {
 	Target string
 	// Assumers are the chain level's denied assumers (ARN and unique id).
 	Assumers []Assumer
-	// TokenExpiry is token_expiry_at: an Entra stop is not judged before it.
+	// TokenExpiry is token_expiry_at: an Entra stop is not judged before it;
+	// a sessions_before stop waits for a refused session until it (C7).
 	TokenExpiry *time.Time
+	// CutoffAt is agent_containment.proof_cutoff_at (C7-1); zero for a stop
+	// contained before migration 290.
+	CutoffAt time.Time
+	// IssuedBefore is T of the session revocation (the request time,
+	// truncated to the second as aws:TokenIssueTime is written).
+	IssuedBefore time.Time
 }
 
 // matchesAssumer reports whether the event is a call by one of the chain
@@ -212,8 +226,10 @@ func Late(c Contained, events []agentruntime.Event) []LateEvent {
 				continue
 			}
 		case LevelSessionsBefore, LevelChain:
-			// A session issued before the stop still working.
-			if e.SessionCreatedAt == nil || !e.SessionCreatedAt.Before(c.ContainedAt) {
+			// A session issued before the stop's T (the revocation's
+			// aws:TokenIssueTime) still working; a session issued between T
+			// and contained_at is not refused by it and is not in scope.
+			if e.SessionCreatedAt == nil || !e.SessionCreatedAt.Before(c.IssuedBeforeT()) {
 				continue
 			}
 		case LevelSourceIdentity:
@@ -306,6 +322,13 @@ type ProofEvent struct {
 	Policy      string    `json:"policy"`
 	SessionName string    `json:"session_name,omitempty"`
 	Region      string    `json:"region,omitempty"`
+	// C7 (§7.1): how the refusal proves the stop (proof_basis), the action's
+	// earlier success by the same subject, and every evidence id the proof
+	// cites (the refusal first).
+	Basis        string     `json:"basis,omitempty"`
+	PriorEventID string     `json:"prior_event_id,omitempty"`
+	PriorAt      *time.Time `json:"prior_at,omitempty"`
+	EvidenceIDs  []string   `json:"evidence_ids,omitempty"`
 }
 
 // namesPolicy reports whether msg names the policy as an ARN's last path
@@ -377,7 +400,8 @@ func Proof(c Contained, events []agentruntime.Event) *ProofEvent {
 			continue
 		}
 		p := ProofEvent{EventID: e.EventID, EventTime: e.EventTime, EventSource: e.EventSource, EventName: e.EventName,
-			ErrorCode: e.ErrorCode, Policy: policy, SessionName: e.SessionName, Region: e.Region}
+			ErrorCode: e.ErrorCode, Policy: policy, SessionName: e.SessionName, Region: e.Region, Basis: BasisNamedPolicy,
+			EvidenceIDs: []string{e.EventID}}
 		if best == nil || p.EventTime.Before(best.EventTime) || (p.EventTime.Equal(best.EventTime) && p.EventID < best.EventID) {
 			best = &p
 		}
@@ -405,10 +429,13 @@ func Pending(c Contained, now time.Time) (decision string, final bool, why strin
 		// Tokens issued before the stop may still be used: not judged yet.
 		return PendingWait, false, ""
 	}
-	if bad, reason := c.Unverifiable(); bad {
+	if bad, reason := c.Unverifiable(); bad && !ReadbackProvable(c.Level) {
 		return PendingUnverifiable, true, reason
 	}
-	if now.Before(c.ContainedAt.Add(VerifyGiveUp)) {
+	// The stated window (C7): a sessions_before stop waits until every
+	// session it refuses has expired (token_expiry_at); a key stop (proven by
+	// read-back, KeyReadbackProof) and every other level VerifyGiveUp.
+	if now.Before(c.WindowEnd()) {
 		return PendingWait, false, ""
 	}
 	return PendingUnverifiable, false, ""

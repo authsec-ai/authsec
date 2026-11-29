@@ -231,6 +231,13 @@ func bfkSeedSide(t *testing.T, db *sql.DB, name string, ws, conn uuid.UUID, acct
 		{"wc", func() bfkRow { return s.classification() }},
 		{"ep", func() bfkRow { return s.externalPrincipal() }},
 		{"rel", func() bfkRow { return s.relationship() }},
+		// PR #110 (SecOps, 201): the history approval an export or a hold
+		// release names
+		{"happr", func() bfkRow { return s.historyApproval() }},
+		// PR #110 (SecOps, 177): the W7 agent an instance's agent_ref names
+		{"w7agent", func() bfkRow { return s.secopsAgent() }},
+		// SecOps batch 3 (C6, 265): the identity pool a pool role names
+		{"cip", func() bfkRow { return s.cognitoIdentityPool() }},
 	} {
 		s.put(t, db, p.key, p.row())
 	}
@@ -623,4 +630,105 @@ func (s *bfkSide) lifecycleEvent(set ...any) bfkRow {
 	return bfkRowOf("iga_lifecycle_event", []any{"id", uuid.New(), "workspace_id", s.ws, "rev", s.rev,
 		"scan_run_id", s.id("run"), "occurred_at", time.Now(), "event", "first_seen",
 		"identity_account_id", s.id("ident")}, set)
+}
+
+/* ------------------- builders: PR #110 (SecOps) tables -------------------- */
+
+// bfkHex is a 64-hex value for the hash columns' CHECKs.
+const bfkHex = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// bfkDay is a date no seeded snapshot day uses (iga_snapshot_day's key is
+// (workspace_id, snapshot_date)).
+func bfkDay() time.Time {
+	return time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(bfkRevSeq.Add(1)))
+}
+
+// secopsAgent is W7's agent record (177), not iga_agents.
+func (s *bfkSide) secopsAgent(set ...any) bfkRow {
+	return bfkRowOf("agent", []any{"id", uuid.New(), "workspace_id", s.ws}, set)
+}
+
+func (s *bfkSide) ingestSecret(set ...any) bfkRow {
+	return bfkRowOf("agent_ingest_secret", []any{"workspace_id", s.ws, "connector_id", s.conn,
+		"kind", "azure_diag", "secret_hash", bfkHex, "secret_prefix", "bfk"}, set)
+}
+
+func (s *bfkSide) remediationBinding(set ...any) bfkRow {
+	return bfkRowOf("cloud_remediation_binding", []any{"id", uuid.New(), "workspace_id", s.ws,
+		"connector_id", s.conn, "account_ref", s.acct, "consented_by", uuid.New()}, set)
+}
+
+/* ------------------ builders: SecOps batch 3 (C6) tables ------------------ */
+
+func (s *bfkSide) cognitoUserPool(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_user_pool", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "pool_id", bfkFresh("up"),
+		"arn", "arn:aws:cognito-idp:us-east-1:" + s.acct + ":userpool/" + uuid.NewString(), "self_sign_up", false}, set)
+}
+
+func (s *bfkSide) cognitoIdentityPool(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_identity_pool", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "pool_id", bfkFresh("ip"),
+		"arn", "arn:aws:cognito-identity:us-east-1:" + s.acct + ":identitypool/" + uuid.NewString(),
+		"allow_unauthenticated", false}, set)
+}
+
+func (s *bfkSide) cognitoPoolRole(set ...any) bfkRow {
+	return bfkRowOf("cloud_cognito_identity_pool_role", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"identity_pool_row_id", s.id("cip"), "role_kind", "authenticated", "role_arn", s.arn("role"),
+		"audience", "authenticated_users"}, set)
+}
+
+func (s *bfkSide) s3PublicAccess(set ...any) bfkRow {
+	name := bfkFresh("bucket")
+	return bfkRowOf("cloud_s3_public_access", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "bucket_name", name, "bucket_arn", "arn:aws:s3:::" + name}, set)
+}
+
+// exposureScanState's key is (workspace_id, connector_id): one row per
+// integration, and the seed writes none.
+func (s *bfkSide) exposureScanState(set ...any) bfkRow {
+	return bfkRowOf("exposure_scan_state", []any{"workspace_id", s.ws, "connector_id", s.conn}, set)
+}
+
+func (s *bfkSide) historyApproval(set ...any) bfkRow {
+	return bfkRowOf("iga_history_approval", []any{"id", uuid.New(), "workspace_id", s.ws,
+		"action", "bulk_export", "params_hash", bfkHex, "reason", "bfk", "requested_by", uuid.New(),
+		"expires_at", time.Now().Add(time.Hour)}, set)
+}
+
+// export names this side's approval: iga_export_approval_key admits one export
+// per approval, and the seed writes none.
+func (s *bfkSide) export(set ...any) bfkRow {
+	return bfkRowOf("iga_export", []any{"id", uuid.New(), "workspace_id", s.ws, "approval_id", s.id("happr"),
+		"requested_by", uuid.New(), "sha256", bfkHex, "size_bytes", 0, "item_count", 0,
+		"expires_at", time.Now().Add(time.Hour)}, set)
+}
+
+func (s *bfkSide) snapshot(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot", []any{"id", uuid.New(), "workspace_id", s.ws, "snapshot_date", bfkDay(),
+		"kind", "inventory", "stable_id", bfkFresh("st"), "hash", bfkHex, "body", "{}", "chain_hash", bfkHex}, set)
+}
+
+func (s *bfkSide) snapshotDay(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_day", []any{"workspace_id", s.ws, "snapshot_date", bfkDay(),
+		"content_hash", bfkHex, "chain_hash", bfkHex}, set)
+}
+
+func (s *bfkSide) snapshotHold(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_hold", []any{"id", uuid.New(), "workspace_id", s.ws, "from_date", bfkDay(),
+		"to_date", time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), "kinds", pq.Array([]string{"inventory"}),
+		"reason", "bfk", "placed_by", uuid.New()}, set)
+}
+
+func (s *bfkSide) snapshotSetting(set ...any) bfkRow {
+	return bfkRowOf("iga_snapshot_setting", []any{"workspace_id", s.ws}, set)
+}
+
+// operation is one Idempotency-Key operation (300); the key is fresh, so the
+// seed's rows never collide.
+func (s *bfkSide) operation(set ...any) bfkRow {
+	return bfkRowOf("iga_operation", []any{"workspace_id", s.ws, "actor", "bfk-actor", "idempotency_key", bfkFresh("op"),
+		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,
+		"state", "in_progress", "expires_at", time.Now().Add(time.Hour)}, set)
 }

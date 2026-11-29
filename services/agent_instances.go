@@ -79,6 +79,20 @@ func RecordAgentInstance(tx *gorm.DB, ws uuid.UUID, obs AgentInstanceObservation
 	if obs.ObservedAt.IsZero() {
 		obs.ObservedAt = time.Now()
 	}
+	// The identity is a collection fact keyed per integration (migration 245's
+	// iga_agent_instances_cloud_identity_fkey): take its connector from the row
+	// itself, and drop an id this workspace does not hold.
+	var identityID, connectorID *uuid.UUID
+	if obs.CloudIdentityID != nil {
+		var ci []struct{ ID, ConnectorID uuid.UUID }
+		if err := tx.Raw(`SELECT id, connector_id FROM cloud_identity WHERE workspace_id = ? AND id = ?`,
+			ws, *obs.CloudIdentityID).Scan(&ci).Error; err != nil {
+			return out, err
+		}
+		if len(ci) == 1 {
+			identityID, connectorID = &ci[0].ID, &ci[0].ConnectorID
+		}
+	}
 	stage := obs.Stage
 	if stage != "production" && stage != "non_production" {
 		stage = "unknown"
@@ -86,19 +100,21 @@ func RecordAgentInstance(tx *gorm.DB, ws uuid.UUID, obs AgentInstanceObservation
 	var rows []struct{ Inserted bool }
 	if err := tx.Raw(`INSERT INTO iga_agent_instances (workspace_id, agent_ref, source_table, source_id, native_workload_id, runtime_kind,
 	          stage, artifact_digest, artifact_version, model, model_version, environment, deployer, spawned_by, cloud_identity_id,
-	          first_seen_at, last_seen_at)
-	        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	          connector_id, first_seen_at, last_seen_at)
+	        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	        ON CONFLICT (workspace_id, agent_ref, native_workload_id, artifact_digest) WHERE agent_ref IS NOT NULL
 	        DO UPDATE SET last_seen_at = GREATEST(iga_agent_instances.last_seen_at, EXCLUDED.last_seen_at),
 	                      artifact_version = EXCLUDED.artifact_version, model = EXCLUDED.model,
 	                      model_version = EXCLUDED.model_version, environment = EXCLUDED.environment,
 	                      cloud_identity_id = COALESCE(EXCLUDED.cloud_identity_id, iga_agent_instances.cloud_identity_id),
+	                      connector_id = CASE WHEN EXCLUDED.cloud_identity_id IS NOT NULL THEN EXCLUDED.connector_id
+	                                          ELSE iga_agent_instances.connector_id END,
 	                      lifecycle = 'active'
 	        RETURNING (xmax = 0) AS inserted`,
 		ws, *aid, obs.SourceTable, obs.SourceID, clipText(obs.NativeWorkloadID, 2048), clipText(obs.RuntimeKind, 100), stage,
 		clipText(obs.ArtifactDigest, 2048), clipText(obs.ArtifactVersion, 200), clipText(obs.Model, 300), clipText(obs.ModelVersion, 200),
-		clipText(obs.Environment, 100), clipText(obs.Deployer, 2048), clipText(obs.SpawnedBy, 2048), obs.CloudIdentityID,
-		obs.ObservedAt, obs.ObservedAt).Scan(&rows).Error; err != nil {
+		clipText(obs.Environment, 100), clipText(obs.Deployer, 2048), clipText(obs.SpawnedBy, 2048), identityID,
+		connectorID, obs.ObservedAt, obs.ObservedAt).Scan(&rows).Error; err != nil {
 		return out, err
 	}
 	if len(rows) == 0 || !rows[0].Inserted {

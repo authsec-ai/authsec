@@ -29,6 +29,8 @@ import (
 //	POST .../containments/:id/release-requests/:rid/review   governance:approve  review of a break-glass release
 //	POST .../containments/:id/probe                          governance:enforce  active probe with AuthSec's own credentials
 //	POST .../containments/:id/narrow                         governance:enforce  a narrower stop; the wider one ends once it is proven
+//	GET  .../alerts/:id/stop-scopes, .../cases/:id/stop-scopes governance:read  scopes offered, prefilled (C7, §7.3)
+//	POST .../alerts/:id/stops, .../cases/:id/stops           governance:enforce  {scope, identity_id?, access_key_id?, reason}
 //
 // Mounted on their own /api/iga/v1 group with the policy surface's contract:
 // AuthMiddleware wrapped by GraphEnvelope, the policy gate (503
@@ -68,6 +70,59 @@ func RegisterAgentRuntimeContainRoutes(g gin.IRoutes, ctl *IGAGovPolicyControlle
 	g.POST("/containments/:id/release-requests/:rid/review", gate, require("governance", "approve"), ctl.ReviewContainmentRelease)
 	g.POST("/containments/:id/probe", gate, require("governance", "enforce"), ctl.ProbeContainment)
 	g.POST("/containments/:id/narrow", gate, require("governance", "enforce"), ctl.NarrowContainment)
+	// C7 (§7.3): stops from an alert or a case, the scope chosen explicitly.
+	g.GET("/alerts/:id/stop-scopes", gate, require("governance", "read"), ctl.StopScopesFrom("alert"))
+	g.POST("/alerts/:id/stops", gate, require("governance", "enforce"), ctl.StopFrom("alert"))
+	g.GET("/cases/:id/stop-scopes", gate, require("governance", "read"), ctl.StopScopesFrom("case"))
+	g.POST("/cases/:id/stops", gate, require("governance", "enforce"), ctl.StopFrom("case"))
+}
+
+// StopScopesFrom handles GET /alerts/:id/stop-scopes and /cases/:id/stop-scopes:
+// the scopes offered for what the alert or case cites, prefilled.
+func (ctl *IGAGovPolicyController) StopScopesFrom(kind string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		govCall(c, func(ws uuid.UUID) (any, any, error) {
+			id, err := uuidParam(c, "id")
+			if err != nil {
+				return nil, nil, err
+			}
+			out, err := ctl.contain().StopScopesFor(c.Request.Context(), ws, kind, id)
+			return out, nil, err
+		})
+	}
+}
+
+// StopFrom handles POST /alerts/:id/stops and /cases/:id/stops: a stop with
+// its scope chosen explicitly (key, sessions_before, identity).
+func (ctl *IGAGovPolicyController) StopFrom(kind string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctl.govMutation(c, http.StatusCreated, func(ws, actor uuid.UUID) (any, *audited, error) {
+			id, err := uuidParam(c, "id")
+			if err != nil {
+				return nil, nil, err
+			}
+			var req services.StopFromRequest
+			if err := bindBody(c, &req, "{scope, identity_id?, access_key_id?, reason}"); err != nil {
+				return nil, nil, err
+			}
+			level := services.StopLevelOf(req)
+			if wideLevels[level] {
+				if err := TierError(c, services.GovActionContainIdentity); err != nil {
+					return nil, nil, err
+				}
+				if err := ctl.requireWide(c, ws, actor, level); err != nil {
+					return nil, nil, err
+				}
+			}
+			out, err := ctl.contain().StopFrom(c.Request.Context(), ws, actor, kind, id, req)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, &audited{"agent_containment_request", "agent_containment", out.ID.String(), nil,
+				gin.H{"from_kind": kind, "from_id": id, "scope": req.Scope, "identity_id": out.IdentityID, "level": out.Level,
+					"target": out.Target, "reason": out.Reason}}, nil
+		})
+	}
 }
 
 // wideLevels need governance:emergency besides governance:enforce: they stop

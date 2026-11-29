@@ -76,8 +76,11 @@ func acEvents(t *testing.T, db *gorm.DB, ws, caseID uuid.UUID, event string) int
 	return n
 }
 
-// The sink's hook: a new alert joins the open case sharing its identity, or
-// opens one (by system); workspaces never share a case or a case number.
+// The sink's hook: a new alert opens a case (by system) unless a strong
+// indicator ties it to one. These events name no credential, so two alerts
+// of one identity from one address are a MEDIUM tie (C5, §6.6 as revised):
+// the second opens its own case and is suggested to the first, never joined.
+// Workspaces never share a case, a case number or a suggestion.
 func TestAgentCasesClusterNewAlertsThroughTheSink(t *testing.T) {
 	db := igaDB(t)
 	a := p3NewGov(t, db, "ar-cases-sink-a")
@@ -109,10 +112,16 @@ func TestAgentCasesClusterNewAlertsThroughTheSink(t *testing.T) {
 		t.Fatalf("alerts: A %d, B %d", len(as), len(bs))
 	}
 	c1, c2, c3 := acCaseOf(t, db, a.ws, as[0].ID), acCaseOf(t, db, a.ws, as[1].ID), acCaseOf(t, db, a.ws, as[2].ID)
-	if c1 == uuid.Nil || c1 != c2 {
-		t.Fatalf("D1 and D2 on one identity must share a case: %s %s", c1, c2)
+	if c1 == uuid.Nil || c2 == uuid.Nil || c1 == c2 {
+		t.Fatalf("a medium tie must not join: %s %s", c1, c2)
 	}
-	if c3 == uuid.Nil || c3 == c1 {
+	var sugg int
+	db.Raw(`SELECT count(*) FROM agent_case_suggestion WHERE workspace_id = ? AND case_id = ? AND alert_id = ? AND state = 'pending'
+	          AND indicators @> ARRAY[?]::text[]`, a.ws, c1, as[1].ID, "ip:203.0.113.20").Scan(&sugg)
+	if sugg != 1 {
+		t.Fatalf("pending suggestion of alert 2 to case 1: %d", sugg)
+	}
+	if c3 == uuid.Nil || c3 == c1 || c3 == c2 {
 		t.Fatalf("another identity must open its own case: %s", c3)
 	}
 	cb := acCaseOf(t, db, b.ws, bs[0].ID)
@@ -125,7 +134,7 @@ func TestAgentCasesClusterNewAlertsThroughTheSink(t *testing.T) {
 		Severity string
 	}
 	db.Raw(`SELECT number, opened_by, severity FROM agent_case WHERE workspace_id = ? ORDER BY number`, a.ws).Scan(&rows)
-	if len(rows) != 2 || rows[0].Number != 1 || rows[1].Number != 2 || rows[0].OpenedBy != "system" || rows[0].Severity != "high" {
+	if len(rows) != 3 || rows[0].Number != 1 || rows[2].Number != 3 || rows[0].OpenedBy != "system" || rows[0].Severity != "high" {
 		t.Fatalf("A's cases: %+v", rows)
 	}
 	var bNum int
@@ -139,13 +148,14 @@ func TestAgentCasesClusterNewAlertsThroughTheSink(t *testing.T) {
 	if cross != 0 {
 		t.Fatalf("%d memberships across workspaces", cross)
 	}
-	if acEvents(t, db, a.ws, c1, "case.opened") != 1 || acEvents(t, db, a.ws, c1, "case.alert_added") != 2 {
+	if acEvents(t, db, a.ws, c1, "case.opened") != 1 || acEvents(t, db, a.ws, c1, "case.alert_added") != 1 ||
+		acEvents(t, db, a.ws, c1, "case.link_suggested") != 1 {
 		t.Errorf("case log of %s", c1)
 	}
 	var pinned int
 	db.Raw(`SELECT count(*) FROM agent_case_evidence WHERE workspace_id = ? AND case_id = ?`, a.ws, c1).Scan(&pinned)
-	if pinned != 2 {
-		t.Errorf("pinned evidence of case 1: %d, want 2", pinned)
+	if pinned != 1 {
+		t.Errorf("pinned evidence of case 1: %d, want 1", pinned)
 	}
 }
 

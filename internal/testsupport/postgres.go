@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +16,18 @@ import (
 )
 
 const (
-	pgUser     = "authtest"
-	pgPassword = "authtest"
-	pgDB       = "authtest"
-	pgImage    = "postgres:16-alpine"
+	pgDB    = "authtest"
+	pgImage = "postgres:16-alpine"
+)
+
+// The role and databases the harness uses. A container gets the defaults;
+// an existing server (TESTSUPPORT_PG_HOST, below) its own role and a database
+// prefix, so a shared scratch server keeps each run's databases apart.
+var (
+	pgUser       = "authtest"
+	pgPassword   = "authtest"
+	templateName = "bootstrap_template"
+	workingName  = "authtest_work"
 )
 
 // PGContainer holds the testcontainers Postgres instance and connection details.
@@ -33,7 +42,18 @@ type PGContainer struct {
 // StartPostgres starts a Postgres container, builds the bootstrap_template via
 // the real MasterMigrationRunner, then clones one working DB from it.
 // Returns the container; caller MUST call pg.Terminate() in TestMain after m.Run().
+//
+// With TESTSUPPORT_PG_HOST set it starts no container and uses that server
+// instead (for machines without Docker): TESTSUPPORT_PG_PORT (default 5432),
+// TESTSUPPORT_PG_USER / TESTSUPPORT_PG_PASSWORD (a role that may CREATE
+// DATABASE and roles; default postgres), TESTSUPPORT_PG_ADMIN_DB (default
+// postgres) and TESTSUPPORT_PG_DB_PREFIX (default authtest; the run creates
+// <prefix>_bootstrap_template and <prefix>_work, dropping them first). Never
+// point it at a server holding data you need.
 func StartPostgres(migrationsDir string) (*PGContainer, error) {
+	if host := os.Getenv("TESTSUPPORT_PG_HOST"); host != "" {
+		return useExistingPostgres(host, migrationsDir)
+	}
 	ctx := context.Background()
 
 	pg, err := tcpostgres.Run(ctx, pgImage,
@@ -63,11 +83,6 @@ func StartPostgres(migrationsDir string) (*PGContainer, error) {
 	adminDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
 		host, portStr, pgUser, pgPassword, pgDB)
 
-	const (
-		templateName = "bootstrap_template"
-		workingName  = "authtest_work"
-	)
-
 	if err := buildBootstrapTemplate(adminDSN, templateName, migrationsDir, host, portStr); err != nil {
 		return nil, fmt.Errorf("build bootstrap template: %w", err)
 	}
@@ -85,6 +100,36 @@ func StartPostgres(migrationsDir string) (*PGContainer, error) {
 		Port:      portStr,
 		DSN:       workDSN,
 		AdminDSN:  adminDSN,
+	}, nil
+}
+
+// useExistingPostgres is StartPostgres against a server that is already
+// running (TESTSUPPORT_PG_HOST).
+func useExistingPostgres(host, migrationsDir string) (*PGContainer, error) {
+	env := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	port := env("TESTSUPPORT_PG_PORT", "5432")
+	pgUser = env("TESTSUPPORT_PG_USER", "postgres")
+	pgPassword = os.Getenv("TESTSUPPORT_PG_PASSWORD")
+	prefix := env("TESTSUPPORT_PG_DB_PREFIX", "authtest")
+	templateName, workingName = prefix+"_bootstrap_template", prefix+"_work"
+	adminDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+		host, port, pgUser, pgPassword, env("TESTSUPPORT_PG_ADMIN_DB", "postgres"))
+	if err := buildBootstrapTemplate(adminDSN, templateName, migrationsDir, host, port); err != nil {
+		return nil, fmt.Errorf("build bootstrap template: %w", err)
+	}
+	if err := cloneDB(adminDSN, templateName, workingName); err != nil {
+		return nil, fmt.Errorf("clone working DB: %w", err)
+	}
+	return &PGContainer{
+		Host:     host,
+		Port:     port,
+		DSN:      fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", host, port, pgUser, pgPassword, workingName),
+		AdminDSN: adminDSN,
 	}, nil
 }
 

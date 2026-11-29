@@ -65,6 +65,24 @@ type AgentContainment struct {
 	Target string `json:"target" gorm:"not null;default:''"`
 	// NarrowedFrom is the wider containment this one replaces.
 	NarrowedFrom *uuid.UUID `json:"narrowed_from" gorm:"type:uuid"`
+	// Scoped proof (migration 290, SecOps C7, spec §7.1): the cutoff (the
+	// applied time plus the measured skew) and the skew it took, the key
+	// read-back window's start, when an unproven stop is declared
+	// inconclusive, how it was proven and the evidence the proof cites.
+	ProofCutoffAt     *time.Time     `json:"proof_cutoff_at"`
+	ProofSkewMs       *int64         `json:"proof_skew_ms"`
+	ProofWindowFrom   *time.Time     `json:"proof_window_from"`
+	ProofWindowEndsAt *time.Time     `json:"proof_window_ends_at"`
+	ProofBasis        string         `json:"proof_basis" gorm:"not null;default:''"`
+	ProofEvidenceIDs  pq.StringArray `json:"proof_evidence_ids" gorm:"column:proof_evidence_ids;type:text[];not null;default:'{}'"`
+	// Rollback of an identity stop: verified by a permitted call that
+	// succeeds after release ("" when not applicable).
+	RollbackState       string         `json:"rollback_state" gorm:"not null;default:''"`
+	RollbackEvidenceIDs pq.StringArray `json:"rollback_evidence_ids" gorm:"column:rollback_evidence_ids;type:text[];not null;default:'{}'"`
+	RollbackDecidedAt   *time.Time     `json:"rollback_decided_at"`
+	// The alert or case the stop was started from (§7.3).
+	OriginAlertID *uuid.UUID `json:"origin_alert_id" gorm:"type:uuid"`
+	OriginCaseID  *uuid.UUID `json:"origin_case_id" gorm:"type:uuid"`
 }
 
 // TableName pins agent_containment.
@@ -173,7 +191,7 @@ func init() {
 }
 
 // AgentContainSchemaHead is the migration containment needs.
-const AgentContainSchemaHead = "194"
+const AgentContainSchemaHead = "290"
 
 var agentContainSchema struct {
 	sync.Mutex
@@ -215,6 +233,16 @@ func VerifyAgentContainSchema(db *gorm.DB) error {
 		}
 		if !ok {
 			missing = append(missing, "constraint "+tbl+"."+c.con+" admitting "+c.v)
+		}
+	}
+	// 290 (C7): the scoped proof, rollback and origin columns.
+	for _, col := range []string{"proof_cutoff_at", "proof_basis", "proof_evidence_ids", "rollback_state", "origin_alert_id", "origin_case_id"} {
+		ok, err := repositories.HasColumn(db, "agent_containment", col)
+		if err != nil {
+			return fmt.Errorf("agent containment schema verification could not run: %w", err)
+		}
+		if !ok {
+			missing = append(missing, "column agent_containment."+col)
 		}
 	}
 	if len(missing) > 0 {

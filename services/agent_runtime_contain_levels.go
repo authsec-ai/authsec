@@ -147,7 +147,7 @@ func (s *AgentContain) containOther(ctx context.Context, ws, actor uuid.UUID, le
 	now := s.now().UTC().Truncate(time.Second)
 	row := AgentContainment{ID: uuid.New(), WorkspaceID: ws, WorkloadIDs: pq.StringArray{}, Level: level, State: agentcontain.StatePreviewed,
 		Reason: reason, CreatedBy: actor, Verification: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now,
-		ProofState: agentcontain.ProofRequested, NarrowedFrom: narrowedFrom}
+		ProofState: agentcontain.ProofRequested, NarrowedFrom: narrowedFrom, OriginAlertID: req.OriginAlertID, OriginCaseID: req.OriginCaseID}
 	var pv containOtherPreview
 	var err error
 	switch level {

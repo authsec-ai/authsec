@@ -24,6 +24,8 @@ services/agent_runtime_contain_verify.go
 services/agent_runtime_contain_holds.go
 services/agent_runtime_contain_levels.go
 services/agent_runtime_contain_probe.go
+services/agent_runtime_contain_scope.go
+services/agent_runtime_contain_from.go
 services/cloud_aws_iac_access.go
 services/cloud_enforcement_access_readiness.go
 services/cloud_enforcement_binding_jobs.go
@@ -125,6 +127,7 @@ services/agent_runtime_alert_suppression.go
 controllers/platform/agent_runtime_cases_controller.go
 services/agent_runtime_cases.go
 services/agent_case_investigate.go
+services/agent_case_suggestions.go
 services/agent_runtime_case_log.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
@@ -210,8 +213,12 @@ services/aws_connect.go
 # exposure scan's workspace transaction; C3's reach opens its own under RLS.
 services/secops_b3_wiring.go
 services/secops_b3_logsearch.go
+# Tenant-registry reads for IGA and SecOps code: workspaceAdmins runs on the caller's
+# workspace transaction; listWorkspaceIDs carries its own TENANT-EXEMPT reason.
+services/workspace_registry.go
 # SecOps a4-console: write recovery (Idempotency-Key operations), the event
 # stream setup read, the alert attribution (every statement on a workspace tx).
 services/iga_operations.go
 services/agent_event_stream_setup.go
 services/agent_alert_attribution.go
+services/agent_event_stream_enable.go

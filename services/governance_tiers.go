@@ -112,6 +112,9 @@ var govActions = map[string]GovAction{
 	"agent_case.close":          gt0,
 	"agent_case.reopen":         gt1,
 	"agent_case.export":         gt0, // one case
+	// C5: an operator decides a suggested link (accept moves the alert).
+	"agent_case.suggestion.accept": gt1,
+	"agent_case.suggestion.reject": gt1,
 
 	// Model providers, activity, gateways.
 	"model_provider.connect":             gt1,
@@ -276,15 +279,17 @@ var govRouteActions = map[string]string{
 	"DELETE " + arV1 + "/siem-endpoints/:id":                "agent_alert.siem_endpoint.delete",
 	"POST " + arV1 + "/siem-endpoints/:id/test":             "agent_alert.siem_endpoint.test",
 
-	"POST " + arV1 + "/cases":              "agent_case.open",
-	"POST " + arV1 + "/cases/:id/assign":   "agent_case.assign",
-	"POST " + arV1 + "/cases/:id/notes":    "agent_case.note",
-	"POST " + arV1 + "/cases/:id/split":    "agent_case.split",
-	"POST " + arV1 + "/cases/:id/alerts":   "agent_case.alerts.move",
-	"POST " + arV1 + "/cases/:id/severity": "agent_case.severity.raise",
-	"POST " + arV1 + "/cases/:id/close":    "agent_case.close",
-	"POST " + arV1 + "/cases/:id/reopen":   "agent_case.reopen",
-	"POST " + arV1 + "/cases/:id/export":   "agent_case.export",
+	"POST " + arV1 + "/cases":                             "agent_case.open",
+	"POST " + arV1 + "/cases/:id/assign":                  "agent_case.assign",
+	"POST " + arV1 + "/cases/:id/notes":                   "agent_case.note",
+	"POST " + arV1 + "/cases/:id/split":                   "agent_case.split",
+	"POST " + arV1 + "/cases/:id/alerts":                  "agent_case.alerts.move",
+	"POST " + arV1 + "/cases/:id/severity":                "agent_case.severity.raise",
+	"POST " + arV1 + "/cases/:id/close":                   "agent_case.close",
+	"POST " + arV1 + "/cases/:id/reopen":                  "agent_case.reopen",
+	"POST " + arV1 + "/cases/:id/export":                  "agent_case.export",
+	"POST " + arV1 + "/cases/:id/suggestions/:sid/accept": "agent_case.suggestion.accept",
+	"POST " + arV1 + "/cases/:id/suggestions/:sid/reject": "agent_case.suggestion.reject",
 
 	"POST " + arV1 + "/model-providers":            "model_provider.connect",
 	"POST " + arV1 + "/model-providers/:id/rotate": "model_provider.rotate",
@@ -368,6 +373,10 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/containments/:id/release-requests/:rid/review":  "agent_containment.release_request.review",
 	"POST " + arV1 + "/containments/:id/probe":                         "agent_containment.probe",
 	"POST " + arV1 + "/containments/:id/narrow":                        "agent_containment.narrow",
+	// C7 (§7.3): a stop from an alert or a case is a containment request
+	// (tier 1; the identity scope is tier 2, checked by the handler).
+	"POST " + arV1 + "/alerts/:id/stops": "agent_containment.create",
+	"POST " + arV1 + "/cases/:id/stops":  "agent_containment.create",
 
 	"POST " + arV1 + "/asks":                                "agent_ask.create",
 	"POST " + arV1 + "/asks/:id/answer":                     "agent_ask.answer",

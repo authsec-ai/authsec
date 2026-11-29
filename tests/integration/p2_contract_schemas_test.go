@@ -1271,7 +1271,9 @@ var contractCaseCorrelationCapabilities = contractObj(
 	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
 	contractReq("strengths", contractArrMin(3, contractEnum("strong", "medium", "weak"))),
 	contractReq("auto_join", contractArrMin(1, contractEnum("strong"))),
-	contractReq("recorded_join", contractArrMin(1, contractEnum("medium"))),
+	contractReq("suggested_link", contractArrMin(1, contractEnum("medium"))),
+	contractReq("suggestion_states", contractArrMin(3, contractEnum("pending", "accepted", "rejected"))),
+	contractReq("suggestions_route", contractNonEmpty),
 	contractReq("weak", contractEnum("related_link")),
 	contractReq("split_rule", contractEnum("success_after_attempts")),
 	contractReq("one_per_attacker", contractBool),
@@ -1357,7 +1359,8 @@ var contractAgentSchemaCapabilities = contractObj(
 
 // The /capabilities agent_containment block: the server's state and, per AWS
 // account, the identity/model levels and the workload level
-// (EnableWorkloadContainment), each with its reason when unavailable.
+// (EnableWorkloadContainment), each with its reason when unavailable, and
+// the scoped proof block (C7).
 var contractAgentContainCapabilities = contractObj(
 	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
 	contractReq("levels", contractArrMin(1, contractNonEmpty)),
@@ -1367,6 +1370,10 @@ var contractAgentContainCapabilities = contractObj(
 		contractReq("connector_id", contractNonEmpty), contractReq("account_id", contractNonEmpty),
 		contractReq("identity_and_model", contractBool), contractOpt("identity_and_model_reason", contractNonEmpty),
 		contractReq("workload_containment", contractBool), contractOpt("workload_containment_reason", contractNonEmpty)))),
+	// C7 (§7.1, §7.3): scoped proof per stop operation; stops from alerts and cases.
+	contractReq("scoped_proof", contractObj(contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("operations", contractArrMin(1, contractNonEmpty)), contractReq("results", contractArrMin(1, contractNonEmpty)),
+		contractReq("stops_from", contractArrMin(1, contractNonEmpty)))),
 )
 
 // The /capabilities policy block (§4.3): the policy gate, one boolean per

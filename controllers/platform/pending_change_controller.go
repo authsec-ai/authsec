@@ -14,7 +14,7 @@ import (
 	"github.com/authsec-ai/authsec/services"
 )
 
-// Pending changes (tier 3, two people; pending_change, migration 163), under
+// Pending changes (tier 3, two people; pending_change, migration 171), under
 // /api/iga/v1:
 //
 //	GET  /pending-changes?state=&kind=&limit=   governance:read
