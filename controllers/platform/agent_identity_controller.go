@@ -521,7 +521,13 @@ func (ctl *AgentIdentityController) SetCrownJewelTag(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		auditAdminMutation(c, ws.String(), "crown_jewel_tag_set", "workspace", ws.String(), http.StatusOK, nil, out)
+		// SecOps A2 audit check: a tag change is only requested here (tier 3,
+		// agent_pending_change; applied by /agent-changes/:id/approve, which
+		// audits agent_change_approve). Record the request as such; an
+		// unchanged tag writes nothing and is not an admin change.
+		if out.PendingChange != nil {
+			auditAdminMutation(c, ws.String(), "crown_jewel_tag_change_requested", "workspace", ws.String(), http.StatusOK, nil, out)
+		}
 		return out, nil, nil
 	})
 }
