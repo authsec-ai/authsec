@@ -460,6 +460,9 @@ func buildCoverageConnector(c awsSourceConnector, skews []coverageSkewRow, now t
 	d := buildStreamDelivery(view, cc.AWSAttrs().Regions, c.regionHB, c1Skews, now)
 	stream, poll, gd := c.streamSource(now), c.pollSource(now), c.guardDutySource(now)
 	stream.SkewMS, poll.SkewMS = connSkew[agentruntime.DeliveryAWSStream], connSkew[agentruntime.DeliveryCloudTrailPoll]
+	for _, x := range []*CoverageSource{&stream, &poll, &gd} {
+		x.LastReceivedAt, x.LastEventAt, x.SilentSince = utcPtr(x.LastReceivedAt), utcPtr(x.LastEventAt), utcPtr(x.SilentSince)
+	}
 	out := CoverageConnector{ConnectorID: c.ID, AccountID: c.AccountID, Status: c.Status, Stream: c.streamSetup(), Step: d.Step,
 		Trail: c.trail(now), Sources: []CoverageSource{stream, poll, gd}, ExpectedRegions: d.ExpectedRegions, Regions: []CoverageRegion{}}
 
@@ -520,6 +523,9 @@ func buildCoverageConnector(c awsSourceConnector, skews []coverageSkewRow, now t
 			g.State, g.LastReceivedAt, g.LastEventAt, g.SilentSince = r.State, r.LastReceivedAt, r.LastEventAt, r.SilentSince
 			g.State, g.SilentSince = c.streamOff(g.State, g.SilentSince)
 		}
+		for _, x := range []*CoverageSource{&s, &p, &g} {
+			x.LastReceivedAt, x.LastEventAt, x.SilentSince = utcPtr(x.LastReceivedAt), utcPtr(x.LastEventAt), utcPtr(x.SilentSince)
+		}
 		reg.Sources = []CoverageSource{s, p, g}
 		out.Regions = append(out.Regions, *reg)
 	}
@@ -556,6 +562,13 @@ func SourceCoverageReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, now ti
 		hbs, err := readHeartbeats(tx, ws)
 		if err != nil {
 			return err
+		}
+		// UTC like every other time of the report (the contract's form; a
+		// non-UTC database session would otherwise leak its offset).
+		for i := range hbs {
+			h := &hbs[i]
+			h.LastEventAt, h.LastReceivedAt, h.SilentSince = utcPtr(h.LastEventAt), utcPtr(h.LastReceivedAt), utcPtr(h.SilentSince)
+			h.CreatedAt, h.UpdatedAt = h.CreatedAt.UTC(), h.UpdatedAt.UTC()
 		}
 		out.Heartbeats = hbs
 		conns, truncated, err := readAWSSources(tx, ws, coverageMaxConnectors)
