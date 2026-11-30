@@ -33,8 +33,12 @@ import (
 // 7 days; the part also carries every open exposure by severity.
 //
 // DECISION A2-6: an inconclusive stop is a stop not released whose
-// proof_state is unproven or cannot_verify. Only proof_state is read, so a
-// richer stop scope (C7) keeps this working.
+// proof_state is unproven or cannot_verify and that is not known to have
+// failed (effective is not false). This is C7's scope result
+// (stopScopeOf, agent_runtime_contain_scope.go): there a stop with
+// effective = false reads "failed", never "inconclusive", so the overview
+// does not count a failed stop as an inconclusive one (batch 3
+// integration).
 //
 // DECISION A2-7: silent sources are connection-level sources (an AWS
 // connection's event stream, scan read and GuardDuty, and W1's other
@@ -288,20 +292,21 @@ type OverviewStop struct {
 }
 
 // overviewStops: stops not released whose proof is unproven or
-// cannot_verify (DECISION A2-6), counted per proof state, the newest 20 listed.
+// cannot_verify and that have not failed (DECISION A2-6), counted per proof
+// state, the newest 20 listed.
 func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	var counts []struct {
 		ProofState string
 		N          int64
 	}
 	if err := tx.Raw(`SELECT proof_state, count(*) AS n FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ?
+	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
 	                   GROUP BY proof_state`, ws, overviewInconclusive).Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	items := []OverviewStop{}
 	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, target, created_at FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ?
+	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
 	                   ORDER BY created_at DESC, id DESC LIMIT ?`, ws, overviewInconclusive, overviewItems).Scan(&items).Error; err != nil {
 		return nil, err
 	}

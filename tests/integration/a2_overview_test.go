@@ -315,7 +315,7 @@ func TestA2CoverageSourcesThroughIngestAndStreamOff(t *testing.T) {
 
 // a2Seed writes one workspace's overview facts: two open cases (high with a
 // medium join, low with none), a closed case, three stops (unproven,
-// cannot_verify, proven) and a released unproven one, a release request
+// cannot_verify, proven), a released unproven one, a failed one, a release request
 // and a pending change, a new and an old open exposure and a fixed one, a
 // silent "other" heartbeat. It returns the inconclusive stops' ids.
 func a2Seed(t *testing.T, db *gorm.DB, g *p3Gov, base int) []uuid.UUID {
@@ -346,6 +346,10 @@ func a2Seed(t *testing.T, db *gorm.DB, g *p3Gov, base int) []uuid.UUID {
 	unproven, cannot := stop("contained", "unproven"), stop("contained", "cannot_verify")
 	live := stop("contained", "proven")
 	stop("released", "unproven")
+	// A failed stop (a call succeeded after it): C7's scope result is
+	// "failed", not "inconclusive", so the overview leaves it out.
+	failed := stop("contained", "unproven")
+	p3exec(t, db, `UPDATE agent_containment SET effective = false WHERE workspace_id = ? AND id = ?`, g.ws, failed)
 	p3exec(t, db, `INSERT INTO agent_containment_release_request (id, workspace_id, containment_id, reason, requested_by)
 		VALUES (?, ?, ?, 'done', ?)`, uuid.New(), g.ws, live, g.author)
 	p3exec(t, db, `INSERT INTO pending_change (id, workspace_id, kind, target_ref, reason, requested_by, expires_at)
