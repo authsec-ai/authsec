@@ -1,3 +1,5 @@
+//go:build integration
+
 package flows
 
 // AuthSec Agent Kit credentials (migration 164): an admin grants an agent on
@@ -34,12 +36,19 @@ type akcSide struct {
 // an actuation credential.
 func akcSeed(t *testing.T, env *testsupport.Env, tag string) *akcSide {
 	t.Helper()
+	return akcSeedAt(t, env, tag, func(n string) string { return "https://akc-" + n + ".example.com" }, true)
+}
+
+// akcSeedAt is akcSeed with the resource server's base URL chosen, and the
+// machine left out when a real daemon registers it.
+func akcSeedAt(t *testing.T, env *testsupport.Env, tag string, rsBase func(n string) string, withMachine bool) *akcSide {
+	t.Helper()
 	n := tag + nonce(t)
 	ws, err := SeedWorkspaceWithAdmin(config.DB, n)
 	if err != nil {
 		t.Fatalf("seed workspace: %v", err)
 	}
-	rs, err := AddResourceServer(config.DB, ws, "https://akc-"+n+".example.com", n)
+	rs, err := AddResourceServer(config.DB, ws, rsBase(n), n)
 	if err != nil {
 		t.Fatalf("resource server: %v", err)
 	}
@@ -63,14 +72,16 @@ func akcSeed(t *testing.T, env *testsupport.Env, tag string) *akcSide {
 	mustExec(t, `INSERT INTO resource_server_client_registrations (id, resource_server_id, oauth_client_id, workspace_id, status, registration_type, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, 'approved', 'prereg', NOW(), NOW())`, uuid.New(), rs.RSID, client, ws.WorkspaceID)
 
-	act := "authsec_act_" + uuid.NewString()
-	sum := sha256.Sum256([]byte(act))
-	machine := uuid.New()
+	side := &akcSide{ws: ws, rs: rs, client: client, admin: env.MustAsAdmin(ws.AdminUserID, ws.WorkspaceID, ws.AdminEmail)}
+	if !withMachine {
+		return side
+	}
+	side.act = "authsec_act_" + uuid.NewString()
+	sum := sha256.Sum256([]byte(side.act))
+	side.machine = uuid.New()
 	mustExec(t, `INSERT INTO discovery_sources (id, workspace_id, kind, display_name, cluster_name, enabled, actuation_token_hash)
-		VALUES ($1, $2, 'vm_sensor', $3, $3, true, $4)`, machine, ws.WorkspaceID, "laptop-"+n, hex.EncodeToString(sum[:]))
-
-	return &akcSide{ws: ws, rs: rs, client: client, machine: machine, act: act,
-		admin: env.MustAsAdmin(ws.AdminUserID, ws.WorkspaceID, ws.AdminEmail)}
+		VALUES ($1, $2, 'vm_sensor', $3, $3, true, $4)`, side.machine, ws.WorkspaceID, "laptop-"+n, hex.EncodeToString(sum[:]))
+	return side
 }
 
 func akcJSON(t *testing.T, w interface{ Result() *http.Response }, body []byte) map[string]any {
