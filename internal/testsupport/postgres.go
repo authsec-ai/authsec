@@ -80,8 +80,7 @@ func StartPostgres(migrationsDir string) (*PGContainer, error) {
 	}
 	portStr := port.Port()
 
-	adminDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, portStr, pgUser, pgPassword, pgDB)
+	adminDSN := pgDSN(host, portStr, pgDB)
 
 	if err := buildBootstrapTemplate(adminDSN, templateName, migrationsDir, host, portStr); err != nil {
 		return nil, fmt.Errorf("build bootstrap template: %w", err)
@@ -91,8 +90,7 @@ func StartPostgres(migrationsDir string) (*PGContainer, error) {
 		return nil, fmt.Errorf("clone working DB: %w", err)
 	}
 
-	workDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, portStr, pgUser, pgPassword, workingName)
+	workDSN := pgDSN(host, portStr, workingName)
 
 	return &PGContainer{
 		Container: pg,
@@ -117,8 +115,7 @@ func useExistingPostgres(host, migrationsDir string) (*PGContainer, error) {
 	pgPassword = os.Getenv("TESTSUPPORT_PG_PASSWORD")
 	prefix := env("TESTSUPPORT_PG_DB_PREFIX", "authtest")
 	templateName, workingName = prefix+"_bootstrap_template", prefix+"_work"
-	adminDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, port, pgUser, pgPassword, env("TESTSUPPORT_PG_ADMIN_DB", "postgres"))
+	adminDSN := pgDSN(host, port, env("TESTSUPPORT_PG_ADMIN_DB", "postgres"))
 	if err := buildBootstrapTemplate(adminDSN, templateName, migrationsDir, host, port); err != nil {
 		return nil, fmt.Errorf("build bootstrap template: %w", err)
 	}
@@ -128,7 +125,7 @@ func useExistingPostgres(host, migrationsDir string) (*PGContainer, error) {
 	return &PGContainer{
 		Host:     host,
 		Port:     port,
-		DSN:      fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", host, port, pgUser, pgPassword, workingName),
+		DSN:      pgDSN(host, port, workingName),
 		AdminDSN: adminDSN,
 	}, nil
 }
@@ -154,6 +151,19 @@ func cloneDB(adminDSN, templateName, workingName string) error {
 		return fmt.Errorf("CREATE DATABASE ... TEMPLATE: %w", err)
 	}
 	return nil
+}
+
+// pgDSN is a key=value DSN for dbname on host:port as pgUser. Every value is
+// quoted: with an empty password (trust auth, TESTSUPPORT_PG_PASSWORD unset)
+// an unquoted "password= dbname=x" makes lib/pq read "dbname=x" as the
+// password, so every connection silently went to the user's default
+// database (postgres) instead of the template and working databases.
+func pgDSN(host, port, dbname string) string {
+	q := func(v string) string {
+		return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
+	}
+	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+		q(host), q(port), q(pgUser), q(pgPassword), q(dbname))
 }
 
 // TestNonce returns a short deterministic string derived from t.Name(), safe for
