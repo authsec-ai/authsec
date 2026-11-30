@@ -194,8 +194,13 @@ func (ctl *ExposureController) Accept(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
+		// The pending change's id ties this row to its approval's (SecOps A2).
+		var pcID any
+		if res.PendingChange != nil {
+			pcID = res.PendingChange.ID
+		}
 		auditAdminMutation(c, ws.String(), "exposure.accept", "exposure", id.String(), http.StatusOK, nil,
-			map[string]any{"status": res.Exposure.Status, "break_glass": res.BreakGlass, "until": until})
+			map[string]any{"status": res.Exposure.Status, "break_glass": res.BreakGlass, "until": until, "pending_change_id": pcID})
 		return res, nil, nil
 	})
 }

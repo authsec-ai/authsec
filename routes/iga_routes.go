@@ -158,6 +158,11 @@ func SetupIGARoutes(r gin.IRouter, igaController *platformCtrl.IGAController, ig
 		// review of break-glass changes (SPEC-secops-backend-upgrade.md W5):
 		// /api/iga/v1/approvals (governance_tier_guard.go).
 		platformCtrl.MountApprovalsRoutes(iga, platformCtrl.NewApprovalsControllerFor(igaGraphRead))
+		// Overview (SecOps A2, SPEC-authsec-iga-backend.md §7.4): open cases,
+		// inconclusive stops, pending approvals, new exposures, silent
+		// sources and unavailable rules, each part failing closed on its own
+		// (secops_overview_controller.go). Read-only.
+		platformCtrl.MountOverviewRoutes(iga, platformCtrl.NewOverviewControllerFor(igaGraphRead))
 	}
 
 	// Audit governance (SPEC-secops-backend-upgrade.md F7 / P18):

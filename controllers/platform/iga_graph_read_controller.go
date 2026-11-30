@@ -179,8 +179,10 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"agent_runtime":   services.AgentRuntimeCapabilities(ctl.db()),
 		"detection_rules": rules,
 		// C3: reach by configured path, the action classifier and the
-		// crown-jewel tag (migration 260).
-		"reach": services.ReachCapabilities(ctl.db()),
+		// crown-jewel tag (migration 260). Reach is a graph read (its route
+		// answers 503 graph_unavailable while the graph is not on), so it is
+		// available exactly when the graph is (SecOps A2).
+		"reach": reachCapabilities(ctl.db(), mode, reason),
 		// C5: case correlation with confidence, timeline, reach, export.
 		"case_correlation": services.AgentCaseCorrelationCapabilities(ctl.db()),
 		// SecOps C1 (Connect): per-region stream delivery, GuardDuty
@@ -189,7 +191,28 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"aws_connect": services.AWSConnectCapabilities(ctl.db()),
 		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
+		// SecOps A2: the unified coverage read (GET /coverage/sources) and
+		// the overview (GET /overview), each part with its own state.
+		"coverage": services.CoverageReportCapabilities(ctl.db()),
+		"overview": services.OverviewCapabilities(ctl.db()),
+		// The approvals inbox (W5, A1's containment_release kind).
+		"approvals": services.ApprovalsCapabilities(ctl.db()),
 	}})
+}
+
+// reachCapabilities is C3's reach block with available/reason following the
+// graph gate that serves the reach route (SecOps A2: before, it read
+// available whatever the graph's state).
+func reachCapabilities(db *gorm.DB, mode, reason string) map[string]any {
+	out := services.ReachCapabilities(db)
+	if mode != services.GraphProjectionOn {
+		why := "reach reads the access graph, which is " + mode
+		if reason != "" {
+			why += ": " + reason
+		}
+		out["available"], out["reason"] = false, why
+	}
+	return out
 }
 
 // graphCall is one graph read: the workspace from the token and the reader.

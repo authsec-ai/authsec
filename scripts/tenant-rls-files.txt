@@ -216,3 +216,7 @@ services/secops_b3_logsearch.go
 # Tenant-registry reads for IGA and SecOps code: workspaceAdmins runs on the caller's
 # workspace transaction; listWorkspaceIDs carries its own TENANT-EXEMPT reason.
 services/workspace_registry.go
+# SecOps A2: the coverage read and the overview run every statement in one
+# tenancy.InWorkspaceRead transaction for the token's workspace.
+services/secops_coverage.go
+services/secops_overview.go

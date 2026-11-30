@@ -417,12 +417,22 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	(SELECT count(*) FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS alert_count,
 	(SELECT max(a.last_seen) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at,
-	(SELECT CASE WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
-	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
-	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS confidence,
+	` + agentCaseConfidenceSelect + ` AS confidence,
 	(SELECT count(*) FROM agent_case_suggestion sg
 	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions
 	FROM agent_case c`
+
+// agentCaseConfidenceSelect is a case's confidence (DECISION C5-5: the
+// weakest automatic join) for the case aliased c; the overview counts by it
+// (agentCaseConfidenceSQL), so both read the same rule.
+const agentCaseConfidenceSelect = `(SELECT CASE WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
+	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
+	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id)`
+
+// agentCaseConfidenceSQL is agentCaseConfidenceSelect for a case aliased alias.
+func agentCaseConfidenceSQL(alias string) string {
+	return strings.ReplaceAll(agentCaseConfidenceSelect, "= c.", "= "+alias+".")
+}
 
 // getAgentCase reads one case of ws (404 when absent or another workspace's).
 func getAgentCase(tx *gorm.DB, ws, id uuid.UUID) (*AgentCase, error) {

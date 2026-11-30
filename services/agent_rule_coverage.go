@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -17,7 +18,8 @@ import (
 // Rule coverage (SPEC-authsec-iga-backend §5.2, SecOps C4): each detection
 // rule's contract row (detect.TelemetryContract) with the workspace's state
 // -- available, degraded or unavailable, and why -- computed from what has
-// actually arrived: CloudTrail heartbeats, evidence of read-only calls, of
+// actually arrived: the AWS sources' states (CloudTrail by stream or scan,
+// GuardDuty: secops_coverage.go, A2-2/A2-3), evidence of read-only calls, of
 // CloudWatch Logs searches, of Cognito calls, of S3 data events and of model
 // calls, AWS's IP ranges, the indicator feed's age and GuardDuty findings.
 // It is shown in /capabilities (detection_rules) and on Coverage
@@ -45,13 +47,28 @@ type RuleCoverage struct {
 	Verification string   `json:"verification"`
 }
 
+// MarshalJSON writes reason as null for an available rule (SecOps A2: every
+// capabilities and coverage reason is a string or null, never "").
+func (r RuleCoverage) MarshalJSON() ([]byte, error) {
+	type plain RuleCoverage
+	fields := r.Fields
+	if fields == nil {
+		fields = []string{}
+	}
+	p := plain(r)
+	p.Fields = fields
+	return json.Marshal(struct {
+		plain
+		Reason *string `json:"reason"`
+	}{plain: p, Reason: strPtr(r.Reason)})
+}
+
 // Lookbacks of the coverage facts.
 const (
-	ruleCoverageTrailLookback  = 8 * 24 * time.Hour
-	ruleCoverageS3Lookback     = 7 * 24 * time.Hour
-	ruleCoverageRareLookback   = 30 * 24 * time.Hour
-	ruleCoverageCacheFor       = 5 * time.Minute
-	ruleCoverageGuardDutyStale = 30 * 24 * time.Hour
+	ruleCoverageTrailLookback = 8 * 24 * time.Hour
+	ruleCoverageS3Lookback    = 7 * 24 * time.Hour
+	ruleCoverageRareLookback  = 30 * 24 * time.Hour
+	ruleCoverageCacheFor      = 5 * time.Minute
 )
 
 // ruleCoverageFacts are the needs' states for one workspace.
@@ -73,19 +90,21 @@ func existsTx(tx *gorm.DB, q string, args ...any) (bool, error) {
 
 // ruleCoverageNeeds computes each need's state on tx (under RLS for ws).
 func ruleCoverageNeeds(tx *gorm.DB, ws uuid.UUID, now time.Time) (ruleCoverageFacts, error) {
-	f := ruleCoverageFacts{}
-	set := func(need, state, reason string) { f[need] = struct{ state, reason string }{state, reason} }
-	trail, err := existsTx(tx, `SELECT 1 FROM source_heartbeat WHERE workspace_id = ?
-	                             AND source_kind IN ('aws_stream', 'cloudtrail_poll', 'trail_backfill') AND last_received_at >= ?`,
-		ws, now.Add(-ruleCoverageTrailLookback))
+	conns, _, err := readAWSSources(tx, ws, coverageMaxConnectors)
 	if err != nil {
 		return nil, err
 	}
-	if trail {
-		set(detect.NeedTrail, detect.CoverageAvailable, "")
-	} else {
-		set(detect.NeedTrail, detect.CoverageUnavailable, "No CloudTrail events received in the last 8 days: no event stream delivering and no scan read.")
-	}
+	return ruleCoverageNeedsWith(tx, ws, conns, now)
+}
+
+// ruleCoverageNeedsWith computes the needs from ws's AWS connections as read
+// by readAWSSources (SecOps A2: the trail and GuardDuty needs follow the
+// sources' states, DECISIONS A2-2 and A2-3).
+func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now time.Time) (ruleCoverageFacts, error) {
+	f := ruleCoverageFacts{}
+	set := func(need, state, reason string) { f[need] = struct{ state, reason string }{state, reason} }
+	ts, tr := trailNeed(conns, now)
+	set(detect.NeedTrail, ts, tr)
 	evidence := func(need, q string, since time.Duration, missing, reason string, args ...any) error {
 		ok, err := existsTx(tx, `SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND event_time >= ? AND `+q,
 			append([]any{ws, now.Add(-since)}, args...)...)
@@ -124,17 +143,11 @@ func ruleCoverageNeeds(tx *gorm.DB, ws uuid.UUID, now time.Time) (ruleCoverageFa
 		ruleCoverageRareLookback, detect.CoverageDegraded, "No model call received in the last 30 days."); err != nil {
 		return nil, err
 	}
-	gd, err := existsTx(tx, `SELECT 1 FROM agent_guardduty_finding WHERE workspace_id = ? AND received_at >= ?`,
-		ws, now.Add(-ruleCoverageGuardDutyStale))
+	gs, gr, err := guardDutyNeed(tx, ws, conns, now)
 	if err != nil {
 		return nil, err
 	}
-	if gd {
-		set(detect.NeedGuardDuty, detect.CoverageAvailable, "")
-	} else {
-		set(detect.NeedGuardDuty, detect.CoverageUnavailable,
-			"No GuardDuty finding received in the last 30 days: GuardDuty may be off, or the aws.guardduty EventBridge rule absent.")
-	}
+	set(detect.NeedGuardDuty, gs, gr)
 	st, reason := awsranges.State(now)
 	set(detect.NeedAWSRanges, st, reason)
 	return f, nil
@@ -259,14 +272,7 @@ func RuleCoverageList(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 	if err != nil {
 		return nil, err
 	}
-	m := ruleCoverageFrom(f, is, ir)
-	out := make([]RuleCoverage, 0, len(detect.All))
-	for _, id := range detect.All {
-		if c, ok := m[id]; ok {
-			out = append(out, c)
-		}
-	}
-	return out, nil
+	return ruleCoverageOrdered(ruleCoverageFrom(f, is, ir)), nil
 }
 
 // DetectionRulesCapabilities is /capabilities' detection_rules block:
@@ -274,16 +280,20 @@ func RuleCoverageList(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 // schema verifies.
 func DetectionRulesCapabilities(ctx context.Context, db *gorm.DB, ws uuid.UUID) map[string]any {
 	ok, reason := AgentAlertsStatus(db)
+	// Rule states are computed from the evidence store (170): without it the
+	// block is unavailable with that reason, never available with no rules
+	// (SecOps A2).
+	if evOK, evReason := AgentEvidenceStatus(db); ok && !evOK {
+		ok, reason = false, evReason
+	}
 	out := map[string]any{"available": ok, "reason": nullable(reason), "rules": []RuleCoverage{}}
 	if !ok || ws == uuid.Nil {
 		return out
 	}
-	if ok, _ := AgentEvidenceStatus(db); !ok {
-		return out
-	}
 	rules, err := RuleCoverageList(ctx, db, ws, time.Now().UTC())
 	if err != nil {
-		out["reason"] = fmt.Sprintf("rule coverage could not be read: %v", err)
+		// Never available with no rules: a failed read reads unavailable.
+		out["available"], out["reason"] = false, fmt.Sprintf("rule coverage could not be read: %v", err)
 		return out
 	}
 	out["rules"] = rules
