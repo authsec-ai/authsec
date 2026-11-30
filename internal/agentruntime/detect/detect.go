@@ -4,9 +4,16 @@
 // baseline the caller loads and persists. Nothing here reads a database, a
 // clock or the network; the caller passes "now".
 //
-// The caller decides who is evaluated (identities labelled AI workload,
-// suggested agent or agent), deduplicates findings into alerts and delivers
-// them (services/agent_runtime_alerts.go).
+// The caller evaluates EVERY principal an event resolves to (SPEC-authsec-
+// iga-backend §6.5.1: the AI-only gate is gone; labels are context), passes
+// what it knows about the subject in an EvalContext (EvaluateCtx),
+// deduplicates findings into alerts and delivers them
+// (services/agent_runtime_alerts.go). D1, D6 and D8 stay AI-only: reading a
+// secret is routine for an application and a signal for an agent, and D6 / D8
+// are about model use. Every other rule runs for every principal.
+//
+// The R-* rules (rules.go) are §6.5.3's; their state per key or session lives
+// in Baseline windows (persisted by the caller in agent_detect_state).
 //
 // Learning (the "first run must not flood" rule). The "never seen"
 // detections -- D6's new model, D7's new role and D8's new source IP or
@@ -41,10 +48,49 @@ const (
 	D6 ID = "D6" // new model or volume spike
 	D7 ID = "D7" // new role assumption
 	D8 ID = "D8" // model call from an unexpected place
+
+	// COV01 is the coverage alert "a source fell silent" (SPEC-secops W1).
+	// It is raised by the coverage worker, never by Evaluate, so it is not in
+	// All (which the per-event detections and their settings range over).
+	COV01 ID = "COV-01"
+
+	// USAGE02 (outside use: a provider key used in a minute neither the
+	// gateway nor any estate lookup or flow explains) and USAGE03 (bypass:
+	// estate traffic to a provider in a minute the gateway saw no call) are
+	// raised by the usage reconciliation (SPEC-secops W6), never by
+	// Evaluate, so they are not in All. Both are signals (W3 clustering).
+	USAGE02 ID = "USAGE-02"
+	USAGE03 ID = "USAGE-03"
 )
 
-// All lists every detection, in order.
-var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8}
+// SecOps C4 rules (SPEC-authsec-iga-backend §6.5.3; rules.go).
+const (
+	RRefusedSweep    ID = "R-REFUSED-SWEEP"
+	RLogSecretSearch ID = "R-LOG-SECRET-SEARCH"
+	RSecretSweep     ID = "R-SECRET-SWEEP"
+	RCognitoChain    ID = "R-COGNITO-CHAIN"
+	RAnonS3          ID = "R-ANON-S3"
+	RWriteDelete     ID = "R-WRITE-DELETE"
+	RRhythm          ID = "R-RHYTHM"
+	RFastPivot       ID = "R-FAST-PIVOT"
+	RKeyNewPlace     ID = "R-KEY-NEW-PLACE"
+	ROffAWSRoleCreds ID = "R-OFF-AWS-ROLE-CREDS"
+	RXAccount        ID = "R-XACCOUNT"
+	RModelThenAct    ID = "R-MODEL-THEN-ACT"
+	RIndicator       ID = "R-INDICATOR"
+	// RGuardDuty is raised by the GuardDuty ingest
+	// (services/agent_guardduty.go), never by Evaluate; it is in All so the
+	// rule settings (switch, severity) cover it.
+	RGuardDuty ID = "R-GUARDDUTY"
+)
+
+// All lists every detection the rule settings range over, in order.
+var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain,
+	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
+	RIndicator, RGuardDuty}
+
+// AIOnly reports whether id runs only for AI-labelled subjects (D1, D6, D8).
+func AIOnly(id ID) bool { return id == D1 || id == D6 || id == D8 }
 
 // Valid reports whether id is a known detection.
 func Valid(id ID) bool {
@@ -56,21 +102,70 @@ func Valid(id ID) bool {
 	return false
 }
 
-// Severities.
+// Severities. No detection raises SeverityLow itself; a workspace's rules
+// may set it as a detection's severity (services' alert settings).
 const (
 	SeverityHigh   = "high"
 	SeverityMedium = "medium"
+	SeverityLow    = "low"
 )
 
 // SeverityRank orders severities (higher is worse); unknown is 0.
 func SeverityRank(s string) int {
 	switch s {
 	case SeverityHigh:
-		return 2
+		return 3
 	case SeverityMedium:
+		return 2
+	case SeverityLow:
 		return 1
 	}
 	return 0
+}
+
+// ValidSeverity reports whether s is a known severity.
+func ValidSeverity(s string) bool { return SeverityRank(s) > 0 }
+
+// DefaultSeverity is the highest severity id raises on its own (D1 and D4
+// raise medium for some calls, high for others; R-GUARDDUTY takes the
+// finding's, at most high).
+func DefaultSeverity(id ID) string {
+	switch id {
+	case D1, D2, D3, D4, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain, RFastPivot,
+		ROffAWSRoleCreds, RXAccount, RModelThenAct, RIndicator, RGuardDuty:
+		return SeverityHigh
+	}
+	return SeverityMedium
+}
+
+// HarmfulOnSuccess reports whether id records a harmful outcome that
+// SUCCEEDED: D1 (a secret was read), D2 (credentials were created), D3 (IAM
+// was changed), D4 (logging was weakened) and D7 (a new role was assumed)
+// fire only on a call that succeeded (Evaluate's success gate), so every
+// event they cite is a success. D5 counts refused calls (attempts); D6 and
+// D8 flag unusual but permitted model use, not a harmful outcome.
+//
+// DECISION (SecOps P6): an alert suppression never silences a harmful
+// outcome that succeeded, so suppressions may not name these detections,
+// and SucceededHarm guards the alert path as well.
+//
+// C4 adds R-SECRET-SWEEP (secrets were read), R-XACCOUNT (a role in another
+// account was assumed, or a resource shared out), R-MODEL-THEN-ACT (the
+// sensitive action succeeded) and R-COGNITO-CHAIN (the sign-up's credentials
+// made calls that succeeded): each fires only on a successful call.
+func HarmfulOnSuccess(id ID) bool {
+	switch id {
+	case D1, D2, D3, D4, D7, RSecretSweep, RXAccount, RModelThenAct, RCognitoChain:
+		return true
+	}
+	return false
+}
+
+// SucceededHarm reports whether finding f on event e records a harmful
+// outcome that succeeded: a HarmfulOnSuccess detection on a call that
+// returned no error.
+func SucceededHarm(f Finding, e agentruntime.Event) bool {
+	return HarmfulOnSuccess(f.Detection) && e.ErrorCode == "" && !e.AuthorizationDenied
 }
 
 // Name is a detection's short title, as the console and Slack show it.
@@ -92,6 +187,40 @@ func Name(id ID) string {
 		return "New role assumption"
 	case D8:
 		return "Model call from an unexpected place"
+	case RRefusedSweep:
+		return "Swept services: attempted and refused"
+	case RLogSecretSearch:
+		return "Searched logs for secrets"
+	case RSecretSweep:
+		return "Listed secrets, then read several"
+	case RCognitoChain:
+		return "New Cognito sign-up's credentials made AWS calls"
+	case RAnonS3:
+		return "Anonymous S3 read"
+	case RWriteDelete:
+		return "Wrote then deleted the same object"
+	case RRhythm:
+		return "Machine-paced calls"
+	case RFastPivot:
+		return "New credential used within minutes from a new place"
+	case RKeyNewPlace:
+		return "Long-term key used from a new place"
+	case ROffAWSRoleCreds:
+		return "Instance or task role credentials used outside AWS"
+	case RXAccount:
+		return "Cross-account access"
+	case RModelThenAct:
+		return "Model call followed by a new sensitive action"
+	case RIndicator:
+		return "Matched a known attacker indicator"
+	case RGuardDuty:
+		return "GuardDuty finding"
+	case COV01:
+		return "Source silent"
+	case USAGE02:
+		return "Provider key used outside AuthSec's view"
+	case USAGE03:
+		return "Model provider reached around the gateway"
 	}
 	return string(id)
 }
@@ -117,6 +246,56 @@ type Config struct {
 	BaselineMinHours int
 	// LearningPeriod: see the package comment.
 	LearningPeriod time.Duration
+	// Thresholds of the C4 rules (n and minutes), by rule; absent = the
+	// rule's default (ParamSpecs).
+	Thresholds map[ID]Threshold
+}
+
+// Threshold is one rule's n (a count) and minutes (a window).
+type Threshold struct {
+	N       int
+	Minutes int
+}
+
+// ParamSpec says which thresholds a rule takes and their defaults
+// (SPEC-authsec-iga-backend §6.5.3 table).
+type ParamSpec struct {
+	N, Minutes, K           bool
+	DefN, DefMinutes        int
+	DefK                    float64
+	MaxN, MaxMinutes        int
+}
+
+// ParamSpecs are the rules that take thresholds. A rule not listed takes
+// none. For every listed rule a higher n or a shorter window matches less
+// (agentAlertLoosening treats both as loosening).
+var ParamSpecs = map[ID]ParamSpec{
+	D5:            {N: true, Minutes: true, DefN: DefaultDenialBurst, DefMinutes: int(DefaultDenialWindow / time.Minute), MaxN: 1000, MaxMinutes: 1440},
+	D6:            {K: true, DefK: DefaultSpikeFactor},
+	RRefusedSweep: {N: true, Minutes: true, DefN: 5, DefMinutes: 10, MaxN: 100, MaxMinutes: 1440},
+	RSecretSweep:  {N: true, Minutes: true, DefN: 3, DefMinutes: 15, MaxN: 1000, MaxMinutes: 1440},
+	RCognitoChain: {Minutes: true, DefMinutes: 30, MaxMinutes: 1440},
+	RWriteDelete:  {Minutes: true, DefMinutes: 5, MaxMinutes: 1440},
+	RRhythm:       {N: true, DefN: 3, MaxN: 100},
+	RFastPivot:    {Minutes: true, DefMinutes: 2, MaxMinutes: 60},
+	RModelThenAct: {Minutes: true, DefMinutes: 10, MaxMinutes: 1440},
+}
+
+// threshold is id's effective threshold under c.
+func (c Config) threshold(id ID) Threshold {
+	spec := ParamSpecs[id]
+	t := c.Thresholds[id]
+	if t.N < 1 {
+		t.N = spec.DefN
+	}
+	if t.Minutes < 1 {
+		t.Minutes = spec.DefMinutes
+	}
+	return t
+}
+
+func (c Config) window(id ID) time.Duration {
+	return time.Duration(c.threshold(id).Minutes) * time.Minute
 }
 
 // Defaults (spec §10, Q7).
@@ -182,7 +361,33 @@ const (
 	// KindObserved is one row per identity (key ""): first_seen is when
 	// AuthSec first observed it -- the start of its learning period.
 	KindObserved = "observed"
+
+	// Per-identity (and so per-agent) baselines of SPEC-authsec-iga-backend
+	// §6.4: first-seen action ("service:Name"), resource, destination
+	// ("account/region"), IP, network (the ASN stand-in, NetworkOf) and
+	// user-agent family (UAFamily); only successful calls the principal made
+	// itself teach them.
+	KindAction   = "action"
+	KindResource = "resource"
+	KindDest     = "dest"
+	KindIPAny    = "ip_any"
+	KindNet      = "net"
+	KindUA       = "ua"
+	// Per long-term key ("AKIA..|<value>"): network and user-agent family,
+	// and when AuthSec first observed the key (key = the key id).
+	KindKeyNet      = "key_net"
+	KindKeyUA       = "key_ua"
+	KindKeyObserved = "key_observed"
+	// KindXAccount: other accounts this identity reached ("assume:<acct>",
+	// "from:<acct>", "into:<acct>") for R-XACCOUNT.
+	KindXAccount = "xacct"
+	// KindPassRole: roles this identity passed to a service (D3 widened).
+	KindPassRole = "passrole"
 )
+
+// SeenKinds are the baseline kinds that are sets of seen keys.
+var SeenKinds = []string{KindModel, KindRole, KindIP, KindRegion, KindAction, KindResource, KindDest, KindIPAny,
+	KindNet, KindUA, KindKeyNet, KindKeyUA, KindXAccount, KindPassRole}
 
 // HourKey is the hourly bucket key of t.
 func HourKey(t time.Time) string { return t.UTC().Truncate(time.Hour).Format(time.RFC3339) }
@@ -209,13 +414,38 @@ type Baseline struct {
 	hourly  map[int64]int // unix hour -> model calls
 	denied  map[int64]int // unix minute -> denials
 	changes map[[2]string]*Change
+
+	// keyObserved: when AuthSec first observed each long-term key.
+	keyObserved map[string]time.Time
+	// windows: the R-* rules' state per key or session (SessionKey) and for
+	// the identity as a whole ("*"); dirty marks the ones to persist.
+	windows map[string]*Window
+	dirty   map[string]bool
 }
 
 // NewBaseline is an empty baseline for an identity first observed at
 // observedSince.
 func NewBaseline(observedSince time.Time) *Baseline {
 	return &Baseline{ObservedSince: observedSince, seen: map[string]map[string]bool{},
-		hourly: map[int64]int{}, denied: map[int64]int{}, changes: map[[2]string]*Change{}}
+		hourly: map[int64]int{}, denied: map[int64]int{}, changes: map[[2]string]*Change{},
+		keyObserved: map[string]time.Time{}, windows: map[string]*Window{}, dirty: map[string]bool{}}
+}
+
+// KnowKey records when a long-term key was first observed (stored
+// key_observed row).
+func (b *Baseline) KnowKey(key string, first time.Time) { b.keyObserved[key] = first }
+
+// keyLearning reports whether key is in its learning period at now, noting
+// its first observation when it is new.
+func (b *Baseline) keyLearning(cfg Config, key string, at, now time.Time) bool {
+	first, ok := b.keyObserved[key]
+	if !ok {
+		first = now
+		b.keyObserved[key] = first
+		c := &Change{Kind: KindKeyObserved, Key: key, First: now, Last: at}
+		b.changes[[2]string{KindKeyObserved, key}] = c
+	}
+	return now.Sub(first) < cfg.normalised().LearningPeriod
 }
 
 // Know records a stored "seen" key (model, role, ip, region).
@@ -335,20 +565,39 @@ type Finding struct {
 	Detail string
 }
 
-// Evaluate runs every detection on e for one identity, updating b (learning
-// and counters) whether or not a detection is enabled. Call it in event-time
-// order. now is the wall clock (learning period only).
+// Evaluate runs every detection on e for an AI-labelled identity (the
+// pre-C4 behaviour: EvaluateCtx with AI set). Call it in event-time order.
 func Evaluate(cfg Config, b *Baseline, e agentruntime.Event, now time.Time) []Finding {
+	return EvaluateCtx(cfg, b, e, now, EvalContext{AI: true})
+}
+
+// EvaluateCtx runs every detection on e for one principal, updating b
+// (learning, counters and rule windows) whether or not a detection is
+// enabled. Call it in event-time order. now is the wall clock (learning
+// periods only). x says what the caller knows about the subject.
+func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x EvalContext) []Finding {
 	cfg = cfg.normalised()
 	var out []Finding
 	add := func(id ID, sev, detail string) {
-		if cfg.Enabled(id) {
+		if cfg.Enabled(id) && (!AIOnly(id) || x.AI) {
 			out = append(out, Finding{Detection: id, Severity: sev, Detail: detail})
 		}
+	}
+	// DECISION C4-3: AuthSec's own roles (discovery, enforcement,
+	// remediation) raise nothing and teach no baseline: they act on the
+	// workspace's instruction and are audited in AuthSec's own log.
+	if x.AuthSecOwn {
+		return nil
 	}
 	learning := b.Learning(cfg, now)
 	at := e.EventTime.UTC()
 	success := e.ErrorCode == "" && e.IsAPICall()
+	self := e.InvokedBy == ""
+	r := &ruleRun{cfg: cfg, b: b, e: e, now: now, at: at, x: x, learning: learning, add: add, success: success, self: self}
+
+	// Baselines (§6.4) first: the first-seen rules below read whether this
+	// call is new.
+	r.learnPlaces()
 
 	if success {
 		if sev, ok := SecretRead(e); ok {
@@ -357,9 +606,13 @@ func Evaluate(cfg Config, b *Baseline, e agentruntime.Event, now time.Time) []Fi
 		if CreatesCredentials(e) {
 			add(D2, SeverityHigh, api(e))
 		}
+		if UnauthenticatedCognitoCredentials(e) {
+			add(D2, SeverityHigh, api(e)+" for an unauthenticated identity")
+		}
 		if ChangesIAM(e) {
 			add(D3, SeverityHigh, api(e))
 		}
+		r.widenedD3()
 		if sev, ok := WeakensLogging(e); ok {
 			add(D4, sev, api(e))
 		}
@@ -428,6 +681,9 @@ func Evaluate(cfg Config, b *Baseline, e agentruntime.Event, now time.Time) []Fi
 			add(D5, SeverityMedium, fmt.Sprintf("%d authorization denials within %d minutes (last: %s)", n, minutes, api(e)))
 		}
 	}
+
+	// The C4 rules (rules.go).
+	r.run()
 	return out
 }
 
@@ -499,11 +755,24 @@ var iamChangeCalls = map[string]bool{
 	"PutRolePolicy": true, "PutUserPolicy": true, "PutGroupPolicy": true,
 	"UpdateAssumeRolePolicy": true, "CreateRole": true, "CreatePolicyVersion": true,
 	"SetDefaultPolicyVersion": true, "AddRoleToInstanceProfile": true,
+	// SPEC-authsec-iga-backend §6.5.2: new IAM users and groups and their
+	// passwords always raise D3.
+	"CreateUser": true, "CreateGroup": true, "AddUserToGroup": true, "CreateLoginProfile": true,
 }
 
-// ChangesIAM is D3.
+// ChangesIAM is D3's IAM part (always raised). The Lambda and PassRole-use
+// part is ruleRun.widenedD3 (raised on the identity's first such call).
 func ChangesIAM(e agentruntime.Event) bool {
 	return e.EventSource == "iam.amazonaws.com" && iamChangeCalls[e.EventName]
+}
+
+// UnauthenticatedCognitoCredentials is D2's widening (§6.5.2):
+// cognito-identity GetCredentialsForIdentity for an identity that named no
+// logins (an unauthenticated, guest identity). UNVERIFIED: how CloudTrail
+// records the call and whether it keeps the logins key (§5.2 confirm row).
+func UnauthenticatedCognitoCredentials(e agentruntime.Event) bool {
+	return e.EventSource == "cognito-identity.amazonaws.com" && e.EventName == "GetCredentialsForIdentity" &&
+		e.RequestFacts[agentruntime.FactCognitoLogins] == "false"
 }
 
 var loggingCalls = map[string]map[string]string{

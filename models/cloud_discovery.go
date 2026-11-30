@@ -232,6 +232,10 @@ const (
 	// SensitivityFromCustomer is the customer's own classification, which
 	// outranks both.
 	SensitivityFromCustomer = "customer_classification"
+	// SensitivityFromAWSTag is the workspace's crown-jewel tag on the AWS
+	// resource itself (migration 260, C3): crown_jewel true, sensitivity high.
+	// A customer classification outranks it; a scan follows the tag.
+	SensitivityFromAWSTag = "aws_tag"
 	// SensitivityUnknown is a row collected before sources were recorded.
 	SensitivityUnknown = "unknown"
 )
@@ -304,6 +308,10 @@ const (
 	// SurfaceResourcePolicies is the per-resource GetBucketPolicy/GetKeyPolicy
 	// read; per-resource failures are counted (T3.7), never silently reached.
 	SurfaceResourcePolicies = "resource_policies"
+	// SurfaceResourceTags is the per-region Resource Groups Tagging API read
+	// of the workspace's crown-jewel tag (C3). Bonus evidence: it gates no
+	// reconciliation, and only a complete read clears a tag's classification.
+	SurfaceResourceTags = "resource_tags"
 	// SurfaceOrganizations is AWS Organizations and SCPs, which AuthSec does
 	// not collect. Always reported unsupported (§1.2, §1.4, T3.8), so coverage
 	// can say what that prevents instead of staying silent about it.
@@ -1419,6 +1427,15 @@ type CloudResource struct {
 	// high-sensitivity service list". Empty for low.
 	SensitivityReason string `json:"sensitivity_reason" gorm:"not null;default:''"`
 
+	// Classification beyond sensitivity (179): crown jewel, data category and
+	// residency, from the resource's tags (provider_metadata) or a person
+	// (customer_classification; ClassifiedBy/At are set only then).
+	CrownJewel   bool       `json:"crown_jewel" gorm:"not null;default:false"`
+	DataCategory string     `json:"data_category" gorm:"not null;default:''"`
+	Residency    string     `json:"residency" gorm:"not null;default:''"`
+	ClassifiedBy *uuid.UUID `json:"classified_by,omitempty" gorm:"type:uuid"`
+	ClassifiedAt *time.Time `json:"classified_at,omitempty"`
+
 	LastSeenGeneration int       `json:"last_seen_generation" gorm:"not null;default:0"`
 	FirstSeenAt        time.Time `json:"first_seen_at" gorm:"not null;default:now()"`
 	LastSeenAt         time.Time `json:"last_seen_at" gorm:"not null;default:now()"`
@@ -1618,6 +1635,11 @@ type AWSWorkloadAttrs struct {
 	VPCSecurityGroupIDs []string `json:"vpc_security_group_ids,omitempty"`
 	// FoundationModel is the Bedrock agent's model id.
 	FoundationModel string `json:"foundation_model,omitempty"`
+	// ArtifactDigest, ArtifactVersion and Deployer describe the running
+	// version (awsdiscovery.Workload): agent instances are written from them.
+	ArtifactDigest  string `json:"artifact_digest,omitempty"`
+	ArtifactVersion string `json:"artifact_version,omitempty"`
+	Deployer        string `json:"deployer,omitempty"`
 	// Status is the provider's own lifecycle string, verbatim.
 	Status string `json:"status,omitempty"`
 	// UnresolvedRoleARN records a role the workload names that this scan could
@@ -1641,6 +1663,69 @@ type AWSWorkloadAttrs struct {
 	// replaced by an empty one.
 	GatewayTargets    []AWSGatewayTarget `json:"gateway_targets,omitempty"`
 	TargetsIncomplete bool               `json:"targets_incomplete,omitempty"`
+
+	// Managed agent configuration (SecOps C2, SPEC-authsec-iga-backend.md
+	// §6.2; awsdiscovery/bedrock_config.go). Bedrock agents: guardrail,
+	// session TTL, orchestration, action groups (tools) and knowledge bases.
+	// AgentConfigCollected: the action group and knowledge base lists were
+	// read this run, so an absent list is "none", not unknown. A list whose
+	// read failed is flagged *_incomplete and the previous list is kept
+	// (workloadAttrsMerge). Never an instruction, a prompt or a schema body.
+	AgentConfigCollected          bool                    `json:"agent_config_collected,omitempty"`
+	AgentIdleSessionTTLSeconds    int32                   `json:"agent_idle_session_ttl_seconds,omitempty"`
+	AgentGuardrailID              string                  `json:"agent_guardrail_id,omitempty"`
+	AgentGuardrailVersion         string                  `json:"agent_guardrail_version,omitempty"`
+	AgentOrchestrationType        string                  `json:"agent_orchestration_type,omitempty"`
+	AgentCollaboration            string                  `json:"agent_collaboration,omitempty"`
+	AgentActionGroups             []AWSAgentActionGroup   `json:"agent_action_groups,omitempty"`
+	AgentActionGroupsIncomplete   bool                    `json:"agent_action_groups_incomplete,omitempty"`
+	AgentKnowledgeBases           []AWSAgentKnowledgeBase `json:"agent_knowledge_bases,omitempty"`
+	AgentKnowledgeBasesIncomplete bool                    `json:"agent_knowledge_bases_incomplete,omitempty"`
+	// AgentConfigErrors are "<call> <AWS code>" per configuration call that
+	// failed this run (DECISION C2-2: the agent's, never its surface's).
+	AgentConfigErrors []string `json:"agent_config_errors,omitempty"`
+
+	// AgentCore runtimes: network mode, protocol, inbound authorizer, the
+	// workload identity, and the gateways the runtime's environment names
+	// (ids only, DECISION C2-3).
+	RuntimeConfigCollected     bool     `json:"runtime_config_collected,omitempty"`
+	RuntimeNetworkMode         string   `json:"runtime_network_mode,omitempty"`
+	RuntimeProtocol            string   `json:"runtime_protocol,omitempty"`
+	RuntimeWorkloadIdentityARN string   `json:"runtime_workload_identity_arn,omitempty"`
+	RuntimeInboundAuth         string   `json:"runtime_inbound_auth,omitempty"`
+	RuntimeGatewayIDs          []string `json:"runtime_gateway_ids,omitempty"`
+}
+
+// AWSAgentActionGroup is one Bedrock agent action group: a tool. The schema's
+// source kind and function names only, never its body.
+type AWSAgentActionGroup struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	State             string   `json:"state"`
+	Executor          string   `json:"executor"`
+	ExecutorLambdaARN string   `json:"executor_lambda_arn"`
+	SchemaSource      string   `json:"schema_source"`
+	FunctionNames     []string `json:"function_names"`
+	ParentSignature   string   `json:"parent_signature"`
+	DetailError       string   `json:"detail_error"`
+}
+
+// AWSAgentKnowledgeBase is one knowledge base a Bedrock agent is associated
+// with.
+type AWSAgentKnowledgeBase struct {
+	ID                   string   `json:"id"`
+	AgentState           string   `json:"agent_state"`
+	ARN                  string   `json:"arn"`
+	Name                 string   `json:"name"`
+	Status               string   `json:"status"`
+	Type                 string   `json:"type"`
+	StorageType          string   `json:"storage_type"`
+	RoleARN              string   `json:"role_arn"`
+	DataSourceTypes      []string `json:"data_source_types"`
+	DataSourceCount      int      `json:"data_source_count"`
+	DataSourcesTruncated bool     `json:"data_sources_truncated"`
+	DataSourcesError     string   `json:"data_sources_error"`
+	DetailError          string   `json:"detail_error"`
 }
 
 // AWSGatewayTarget is one AgentCore gateway target: id, name, status and type

@@ -614,6 +614,8 @@ func TestADSyncController_syncUserToDatabase(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db := setupADTestDB(t)
 			workspaceID := uuid.New()
+			// users.workspace_id references workspaces (fk_users_tenancy_ws).
+			require.NoError(t, db.Exec(`INSERT INTO workspaces (id, name) VALUES (?, ?)`, workspaceID, "ad-sync-test").Error)
 			clientID := uuid.New()
 			projectID := uuid.New()
 
@@ -702,6 +704,8 @@ func TestADSyncController_syncAgentUserToDatabase(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db := setupADTestDB(t)
 			workspaceID := uuid.New()
+			// users.workspace_id references workspaces (fk_users_tenancy_ws).
+			require.NoError(t, db.Exec(`INSERT INTO workspaces (id, name) VALUES (?, ?)`, workspaceID, "ad-sync-test").Error)
 			clientID := uuid.New()
 			projectID := uuid.New()
 

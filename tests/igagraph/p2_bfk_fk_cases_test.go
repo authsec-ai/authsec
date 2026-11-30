@@ -519,4 +519,71 @@ var bfkCases = []bfkCase{
 			"resource_id", w.A.id("res"), "integration_id", w.A.id("integ"),
 			"last_confirmed_scan_run_id", p.id("iscan"))
 	}},
+	// ---------------- PR #110 (SecOps) -------------------------------------
+	// Tables new in PR #110 get cases; the agent runtime's tables already on
+	// authsec-staging are in b9_staging_exemptions.txt instead (AS-199).
+	// 170 (W1)
+	{fk: "agent_ingest_secret_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.ingestSecret("connector_id", p.conn)
+	}},
+	// 200-201 (W9)
+	bfkAnchorCase("iga_snapshot_workspace_id_fkey", (*bfkSide).snapshot),
+	bfkAnchorCase("iga_snapshot_day_workspace_id_fkey", (*bfkSide).snapshotDay),
+	bfkAnchorCase("iga_snapshot_hold_workspace_id_fkey", (*bfkSide).snapshotHold),
+	bfkAnchorCase("iga_snapshot_setting_workspace_id_fkey", (*bfkSide).snapshotSetting),
+	bfkAnchorCase("iga_history_approval_workspace_id_fkey", (*bfkSide).historyApproval),
+	bfkAnchorCase("iga_export_workspace_id_fkey", (*bfkSide).export),
+	{fk: "iga_export_approval_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.export("approval_id", p.id("happr"))
+	}},
+	// 178 (W7) and 245
+	{fk: "iga_agent_instances_agent_ref_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.agentInstance("agent_ref", p.id("w7agent"))
+	}},
+	// 245: the identity an instance acts as is a collection fact (B20).
+	{fk: "iga_agent_instances_cloud_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.agentInstance("connector_id", w.A.conn, "cloud_identity_id", p.id("cuser"))
+	}},
+	// 245: a released hold names the approval that released it.
+	{fk: "iga_snapshot_hold_release_approval_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.snapshotHold("release_approval_id", p.id("happr"))
+	}},
+	// 230 (W8)
+	bfkAnchorCase("cloud_remediation_binding_workspace_id_fkey", (*bfkSide).remediationBinding),
+	{fk: "cloud_remediation_binding_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.remediationBinding("connector_id", p.conn)
+	}},
+	// ---------------- SecOps batch 3 ---------------------------------------
+	// 265 (C6): Cognito inventory
+	bfkAnchorCase("cloud_cognito_user_pool_workspace_id_fkey", (*bfkSide).cognitoUserPool),
+	{fk: "cloud_cognito_user_pool_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoUserPool("connector_id", p.conn)
+	}},
+	bfkAnchorCase("cloud_cognito_identity_pool_workspace_id_fkey", (*bfkSide).cognitoIdentityPool),
+	{fk: "cloud_cognito_identity_pool_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoIdentityPool("connector_id", p.conn)
+	}},
+	bfkAnchorCase("cloud_cognito_identity_pool_role_workspace_id_fkey", (*bfkSide).cognitoPoolRole),
+	{fk: "cloud_cognito_identity_pool_role_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("connector_id", p.conn)
+	}},
+	{fk: "cloud_cognito_identity_pool_role_pool_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("identity_pool_row_id", p.id("cip"))
+	}},
+	// 296: the role's identity is a collection fact (B20).
+	{fk: "cloud_cognito_identity_pool_role_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.cognitoPoolRole("identity_id", p.id("cuser"))
+	}},
+	// 266 (C6): S3 public posture and the exposure scan's state
+	bfkAnchorCase("cloud_s3_public_access_workspace_id_fkey", (*bfkSide).s3PublicAccess),
+	{fk: "cloud_s3_public_access_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.s3PublicAccess("connector_id", p.conn)
+	}},
+	{fk: "exposure_scan_state_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.exposureScanState("connector_id", p.conn)
+	}},
+	// 300 (a4-console): write recovery. Its only reference is the workspace
+	// anchor: the actor is text (a user id or an automation subject, kept
+	// after the user is gone, as bfkActor), and the operation names no row.
+	bfkAnchorCase("iga_operation_workspace_id_fkey", (*bfkSide).operation),
 }

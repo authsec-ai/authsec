@@ -207,13 +207,13 @@ func enqueueAgentAlertDeliveries(tx *gorm.DB, ws, alertID uuid.UUID, st AgentAle
 /*                                   Slack                                    */
 /* ------------------------------------------------------------------------- */
 
-// AgentAlertConsoleLink is the console URL an alert links to ("" without a
-// base URL): the console's alert page.
-func AgentAlertConsoleLink(alertID uuid.UUID) string {
+// AgentAlertConsoleLink is the console URL an alert of workspace ws links to
+// ("" without a console origin; console_link.go): the console's alert page.
+func AgentAlertConsoleLink(ws, alertID uuid.UUID) string {
 	if alertID == uuid.Nil {
 		return ""
 	}
-	return govConsoleLink("/iga/agent-runtime/alerts/" + alertID.String())
+	return govConsoleLink(ws, "/iga/agent-runtime/alerts/"+alertID.String())
 }
 
 func renderAgentAlertNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.UUID) (*GovNotice, error) {
@@ -227,7 +227,7 @@ func renderAgentAlertNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.U
 		return nil, GovNotifyPermanent(errors.New("the alert no longer exists"))
 	}
 	a := rows[0]
-	link := AgentAlertConsoleLink(a.ID)
+	link := AgentAlertConsoleLink(a.WorkspaceID, a.ID)
 	title := fmt.Sprintf("AuthSec alert (%s): %s", a.Severity, a.Title)
 	lines := []string{
 		fmt.Sprintf("Detection %s: %s", a.Detection, detect.Name(detect.ID(a.Detection))),
@@ -324,7 +324,7 @@ func BuildAgentAlertSIEMPayload(a AgentAlert, deliveryID string, now time.Time) 
 		Alert: AgentAlertSIEMAlert{ID: a.ID, WorkspaceID: a.WorkspaceID, ConnectorID: a.ConnectorID, IdentityID: a.IdentityID,
 			WorkloadIDs: wl, SubjectLabel: a.SubjectLabel, SubjectName: a.SubjectName, Detection: a.Detection,
 			DetectionName: detect.Name(detect.ID(a.Detection)), Severity: a.Severity, Title: a.Title, State: a.State,
-			FirstSeen: a.FirstSeen.UTC(), LastSeen: a.LastSeen.UTC(), EventCount: a.EventCount, Link: AgentAlertConsoleLink(a.ID)},
+			FirstSeen: a.FirstSeen.UTC(), LastSeen: a.LastSeen.UTC(), EventCount: a.EventCount, Link: AgentAlertConsoleLink(a.WorkspaceID, a.ID)},
 		Evidence: refs})
 }
 
@@ -599,7 +599,8 @@ func (d *AgentAlertDeliverer) Purge(ctx context.Context) error {
 	// TENANT-EXEMPT: retention runs across workspaces (no request tenant) and lists workspace ids only; each workspace is purged in its own workspace_id-bound transaction.
 	if err := d.db.WithContext(ctx).Raw(`SELECT workspace_id FROM agent_alert
 	                                  UNION SELECT workspace_id FROM agent_alert_baseline WHERE kind IN ('hourly', 'denied')
-	                                  UNION SELECT workspace_id FROM agent_alert_event_seen`).Scan(&wss).Error; err != nil {
+	                                  UNION SELECT workspace_id FROM agent_alert_event_seen
+	                                  UNION SELECT workspace_id FROM agent_detect_state`).Scan(&wss).Error; err != nil {
 		return err
 	}
 	var first error
@@ -639,6 +640,10 @@ func (d *AgentAlertDeliverer) purgeWorkspace(ctx context.Context, ws uuid.UUID) 
 		if err := tx.Exec(`DELETE FROM agent_alert_baseline WHERE workspace_id = ? AND kind IN ('hourly', 'denied') AND last_seen < ?`, ws, short).Error; err != nil {
 			return err
 		}
-		return tx.Exec(`DELETE FROM agent_alert_event_seen WHERE workspace_id = ? AND seen_at < ?`, ws, short).Error
+		if err := tx.Exec(`DELETE FROM agent_alert_event_seen WHERE workspace_id = ? AND seen_at < ?`, ws, short).Error; err != nil {
+			return err
+		}
+		// SecOps C4: expired rule windows and chain rows.
+		return tx.Exec(`DELETE FROM agent_detect_state WHERE workspace_id = ? AND expires_at < ?`, ws, now).Error
 	})
 }

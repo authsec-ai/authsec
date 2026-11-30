@@ -79,6 +79,9 @@ ALLOWED_SHARED=(
   "cloud_policy_document:r"
   "cloud_resource_policy_coverage:r"
   "cloud_resource_policy_observation:r"
+  # IAM policies (035), read by W9 history's daily
+  # snapshot of who holds which policy. Collected model, read-only.
+  "cloud_policy:r"
   # The Azure collected model the Azure projection (internal/azuregraph) and
   # its graph reads READ: Azure RBAC role assignments and Entra app
   # permissions are cloud_permission rows, app and service-principal
@@ -104,6 +107,43 @@ ALLOWED_SHARED=(
   # inference and its decision routes (services/agent_runtime_*.go).
   "agent_suggestion:rw"
   "agent_finding:rw"
+
+  # W7 agent identity (177, 178, 181; SecOps backend-upgrade spec): the one
+  # agent record the IGA serves at /api/iga/v1/agent-identities, aliased from
+  # iga_workload / iga_agents / discovered_agents, and the responder groups
+  # that decide for it. Not legacy coupling: these tables and the IGA estate
+  # reference each other in the schema (iga_agent_instances.agent_ref FKs
+  # agent; agent_alias points at iga_workload / iga_agents rows), so a move of
+  # IGA to its own database takes them along. Written only by the identity
+  # code (services/agent_identity*.go, agent_hygiene.go, agent_instances.go,
+  # responder_groups.go); everything else reaches them through those Go
+  # functions (e.g. agentsByExecutionRole), not SQL.
+  "agent:rw"
+  "agent_alias:rw"
+  "agent_purpose_version:rw"
+  "agent_risk_class:rw"
+  "agent_pending_change:rw"
+  "agent_deployer:rw"
+  "agent_hygiene_finding:rw"
+  "responder_group:rw"
+  "responder_group_member:rw"
+  "responder_group_scope:rw"
+
+  # The agent runtime's alert / case / containment / coverage record (147,
+  # 150, 151, 155, 164, 170, 186), READ by W9 history (iga_history_*.go) for
+  # its metrics (time to detect / contain, outcomes, coverage) and snapshots
+  # (alert settings, rule versions). Same family as agent_suggestion and
+  # agent_finding above; read-only here, written by services/agent_runtime_*.go
+  # and agent_coverage.go, which name no iga_* table in SQL.
+  "agent_alert:r"
+  "agent_alert_setting:r"
+  "agent_detection_rule_version:r"
+  "agent_case:r"
+  "agent_case_alert:r"
+  "agent_containment:r"
+  "agent_activity_event:r"
+  "agent_capability_state:r"
+  "cloud_trail_cursor:r"
 
   # The GitHub / Kubernetes collected model: discovery sources and their scan
   # runs (the IaC source FK, the connections view) and the repository / k8s

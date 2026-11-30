@@ -21,6 +21,11 @@ services/agent_runtime_contain.go
 services/agent_runtime_contain_job.go
 services/agent_runtime_contain_model.go
 services/agent_runtime_contain_verify.go
+services/agent_runtime_contain_holds.go
+services/agent_runtime_contain_levels.go
+services/agent_runtime_contain_probe.go
+services/agent_runtime_contain_scope.go
+services/agent_runtime_contain_from.go
 services/cloud_aws_iac_access.go
 services/cloud_enforcement_access_readiness.go
 services/cloud_enforcement_binding_jobs.go
@@ -117,6 +122,13 @@ controllers/platform/agent_runtime_alerts_controller.go
 services/agent_runtime_alerts.go
 services/agent_runtime_alert_delivery.go
 services/agent_runtime_alert_siem.go
+services/agent_runtime_alert_rules.go
+services/agent_runtime_alert_suppression.go
+controllers/platform/agent_runtime_cases_controller.go
+services/agent_runtime_cases.go
+services/agent_case_investigate.go
+services/agent_case_suggestions.go
+services/agent_runtime_case_log.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
 services/agent_runtime_live.go
@@ -135,3 +147,82 @@ controllers/platform/agent_gateway_pdp_controller.go
 services/agent_gateway.go
 services/agent_gateway_policy.go
 services/agent_gateway_decisions.go
+services/agent_gateway_runtime.go
+services/pending_change.go
+controllers/platform/pending_change_controller.go
+services/agent_evidence.go
+services/agent_coverage.go
+services/agent_ingest_collectors.go
+services/agent_trail_backfill.go
+services/iga_history_changes.go
+services/iga_history_metrics.go
+services/iga_history_reports.go
+services/iga_history_schema.go
+services/iga_history_snapshot.go
+services/audit_governance.go
+services/audit_governance_chain.go
+services/audit_governance_jobs.go
+services/audit_governance_operators.go
+services/agent_identity.go
+services/agent_instances.go
+services/agent_inventory_aws.go
+services/agent_hygiene.go
+services/directory.go
+services/resource_classification.go
+services/crown_jewel_tag.go
+services/responder_groups.go
+services/agent_remediation.go
+services/agent_remediation_binding.go
+services/agent_remediation_hooks.go
+services/agent_remediation_iac.go
+services/agent_remediation_proof.go
+services/agent_remediation_run.go
+controllers/platform/agent_remediation_controller.go
+services/agent_asks.go
+services/agent_asks_delivery.go
+services/agent_asks_policy.go
+services/agent_asks_needed.go
+services/agent_ask_connectors.go
+controllers/platform/agent_asks_controller.go
+services/agent_gateway_keys.go
+services/agent_gateway_holds.go
+services/agent_runtime_joins.go
+services/model_usage_reconcile.go
+controllers/platform/agent_gateway_w6_controller.go
+controllers/platform/agent_gateway_w6_pdp_controller.go
+services/governance_approvals.go
+services/second_person.go
+services/secops_wiring.go
+# SecOps C4 (watch and detect): every statement in a workspace transaction;
+# the platform-wide indicator feed read carries its TENANT-EXEMPT reason.
+services/agent_runtime_detect_context.go
+services/agent_rule_coverage.go
+services/agent_guardduty.go
+services/agent_access_keys.go
+# SecOps C6 (exposures): every statement in a workspace transaction.
+services/exposure.go
+services/exposure_scan.go
+services/exposure_reach.go
+services/exposure_log_search.go
+services/agent_remediation_exposure.go
+controllers/platform/exposure_controller.go
+# SecOps C1 (Connect): every statement in the ingest's or a read's workspace
+# transaction; the catalog check carries its TENANT-EXEMPT reason.
+services/aws_connect.go
+# SecOps batch 3 wiring: the reach and log-search sources run on the
+# exposure scan's workspace transaction; C3's reach opens its own under RLS.
+services/secops_b3_wiring.go
+services/secops_b3_logsearch.go
+# Tenant-registry reads for IGA and SecOps code: workspaceAdmins runs on the caller's
+# workspace transaction; listWorkspaceIDs carries its own TENANT-EXEMPT reason.
+services/workspace_registry.go
+# SecOps A2: the coverage read and the overview run every statement in one
+# tenancy.InWorkspaceRead transaction for the token's workspace.
+services/secops_coverage.go
+services/secops_overview.go
+# SecOps a4-console: write recovery (Idempotency-Key operations), the event
+# stream setup read, the alert attribution (every statement on a workspace tx).
+services/iga_operations.go
+services/agent_event_stream_setup.go
+services/agent_alert_attribution.go
+services/agent_event_stream_enable.go

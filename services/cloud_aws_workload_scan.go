@@ -847,7 +847,9 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 				warn("agent-runtime dispatch panicked: %v", r)
 			}
 		}()
-		if derr := agentruntime.Dispatch(ctx, workspaceID, snapshot.ConnectorID, normalised); derr != nil {
+		dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryCloudTrailPoll,
+			Ref: HeartbeatRef(snapshot.ConnectorID) + "/region/" + region})
+		if derr := agentruntime.Dispatch(dctx, workspaceID, snapshot.ConnectorID, normalised); derr != nil {
 			warn("agent-runtime dispatch: %v", derr)
 		}
 	}()
@@ -1062,6 +1064,9 @@ func (s *AWSWorkloadScanner) recordWorkload(
 		VPCSubnetIDs:        w.VPCSubnetIDs,
 		VPCSecurityGroupIDs: w.VPCSecurityGroupIDs,
 		FoundationModel:     w.FoundationModel,
+		ArtifactDigest:      w.ArtifactDigest,
+		ArtifactVersion:     w.ArtifactVersion,
+		Deployer:            w.Deployer,
 		Status:              w.Status,
 		DetailIncomplete:    w.DetailIncomplete,
 		DetailError:         w.DetailError,
@@ -1072,6 +1077,7 @@ func (s *AWSWorkloadScanner) recordWorkload(
 			TargetID: t.TargetID, Name: t.Name, Status: t.Status, Type: t.Type,
 		})
 	}
+	setAgentConfigAttrs(&attrs, w)
 
 	// Attribution. A role the IAM scan never recorded leaves identity_id NULL
 	// and the ARN in attrs, so the row still says which role it was looking

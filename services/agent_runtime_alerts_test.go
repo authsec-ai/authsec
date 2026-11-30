@@ -210,9 +210,11 @@ func (r *stubResolver) Resolve(context.Context, uuid.UUID, uuid.UUID, agentrunti
 	return r.subj, nil
 }
 
-// No resolver, an unresolved identity, or an identity that is not an AI
-// workload / suggested agent / agent: nothing is read or written (the sink
-// here has no database at all).
+// No resolver: nothing is resolved. SecOps C4: every principal is resolved
+// once per batch whatever its label (an unresolved or unlabelled one is now
+// alerted on too; tests/integration/c4_detect_test.go), and an event with no
+// principal at all is never resolved (the sink here has no database, so
+// nothing is written).
 func TestAgentAlertSinkSkipsWithoutAQualifyingSubject(t *testing.T) {
 	t.Cleanup(agentruntime.ResetSinks)
 	sink := NewAgentAlertSink(nil)

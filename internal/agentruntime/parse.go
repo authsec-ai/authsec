@@ -25,7 +25,17 @@ type rawIdentity struct {
 	PrincipalID    string `json:"principalId"`
 	UserName       string `json:"userName"`
 	InvokedBy      string `json:"invokedBy"`
+	AccessKeyID    string `json:"accessKeyId"`
+	AccountID      string `json:"accountId"`
 	SessionContext *struct {
+		SourceIdentity      string `json:"sourceIdentity"`
+		EC2RoleDelivery     string `json:"ec2RoleDelivery"`
+		WebIDFederationData *struct {
+			FederatedProvider string `json:"federatedProvider"`
+		} `json:"webIdFederationData"`
+		Attributes     *struct {
+			CreationDate string `json:"creationDate"`
+		} `json:"attributes"`
 		SessionIssuer *struct {
 			Type        string `json:"type"`
 			ARN         string `json:"arn"`
@@ -50,6 +60,8 @@ type rawRecord struct {
 	ErrorCode          string                     `json:"errorCode"`
 	ErrorMessage       string                     `json:"errorMessage"`
 	RequestParameters  map[string]json.RawMessage `json:"requestParameters"`
+	ResponseElements   map[string]json.RawMessage `json:"responseElements"`
+	VPCEndpointID      string                     `json:"vpcEndpointId"`
 	Resources          []struct {
 		ARN string `json:"ARN"`
 	} `json:"resources"`
@@ -62,8 +74,8 @@ var requestFactKeys = map[string]string{
 	"modelId":      FactModelID,
 	"model":        FactModelID,
 	"secretId":     FactSecretID,
-	"name":         FactParameter, // ssm GetParameter; cloudtrail trail name is "name" too, see below
-	"names":        FactParameter,
+	// "name" / "names" are ssm's and cloudtrail's only (serviceFacts):
+	// elsewhere a "name" is free text.
 	"roleArn":      FactRoleARN,
 	"roleName":     FactRoleName,
 	"userName":     FactUserName,
@@ -87,18 +99,33 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		return Event{}, fmt.Errorf("cloudtrail record: missing eventID or eventName")
 	}
 	e := Event{
+		Provider: ProviderAWS, RawHash: RawHash(raw),
 		EventID: r.EventID, EventSource: r.EventSource, EventName: r.EventName,
 		EventType: r.EventType, EventCategory: r.EventCategory, ReadOnly: r.ReadOnly,
 		AccountID: r.RecipientAccountID, Region: r.AWSRegion, SourceIP: r.SourceIPAddress,
 		UserAgent: r.UserAgent, ErrorCode: r.ErrorCode, ErrorMessage: r.ErrorMessage,
-		AuthorizationDenied: authorizationErrorCodes[r.ErrorCode],
+		AuthorizationDenied: authorizationErrorCodes[r.ErrorCode], VPCEndpointID: r.VPCEndpointID,
 	}
 	if t, err := time.Parse(time.RFC3339, r.EventTime); err == nil {
 		e.EventTime = t.UTC()
 	}
 	if id := r.UserIdentity; id != nil {
 		e.PrincipalType, e.PrincipalARN, e.PrincipalID = id.Type, id.ARN, id.PrincipalID
-		e.UserName, e.InvokedBy = id.UserName, id.InvokedBy
+		e.UserName, e.InvokedBy, e.AccessKeyID = id.UserName, id.InvokedBy, id.AccessKeyID
+		e.PrincipalAccountID = id.AccountID
+		if id.SessionContext != nil {
+			e.SourceIdentity = id.SessionContext.SourceIdentity
+			e.EC2RoleDelivery = id.SessionContext.EC2RoleDelivery
+			if w := id.SessionContext.WebIDFederationData; w != nil {
+				e.WebIDProvider = w.FederatedProvider
+			}
+			if a := id.SessionContext.Attributes; a != nil && a.CreationDate != "" {
+				if t, err := time.Parse(time.RFC3339, a.CreationDate); err == nil {
+					t = t.UTC()
+					e.SessionCreatedAt = &t
+				}
+			}
+		}
 		if id.SessionContext != nil && id.SessionContext.SessionIssuer != nil {
 			si := id.SessionContext.SessionIssuer
 			e.SessionIssuerType, e.SessionIssuerARN, e.SessionIssuerPrincipalID = si.Type, si.ARN, si.PrincipalID
@@ -113,9 +140,6 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		fk, ok := requestFactKeys[k]
 		if !ok {
 			continue
-		}
-		if k == "name" && e.EventSource == "cloudtrail.amazonaws.com" {
-			fk = FactTrailName
 		}
 		if s := scalarString(v); s != "" {
 			if e.RequestFacts == nil {
@@ -143,6 +167,14 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		if res.ARN != "" {
 			e.Resources = append(e.Resources, res.ARN)
 		}
+	}
+	serviceFacts(&e, r.RequestParameters, r.ResponseElements)
+	// Caller-chosen free text is redacted at the parser, so no sink sees it
+	// (SPEC-authsec-iga-backend §5.1.2; the evidence record redacts again).
+	e.UserAgent, e.SessionName = RedactFree(e.UserAgent), RedactFree(e.SessionName)
+	e.PrincipalARN = RedactPrincipalARN(e.PrincipalARN)
+	if e.PrincipalAccountID == "" && e.PrincipalType != "AWSService" {
+		e.PrincipalAccountID = AccountOfARN(e.PrincipalARN)
 	}
 	return e, nil
 }

@@ -90,6 +90,10 @@ github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.0 h1:QA4QHfbunTS6RhbUc69oT
 github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.65.0/go.mod h1:w9+c29ZpqRj5aNjJKOKtqydNLtc9uSBQfvx/4H4LHH0=
 github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs v1.91.1 h1:qi8dO85WlVJxLiP0we/0mtHdXeNH8pjj6PSgBTLEhSs=
 github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs v1.91.1/go.mod h1:OZjo4y252rdcEkgy8uCoyMUtaaco873oY7PKaJx1N+w=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentity v1.42.9 h1:M10m6hYlnhlOfzI7f5guoKLxVG/gClzoL0lwMYaGFSc=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentity v1.42.9/go.mod h1:jAomwOJxohOcLRQCNTz1vOCLMLaInHJLJPnLAk2PDVA=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider v1.75.8 h1:1Wi7qaz3FR1eqWFvv0te4IchStL4cq9h+wBBlrRH28Y=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider v1.75.8/go.mod h1:pWEE/SzPiGgUSu2Tx5H6i7p2zkg/oS3gzwUYYOqrBiU=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.329.0 h1:diNdfHw/832G8QYVQ6uz5kwOC0pCAZNnn+Gvz0UXPag=
 github.com/aws/aws-sdk-go-v2/service/ec2 v1.329.0/go.mod h1:mILEu29lo7lpbpkBIy4BtVFoHPLyM/ngOKYCZHEqciM=
 github.com/aws/aws-sdk-go-v2/service/ecs v1.96.0 h1:kAOWRGbOwkvD+IQLOklSNSVY6pF2nGCmemBHG4iRLNk=
@@ -110,6 +114,8 @@ github.com/aws/aws-sdk-go-v2/service/kms v1.61.0 h1:Ux0dqd8Pj64DcFk/HLtPyaDgwv6M
 github.com/aws/aws-sdk-go-v2/service/kms v1.61.0/go.mod h1:/eZ9xj8IZyb7fj+/t3HO7x89X+7Vn+gCDDbQ2NHCVtM=
 github.com/aws/aws-sdk-go-v2/service/lambda v1.107.0 h1:YnwvRfe3paJJrhBDM6QarmE81EJKsX5ErYagohkso1Y=
 github.com/aws/aws-sdk-go-v2/service/lambda v1.107.0/go.mod h1:8z6HcrMubv4+JfaPuWiP82sFM7/qK3huB3WdcszBM5A=
+github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi v1.41.9 h1:JHa391ksERq3Mtpg6QjSfDZwVvqHsoWdIVEHtDAnMFg=
+github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi v1.41.9/go.mod h1:ODksl6bspfjJ7CRtzOtwEk673/qSv2ZPGz6hfOleXrE=
 github.com/aws/aws-sdk-go-v2/service/route53resolver v1.54.9 h1:mAO6DG+jRJRQ3gg+wnLiRytQEd1tFcTB+RV046/WHI0=
 github.com/aws/aws-sdk-go-v2/service/route53resolver v1.54.9/go.mod h1:BR3Vvhz8JUpa50d6iKSsSzs4rSobqsnnt2+x4bT4lA0=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.113.1 h1:cFHmwLxZPvtoAlo79MboURL2+7b0TMHycnrcf5VZNXk=

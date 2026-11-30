@@ -135,12 +135,15 @@ func TestPossibleAIWorkloadLabels(t *testing.T) {
 			t.Fatalf("label %q", l)
 		}
 	})
-	t.Run("detections do not run for it; a title still names it possible", func(t *testing.T) {
+	t.Run("it is not AI-labelled; a title still names it possible", func(t *testing.T) {
+		// SecOps C4: detections run for every principal; a possible AI
+		// workload is not AI for the AI-only rules (D1, D6, D8).
 		if AgentAlertLabels[agentruntime.LabelPossibleAIWorkload] {
-			t.Fatal("detections must not apply to possible AI workloads (§5.7)")
+			t.Fatal("a possible AI workload must not count as AI (§5.7)")
 		}
-		title := agentAlertTitle(agentruntime.Subject{IdentityID: uuid.New(), Name: "bot", Label: agentruntime.LabelPossibleAIWorkload}, "D1")
-		if !strings.HasSuffix(title, "(possible AI workload)") {
+		title := agentAlertTitle(agentruntime.Subject{IdentityID: uuid.New(), Name: "bot", Label: agentruntime.LabelPossibleAIWorkload}, "D2",
+			agentruntime.Event{PrincipalType: "AssumedRole"})
+		if !strings.HasSuffix(title, "possible AI workload)") {
 			t.Fatalf("title %q", title)
 		}
 	})

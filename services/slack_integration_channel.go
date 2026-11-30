@@ -182,6 +182,8 @@ func (c *SlackNotificationChannel) message(ctx context.Context, db *gorm.DB, n m
 			Link: notice.Link, Value: value.Encode()}), nil
 	case GovNoticeDeployment, GovNoticeCanaryGate:
 		return slackapp.BuildNotice(slackapp.Notice{Title: notice.Title, Lines: notice.Lines, Link: notice.Link, Value: value.Encode()}), nil
+	case GovNoticeAgentAsk:
+		return c.askMessage(db, n, notice)
 	}
 	return slackapp.BuildNotice(slackapp.Notice{Title: notice.Title, Lines: notice.Lines, Link: notice.Link}), nil
 }
@@ -227,7 +229,7 @@ func (s *SlackIntegrationService) approvalRequest(ctx context.Context, db *gorm.
 	if err != nil {
 		return nil, err
 	}
-	r := &slackapp.ApprovalRequest{PolicyName: pol.Name, VersionNo: v.VersionNo, Link: govConsoleLink("/iga/policy"),
+	r := &slackapp.ApprovalRequest{PolicyName: pol.Name, VersionNo: v.VersionNo, Link: govConsoleLink(n.WorkspaceID, "/iga/policy"),
 		Value: slackapp.ButtonValue{Notification: n.ID.String(), Digest: approvalDigest(pv.Hashes)}.Encode()}
 	consumers := map[string]bool{}
 	for _, p := range pv.Plans {
@@ -323,7 +325,7 @@ func renderApprovalRequestNotice(db *gorm.DB, n *models.IGAGovNotification, _ *u
 	}); err != nil {
 		return nil, err
 	}
-	link := govConsoleLink("/iga/policy")
+	link := govConsoleLink(n.WorkspaceID, "/iga/policy")
 	title := fmt.Sprintf("Approval requested: %s (v%d)", pol.Name, v.VersionNo)
 	text := title + "\n"
 	if link != "" {
@@ -412,7 +414,8 @@ func SlackStatusForSettings(db *gorm.DB, ws uuid.UUID) *SlackStatusView {
 }
 
 // SlackConsoleLink is a console URL for path ("" when no base URL is set).
-func SlackConsoleLink(path string) string { return govConsoleLink(path) }
+// ws is the workspace the page is in (uuid.Nil: unknown; no ws parameter).
+func SlackConsoleLink(ws uuid.UUID, path string) string { return govConsoleLink(ws, path) }
 
 // defaultSlack is the process's Slack app. It is written once at startup
 // from the policy gate's VerifyUntilReady goroutine (cmd/main.go) while the

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -187,7 +188,11 @@ func (ctl *SlackIntegrationController) OAuthCallback(c *gin.Context) {
 // callbackOut answers the browser: back to the console's Setup page when a
 // console URL is configured, else the §7 envelope.
 func (ctl *SlackIntegrationController) callbackOut(c *gin.Context, err error, res *services.SlackInstallResult) {
-	setup := services.SlackConsoleLink("/iga/policy/setup/notifications")
+	ws := uuid.Nil
+	if res != nil {
+		ws = res.WorkspaceID
+	}
+	setup := services.SlackConsoleLink(ws, "/iga/policy/setup/notifications")
 	if setup != "" {
 		q := url.Values{}
 		if err != nil {
@@ -202,7 +207,11 @@ func (ctl *SlackIntegrationController) callbackOut(c *gin.Context, err error, re
 		} else {
 			q.Set("slack", "connected")
 		}
-		c.Redirect(http.StatusFound, setup+"?"+q.Encode())
+		sep := "?"
+		if strings.Contains(setup, "?") {
+			sep = "&"
+		}
+		c.Redirect(http.StatusFound, setup+sep+q.Encode())
 		return
 	}
 	if err != nil {

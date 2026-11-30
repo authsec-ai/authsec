@@ -109,6 +109,7 @@ func TestP2ListsRoutesPermissionsAndCrossWorkspace(t *testing.T) {
 		"GET /identities/:id/used-by":     {path: "/identities/" + id + "/used-by", perm: read, want: 404},
 		"GET /identities/:id/permissions": {path: "/identities/" + id + "/permissions", perm: read, want: 404},
 		"GET /identities/:id/changes":     {path: "/identities/" + id + "/changes", perm: read, want: 404},
+		"GET /identities/:id/reach":       {path: "/identities/" + id + "/reach", perm: read, want: 404},
 
 		"GET /external-principals/:id":               {path: "/external-principals/" + f.principal.String(), perm: read, want: 404},
 		"GET /external-principals/:id/referenced-by": {path: "/external-principals/" + f.principal.String() + "/referenced-by", perm: read, want: 404},

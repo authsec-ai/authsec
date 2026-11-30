@@ -56,8 +56,7 @@ func buildBootstrapTemplate(adminDSN, templateName, migrationsDir, host, port st
 	}
 
 	// Step 2: connect to the template DB and run migrations.
-	tplDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, port, pgUser, pgPassword, templateName)
+	tplDSN := pgDSN(host, port, templateName)
 
 	rawDB, err := sql.Open("postgres", tplDSN)
 	if err != nil {

@@ -1,0 +1,1035 @@
+package detect
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+)
+
+// The SecOps C4 rules (SPEC-authsec-iga-backend §6.5.3) and the widened D3
+// (§6.5.2). Every rule here runs for every principal; what a rule needs to
+// remember between batches (a key's refused services, a session's rhythm, an
+// identity's last model call) is a Window, keyed by SessionKey or "*" for the
+// identity, which the caller loads and persists with the baseline.
+//
+// Claim boundaries (§3): a refused call is "attempted and refused", a log
+// search is "searched for secrets", a successful harmful call "succeeded".
+// Details never carry a secret value, a secret's name, a search pattern or
+// an object key (only that the key looks like a probe).
+
+/* ------------------------------------------------------------------------- */
+/*                                 Context                                    */
+/* ------------------------------------------------------------------------- */
+
+// EvalContext is what the caller knows about the subject and the workspace.
+type EvalContext struct {
+	// AI: the subject is labelled AI workload, suggested agent or agent.
+	AI bool
+	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).
+	Compute bool
+	// AuthSecOwn: the principal is one of AuthSec's own roles.
+	AuthSecOwn bool
+	// Unresolved: the principal is not in the inventory (an unknown key, a
+	// principal of another account, an anonymous caller).
+	Unresolved bool
+	// ConnectorAccount is the connected account the event was read from.
+	ConnectorAccount string
+	// Classifier classes actions (nil: the minimal fallback).
+	Classifier ActionClassifier
+	// Indicators is the effective indicator list (nil: none).
+	Indicators *Indicators
+	// Outside reports whether a source address is outside AWS (ok false when
+	// it cannot tell: no ranges loaded). nil: R-OFF-AWS-ROLE-CREDS is off.
+	Outside func(sourceIP string) (outside, ok bool)
+	// Chain is the workspace's issuance and Cognito sign-up state (nil: none).
+	Chain *Chain
+}
+
+// Window is one key's, session's or identity's rule state (persisted as
+// JSON in agent_detect_state). Times are unix seconds (Rhythm: millis).
+type Window struct {
+	Denied  map[string]int64 `json:"d,omitempty"` // service -> last refusal (R-REFUSED-SWEEP)
+	ListAt  int64            `json:"l,omitempty"` // last ListSecrets / DescribeParameters (R-SECRET-SWEEP)
+	Reads   map[string]int64 `json:"r,omitempty"` // secret or parameter hash -> last read
+	Puts    map[string]int64 `json:"p,omitempty"` // object hash -> last PutObject (R-WRITE-DELETE)
+	ModelAt int64            `json:"m,omitempty"` // last model call (R-MODEL-THEN-ACT)
+	First   int64            `json:"f,omitempty"` // first call seen of this key or session
+	Rhythm  *Rhythm          `json:"y,omitempty"`
+	Fired   map[string]int64 `json:"x,omitempty"` // rule -> when it last fired for this window
+}
+
+// Rhythm is R-RHYTHM's state.
+type Rhythm struct {
+	Last    int64   `json:"t"` // unix millis of the last call
+	Burst   int     `json:"b"` // calls in the current burst
+	Pauses  []int64 `json:"p,omitempty"`
+	Cycles  int     `json:"c"`
+	FiredAt int64   `json:"f,omitempty"`
+}
+
+// LoadWindow installs a stored window.
+func (b *Baseline) LoadWindow(key string, w *Window) {
+	if w != nil {
+		b.windows[key] = w
+	}
+}
+
+// DirtyWindows are the windows changed since load, to persist.
+func (b *Baseline) DirtyWindows() map[string]*Window {
+	out := map[string]*Window{}
+	for k := range b.dirty {
+		out[k] = b.windows[k]
+	}
+	return out
+}
+
+func (b *Baseline) window(key string) *Window {
+	w, ok := b.windows[key]
+	if !ok {
+		w = &Window{}
+		b.windows[key] = w
+	}
+	b.dirty[key] = true
+	return w
+}
+
+// Prune drops window entries older than keep before now (the caller calls it
+// before persisting).
+func (w *Window) Prune(now time.Time, keep time.Duration) {
+	cut := now.Add(-keep).Unix()
+	for _, m := range []map[string]int64{w.Denied, w.Reads, w.Puts} {
+		for k, t := range m {
+			if t < cut {
+				delete(m, k)
+			}
+		}
+	}
+	if w.ListAt < cut {
+		w.ListAt = 0
+	}
+	if w.ModelAt < cut {
+		w.ModelAt = 0
+	}
+}
+
+// IdentityWindow is the key of the identity-wide window.
+const IdentityWindow = "*"
+
+// SessionKey is the key or session a call belongs to (§6.6.1's strong
+// indicator): the access key id when the record states one (an ASIA key is
+// one session), else the session issuer, session name and issue time, else
+// the principal.
+func SessionKey(e agentruntime.Event) string {
+	switch {
+	case e.AccessKeyID != "":
+		return "key:" + e.AccessKeyID
+	case e.SessionIssuerARN != "":
+		t := ""
+		if e.SessionCreatedAt != nil {
+			t = e.SessionCreatedAt.UTC().Format(time.RFC3339)
+		}
+		return "sess:" + e.SessionIssuerARN + "/" + e.SessionName + "@" + t
+	case e.PrincipalARN != "":
+		return "principal:" + e.PrincipalARN
+	}
+	return "unknown"
+}
+
+// NetworkOf is the network of an address, AuthSec's stand-in for an ASN
+// (no ASN data is available here, DECISION C4-4): the /24 of an IPv4
+// address, the /48 of an IPv6 one; "" for anything else.
+func NetworkOf(ip string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ""
+	}
+	bits := 24
+	if a.Is6() && !a.Is4In6() {
+		bits = 48
+	}
+	p, err := a.Unmap().Prefix(bits)
+	if err != nil {
+		return ""
+	}
+	return p.String()
+}
+
+// UAFamily is a user agent's family: its first product token, lower case
+// ("aws-cli/2.15 Python/3.11" -> "aws-cli", "Boto3/1.34" -> "boto3",
+// "[S3Console/0.4]" -> "s3console").
+func UAFamily(ua string) string {
+	ua = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(ua), "[("))
+	if ua == "" {
+		return ""
+	}
+	end := len(ua)
+	for i, c := range ua {
+		if c == '/' || c == ' ' || c == ',' || c == ';' || c == ']' || c == ')' {
+			end = i
+			break
+		}
+	}
+	f := strings.ToLower(ua[:end])
+	if f == "aws" && strings.HasPrefix(strings.ToLower(ua), "aws internal") {
+		return "aws internal"
+	}
+	return truncate(f, 64)
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func hashKey(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func service(e agentruntime.Event) string { return strings.TrimSuffix(e.EventSource, ".amazonaws.com") }
+
+/* ------------------------------------------------------------------------- */
+/*                              Action classes                                */
+/* ------------------------------------------------------------------------- */
+
+// Action classes (SPEC-authsec-iga-backend §6.3).
+const (
+	ClassRead        = "read"
+	ClassWrite       = "write"
+	ClassDelete      = "delete"
+	ClassPermissions = "permissions"
+	ClassCredentials = "credentials"
+	ClassUnknown     = "unknown"
+)
+
+// ActionClassifier classes an API call. Track C3 builds the full classifier
+// (internal/igagov access lists plus IAM, S3, Logs, EC2, STS, Cognito) and
+// installs it with SetActionClassifier; until then MinimalClassifier is used.
+type ActionClassifier interface {
+	ClassOf(service, action string) string
+}
+
+var installedClassifier ActionClassifier
+
+// SetActionClassifier installs the classifier (startup; tests).
+func SetActionClassifier(c ActionClassifier) { installedClassifier = c }
+
+func classifierOf(x EvalContext) ActionClassifier {
+	switch {
+	case x.Classifier != nil:
+		return x.Classifier
+	case installedClassifier != nil:
+		return installedClassifier
+	}
+	return MinimalClassifier{}
+}
+
+// MinimalClassifier is the fallback (DECISION C4-5): IAM and policy writes
+// are permissions; calls that issue keys, tokens or passwords, and secret
+// reads, are credentials; Delete/Remove/Terminate/Destroy/Purge are delete;
+// Get/List/Describe/Head are read; other mutating verbs are write; anything
+// else is unknown (never read by default).
+type MinimalClassifier struct{}
+
+var (
+	credentialActions = map[string]bool{
+		"iam:CreateAccessKey": true, "iam:CreateLoginProfile": true, "iam:UpdateLoginProfile": true,
+		"iam:CreateServiceSpecificCredential": true, "iam:UpdateAccessKey": true,
+		"sts:GetSessionToken": true, "sts:GetFederationToken": true, "sts:AssumeRole": true,
+		"sts:AssumeRoleWithWebIdentity": true, "sts:AssumeRoleWithSAML": true,
+		"secretsmanager:GetSecretValue": true, "secretsmanager:BatchGetSecretValue": true,
+		"cognito-identity:GetCredentialsForIdentity": true, "cognito-identity:GetOpenIdToken": true,
+		"ssm:GetParameter": true, "ssm:GetParameters": true, "ssm:GetParametersByPath": true,
+		"ecr:GetAuthorizationToken": true, "codeartifact:GetAuthorizationToken": true,
+		"redshift:GetClusterCredentials": true, "rds:GenerateDBAuthToken": true,
+	}
+	permissionVerbs = regexp.MustCompile(`^(Attach|Detach|Put|Delete|Create|Update|Set|Add|Remove)[A-Za-z]*(Policy|Permission|Grant|PolicyVersion)`)
+)
+
+// ClassOf implements ActionClassifier.
+func (MinimalClassifier) ClassOf(svc, action string) string {
+	svc = strings.TrimSuffix(svc, ".amazonaws.com")
+	if credentialActions[svc+":"+action] {
+		return ClassCredentials
+	}
+	if svc == "iam" {
+		switch {
+		case strings.HasPrefix(action, "Get"), strings.HasPrefix(action, "List"), strings.HasPrefix(action, "Generate"),
+			strings.HasPrefix(action, "Simulate"):
+			return ClassRead
+		}
+		return ClassPermissions
+	}
+	if permissionVerbs.MatchString(action) || action == "PutBucketAcl" || action == "PutObjectAcl" ||
+		action == "SetIdentityPoolRoles" || action == "UpdateAssumeRolePolicy" {
+		return ClassPermissions
+	}
+	for _, p := range []string{"Delete", "Remove", "Terminate", "Destroy", "Purge", "Deregister"} {
+		if strings.HasPrefix(action, p) {
+			return ClassDelete
+		}
+	}
+	for _, p := range []string{"Get", "List", "Describe", "Head", "Search", "Lookup", "Batch Get", "Select", "Query", "Scan"} {
+		if strings.HasPrefix(action, p) {
+			return ClassRead
+		}
+	}
+	for _, p := range []string{"Create", "Put", "Update", "Modify", "Set", "Start", "Run", "Invoke", "Send", "Publish",
+		"Associate", "Attach", "Enable", "Disable", "Stop", "Reboot", "Restore", "Copy", "Import", "Upload", "Register"} {
+		if strings.HasPrefix(action, p) {
+			return ClassWrite
+		}
+	}
+	return ClassUnknown
+}
+
+/* ------------------------------------------------------------------------- */
+/*                                Indicators                                  */
+/* ------------------------------------------------------------------------- */
+
+// Indicator is one R-INDICATOR entry: a user-agent substring or an IP or
+// CIDR, with where it came from.
+type Indicator struct {
+	Kind   string // "user_agent" | "ip"
+	Value  string
+	Source string
+	prefix netip.Prefix
+}
+
+// Indicators is the effective list (the global feed plus the workspace's).
+type Indicators struct {
+	list []Indicator
+}
+
+// NewIndicators builds the list; malformed IPs are skipped.
+func NewIndicators(in []Indicator) *Indicators {
+	out := &Indicators{}
+	for _, i := range in {
+		v := strings.TrimSpace(i.Value)
+		if v == "" {
+			continue
+		}
+		switch i.Kind {
+		case "ip":
+			p, err := netip.ParsePrefix(v)
+			if err != nil {
+				a, aerr := netip.ParseAddr(v)
+				if aerr != nil {
+					continue
+				}
+				p = netip.PrefixFrom(a, a.BitLen())
+			}
+			i.prefix, i.Value = p.Masked(), v
+		case "user_agent":
+			i.Value = strings.ToLower(v)
+		default:
+			continue
+		}
+		out.list = append(out.list, i)
+	}
+	return out
+}
+
+// Len is the number of usable indicators.
+func (s *Indicators) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.list)
+}
+
+// Match returns the first indicator e matches, as a sentence ("" = none).
+func (s *Indicators) Match(e agentruntime.Event) string {
+	if s == nil {
+		return ""
+	}
+	ua := strings.ToLower(e.UserAgent)
+	ip, ipErr := netip.ParseAddr(strings.TrimSpace(e.SourceIP))
+	for _, i := range s.list {
+		switch i.Kind {
+		case "user_agent":
+			if ua != "" && strings.Contains(ua, i.Value) {
+				return fmt.Sprintf("user agent matches indicator %q (%s)", i.Value, i.Source)
+			}
+		case "ip":
+			if ipErr == nil && i.prefix.Contains(ip.Unmap()) {
+				return fmt.Sprintf("source IP %s matches indicator %s (%s)", e.SourceIP, i.Value, i.Source)
+			}
+		}
+	}
+	return ""
+}
+
+/* ------------------------------------------------------------------------- */
+/*                                 The chain                                  */
+/* ------------------------------------------------------------------------- */
+
+// Issued is one credential issuance the workspace saw: who obtained the key,
+// when, from where, and the places its issuer had used before.
+type Issued struct {
+	At        time.Time
+	Issuer    string // the issuing principal's attribution ARN
+	Via       string // "sts" | "cognito" | "iam"
+	IssueIP   string
+	IssueUA   string // family
+	IssuerIPs map[string]bool
+	IssuerUAs map[string]bool
+}
+
+// Chain is the workspace-wide state that links principals: credentials
+// issued (key id -> issuance) and Cognito sign-ups per account.
+type Chain struct {
+	Issued  map[string]Issued
+	SignUps map[string][]time.Time // account -> sign-up times (successful SignUp)
+}
+
+// NewChain is an empty chain.
+func NewChain() *Chain { return &Chain{Issued: map[string]Issued{}, SignUps: map[string][]time.Time{}} }
+
+// signUpWithin is the latest sign-up in account at most window before at.
+func (c *Chain) signUpWithin(account string, at time.Time, window time.Duration) (time.Time, bool) {
+	if c == nil {
+		return time.Time{}, false
+	}
+	var best time.Time
+	for _, t := range c.SignUps[account] {
+		if !t.After(at) && at.Sub(t) <= window && t.After(best) {
+			best = t
+		}
+	}
+	return best, !best.IsZero()
+}
+
+// IsIssuance reports whether e issues a credential whose key id the record
+// states (FactIssuedKeyID), and by which path.
+func IsIssuance(e agentruntime.Event) (via string, ok bool) {
+	if e.ErrorCode != "" || e.RequestFacts[agentruntime.FactIssuedKeyID] == "" {
+		return "", false
+	}
+	switch e.EventSource {
+	case "sts.amazonaws.com":
+		return "sts", true
+	case "cognito-identity.amazonaws.com":
+		return "cognito", true
+	case "iam.amazonaws.com":
+		return "iam", true
+	}
+	return "", false
+}
+
+// IsCognitoSignUp reports whether e is a successful user-pool SignUp.
+// UNVERIFIED: how CloudTrail records SignUp (§5.2 confirm row).
+func IsCognitoSignUp(e agentruntime.Event) bool {
+	return e.EventSource == "cognito-idp.amazonaws.com" && e.EventName == "SignUp" && e.ErrorCode == ""
+}
+
+/* ------------------------------------------------------------------------- */
+/*                                  The run                                   */
+/* ------------------------------------------------------------------------- */
+
+type ruleRun struct {
+	cfg      Config
+	b        *Baseline
+	e        agentruntime.Event
+	now, at  time.Time
+	x        EvalContext
+	learning bool
+	success  bool
+	self     bool
+	add      func(id ID, sev, detail string)
+
+	// learnPlaces' answers.
+	newAction bool
+}
+
+// learnPlaces teaches the §6.4 baselines from a successful call the
+// principal made itself.
+func (r *ruleRun) learnPlaces() {
+	e, b, at := r.e, r.b, r.at
+	if !r.success || !r.self {
+		return
+	}
+	r.newAction = b.learn(KindAction, api(e), at)
+	if res := resourceKey(e); res != "" {
+		b.learn(KindResource, res, at)
+	}
+	if e.AccountID != "" {
+		b.learn(KindDest, e.AccountID+"/"+e.Region, at)
+	}
+	if n := NetworkOf(e.SourceIP); n != "" {
+		b.learn(KindIPAny, strings.TrimSpace(e.SourceIP), at)
+		b.learn(KindNet, n, at)
+	}
+	if f := UAFamily(e.UserAgent); f != "" {
+		b.learn(KindUA, f, at)
+	}
+}
+
+// resourceKey is the call's resource for the resource baseline: the typed
+// fact naming it (secret and parameter names hashed), else the first ARN.
+func resourceKey(e agentruntime.Event) string {
+	f := e.RequestFacts
+	for _, k := range []string{agentruntime.FactBucket, agentruntime.FactFunction, agentruntime.FactRoleARN,
+		agentruntime.FactKeyID, agentruntime.FactUserName, agentruntime.FactPolicyARN, agentruntime.FactModelID,
+		agentruntime.FactLogGroup, agentruntime.FactUserPoolID, agentruntime.FactIdentityPoolID} {
+		if v := f[k]; v != "" {
+			return service(e) + ":" + k + ":" + truncate(v, 300)
+		}
+	}
+	for _, k := range []string{agentruntime.FactSecretID, agentruntime.FactParameter} {
+		if v := f[k]; v != "" {
+			return service(e) + ":" + k + ":#" + hashKey(v)
+		}
+	}
+	if len(e.Resources) > 0 {
+		return truncate(e.Resources[0], 300)
+	}
+	return ""
+}
+
+// widenedD3 is D3's Lambda and PassRole-use part (§6.5.2). DECISION C4-6:
+// these calls are routine for a deploying identity (a CI role updates its
+// functions every day), so they raise D3 only when the identity makes the
+// call, or passes the role, for the first time after its learning period; the
+// IAM user and group calls (ChangesIAM) always raise it.
+func (r *ruleRun) widenedD3() {
+	e := r.e
+	var what []string
+	if e.EventSource == "lambda.amazonaws.com" {
+		switch {
+		case strings.HasPrefix(e.EventName, "CreateFunction"):
+			what = append(what, "created a function")
+		case strings.HasPrefix(e.EventName, "UpdateFunctionCode"):
+			what = append(what, "changed a function's code")
+		case strings.HasPrefix(e.EventName, "UpdateFunctionConfiguration"):
+			ch := e.RequestFacts[agentruntime.FactLambdaChange]
+			if strings.Contains(ch, "role") || strings.Contains(ch, "layers") {
+				what = append(what, "changed a function's "+strings.ReplaceAll(ch, ",", ", "))
+			}
+		}
+	}
+	newRole := false
+	passed := e.RequestFacts[agentruntime.FactPassedRole]
+	if passed == "" {
+		passed = e.RequestFacts[agentruntime.FactInstanceProfile]
+	}
+	if passed != "" {
+		newRole = r.b.learn(KindPassRole, passed, r.at)
+		what = append(what, "passed role "+passed+" (iam:PassRole use)")
+	}
+	if len(what) == 0 || r.learning {
+		return
+	}
+	if r.newAction || newRole {
+		r.add(D3, SeverityHigh, api(e)+": "+strings.Join(what, "; ")+" for the first time")
+	}
+}
+
+// run evaluates the R-* rules.
+func (r *ruleRun) run() {
+	e := r.e
+	if !e.IsAPICall() {
+		return
+	}
+	if m := r.x.Indicators.Match(e); m != "" {
+		r.add(RIndicator, SeverityHigh, outcomeWord(e)+": "+api(e)+"; "+m)
+	}
+	r.refusedSweep()
+	r.logSecretSearch()
+	r.secretSweep()
+	r.anonS3()
+	r.writeDelete()
+	r.rhythm()
+	r.fastPivot()
+	r.keyNewPlace()
+	r.offAWSRoleCreds()
+	r.xAccount()
+	r.modelThenAct()
+	r.cognitoChain()
+}
+
+// outcomeWord is the claim a call supports: "succeeded" or "attempted and
+// refused" (an error that is not a refusal: "attempted").
+func outcomeWord(e agentruntime.Event) string {
+	switch {
+	case e.AuthorizationDenied:
+		return "attempted and refused"
+	case e.ErrorCode != "":
+		return "attempted"
+	}
+	return "succeeded"
+}
+
+func (r *ruleRun) refusedSweep() {
+	e := r.e
+	if !e.AuthorizationDenied || !r.self {
+		return
+	}
+	th := r.cfg.threshold(RRefusedSweep)
+	w := r.b.window(SessionKey(e))
+	if w.Denied == nil {
+		w.Denied = map[string]int64{}
+	}
+	cut := r.at.Add(-r.cfg.window(RRefusedSweep)).Unix()
+	count := func() (int, []string) {
+		var svcs []string
+		for s, t := range w.Denied {
+			if t >= cut && t <= r.at.Unix() {
+				svcs = append(svcs, s)
+			}
+		}
+		sort.Strings(svcs)
+		return len(svcs), svcs
+	}
+	before, _ := count()
+	if t, ok := w.Denied[service(e)]; !ok || t < r.at.Unix() {
+		w.Denied[service(e)] = r.at.Unix()
+	}
+	after, svcs := count()
+	if before < th.N && after >= th.N {
+		r.add(RRefusedSweep, SeverityHigh, fmt.Sprintf("attempted and refused on %d distinct services within %d minutes (%s; last %s)",
+			after, th.Minutes, strings.Join(svcs, ", "), api(e)))
+	}
+}
+
+func (r *ruleRun) logSecretSearch() {
+	e := r.e
+	if !agentruntime.IsLogSearch(e) || !r.self {
+		return
+	}
+	class := e.RequestFacts[agentruntime.FactQueryClass]
+	if class == "" || class == agentruntime.QueryClassOther {
+		return
+	}
+	detail := fmt.Sprintf("%s: searched logs for secrets (%s with a %s pattern", outcomeWord(e), api(e), class)
+	if l := e.RequestFacts[agentruntime.FactLimit]; l != "" {
+		detail += ", limit " + l
+	}
+	if g := e.RequestFacts[agentruntime.FactLogGroup]; g != "" {
+		detail += fmt.Sprintf(", %d log group(s)", len(strings.Split(g, ",")))
+	}
+	r.add(RLogSecretSearch, SeverityHigh, detail+")")
+}
+
+// isSecretList / secretItems: R-SECRET-SWEEP's listing and reads.
+func isSecretList(e agentruntime.Event) bool {
+	return (e.EventSource == "secretsmanager.amazonaws.com" && e.EventName == "ListSecrets") ||
+		(e.EventSource == "ssm.amazonaws.com" && e.EventName == "DescribeParameters")
+}
+
+func secretItems(e agentruntime.Event) []string {
+	var v string
+	switch {
+	case e.EventSource == "secretsmanager.amazonaws.com" && (e.EventName == "GetSecretValue" || e.EventName == "BatchGetSecretValue"):
+		v = e.RequestFacts[agentruntime.FactSecretID]
+		if v == "" {
+			v = "batch:" + e.EventID
+		}
+	case e.EventSource == "ssm.amazonaws.com" && (e.EventName == "GetParameter" || e.EventName == "GetParameters" || e.EventName == "GetParametersByPath"):
+		v = e.RequestFacts[agentruntime.FactParameter]
+		if v == "" {
+			v = "path:" + e.EventID
+		}
+	default:
+		return nil
+	}
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, hashKey(s))
+		}
+	}
+	return out
+}
+
+func (r *ruleRun) secretSweep() {
+	e := r.e
+	if !r.success || !r.self {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if isSecretList(e) {
+		w.ListAt = r.at.Unix()
+		return
+	}
+	items := secretItems(e)
+	if len(items) == 0 {
+		return
+	}
+	if w.Reads == nil {
+		w.Reads = map[string]int64{}
+	}
+	th := r.cfg.threshold(RSecretSweep)
+	win := int64(th.Minutes) * 60
+	count := func() int {
+		n := 0
+		for _, t := range w.Reads {
+			if w.ListAt > 0 && t >= w.ListAt && t <= w.ListAt+win {
+				n++
+			}
+		}
+		return n
+	}
+	before := count()
+	for _, h := range items {
+		if t, ok := w.Reads[h]; !ok || t < r.at.Unix() {
+			w.Reads[h] = r.at.Unix()
+		}
+	}
+	if w.ListAt == 0 || r.at.Unix()-w.ListAt > win {
+		return
+	}
+	if after := count(); before < th.N && after >= th.N {
+		r.add(RSecretSweep, SeverityHigh, fmt.Sprintf("succeeded: listed secrets or parameters, then read %d distinct ones within %d minutes (last %s)",
+			after, th.Minutes, api(e)))
+	}
+}
+
+// IsAnonymous reports whether e was made by an unauthenticated caller (an
+// anonymous S3 request: userIdentity type AWSAccount with accountId
+// "anonymous", or type Anonymous).
+func IsAnonymous(e agentruntime.Event) bool {
+	return e.PrincipalType == "Anonymous" ||
+		(e.PrincipalType == "AWSAccount" && strings.EqualFold(e.PrincipalAccountID, "anonymous"))
+}
+
+var anonS3Reads = map[string]bool{"GetObject": true, "HeadObject": true, "ListObjects": true, "ListObjectsV2": true,
+	"ListBucket": true, "GetObjectAcl": true, "GetBucketAcl": true, "ListObjectVersions": true}
+
+func (r *ruleRun) anonS3() {
+	e := r.e
+	if e.EventSource != "s3.amazonaws.com" || !anonS3Reads[e.EventName] || !IsAnonymous(e) {
+		return
+	}
+	detail := outcomeWord(e) + ": anonymous " + api(e)
+	if b := e.RequestFacts[agentruntime.FactBucket]; b != "" {
+		detail += " on bucket " + b
+	}
+	if k := strings.ToLower(e.RequestFacts[agentruntime.FactObjectKey]); strings.Contains(k, "nonexistent") || strings.HasPrefix(k, "zzz") {
+		detail += " (a probe-like object key)"
+	}
+	r.add(RAnonS3, SeverityMedium, detail)
+}
+
+func (r *ruleRun) writeDelete() {
+	e := r.e
+	if !r.success || e.EventSource != "s3.amazonaws.com" {
+		return
+	}
+	b, k := e.RequestFacts[agentruntime.FactBucket], e.RequestFacts[agentruntime.FactObjectKey]
+	if b == "" || k == "" {
+		return
+	}
+	h := hashKey(b + "/" + k)
+	w := r.b.window(IdentityWindow)
+	switch e.EventName {
+	case "PutObject":
+		if w.Puts == nil {
+			w.Puts = map[string]int64{}
+		}
+		w.Puts[h] = r.at.Unix()
+	case "DeleteObject":
+		t, ok := w.Puts[h]
+		if !ok {
+			return
+		}
+		delete(w.Puts, h)
+		gap := r.at.Unix() - t
+		if gap >= 0 && gap <= int64(r.cfg.threshold(RWriteDelete).Minutes)*60 {
+			r.add(RWriteDelete, SeverityMedium, fmt.Sprintf("succeeded: s3:PutObject then s3:DeleteObject of the same object in bucket %s, %d s apart", b, gap))
+		}
+	}
+}
+
+// rhythm is R-RHYTHM (DECISION C4-7): calls at most 2 s apart form a burst;
+// a burst of at least 2 calls followed by a pause of 20-60 s is a cycle; the
+// pauses must stay within 10 s of each other (regular), else the count
+// restarts. n cycles in a row fire, at most once a day per key or session.
+func (r *ruleRun) rhythm() {
+	e := r.e
+	if !r.self {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if w.Rhythm == nil {
+		w.Rhythm = &Rhythm{}
+	}
+	y := w.Rhythm
+	t := r.at.UnixMilli()
+	if y.Last == 0 {
+		y.Last, y.Burst = t, 1
+		return
+	}
+	gap := t - y.Last
+	if gap < 0 {
+		return // out of order: ignored
+	}
+	y.Last = t
+	reset := func() { y.Cycles, y.Pauses, y.Burst = 0, nil, 1 }
+	switch {
+	case gap <= 2000:
+		y.Burst++
+	case gap >= 20000 && gap <= 60000:
+		if y.Burst < 2 {
+			reset()
+			break
+		}
+		if n := len(y.Pauses); n > 0 && abs64(gap-y.Pauses[n-1]) > 10000 {
+			y.Cycles, y.Pauses = 0, nil
+		}
+		y.Pauses = append(y.Pauses, gap)
+		if len(y.Pauses) > 8 {
+			y.Pauses = y.Pauses[len(y.Pauses)-8:]
+		}
+		y.Cycles++
+		y.Burst = 1
+	default:
+		reset()
+	}
+	n := r.cfg.threshold(RRhythm).N
+	if y.Cycles >= n && (y.FiredAt == 0 || t-y.FiredAt > 24*3600*1000) {
+		y.FiredAt = t
+		var ps []string
+		for _, p := range y.Pauses {
+			ps = append(ps, fmt.Sprintf("%ds", p/1000))
+		}
+		r.add(RRhythm, SeverityMedium, fmt.Sprintf("%d cycles of call bursts separated by regular pauses (%s), last %s",
+			y.Cycles, strings.Join(ps, ", "), api(e)))
+	}
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// fastPivot is R-FAST-PIVOT: the first call of a temporary key issued in a
+// call AuthSec saw (Chain), within the window of its issue, from an IP or a
+// user-agent family its issuer never used. DECISION C4-8: without the
+// issuing call, AuthSec does not know the issuer and the rule says nothing.
+func (r *ruleRun) fastPivot() {
+	e := r.e
+	if !r.self || e.AccessKeyID == "" || r.x.Chain == nil {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if w.First != 0 {
+		return
+	}
+	w.First = r.at.Unix()
+	iss, ok := r.x.Chain.Issued[e.AccessKeyID]
+	if !ok {
+		return
+	}
+	gap := r.at.Sub(iss.At)
+	if gap < -time.Minute || gap > r.cfg.window(RFastPivot) {
+		return
+	}
+	var why []string
+	ip := strings.TrimSpace(e.SourceIP)
+	if NetworkOf(ip) != "" && ip != iss.IssueIP && !iss.IssuerIPs[ip] {
+		why = append(why, "IP "+ip)
+	}
+	if f := UAFamily(e.UserAgent); f != "" && f != iss.IssueUA && !iss.IssuerUAs[f] {
+		why = append(why, "client "+f)
+	}
+	if len(why) == 0 {
+		return
+	}
+	if gap < 0 {
+		gap = 0
+	}
+	r.add(RFastPivot, SeverityHigh, fmt.Sprintf("%s: credential %s issued by %s (%s) was first used %ds later from %s its issuer never used (%s)",
+		outcomeWord(e), e.AccessKeyID, iss.Issuer, iss.Via, int(gap.Seconds()), strings.Join(why, " and "), api(e)))
+}
+
+// keyNewPlace is R-KEY-NEW-PLACE: a long-term key (AKIA) used from a network
+// or a user-agent family it never used, after the key's learning period.
+func (r *ruleRun) keyNewPlace() {
+	e := r.e
+	k := e.AccessKeyID
+	if !r.success || !r.self || !strings.HasPrefix(k, "AKIA") {
+		return
+	}
+	learning := r.b.keyLearning(r.cfg, k, r.at, r.now)
+	var why []string
+	if n := NetworkOf(e.SourceIP); n != "" && r.b.learn(KindKeyNet, k+"|"+n, r.at) {
+		why = append(why, "network "+n+" (IP "+strings.TrimSpace(e.SourceIP)+")")
+	}
+	if f := UAFamily(e.UserAgent); f != "" && r.b.learn(KindKeyUA, k+"|"+f, r.at) {
+		why = append(why, "client "+f)
+	}
+	if len(why) > 0 && !learning {
+		r.add(RKeyNewPlace, SeverityMedium, fmt.Sprintf("long-term key %s used from new %s (%s)", k, strings.Join(why, " and "), api(e)))
+	}
+}
+
+var (
+	ec2SessionName = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
+	ecsSessionName = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// ComputeSession reports whether e was signed with an EC2 instance role's or
+// an ECS task role's session credentials: ec2RoleDelivery is set, or the
+// session name is an instance id, or a 32-hex task id with an ECS user agent.
+// UNVERIFIED for ECS against a lab record.
+func ComputeSession(e agentruntime.Event) (kind string, ok bool) {
+	switch {
+	case e.EC2RoleDelivery != "", ec2SessionName.MatchString(e.SessionName):
+		return "EC2 instance", true
+	case ecsSessionName.MatchString(e.SessionName) && strings.Contains(strings.ToLower(e.UserAgent), "aws_ecs"):
+		return "ECS task", true
+	}
+	return "", false
+}
+
+func (r *ruleRun) offAWSRoleCreds() {
+	e := r.e
+	if r.x.Outside == nil || !r.self || e.VPCEndpointID != "" {
+		return
+	}
+	kind, ok := ComputeSession(e)
+	if !ok {
+		return
+	}
+	outside, known := r.x.Outside(strings.TrimSpace(e.SourceIP))
+	if !known || !outside {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if w.Fired == nil {
+		w.Fired = map[string]int64{}
+	}
+	if _, done := w.Fired[string(ROffAWSRoleCreds)]; done {
+		return
+	}
+	w.Fired[string(ROffAWSRoleCreds)] = r.at.Unix()
+	r.add(ROffAWSRoleCreds, SeverityHigh, fmt.Sprintf("%s: %s role session credentials used from %s, outside AWS (%s)",
+		outcomeWord(e), kind, e.SourceIP, api(e)))
+}
+
+// callerAccount is the caller's account (userIdentity.accountId, else from
+// its ARN).
+func callerAccount(e agentruntime.Event) string {
+	if a := e.PrincipalAccountID; a != "" && a != "anonymous" {
+		return a
+	}
+	return agentruntime.AccountOfARN(e.PrincipalARN)
+}
+
+// xAccount is R-XACCOUNT (DECISION C4-9): an AssumeRole into a role of
+// another account, a principal of another account acting in this one, or a
+// call into another account than the connector's raise it the first time the
+// identity reaches that account after its learning period (cross-account CI
+// and organisation roles are routine once learned); an unresolved principal
+// has no learning period. A call that shares a resource with another account
+// raises it every time.
+func (r *ruleRun) xAccount() {
+	e := r.e
+	if !r.success || !r.self {
+		return
+	}
+	caller := callerAccount(e)
+	quiet := r.learning && !r.x.Unresolved
+	first := func(key string) bool { return r.b.learn(KindXAccount, key, r.at) && !quiet }
+	if e.EventSource == "sts.amazonaws.com" && strings.HasPrefix(e.EventName, "AssumeRole") {
+		if t := e.RequestFacts[agentruntime.FactTargetAccount]; t != "" && caller != "" && t != caller && first("assume:"+t) {
+			r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: assumed %s in account %s from account %s",
+				e.RequestFacts[agentruntime.FactRoleARN], t, caller))
+		}
+	}
+	if caller != "" && e.AccountID != "" && caller != e.AccountID && first("from:"+caller) {
+		r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: a principal of account %s acted in account %s (%s)", caller, e.AccountID, api(e)))
+	}
+	if r.x.ConnectorAccount != "" && e.AccountID != "" && e.AccountID != r.x.ConnectorAccount && first("into:"+e.AccountID) {
+		r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: call into account %s, not the connected account %s (%s)",
+			e.AccountID, r.x.ConnectorAccount, api(e)))
+	}
+	if agentruntime.IsSharingCall(e) {
+		var ext []string
+		for _, a := range strings.Split(e.RequestFacts[agentruntime.FactSharedAccounts], ",") {
+			if a = strings.TrimSpace(a); a != "" && a != e.AccountID && a != caller && a != r.x.ConnectorAccount {
+				ext = append(ext, a)
+			}
+		}
+		if len(ext) > 0 {
+			r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: %s shared a resource with account(s) %s", api(e), strings.Join(ext, ", ")))
+		}
+	}
+}
+
+// modelThenAct is R-MODEL-THEN-ACT: a compute or AI identity calls a model,
+// then within the window takes a permissions, credentials or delete action it
+// never took before (after its learning period).
+func (r *ruleRun) modelThenAct() {
+	e := r.e
+	if !r.success || !r.self {
+		return
+	}
+	w := r.b.window(IdentityWindow)
+	if e.IsModelCall() {
+		w.ModelAt = r.at.Unix()
+		return
+	}
+	if !(r.x.Compute || r.x.AI) || w.ModelAt == 0 || r.learning || !r.newAction {
+		return
+	}
+	gap := r.at.Unix() - w.ModelAt
+	if gap < 0 || gap > int64(r.cfg.threshold(RModelThenAct).Minutes)*60 {
+		return
+	}
+	class := classifierOf(r.x).ClassOf(e.EventSource, e.EventName)
+	switch class {
+	case ClassPermissions, ClassCredentials, ClassDelete:
+	default:
+		return
+	}
+	r.add(RModelThenAct, SeverityHigh, fmt.Sprintf("succeeded: model call, then %s (%s, never seen for this identity) %ds later",
+		api(e), class, gap))
+}
+
+// cognitoChain is R-COGNITO-CHAIN (DECISION C4-10): a call made with
+// Cognito identity-pool credentials (a web-identity session from
+// cognito-identity, or a key the workspace saw GetCredentialsForIdentity
+// issue) within the window after a successful user-pool SignUp in the same
+// account. AuthSec cannot tie the sign-up to the identity id from CloudTrail
+// alone, so the link is the account and the time. UNVERIFIED (§5.2 confirm
+// row).
+func (r *ruleRun) cognitoChain() {
+	e := r.e
+	if !r.success || r.x.Chain == nil {
+		return
+	}
+	cognito := strings.Contains(e.WebIDProvider, "cognito-identity")
+	if iss, ok := r.x.Chain.Issued[e.AccessKeyID]; ok && e.AccessKeyID != "" && iss.Via == "cognito" {
+		cognito = true
+	}
+	if !cognito {
+		return
+	}
+	signUp, ok := r.x.Chain.signUpWithin(e.AccountID, r.at, r.cfg.window(RCognitoChain))
+	if !ok {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if w.Fired == nil {
+		w.Fired = map[string]int64{}
+	}
+	if _, done := w.Fired[string(RCognitoChain)]; done {
+		return
+	}
+	w.Fired[string(RCognitoChain)] = r.at.Unix()
+	r.add(RCognitoChain, SeverityHigh, fmt.Sprintf("succeeded: Cognito sign-up at %s, identity-pool credentials used %ds later (%s)",
+		signUp.Format(time.RFC3339), int(r.at.Sub(signUp).Seconds()), api(e)))
+}

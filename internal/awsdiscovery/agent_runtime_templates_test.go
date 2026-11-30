@@ -17,15 +17,19 @@ import (
 
 func parseAgentTemplate(t *testing.T, name, src string) map[string]any {
 	t.Helper()
+	want := awsdiscovery.AgentRuntimeTemplateVersion
+	if src == awsdiscovery.AgentEventStreamTemplate || src == awsdiscovery.AgentEventStreamStackSetTemplate {
+		want = awsdiscovery.AgentEventStreamTemplateVersion
+	}
 	tpl, err := enforcetest.ParseTemplate(src)
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	if v := enforcetest.Dig(tpl, "Metadata", "AuthSec", "TemplateVersion"); v != awsdiscovery.AgentRuntimeTemplateVersion {
-		t.Errorf("%s: Metadata.AuthSec.TemplateVersion %v, want %s", name, v, awsdiscovery.AgentRuntimeTemplateVersion)
+	if v := enforcetest.Dig(tpl, "Metadata", "AuthSec", "TemplateVersion"); v != want {
+		t.Errorf("%s: Metadata.AuthSec.TemplateVersion %v, want %s", name, v, want)
 	}
-	if v := enforcetest.Dig(tpl, "Outputs", "TemplateVersion", "Value"); v != awsdiscovery.AgentRuntimeTemplateVersion {
-		t.Errorf("%s: TemplateVersion output %v, want %s", name, v, awsdiscovery.AgentRuntimeTemplateVersion)
+	if v := enforcetest.Dig(tpl, "Outputs", "TemplateVersion", "Value"); v != want {
+		t.Errorf("%s: TemplateVersion output %v, want %s", name, v, want)
 	}
 	return tpl
 }
@@ -76,6 +80,8 @@ func TestAgentEventStreamTemplate(t *testing.T) {
 		"iam.amazonaws.com", "sts.amazonaws.com", "secretsmanager.amazonaws.com", "ssm.amazonaws.com",
 		"kms.amazonaws.com", "cloudtrail.amazonaws.com", "s3.amazonaws.com", "lambda.amazonaws.com",
 		"logs.amazonaws.com",
+		// SecOps C4: Cognito (R-COGNITO-CHAIN, D2's unauthenticated identities).
+		"cognito-idp.amazonaws.com", "cognito-identity.amazonaws.com",
 	}
 	sort.Strings(got)
 	sort.Strings(want)
@@ -229,5 +235,29 @@ func TestModelAccessAuditDocument(t *testing.T) {
 	aff, _ := doc["affected"].(map[string]any)
 	if aff["scp"] == nil || aff["rcp"] == nil || aff["policy"] == nil {
 		t.Error("audit mode must say what each form would affect")
+	}
+}
+
+// SecOps W1: the stream forwards every management event of the account by
+// default (evidence for every principal), behind a parameter that can turn
+// it back to the selection.
+func TestAgentEventStreamForwardsAllManagementEvents(t *testing.T) {
+	tpl := parseAgentTemplate(t, "event stream", awsdiscovery.AgentEventStreamTemplate)
+	if d := enforcetest.Dig(tpl, "Parameters", "ForwardAllManagementEvents", "Default"); d != "true" {
+		t.Fatalf("ForwardAllManagementEvents default %v, want 'true'", d)
+	}
+	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRule", "Properties", "EventPattern", "detail", "$or").([]any)
+	found := false
+	for _, b := range branches {
+		ifs, ok := enforcetest.Dig(b, "Fn::If").([]any)
+		if !ok || len(ifs) != 3 || ifs[0] != "ForwardAllCond" {
+			continue
+		}
+		if cats := strs(enforcetest.Dig(ifs[1], "eventCategory")); len(cats) == 1 && cats[0] == "Management" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no ForwardAllCond branch forwarding eventCategory Management")
 	}
 }
