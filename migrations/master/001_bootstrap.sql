@@ -626,6 +626,7 @@ CREATE TABLE public.oauth_consent_grants (
     resource_server_id uuid NOT NULL,
     granted_scopes text[] NOT NULL,
     expires_at timestamp with time zone NOT NULL,
+    time_limited boolean DEFAULT false NOT NULL,
     revoked_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,

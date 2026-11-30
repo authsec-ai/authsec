@@ -12,15 +12,20 @@ import (
 // (unless prompt=consent forces re-display).
 type OAuthConsentGrant struct {
 	ID               uuid.UUID      `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
-	WorkspaceID         uuid.UUID      `json:"workspace_id" gorm:"type:uuid;not null"`
+	WorkspaceID      uuid.UUID      `json:"workspace_id" gorm:"type:uuid;not null"`
 	UserID           uuid.UUID      `json:"user_id" gorm:"type:uuid;not null"`
 	OAuthClientID    uuid.UUID      `json:"oauth_client_id" gorm:"type:uuid;not null;column:oauth_client_id"`
 	ResourceServerID uuid.UUID      `json:"resource_server_id" gorm:"type:uuid;not null"`
 	GrantedScopes    pq.StringArray `json:"granted_scopes" gorm:"type:text[];not null"`
 	ExpiresAt        time.Time      `json:"expires_at" gorm:"not null"`
-	RevokedAt        *time.Time     `json:"revoked_at,omitempty"`
-	CreatedAt        time.Time      `json:"created_at"`
-	UpdatedAt        time.Time      `json:"updated_at"`
+	// TimeLimited marks consent the person gave for a chosen length of time.
+	// Its ExpiresAt is then the end of the client's access: refreshes stop at
+	// that moment, not only the "remember" shortcut on the consent screen.
+	// Grants stored before this existed are false and keep their old meaning.
+	TimeLimited bool       `json:"time_limited" gorm:"not null;default:false"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 func (OAuthConsentGrant) TableName() string {

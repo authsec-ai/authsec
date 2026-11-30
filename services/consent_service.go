@@ -16,6 +16,64 @@ import (
 // DefaultConsentTTL is the default time-to-live for a remembered consent grant.
 const DefaultConsentTTL = 30 * 24 * time.Hour // 30 days
 
+// Bounds for the length of time a person may grant on the consent page.
+const (
+	MinConsentTTL = 5 * time.Minute
+	MaxConsentTTL = 365 * 24 * time.Hour
+)
+
+// ConsentDurationPresets are the lengths the consent page offers, keyed by the
+// value its form posts. "once" (no remembered grant) and "custom" are handled
+// by ParseConsentDuration.
+var ConsentDurationPresets = map[string]time.Duration{
+	"1h":  time.Hour,
+	"1d":  24 * time.Hour,
+	"7d":  7 * 24 * time.Hour,
+	"30d": 30 * 24 * time.Hour,
+}
+
+var consentDurationUnits = map[string]time.Duration{
+	"minutes": time.Minute,
+	"hours":   time.Hour,
+	"days":    24 * time.Hour,
+}
+
+// ErrInvalidConsentDuration is returned for a duration the consent page should never post.
+var ErrInvalidConsentDuration = errors.New("invalid consent duration")
+
+// ParseConsentDuration turns the consent form's choice into how long the grant
+// lasts. A zero duration means "just this once": nothing is stored. A custom
+// length is amount x unit (minutes, hours or days) and must fall between
+// MinConsentTTL and MaxConsentTTL.
+func ParseConsentDuration(choice, amount, unit string) (time.Duration, error) {
+	switch choice {
+	case "once":
+		return 0, nil
+	case "custom":
+		per, ok := consentDurationUnits[unit]
+		if !ok {
+			return 0, fmt.Errorf("%w: unknown unit %q", ErrInvalidConsentDuration, unit)
+		}
+		var n int64
+		if _, err := fmt.Sscanf(amount, "%d", &n); err != nil || fmt.Sprint(n) != amount || n <= 0 {
+			return 0, fmt.Errorf("%w: amount must be a whole number above zero", ErrInvalidConsentDuration)
+		}
+		if n > int64(MaxConsentTTL/per) {
+			return 0, fmt.Errorf("%w: longer than %s", ErrInvalidConsentDuration, MaxConsentTTL)
+		}
+		ttl := time.Duration(n) * per
+		if ttl < MinConsentTTL {
+			return 0, fmt.Errorf("%w: shorter than %s", ErrInvalidConsentDuration, MinConsentTTL)
+		}
+		return ttl, nil
+	default:
+		if ttl, ok := ConsentDurationPresets[choice]; ok {
+			return ttl, nil
+		}
+		return 0, fmt.Errorf("%w: unknown choice %q", ErrInvalidConsentDuration, choice)
+	}
+}
+
 // ConsentService manages OAuth consent grants (remembered consent).
 type ConsentService struct {
 	db *gorm.DB
@@ -106,10 +164,13 @@ func (s *ConsentService) CheckExistingConsent(
 
 // UpsertConsent creates or updates a consent grant for the given (user x client x RS).
 // If a grant already exists, it's updated with the new scopes and TTL.
+// timeLimited makes ExpiresAt the end of the client's access (see
+// models.OAuthConsentGrant.TimeLimited), not only of the remembered decision.
 func (s *ConsentService) UpsertConsent(
 	workspaceID, userID, clientID, resourceServerID uuid.UUID,
 	grantedScopes []string,
 	ttl time.Duration,
+	timeLimited bool,
 ) (*models.OAuthConsentGrant, error) {
 	if ttl == 0 {
 		ttl = DefaultConsentTTL
@@ -122,6 +183,7 @@ func (s *ConsentService) UpsertConsent(
 		ResourceServerID: resourceServerID,
 		GrantedScopes:    pq.StringArray(grantedScopes),
 		ExpiresAt:        time.Now().Add(ttl),
+		TimeLimited:      timeLimited,
 	}
 
 	// Upsert: on conflict (workspace_id, user_id, oauth_client_id, resource_server_id) → update
@@ -132,7 +194,7 @@ func (s *ConsentService) UpsertConsent(
 			{Name: "oauth_client_id"},
 			{Name: "resource_server_id"},
 		},
-		DoUpdates: clause.AssignmentColumns([]string{"granted_scopes", "expires_at", "revoked_at", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"granted_scopes", "expires_at", "time_limited", "revoked_at", "updated_at"}),
 	}).Create(&grant)
 
 	if result.Error != nil {
@@ -190,14 +252,28 @@ func (s *ConsentService) ConsentWithdrawn(workspaceID, userID, clientID, resourc
 	return n > 0, err
 }
 
+// ConsentExpired reports whether the person gave this client time-limited
+// consent that has now run out (and was not revoked, which ConsentWithdrawn
+// covers). Refreshes of tokens issued under it are refused, so a "1 hour"
+// grant really ends after an hour.
+func (s *ConsentService) ConsentExpired(workspaceID, userID, clientID, resourceServerID uuid.UUID) (bool, error) {
+	var n int64
+	err := s.db.Model(&models.OAuthConsentGrant{}).
+		Where("workspace_id = ? AND user_id = ? AND oauth_client_id = ? AND resource_server_id = ? AND time_limited = true AND revoked_at IS NULL AND expires_at <= ?",
+			workspaceID, userID, clientID, resourceServerID, time.Now()).
+		Count(&n).Error
+	return n > 0, err
+}
+
 // MarkReconsented records that the user consented again without asking to be
-// remembered: a revoked grant is cleared and left expired, so it no longer
-// withdraws consent but still never skips the consent screen.
+// remembered: a revoked or time-limited grant is cleared and left expired, so it
+// no longer withdraws consent or ends the new session's refreshes, but still
+// never skips the consent screen.
 func (s *ConsentService) MarkReconsented(workspaceID, userID, clientID, resourceServerID uuid.UUID) error {
 	return s.db.Model(&models.OAuthConsentGrant{}).
-		Where("workspace_id = ? AND user_id = ? AND oauth_client_id = ? AND resource_server_id = ? AND revoked_at IS NOT NULL",
+		Where("workspace_id = ? AND user_id = ? AND oauth_client_id = ? AND resource_server_id = ? AND (revoked_at IS NOT NULL OR time_limited = true)",
 			workspaceID, userID, clientID, resourceServerID).
-		Updates(map[string]interface{}{"revoked_at": nil, "expires_at": time.Now(), "updated_at": time.Now()}).Error
+		Updates(map[string]interface{}{"revoked_at": nil, "time_limited": false, "expires_at": time.Now(), "updated_at": time.Now()}).Error
 }
 
 // ListByUser returns all active (non-revoked) consent grants for a user.
