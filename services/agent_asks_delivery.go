@@ -86,9 +86,10 @@ func askDeliveryEvent(tx *gorm.DB, n *models.IGAGovNotification, user *uuid.UUID
 	return appendAskEvent(tx, n.WorkspaceID, n.SubjectID, kind, steps[0], "system", "", n.Channel, d)
 }
 
-// AgentAskConsoleLink is the console page of an ask ("" without a base URL).
-func AgentAskConsoleLink(id uuid.UUID) string {
-	return govConsoleLink("/iga/agent-runtime/asks/" + id.String())
+// AgentAskConsoleLink is the console page of an ask in workspace ws ("" without
+// a console origin; console_link.go).
+func AgentAskConsoleLink(ws, id uuid.UUID) string {
+	return govConsoleLink(ws, "/iga/agent-runtime/asks/"+id.String())
 }
 
 func askChoiceLabels(cs []AskChoice) []string {
@@ -115,7 +116,7 @@ func renderAgentAskNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.UUI
 	if !row.live() {
 		return nil, GovNotifyPermanent(fmt.Errorf("the ask is %s; nothing to decide", row.State))
 	}
-	link := AgentAskConsoleLink(row.ID)
+	link := AgentAskConsoleLink(n.WorkspaceID, row.ID)
 	path := row.path()
 	title := "AuthSec asks: " + clipText(row.Question, 120)
 	lines := []string{
@@ -290,5 +291,5 @@ func askOutcomeLine(n models.IGAGovNotification) string {
 	if n.SubjectKind != GovNoticeAgentAsk {
 		return ""
 	}
-	return AgentAskConsoleLink(n.SubjectID)
+	return AgentAskConsoleLink(n.WorkspaceID, n.SubjectID)
 }

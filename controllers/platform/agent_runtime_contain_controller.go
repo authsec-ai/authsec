@@ -282,7 +282,7 @@ func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
 	}
 	auditAdminMutation(c, ws.String(), "agent_containment_release", "agent_containment", id.String(), http.StatusOK, nil,
 		gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass})
-	c.JSON(http.StatusOK, ReleaseCompatBody(out))
+	c.JSON(http.StatusOK, withPending(c, ReleaseCompatBody(out), out))
 }
 
 // ReleaseCompatBody is the answer of POST /containments/:id/release (see

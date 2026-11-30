@@ -91,6 +91,10 @@ type AgentContainRequest struct {
 	// from (§7.3, StopFromAlert / StopFromCase). Never bound from a body.
 	OriginAlertID *uuid.UUID `json:"-"`
 	OriginCaseID  *uuid.UUID `json:"-"`
+	// PreviewRevision is the revision of the preview the person saw (§5.4
+	// item 2; optional, DECISION A4-15): a stale or expired one is 409
+	// preview_stale with the new preview (preview_revision.go).
+	PreviewRevision string `json:"preview_revision"`
 }
 
 // AgentContainReleaseRequest is POST /containments/:id/release.
@@ -109,11 +113,17 @@ type AgentContainmentView struct {
 	// Scope is what a key, sessions_before or identity stop covers and where
 	// its proof stands (§7.1; nil for the other levels).
 	Scope *StopScopeView `json:"scope,omitempty"`
+	// StopState is the stop in three parts, each with its own status:
+	// provider effect, proof by the operation's rule, release approval
+	// (§5.4 item 7, agent_contain_stop_state.go). Additive.
+	StopState *StopState `json:"stop_state"`
 }
 
-// containView is a row as the API returns it, with its scope.
+// containView is a row as the API returns it, with its scope and its
+// three-part state (approval none until a release request is attached).
 func containView(r AgentContainment) AgentContainmentView {
-	return AgentContainmentView{AgentContainment: r, Scope: stopScopeOf(r)}
+	scope := stopScopeOf(r)
+	return AgentContainmentView{AgentContainment: r, Scope: scope, StopState: stopStateOf(r, scope, nil)}
 }
 
 // MaxContainReason bounds a reason's length.
@@ -425,13 +435,35 @@ func (s *AgentContain) preview(ctx context.Context, ws uuid.UUID, identity strin
 }
 
 // Preview is POST /containments/preview: a read with a body (stores nothing).
-func (s *AgentContain) Preview(ctx context.Context, ws uuid.UUID, req AgentContainPreviewRequest) (*agentcontain.Preview, error) {
+// The answer carries its revision (preview_revision.go, §5.4 item 2).
+func (s *AgentContain) Preview(ctx context.Context, ws uuid.UUID, req AgentContainPreviewRequest) (*ContainmentPreview, error) {
 	// TENANT-EXEMPT: the 151 schema check reads the Postgres catalog only.
 	if err := RequireAgentContain(s.db); err != nil {
 		return nil, err
 	}
 	p, _, err := s.preview(ctx, ws, req.IdentityID, req.WorkloadIDs, req.Target, uuid.Nil)
-	return p, err
+	if err != nil {
+		return nil, err
+	}
+	return withContainmentRevision(ws, req, p, s.now()), nil
+}
+
+// checkContainRevision compares the revision a stop sends with the preview
+// of the same request now (DECISION A4-14): nil when current, else 409
+// preview_stale carrying the new preview and its revision.
+func (s *AgentContain) checkContainRevision(ctx context.Context, ws uuid.UUID, req AgentContainRequest) error {
+	preq := AgentContainPreviewRequest{IdentityID: req.IdentityID, WorkloadIDs: req.WorkloadIDs, Target: req.Target}
+	p, _, err := s.preview(ctx, ws, preq.IdentityID, preq.WorkloadIDs, preq.Target, uuid.Nil)
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	state, err := CheckPreview(req.PreviewRevision, ws, PreviewKindContainment,
+		containmentPreviewSubject(preq.IdentityID, preq.WorkloadIDs, preq.Target), ContainmentImpactDigest(p), now)
+	if err != nil || state == PreviewCurrent {
+		return err
+	}
+	return previewStale(state, withContainmentRevision(ws, preq, p, now))
 }
 
 /* --------------------------------- contain --------------------------------- */
@@ -472,6 +504,13 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 	}
 	if len(reason) > MaxContainReason {
 		return nil, GovBadParam("reason", "reason is too long.")
+	}
+	if agentcontain.FamilyOf(level) == agentcontain.FamilyAWS && strings.TrimSpace(req.PreviewRevision) != "" {
+		// Checked against the request as previewed (its selection and
+		// target), before the level narrows them below.
+		if err := s.checkContainRevision(ctx, ws, req); err != nil {
+			return nil, err
+		}
 	}
 	if level != agentcontain.LevelWorkload && len(req.WorkloadIDs) > 0 {
 		// Identity and model levels act on the identity: workloads are not
@@ -653,19 +692,31 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 		}
 	}
 	var rows []AgentContainment
+	var newest map[uuid.UUID]*AgentContainmentReleaseRequest
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		q := tx.Where("workspace_id = ?", ws)
 		if len(states) > 0 {
 			q = q.Where("state IN ?", states)
 		}
-		return q.Order("created_at DESC, id").Limit(limit).Find(&rows).Error
+		if err := q.Order("created_at DESC, id").Limit(limit).Find(&rows).Error; err != nil {
+			return err
+		}
+		ids := make([]uuid.UUID, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		var err error
+		newest, err = newestReleaseRequests(tx, ws, ids)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	out := make([]AgentContainmentView, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, containView(r))
+		v := containView(r)
+		v.StopState.Approval = stopApprovalOf(newest[r.ID])
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -701,7 +752,13 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 		if err := tx.Where("workspace_id = ? AND containment_id = ?", ws, id).Order("held_at, id").Find(&out.Holds).Error; err != nil {
 			return err
 		}
-		return tx.Where("workspace_id = ? AND containment_id = ?", ws, id).Order("requested_at DESC, id").Find(&out.ReleaseRequests).Error
+		if err := tx.Where("workspace_id = ? AND containment_id = ?", ws, id).Order("requested_at DESC, id DESC").Find(&out.ReleaseRequests).Error; err != nil {
+			return err
+		}
+		if len(out.ReleaseRequests) > 0 {
+			out.StopState.Approval = stopApprovalOf(&out.ReleaseRequests[0])
+		}
+		return nil
 	})
 	return out, err
 }

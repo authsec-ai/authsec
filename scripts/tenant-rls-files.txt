@@ -220,3 +220,9 @@ services/workspace_registry.go
 # tenancy.InWorkspaceRead transaction for the token's workspace.
 services/secops_coverage.go
 services/secops_overview.go
+# SecOps a4-console: write recovery (Idempotency-Key operations), the event
+# stream setup read, the alert attribution (every statement on a workspace tx).
+services/iga_operations.go
+services/agent_event_stream_setup.go
+services/agent_alert_attribution.go
+services/agent_event_stream_enable.go

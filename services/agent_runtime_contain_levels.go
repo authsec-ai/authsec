@@ -172,7 +172,8 @@ func (s *AgentContain) containOther(ctx context.Context, ws, actor uuid.UUID, le
 	if err := s.recordContainment(ctx, ws, actor, &row, caseID, map[string]any{"steps": pv.Steps, "side_effects": pv.SideEffects}); err != nil {
 		return nil, err
 	}
-	return &AgentContainmentView{AgentContainment: row}, nil
+	v := containView(row)
+	return &v, nil
 }
 
 // containSubjectIdentity resolves identity_id among ws's cloud identities (404

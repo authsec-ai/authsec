@@ -1237,6 +1237,29 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("coverage", contractCoverageCapabilities),
 	contractOpt("overview", contractOverviewCapabilities),
 	contractOpt("approvals", contractApprovalsCapabilities),
+	// SecOps a4-console (§5.4): the contracts the IGA console relies on.
+	contractOpt("console", contractObj(
+		contractReq("write_recovery", contractObj(
+			contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+			contractReq("header", contractEnum("Idempotency-Key")), contractReq("replayed_header", contractNonEmpty),
+			contractReq("read", contractNonEmpty), contractReq("scope", contractNonEmpty),
+			contractReq("retention_seconds", contractInt), contractReq("abandoned_after_seconds", contractInt),
+			contractReq("concurrent_duplicate", contractEnum("idempotency_in_progress")),
+			contractReq("conflict", contractEnum("idempotency_conflict")),
+			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
+		)),
+		contractReq("pending_answers", contractAnyValue),
+		contractReq("links", contractObj(
+			contractReq("available", contractBool), contractReq("origin_source", contractNullable(contractNonEmpty)),
+			contractReq("workspace_param", contractEnum("ws")), contractReq("origin_env", contractEnum("IGA_UI_ORIGIN")),
+		)),
+		contractReq("event_stream_setup", contractAnyValue),
+		contractReq("alert_attribution", contractAnyValue),
+		contractReq("fix_progress", contractAnyValue),
+		contractReq("preview_revision", contractAnyValue),
+		contractReq("stop_state", contractAnyValue),
+		contractReq("pending_contracts", contractArr(contractNonEmpty)),
+	)),
 )))
 
 // A detection rule's telemetry contract row and its coverage state (C4, §5.2):

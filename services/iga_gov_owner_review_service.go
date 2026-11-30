@@ -17,7 +17,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/igagov"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -1788,22 +1787,6 @@ func init() {
 	})
 }
 
-// govConsoleLink is base + path, or "" when no base URL is configured (a
-// dead link reads as a broken product; the legacy warning's rule).
-func govConsoleLink(path string) string {
-	if config.AppConfig == nil {
-		return ""
-	}
-	base := strings.TrimRight(strings.TrimSpace(config.AppConfig.BaseURL), "/")
-	if base == "" {
-		return ""
-	}
-	if !strings.HasPrefix(strings.ToLower(base), "http") {
-		base = "https://" + base
-	}
-	return base + path
-}
-
 func roleName(arn string) string {
 	if i := strings.LastIndex(arn, "/"); i >= 0 {
 		return arn[i+1:]
@@ -1826,7 +1809,7 @@ func renderOwnerReviewNotice(db *gorm.DB, n *models.IGAGovNotification, user *uu
 		return nil, err
 	}
 	rv := st.Review
-	link := govConsoleLink("/iga/policy") // the owner review pages were removed
+	link := govConsoleLink(n.WorkspaceID, "/iga/policy") // the owner review pages were removed
 	due := rv.DeadlineAt.UTC()
 	if user == nil {
 		targets := []map[string]any{}
@@ -2020,7 +2003,7 @@ func renderReviewResponseNotice(db *gorm.DB, n *models.IGAGovNotification, user 
 	lines = append(lines, retained...)
 	lines = append(lines, objections...)
 	title := fmt.Sprintf("Owner response on %s version %d", st.Policy.Name, st.Version.VersionNo)
-	link := govConsoleLink("/iga/policy/" + st.Policy.ID.String())
+	link := govConsoleLink(n.WorkspaceID, "/iga/policy/"+st.Policy.ID.String())
 	if len(retained) > 0 {
 		lines = append(lines, "AuthSec created a new draft version that keeps those services. Propose it to ask the owners again.")
 	}

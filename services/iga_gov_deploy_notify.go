@@ -214,7 +214,7 @@ func renderDeploymentNotice(db *gorm.DB, n *models.IGAGovNotification, user *uui
 		return nil, err
 	}
 	role := roleName(ctx.RoleARN)
-	link := govConsoleLink("/iga/policy/" + ctx.PolicyID.String()) // the policy page lists its deployments
+	link := govConsoleLink(n.WorkspaceID, "/iga/policy/"+ctx.PolicyID.String()) // the policy page lists its deployments
 	var kind, title string
 	var lines []string
 	switch {

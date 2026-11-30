@@ -632,7 +632,7 @@ func (s *AgentAskService) SyncExternal(ctx context.Context, ws, id uuid.UUID) er
 			w.summary = "AuthSec asks: " + clipText(row.Question, 200)
 			w.desc = row.Question + "\n\nAnswers: " + strings.Join(askChoiceLabels(row.choices()), " / ") +
 				"\nAbout: " + row.AboutKind + " " + row.AboutID + "\nDue: " + row.DueAt.UTC().Format(time.RFC3339)
-			w.link = AgentAskConsoleLink(row.ID)
+			w.link = AgentAskConsoleLink(ws, row.ID)
 		} else if w.ex.CaseID != nil {
 			c, err := getAgentCase(tx, ws, *w.ex.CaseID)
 			if err != nil {
@@ -641,7 +641,7 @@ func (s *AgentAskService) SyncExternal(ctx context.Context, ws, id uuid.UUID) er
 			w.severity, w.subjectID = c.Severity, c.ID
 			w.summary = fmt.Sprintf("AuthSec case #%d: %s", c.Number, clipText(c.Title, 200))
 			w.desc = fmt.Sprintf("Case #%d (%s severity, %s), %d alerts.", c.Number, c.Severity, c.State, c.AlertCount)
-			w.link = govConsoleLink("/iga/agent-runtime/cases/" + c.ID.String())
+			w.link = govConsoleLink(ws, "/iga/agent-runtime/cases/"+c.ID.String())
 		}
 		return nil
 	}); err != nil {

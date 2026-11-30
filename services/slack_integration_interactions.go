@@ -714,7 +714,7 @@ func (s *SlackIntegrationService) answerOutcome(ctx context.Context, ic *interac
 // console with the R1a pages; their paths would open as a policy id).
 func slackNoticeLink(n models.IGAGovNotification) string {
 	if n.SubjectKind == GovNoticeAgentAsk {
-		return AgentAskConsoleLink(n.SubjectID)
+		return AgentAskConsoleLink(n.WorkspaceID, n.SubjectID)
 	}
-	return govConsoleLink("/iga/policy")
+	return govConsoleLink(n.WorkspaceID, "/iga/policy")
 }

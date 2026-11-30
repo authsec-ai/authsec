@@ -106,7 +106,7 @@ func (ctl *IGAGovPolicyController) govMutation(c *gin.Context, status int, fn fu
 			meta = mm
 		}
 	}
-	c.JSON(status, gin.H{"data": data, "meta": meta})
+	c.JSON(status, withPending(c, gin.H{"data": data, "meta": meta}, data))
 }
 
 func bindBody(c *gin.Context, v any, shape string) error {

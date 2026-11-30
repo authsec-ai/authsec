@@ -582,4 +582,8 @@ var bfkCases = []bfkCase{
 	{fk: "exposure_scan_state_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.exposureScanState("connector_id", p.conn)
 	}},
+	// 300 (a4-console): write recovery. Its only reference is the workspace
+	// anchor: the actor is text (a user id or an automation subject, kept
+	// after the user is gone, as bfkActor), and the operation names no row.
+	bfkAnchorCase("iga_operation_workspace_id_fkey", (*bfkSide).operation),
 }

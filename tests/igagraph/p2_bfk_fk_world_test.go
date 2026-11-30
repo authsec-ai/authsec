@@ -724,3 +724,11 @@ func (s *bfkSide) snapshotHold(set ...any) bfkRow {
 func (s *bfkSide) snapshotSetting(set ...any) bfkRow {
 	return bfkRowOf("iga_snapshot_setting", []any{"workspace_id", s.ws}, set)
 }
+
+// operation is one Idempotency-Key operation (300); the key is fresh, so the
+// seed's rows never collide.
+func (s *bfkSide) operation(set ...any) bfkRow {
+	return bfkRowOf("iga_operation", []any{"workspace_id", s.ws, "actor", "bfk-actor", "idempotency_key", bfkFresh("op"),
+		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,
+		"state", "in_progress", "expires_at", time.Now().Add(time.Hour)}, set)
+}

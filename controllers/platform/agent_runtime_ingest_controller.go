@@ -235,7 +235,15 @@ func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 	auditAdminMutation(c, ws.String(), action, "cloud_connector", id.String(), http.StatusOK, nil, view)
 
 	c.Header("Cache-Control", "no-store")
+	// DECISION A4-6: unchanged for today's console, deprecated for the new
+	// one (enable and rotate are separate routes; event_stream_setup_controller.go).
+	c.Header("Deprecation", "true")
+	c.Header("Link", `</authsec/discovery/aws/connectors/`+id.String()+`/event-stream/enable>; rel="successor-version"`)
 	resp := eventStreamCreatedBody(view, secret, rotated, id, time.Now().UTC())
+	resp["meta"].(gin.H)["deprecated"] = gin.H{
+		"successors": []string{"POST .../event-stream/enable", "POST .../event-stream/rotate"},
+		"note":       "this route enables a stream that is not on and rotates one that is; use enable (idempotent) and rotate (explicit)",
+	}
 	// The deploy links carry no secret; their parameter list names the
 	// secret by the same placeholder as the rest of this response.
 	resp["data"].(gin.H)["cloudformation"].(gin.H)["deploy"] =
@@ -273,6 +281,9 @@ type eventStreamRead struct {
 	services.AgentEventStreamView
 	Delivery services.StreamDelivery    `json:"delivery"`
 	Deploy   services.EventStreamDeploy `json:"deploy"`
+	// Setup: each connect stage's state, per region where a stage is
+	// regional (SPEC-authsec-iga-backend §5.4 item 5; additive).
+	Setup services.EventStreamSetup `json:"setup"`
 }
 
 // GetEventStream handles GET .../aws/connectors/:id/event-stream: the
@@ -298,8 +309,14 @@ func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 		eventStreamError(c, err)
 		return
 	}
+	setup, err := ctl.svc.Setup(c.Request.Context(), ws, id, view, delivery)
+	if err != nil {
+		eventStreamError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": eventStreamRead{
 		AgentEventStreamView: view, Delivery: delivery, Deploy: services.BuildEventStreamDeploy(id, launch, ""),
+		Setup: setup,
 	}, "meta": gin.H{"as_of": time.Now().UTC()}})
 }
 
