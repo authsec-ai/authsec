@@ -1840,7 +1840,7 @@ CREATE TABLE public.native_tokens (
     jti uuid PRIMARY KEY,
     iss text NOT NULL,                       -- = OAUTH_ISSUER_URL; keeps table honest with revoked_tokens(iss,…)
     workspace_id uuid NOT NULL,
-    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba', 'auth_code')),
+    token_family text NOT NULL CHECK (token_family IN ('xaa', 'm2m', 'ciba', 'auth_code', 'agentkit')),
     subject_type text NOT NULL,              -- 'user' | 'service_account'
     subject_id uuid NOT NULL,
     actor_client_id text,                    -- XAA/CIBA: the acting agent client
@@ -17834,5 +17834,65 @@ DO $$
 BEGIN
     IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
         PERFORM public.tenancy_enable_rls('public.iga_operation');
+    END IF;
+END $$;
+
+-- 164: AuthSec Agent Kit credentials (agentkit_credential_grants, agentkit_credential_issuances).
+CREATE TABLE IF NOT EXISTS agentkit_credential_grants (
+  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id        uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  -- The agent, as machines recognise it (codex, claude-code, ...).
+  agent_id            text NOT NULL CHECK (agent_id ~ '^[a-z0-9][a-z0-9._-]{0,99}$'),
+  -- One machine, or NULL for every machine of the workspace.
+  discovery_source_id uuid,
+  -- The claimed agent client the token names (act.client_id).
+  client_id           uuid NOT NULL,
+  resource_server_id  uuid NOT NULL,
+  scopes              text[] NOT NULL CHECK (cardinality(scopes) BETWEEN 1 AND 50),
+  -- The user the agent acts for (the token's sub).
+  on_behalf_of        uuid NOT NULL REFERENCES users(id),
+  -- The machine account the agent must run as: the machine's daemon hands
+  -- tokens only to a caller running as this account (or root), so another
+  -- account on a shared machine cannot act for on_behalf_of.
+  local_user          text NOT NULL CHECK (local_user ~ '^[a-z_][a-z0-9_.-]{0,31}$'),
+  max_ttl_seconds     integer NOT NULL CHECK (max_ttl_seconds BETWEEN 60 AND 3600),
+  comment             text NOT NULL DEFAULT '' CHECK (length(comment) <= 500),
+  created_by          uuid NOT NULL REFERENCES users(id),
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  revoked_at          timestamptz,
+  revoked_by          uuid REFERENCES users(id),
+  UNIQUE (workspace_id, id),
+  FOREIGN KEY (workspace_id, discovery_source_id) REFERENCES discovery_sources (workspace_id, id) ON DELETE CASCADE,
+  -- The resource server is pinned to the grant's workspace; the agent
+  -- client's home workspace is checked when the grant is made.
+  FOREIGN KEY (resource_server_id, workspace_id) REFERENCES resource_servers (id, workspace_id) ON DELETE CASCADE,
+  FOREIGN KEY (client_id) REFERENCES mcp_oauth_clients (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agentkit_credential_grants_agent
+  ON agentkit_credential_grants (workspace_id, agent_id) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS agentkit_credential_issuances (
+  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id        uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  grant_id            uuid NOT NULL,
+  discovery_source_id uuid NOT NULL,
+  -- The native token's jti (native_tokens.jti), never the token.
+  jti                 uuid NOT NULL,
+  sandbox             text NOT NULL DEFAULT '' CHECK (length(sandbox) <= 63),
+  issued_at           timestamptz NOT NULL DEFAULT now(),
+  expires_at          timestamptz NOT NULL,
+  UNIQUE (workspace_id, id),
+  UNIQUE (jti),
+  FOREIGN KEY (workspace_id, grant_id) REFERENCES agentkit_credential_grants (workspace_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id, discovery_source_id) REFERENCES discovery_sources (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agentkit_credential_issuances_grant
+  ON agentkit_credential_issuances (workspace_id, grant_id, expires_at);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agentkit_credential_grants');
+        PERFORM public.tenancy_enable_rls('public.agentkit_credential_issuances');
     END IF;
 END $$;

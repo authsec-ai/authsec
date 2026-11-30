@@ -1501,6 +1501,9 @@ func SetupRoutes(
 			// their decision/detection records and the policies they enforce.
 			// Always credentialed, whatever IGA_DISCOVERY_INGEST_AUTH says.
 			platformCtrl.MountAgentKitMachineRoutes(discoveryIngress, discoveryController)
+			// Short-lived tokens for agents in OpenShell sandboxes, under an
+			// admin's credential grant; the machine's actuation credential only.
+			platformCtrl.MountAgentKitCredentialMachineRoutes(discoveryIngress, discoveryController, oauthASController)
 		}
 
 		// Agent runtime event stream (SPEC-agent-runtime-visibility.md §5.6):
@@ -1564,6 +1567,7 @@ func SetupRoutes(
 			// AuthSec Agent Kit console: machine logs, access summaries, and the
 			// agent policies machines pull (edit, version history, block).
 			platformCtrl.MountAgentKitConsoleRoutes(discovery, discoveryController, middlewares.Require)
+			platformCtrl.MountAgentKitCredentialConsoleRoutes(discovery, discoveryController, oauthASController, middlewares.Require)
 
 			// NOTE: POST /sightings, /agent-registration, /lifecycle and
 			// /resync-manifest are deliberately NOT here — they are registered
