@@ -980,7 +980,14 @@ func (ctrl *HmgrController) ConsentHandler(c *gin.Context) {
 			if existingGrant != nil {
 				log.Printf("[MCP_AUTH] ConsentHandler: remembered consent found grant_id=%s context_id=%s",
 					existingGrant.ID, arcCtx.ContextID)
-				if ctrl.finalizeMCPConsent(c, consentChallenge, consentRequest, arcCtx, rs, mcpClient, grantedScopes, true) {
+				// A time-limited grant keeps the end the person chose; re-saving it
+				// must not push that end further out. Older grants keep their
+				// rolling 30-day remember.
+				reuseTTL, reuseLimited := services.DefaultConsentTTL, false
+				if existingGrant.TimeLimited {
+					reuseTTL, reuseLimited = time.Until(existingGrant.ExpiresAt), true
+				}
+				if ctrl.finalizeMCPConsent(c, consentChallenge, consentRequest, arcCtx, rs, mcpClient, grantedScopes, reuseTTL, reuseLimited) {
 					return
 				}
 				return
@@ -1039,8 +1046,12 @@ func (ctrl *HmgrController) ConsentHandler(c *gin.Context) {
 			return
 		}
 
-		remember := c.PostForm("remember") != ""
-		if ctrl.finalizeMCPConsent(c, consentChallenge, consentRequest, arcCtx, rs, mcpClient, selectedScopes, remember) {
+		ttl, timeLimited, durErr := consentTTLFromForm(c)
+		if durErr != nil {
+			c.String(http.StatusBadRequest, "Choose how long to allow access: "+durErr.Error())
+			return
+		}
+		if ctrl.finalizeMCPConsent(c, consentChallenge, consentRequest, arcCtx, rs, mcpClient, selectedScopes, ttl, timeLimited) {
 			return
 		}
 		return
@@ -1064,8 +1075,11 @@ func (ctrl *HmgrController) finalizeMCPConsent(
 	rs *models.ResourceServer,
 	mcpClient *models.MCPOAuthClient,
 	grantedScopes []string,
-	remember bool,
+	ttl time.Duration,
+	timeLimited bool,
 ) bool {
+	// A zero ttl is "just this once": nothing is remembered.
+	remember := ttl > 0
 	var rsPermissions []string
 	for _, s := range grantedScopes {
 		if !services.IsOIDCCoreScope(s) {
@@ -1148,7 +1162,7 @@ func (ctrl *HmgrController) finalizeMCPConsent(
 		if workspaceUUID != uuid.Nil && subjectUUID != uuid.Nil {
 			_, consentErr := ctrl.consentService.UpsertConsent(
 				workspaceUUID, subjectUUID, mcpClient.ID, rs.ID,
-				grantedScopes, services.DefaultConsentTTL,
+				grantedScopes, ttl, timeLimited,
 			)
 			if consentErr != nil {
 				log.Printf("[MCP_AUTH] ConsentHandler: failed to store consent grant context_id=%s: %v",
@@ -1169,6 +1183,26 @@ func (ctrl *HmgrController) finalizeMCPConsent(
 
 	c.Redirect(http.StatusFound, acceptResponse.RedirectTo)
 	return true
+}
+
+// consentTTLFromForm reads how long the person allowed access on the consent
+// page. The page posts consent_duration (once, 1h, 1d, 7d, 30d or custom with
+// custom_amount and custom_unit); a duration it chose is time-limited. A form
+// from before that field existed posts only the "remember" box, which keeps its
+// old meaning: a rolling 30-day remember that does not end the client's access.
+func consentTTLFromForm(c *gin.Context) (time.Duration, bool, error) {
+	choice := c.PostForm("consent_duration")
+	if choice == "" {
+		if c.PostForm("remember") != "" {
+			return services.DefaultConsentTTL, false, nil
+		}
+		return 0, false, nil
+	}
+	ttl, err := services.ParseConsentDuration(choice, strings.TrimSpace(c.PostForm("custom_amount")), c.PostForm("custom_unit"))
+	if err != nil {
+		return 0, false, err
+	}
+	return ttl, ttl > 0, nil
 }
 
 func (ctrl *HmgrController) renderMCPConsentPage(
@@ -1230,6 +1264,15 @@ button{border:none;border-radius:10px;padding:12px 18px;font-weight:600;cursor:p
 button.allow{background:#0f6fff;color:#fff;}
 button.deny{background:#edf1f7;color:#16202a;}
 .meta{font-size:13px;color:#66758a;margin-top:18px;}
+.durations{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px;}
+.dur{display:flex;align-items:center;gap:8px;border:1px solid #d7deea;border-radius:10px;padding:10px 12px;background:#fbfcfe;font-size:14px;cursor:pointer;}
+.dur:has(input:checked){border-color:#0f6fff;background:#eef4ff;}
+.dur input[type=radio]{margin:0;}
+.dur.custom{grid-column:1/-1;flex-wrap:wrap;}
+.dur.custom input[type=number]{width:90px;padding:6px 8px;border:1px solid #d7deea;border-radius:8px;font-size:14px;}
+.dur.custom select{padding:6px 8px;border:1px solid #d7deea;border-radius:8px;font-size:14px;background:#fff;}
+legend{font-weight:600;}
+@media (max-width:560px){.durations{grid-template-columns:repeat(2,minmax(0,1fr));}}
 </style></head><body><main>`)
 	builder.WriteString("<h1>Authorize access</h1>")
 	builder.WriteString("<p><strong>" + html.EscapeString(consentRequest.Client.ClientID) + "</strong> is requesting access to your resources.</p>")
@@ -1296,7 +1339,24 @@ button.deny{background:#edf1f7;color:#16202a;}
 	}
 
 	builder.WriteString("</fieldset>")
-	builder.WriteString(`<label class="scope"><div class="scope-header"><input type="checkbox" name="remember" value="true" checked><strong>Remember this decision for 30 days</strong></div><span class="scope-desc">Clearing this stores nothing beyond the current OAuth transaction.</span></label>`)
+	clientName := html.EscapeString(consentRequest.Client.ClientID)
+	builder.WriteString(`<fieldset><legend>How long can ` + clientName + ` act for you?</legend>`)
+	builder.WriteString(`<p class="scope-desc" style="margin:6px 0 0">When this runs out, it loses access and has to ask you again. You or an administrator can end it sooner.</p>`)
+	builder.WriteString(`<div class="durations">`)
+	for _, opt := range []struct{ value, label string }{
+		{"once", "Just this once"}, {"1h", "1 hour"}, {"1d", "1 day"}, {"7d", "7 days"}, {"30d", "30 days"},
+	} {
+		checked := ""
+		if opt.value == "1d" {
+			checked = " checked"
+		}
+		builder.WriteString(`<label class="dur"><input type="radio" name="consent_duration" value="` + opt.value + `"` + checked + `>` + opt.label + `</label>`)
+	}
+	builder.WriteString(`<label class="dur custom"><input type="radio" name="consent_duration" value="custom">Custom:` +
+		`<input type="number" name="custom_amount" min="1" step="1" value="2" aria-label="Custom length">` +
+		`<select name="custom_unit" aria-label="Custom unit"><option value="minutes">minutes</option><option value="hours" selected>hours</option><option value="days">days</option></select>` +
+		`</label>`)
+	builder.WriteString(`</div></fieldset>`)
 	builder.WriteString(`<div class="actions"><button class="allow" type="submit" name="action" value="allow">Allow selected</button><button class="deny" type="submit" name="action" value="deny">Deny</button></div>`)
 	builder.WriteString(`<p class="meta">Only the checked scopes will be granted to this client.</p>`)
 	builder.WriteString("</form></main></body></html>")

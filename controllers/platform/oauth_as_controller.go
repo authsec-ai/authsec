@@ -1044,6 +1044,18 @@ func (ctrl *OAuthASController) tokenRefreshGrant(c *gin.Context, oauthClient *mo
 			})
 			return
 		}
+		// Time-limited consent ends the refresh chain when its time runs out:
+		// a "1 hour" grant means the client's access ends after an hour.
+		expired, eErr := ctrl.consentService.ConsentExpired(rs.WorkspaceID, subUUID, oauthClient.ID, rs.ID)
+		if eErr != nil || expired {
+			log.Printf("[MCP_AUTH] tokenRefreshGrant: consent expired sub=%s rs=%s err=%v", sub, resourceParam, eErr)
+			revokeRefreshed("time-limited consent expired")
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":             "access_denied",
+				"error_description": "the time the user allowed for this client has run out",
+			})
+			return
+		}
 	}
 
 	issuedScopes := strings.Fields(issuedScopeStr)
