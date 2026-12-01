@@ -55,7 +55,10 @@ import (
 // case that holds at least one attempt and no success: the refusals were one
 // incident ("tried and was stopped"), the success is a new one ("got
 // through"). A new case is opened and linked "related" to the attempt case.
-// An unknown detection id (a later rule) is a signal.
+// An unknown detection id (a later rule) is a signal. Since N3 (DECISION
+// N3-2) the class is the alert's OUTCOME (evidence_result: succeeded or
+// attempted, AgentAlertOutcome); the rule's class above is only the
+// fallback for an alert without a recorded result.
 //
 // DECISIONS (W3):
 //   - The case log is iga_gov_event (payload case_id; index
@@ -156,7 +159,44 @@ var (
 	agentCaseAttemptDetections = []string{string(detect.D5), string(detect.RRefusedSweep)}
 )
 
-// AgentAlertOutcomeClass is the class of an alert's detection.
+// AgentAlertOutcome is an alert's outcome class for the split rule and the
+// case view (DECISION N3-2, PR #114 review §2): what the alert's cited
+// calls DID (agent_alert.evidence_result, C4 271), not which rule fired. A
+// succeeded alert is a success -- whatever its rule, so a successful
+// R-FAST-PIVOT or anomaly no longer joins an attempts-only case --, an
+// attempted one (every cited call refused or failed) an attempt. Only an
+// alert without a recorded result (raised before 271) or a reported
+// GuardDuty finding falls back to its rule's class.
+func AgentAlertOutcome(detection, evidenceResult string) string {
+	switch evidenceResult {
+	case agentEvidenceSucceeded:
+		return AgentAlertClassSuccess
+	case agentEvidenceAttempted:
+		return AgentAlertClassAttempt
+	}
+	return AgentAlertOutcomeClass(detection)
+}
+
+// agent_alert.evidence_result values the split rule reads.
+const (
+	agentEvidenceSucceeded = "succeeded"
+	agentEvidenceAttempted = "attempted"
+)
+
+// agentCaseMemberOutcomeSQL is a case member's outcome for the split rule
+// (DECISION N3-2), for a membership aliased ca of an alert aliased a: its
+// outcome when it JOINED the case (agent_case_alert.outcome_class, 360), so
+// an alert that grows later (an indicator alert raised on the refusals is
+// extended by the very success that opens the next case) does not turn the
+// refusals' case into a success case. A membership placed before 360 reads
+// the alert's evidence_result, then its rule. Bound as ? (success
+// detections), ? (attempt detections).
+const agentCaseMemberOutcomeSQL = `COALESCE(ca.outcome_class, CASE WHEN a.evidence_result = 'succeeded' THEN 'success'
+	        WHEN a.evidence_result = 'attempted' THEN 'attempt' WHEN a.detection IN ? THEN 'success'
+	        WHEN a.detection IN ? THEN 'attempt' ELSE 'signal' END)`
+
+// AgentAlertOutcomeClass is the class of an alert's detection (the rule's
+// class; AgentAlertOutcome prefers what the alert's calls did).
 func AgentAlertOutcomeClass(detection string) string {
 	for _, d := range agentCaseSuccessDetections {
 		if d == detection {
@@ -267,8 +307,9 @@ type AgentCase struct {
 	UpdatedAt      time.Time  `json:"updated_at" gorm:"column:updated_at"`
 	AlertCount     int        `json:"alert_count" gorm:"column:alert_count"`
 	LastActivityAt *time.Time `json:"last_activity_at" gorm:"column:last_activity_at"`
-	// Confidence is the weakest automatic join among the case's alerts
-	// (C5, DECISION C5-5): strong, medium or unrecorded.
+	// Confidence is the weakest basis among the case's alerts (C5,
+	// DECISION C5-5 revised by N3-3): strong, medium, operator (an alert
+	// is in it by a person's decision alone) or unrecorded.
 	Confidence string `json:"confidence" gorm:"column:confidence"`
 	// PendingSuggestions counts the suggested links (286) waiting for an
 	// operator's decision to add an alert to this case.
@@ -422,10 +463,12 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions
 	FROM agent_case c`
 
-// agentCaseConfidenceSelect is a case's confidence (DECISION C5-5: the
-// weakest automatic join) for the case aliased c; the overview counts by it
+// agentCaseConfidenceSelect is a case's confidence (DECISION C5-5 as
+// revised by N3-3: the weakest basis, an operator's plain decision weakest)
+// for the case aliased c; the overview counts by it
 // (agentCaseConfidenceSQL), so both read the same rule.
-const agentCaseConfidenceSelect = `(SELECT CASE WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
+const agentCaseConfidenceSelect = `(SELECT CASE WHEN bool_or(ca.join_strength = 'manual') THEN 'operator'
+	             WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
 	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
 	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id)`
 
@@ -460,6 +503,8 @@ type agentCaseAlertRow struct {
 	Evidence    json.RawMessage
 	CaseID      *uuid.UUID
 	CaseState   *string
+	// EvidenceResult is what the alert's cited calls did (C4 271; N3-2).
+	EvidenceResult string
 	// The C4 credentials (migration 271) correlation reads (C5).
 	AccessKeyID  string
 	AccessKeyIDs pq.StringArray `gorm:"type:text[]"`
@@ -487,7 +532,7 @@ func loadAgentCaseAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.U
 	var rows []agentCaseAlertRow
 	if err := tx.Raw(`SELECT a.id, a.identity_id, a.workload_ids, a.detection, a.severity, a.title, a.first_seen, a.last_seen,
 	                         a.evidence, ca.case_id, c.state AS case_state, a.access_key_id, a.access_key_ids, a.session_key,
-	                         a.source_ip, a.source_ips, a.user_agent
+	                         a.source_ip, a.source_ips, a.user_agent, a.evidence_result
 	                    FROM agent_alert a
 	                    LEFT JOIN agent_case_alert ca ON ca.workspace_id = a.workspace_id AND ca.alert_id = a.id
 	                    LEFT JOIN agent_case c ON c.workspace_id = ca.workspace_id AND c.id = ca.case_id
@@ -541,12 +586,23 @@ func openAgentCase(tx *gorm.DB, ws uuid.UUID, title, severity string, exercise *
 // raised to the alert's, its evidence pinned, logged.
 func addAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow, from *uuid.UUID, act agentCaseActor, now time.Time,
 	join string, matched []string) error {
+	if join == AgentCaseJoinManual && len(matched) == 0 {
+		// A person's move records what the alert shares with the case (N3-3).
+		ties, err := agentCaseManualTies(tx, ws, caseID, a.signals(), a.ID)
+		if err != nil {
+			return err
+		}
+		matched = ties
+	}
 	if matched == nil {
 		matched = []string{}
 	}
-	if err := tx.Exec(`INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, indicators, added_by, added_at, join_strength, matched)
-	                   VALUES (?, ?, ?, ?::text[], ?, ?, ?, ?::text[])`,
-		ws, caseID, a.ID, pq.StringArray(a.indicators()), act.by, now, join, pq.StringArray(matched)).Error; err != nil {
+	// outcome_class: the alert's outcome as it joins (360, N3-2).
+	if err := tx.Exec(`INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, indicators, added_by, added_at, join_strength, matched,
+	                                             outcome_class)
+	                   VALUES (?, ?, ?, ?::text[], ?, ?, ?, ?::text[], ?)`,
+		ws, caseID, a.ID, pq.StringArray(a.indicators()), act.by, now, join, pq.StringArray(matched),
+		AgentAlertOutcome(a.Detection, a.EvidenceResult)).Error; err != nil {
 		return err
 	}
 	if err := raiseAgentCaseSeverity(tx, ws, caseID, a.Severity, now); err != nil {
@@ -561,7 +617,7 @@ func addAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow,
 		return err
 	}
 	payload := map[string]any{"case_id": caseID, "alert_id": a.ID, "detection": a.Detection, "severity": a.Severity,
-		"outcome_class": AgentAlertOutcomeClass(a.Detection), "join_strength": join, "matched": matched}
+		"outcome_class": AgentAlertOutcome(a.Detection, a.EvidenceResult), "join_strength": join, "matched": matched}
 	if from != nil {
 		payload["from_case_id"] = *from
 	}
@@ -757,8 +813,10 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 	ind := sig.indicators()
 	var cands []agentCaseCandidate
 	if len(ind) > 0 {
+		// The split rule reads outcomes, not rules (DECISION N3-2).
 		if err := tx.Raw(`SELECT c.id, max(a.last_seen) AS last_activity,
-		                         bool_or(a.detection IN ?) AS has_success, bool_or(a.detection IN ?) AS has_attempt
+		                         bool_or(`+agentCaseMemberOutcomeSQL+` = 'success') AS has_success,
+		                         bool_or(`+agentCaseMemberOutcomeSQL+` = 'attempt') AS has_attempt
 		                    FROM agent_case c
 		                    JOIN agent_case_alert ca ON ca.workspace_id = c.workspace_id AND ca.case_id = c.id
 		                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
@@ -772,7 +830,7 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		                  HAVING max(a.last_seen) >= ? AND min(a.first_seen) <= ?
 		                   ORDER BY max(a.last_seen) DESC, c.id
 		                   LIMIT 50`,
-			agentCaseSuccessDetections, agentCaseAttemptDetections, ws, ws, pq.StringArray(ind), pq.StringArray(sig.keys), sig.session, sig.session,
+			agentCaseSuccessDetections, agentCaseAttemptDetections, agentCaseSuccessDetections, agentCaseAttemptDetections, ws, ws, pq.StringArray(ind), pq.StringArray(sig.keys), sig.session, sig.session,
 			sig.identity, a.FirstSeen.Add(-AgentCaseClusterWindow), a.LastSeen.Add(AgentCaseClusterWindow)).Scan(&cands).Error; err != nil {
 			return uuid.Nil, err
 		}
@@ -794,9 +852,21 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		matches = bestAgentCaseMatches(sig, cands, members)
 	}
 	join, medium, weak := chooseAgentCaseMatch(matches)
+	success := AgentAlertOutcome(a.Detection, a.EvidenceResult) == AgentAlertClassSuccess
+	if join != nil && success && join.HasAttempt && !join.HasSuccess {
+		// A success joins the most recently active strong case that already
+		// got through, when one exists (N3-2); only when every strong case is
+		// attempts-only does it open its own (the split below).
+		for i := range matches {
+			if m := &matches[i]; m.Strength == AgentCaseStrengthStrong && !(m.HasAttempt && !m.HasSuccess) {
+				join = m
+				break
+			}
+		}
+	}
 	var related *agentCaseCandidateMatch
 	if join != nil {
-		if !(AgentAlertOutcomeClass(a.Detection) == AgentAlertClassSuccess && join.HasAttempt && !join.HasSuccess) {
+		if !(success && join.HasAttempt && !join.HasSuccess) {
 			return join.ID, addAlertToAgentCase(tx, ws, join.ID, a, nil, act, now, AgentCaseJoinStrong, join.Matched)
 		}
 		related = join // a success breaks the group
@@ -1071,9 +1141,9 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 			if m.JoinStrength != nil {
 				join = *m.JoinStrength
 			}
-			v.Alerts = append(v.Alerts, AgentCaseAlert{AgentAlert: a, OutcomeClass: AgentAlertOutcomeClass(a.Detection),
+			v.Alerts = append(v.Alerts, AgentCaseAlert{AgentAlert: a, OutcomeClass: AgentAlertOutcome(a.Detection, a.EvidenceResult),
 				Indicators: ind, AddedBy: m.AddedBy, AddedAt: m.AddedAt, JoinStrength: join, Matched: matched,
-				Why: AgentCaseWhy(join, matched)})
+				Why: AgentCaseMemberWhy(join, matched, m.AddedBy)})
 		}
 	}
 	if err := tx.Raw(`SELECT id, source, event_id, alert_id, alert_event_ref, pinned_by, pinned_at FROM agent_case_evidence

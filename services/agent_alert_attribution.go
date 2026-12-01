@@ -238,6 +238,7 @@ type attrCaseRow struct {
 	JoinStrength *string
 	Matched      pq.StringArray `gorm:"type:text[]"`
 	Indicators   pq.StringArray `gorm:"type:text[]"`
+	AddedBy      string
 }
 
 type attrLinkRow struct {
@@ -265,7 +266,7 @@ func alertAttribution(tx, catalog *gorm.DB, ws uuid.UUID, a AgentAlert, now time
 	// Correlation (C5).
 	if ok, _ := attributionCasesGate.status(catalog); ok {
 		var rows []attrCaseRow
-		if err := tx.Raw(`SELECT case_id, join_strength, matched, indicators FROM agent_case_alert
+		if err := tx.Raw(`SELECT case_id, join_strength, matched, indicators, added_by FROM agent_case_alert
 			WHERE workspace_id = ? AND alert_id = ?`, ws, a.ID).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
@@ -277,7 +278,7 @@ func alertAttribution(tx, catalog *gorm.DB, ws uuid.UUID, a AgentAlert, now time
 			}
 			corr := &AgentAlertCorrelation{CaseID: r.CaseID, JoinStrength: r.JoinStrength,
 				Matched: nonNilStrings(r.Matched), Indicators: nonNilStrings(r.Indicators),
-				Reason: AgentCaseWhy(js, r.Matched), Links: []AgentAlertCaseLinkR{}}
+				Reason: AgentCaseMemberWhy(js, r.Matched, r.AddedBy), Links: []AgentAlertCaseLinkR{}}
 			var links []attrLinkRow
 			if err := tx.Raw(`SELECT CASE WHEN case_id = ? THEN other_case_id ELSE case_id END AS other_case_id, relation, reason, indicators
 				FROM agent_case_link WHERE workspace_id = ? AND (case_id = ? OR other_case_id = ?) ORDER BY created_at, id`,

@@ -28,7 +28,7 @@ const (
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285) and suggested links (286,
 	// SecOps C5).
-	AgentCasesSchemaHead = "186, 193, 271, 285, 286"
+	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 360"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -68,7 +68,8 @@ var (
 			{"agent_alert", "coverage_state"}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
-			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"}}}
+			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},
+			{"agent_case_alert", "outcome_class"}}}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}
 )
@@ -191,10 +192,18 @@ func AgentCaseCorrelationCapabilities(db *gorm.DB) map[string]any {
 		"weak":              "related_link",
 		"split_rule":        AgentCaseLinkReasonSuccessAfterAttempts,
 		"one_per_attacker":  false,
-		"timeline_route":    "/api/iga/v1/agent-runtime/cases/:id/timeline",
-		"reach_route":       "/api/iga/v1/agent-runtime/cases/:id/reach",
-		"reach_claim":       "configured_path",
-		"export_format":     AgentCaseExportFormat,
+		// N3-3: a case's confidence values, weakest first (operator: an
+		// alert is in it by a person's decision alone).
+		"confidences": []string{AgentCaseConfidenceOperator, AgentCaseConfidenceMedium, AgentCaseConfidenceUnrecorded,
+			AgentCaseConfidenceStrong},
+		// N3-1/N3-2: medium also ties two credentials of one identity; the
+		// split reads each alert's outcome (evidence_result).
+		"medium_across_credentials": true,
+		"split_by":                  "evidence_result",
+		"timeline_route":            "/api/iga/v1/agent-runtime/cases/:id/timeline",
+		"reach_route":               "/api/iga/v1/agent-runtime/cases/:id/reach",
+		"reach_claim":               "configured_path",
+		"export_format":             AgentCaseExportFormat,
 	}
 }
 
