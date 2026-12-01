@@ -4,6 +4,23 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-01 — PR #114 review §2, N1 detection (branch `secops/next-detection`)
+
+From `origin/authsec-staging` @ `e85212bc` (PR #114 merged). Migration 350. Local commits only, nothing pushed. Review: `REVIEW-pr114-full.md` §2 "Detection"; spec §3, §6.4, §6.5. Built to merge with F2 (`secops/fix-proofs-detect`: R-KEY-NEW-PLACE on refusals, log-search classifier) and L2 (`secops/land-alert-noise`: suppression, cap, automation, R-COGNITO-CHAIN, R-XACCOUNT); the one expected overlap is `secretSweep` (L2's `NewAt`/secrets-sync quiet check goes into the new body; `ListAt` is still kept).
+
+- **Arrival order (N1-1).** R-REFUSED-SWEEP, R-SECRET-SWEEP, R-WRITE-DELETE, R-RHYTHM and D5 keep their events by event time (`detect.Window` entry lists, `windows.go`) and fire when any window of the rule's length that holds the event completes and did not before; idempotency by event id and the per-identity lock unchanged. A late, earlier poll event completes the stream's window.
+- **Window size (N1-2).** Lists capped at 128 entries, pruned at 24 h, then `Window.Bound` drops the oldest entries across lists to fit 15 000 bytes; the scalar state is never dropped (was: wiped past 15 KB). Windows stored before N1 are upgraded on load.
+- **Evidence cited (N1-3).** `Finding.Cites` (at most 50): the sweep cites its refusals, the secret sweep its listing and reads, write-delete PutObject and DeleteObject, R-RHYTHM its cycles' calls, R-MODEL-THEN-ACT the model call and the action, D5 its denials, R-FAST-PIVOT the issuing call. The alert stores a reference per cited id, read back from `agent_evidence_event` (`services/agent_alert_citations.go`); evidence keeps 25 + 25 references (was 5 + 20).
+- **Learning period (N1-4).** D6-D8 only: the widened D3 (a new user's CreateFunction with a passed admin role fires on its first call), R-XACCOUNT and R-MODEL-THEN-ACT have none.
+- **D1 (N1-5)** runs for every principal.
+- **Titles (N1-6).** Refused anonymous S3 read / log search: "... attempted and refused" (failed otherwise: "... attempted"), back to the plain name when a successful call extends the alert; D5 "Attempted outside its grant and refused"; an identity without an AI label is "no agent label", never "not an agent".
+- **R-RHYTHM (N1-7).** One call is a burst; n consecutive 20-60 s pauses within 10 s of each other fire (ARTEX's 48 s polling and its 1-14-call bursts); exponential, jittered and linear backoff do not.
+- **R-INDICATOR (N1-8).** `agent_indicator_entry` (350, RLS): a workspace's IPs/CIDRs and user-agent patterns with source and expiry (at most 365 days). `POST /agent-runtime/indicators` tier 1; `POST /indicators/:id/expire` tier 3 through a pending change (`agent_indicator.expire`). `GET /indicators` lists the platform feed and the workspace's entries. The platform feed stays migration-only (no platform realm, AS-220); no ARTEX user agents are published, none seeded.
+- **R-OFF-AWS-ROLE-CREDS (N1-9).** A failed ranges load is recorded and retried after 1 min, doubling, at most 1 h; coverage reads unavailable with the failure and next try, or degraded when a loaded copy goes 48 h unrefreshed while refreshes fail.
+- **Checks.** `go build ./...`, `go vet` (services, controllers/platform, internal/agentruntime/..., tests/integration) clean. Unit: `internal/agentruntime/detect` (TestN1* 6 + existing), `internal/agentruntime/awsranges`, `services` TestN1* (titles, indicators, ranges worker) + TestC4*/TestA4*/TestAgentAlert*, `controllers/platform` TestA4*/tier. Integration (scratch Postgres 16 :55250, `secops_n1` from `001_bootstrap.sql`): TestN1LateArrivalSweepAndCitedEvidence and TestC4ARTEXFixturesThroughStreamAndPoll pass. Ratchet 70 (baseline 72); IGA isolation passes. Not run (lead: code first, focused tests only): C5/A2 suites, flows, bootstrap/schema parity, an integration isolation test of the indicator routes (the table is under forced RLS and every statement runs in `tenancy.InWorkspace`).
+
+---
+
 ## 2026-11-30 — SecOps batch 3, integration (branch `secops/b3-integration`; started 2026-11-27)
 
 From `secops/c5-attacker-cases-b3` (PR #110 head 84bb1774 + C4 + C3 + C5). Local commits only, nothing pushed.
