@@ -50,6 +50,13 @@ import (
 // GovNoticeAgentAsk is the subject kind of an ask's notices (220 admits it).
 const GovNoticeAgentAsk = "agent_ask"
 
+// GovNoticeAgentAskWithdrawn is the subject kind of the notice that tells
+// everyone an ask's notice reached that the ask was withdrawn (346 admits
+// it; subject_id = the ask). PR #114 review fix L4: closing a case withdraws
+// its asks, and a person holding a Slack message or an e-mail asking them to
+// decide must learn it no longer needs an answer.
+const GovNoticeAgentAskWithdrawn = "agent_ask_withdrawn"
+
 // askNotMineChoice is the token choice of the "Not mine" button.
 const askNotMineChoice = "-not_mine"
 
@@ -64,6 +71,16 @@ func init() {
 			return askDeliveryEvent(tx, n, user, AskEventDeliveryFailed, "delivery failed after its retries")
 		},
 	})
+	RegisterGovNoticeSubject(GovNoticeAgentAskWithdrawn, GovNoticeSubject{
+		Render:             renderAgentAskWithdrawnNotice,
+		WebhookTimestamped: true,
+		OnSent: func(tx *gorm.DB, n *models.IGAGovNotification, user *uuid.UUID) error {
+			return askDeliveryEvent(tx, n, user, AskEventDelivered, "")
+		},
+		OnDead: func(tx *gorm.DB, n *models.IGAGovNotification, user *uuid.UUID) error {
+			return askDeliveryEvent(tx, n, user, AskEventDeliveryFailed, "withdrawal notice: delivery failed after its retries")
+		},
+	})
 }
 
 func askDeliveryEvent(tx *gorm.DB, n *models.IGAGovNotification, user *uuid.UUID, kind, why string) error {
@@ -75,6 +92,9 @@ func askDeliveryEvent(tx *gorm.DB, n *models.IGAGovNotification, user *uuid.UUID
 		return nil // the ask is gone with its workspace
 	}
 	d := map[string]any{"notification_id": n.ID}
+	if n.SubjectKind == GovNoticeAgentAskWithdrawn {
+		d["notice"] = "withdrawn"
+	}
 	if user != nil {
 		d["recipient_user_id"] = *user
 	} else {
@@ -139,6 +159,77 @@ func renderAgentAskNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.UUI
 			"ask_id": row.ID.String(), "about": map[string]any{"kind": row.AboutKind, "id": row.AboutID},
 			"question": row.Question, "choices": row.choices(), "severity": row.Severity, "tier": row.Tier,
 			"state": row.State, "step": row.Step, "due_at": row.DueAt.UTC(), "overdue": row.Overdue, "link": link}}, nil
+}
+
+// renderAgentAskWithdrawnNotice renders the notice that an ask was
+// withdrawn: what it asked, who withdrew it and why. It never offers a
+// choice (Slack gets a plain notice, no buttons).
+func renderAgentAskWithdrawnNotice(db *gorm.DB, n *models.IGAGovNotification, _ *uuid.UUID) (*GovNotice, error) {
+	var row *agentAskRow
+	if err := tenancy.InWorkspaceRead(db.Statement.Context, db, n.WorkspaceID, func(tx *gorm.DB) error {
+		var err error
+		row, err = readAgentAsk(tx, n.WorkspaceID, n.SubjectID, false)
+		return err
+	}); err != nil {
+		var ge *GovError
+		if errors.As(err, &ge) && ge.Status == http.StatusNotFound {
+			return nil, GovNotifyPermanent(errors.New("the ask no longer exists"))
+		}
+		return nil, err
+	}
+	if row.State != AskStateWithdrawn {
+		return nil, GovNotifyPermanent(fmt.Errorf("the ask is %s, not withdrawn", row.State))
+	}
+	link := AgentAskConsoleLink(n.WorkspaceID, row.ID)
+	title := "AuthSec withdrew an ask: " + clipText(row.Question, 120)
+	lines := []string{
+		fmt.Sprintf("About %s %s", strings.ReplaceAll(row.AboutKind, "_", " "), row.AboutID),
+		"No answer is needed any more.",
+	}
+	if row.WithdrawReason != "" {
+		lines = append(lines, "Why: "+clipText(row.WithdrawReason, 300))
+	}
+	if row.WithdrawnAt != nil {
+		lines = append(lines, "Withdrawn "+row.WithdrawnAt.UTC().Format("Mon 2 Jan 15:04 MST"))
+	}
+	text := title + "\n\n" + row.Question + "\n\n" + strings.Join(lines, "\n") + "\n"
+	if link != "" {
+		text += "\nSee it in AuthSec:\n  " + link + "\n"
+	}
+	return &GovNotice{Subject: title, Text: text, Title: title, Lines: lines, Link: link,
+		Webhook: map[string]any{"type": "authsec.agent_runtime.ask_withdrawn", "version": 1, "workspace_id": row.WorkspaceID.String(),
+			"ask_id": row.ID.String(), "about": map[string]any{"kind": row.AboutKind, "id": row.AboutID},
+			"case_id": row.CaseID, "state": row.State, "withdrawn_at": utcPtr(row.WithdrawnAt), "reason": row.WithdrawReason,
+			"link": link}}, nil
+}
+
+// enqueueAskWithdrawnNoticesTx tells everyone the ask's notice reached (an
+// agent_ask notification in state sent) that it was withdrawn, on the same
+// channel and to the same recipient. A notice not sent yet needs nothing:
+// it dies at render (the ask is no longer live). Queueing never fails the
+// withdrawal: it runs in a savepoint and a failure is logged (before 346 the
+// outbox refuses the kind).
+func enqueueAskWithdrawnNoticesTx(tx *gorm.DB, ws, askID uuid.UUID) {
+	var sent []struct {
+		Channel   string
+		Recipient string
+	}
+	err := tx.Transaction(func(sp *gorm.DB) error {
+		if err := sp.Raw(`SELECT channel, recipient FROM iga_gov_notification
+		                   WHERE workspace_id = ? AND subject_kind = ? AND subject_id = ? AND state = 'sent'
+		                   ORDER BY channel, recipient LIMIT ?`, ws, GovNoticeAgentAsk, askID, 3*askMaxDeliveries+1).Scan(&sent).Error; err != nil {
+			return err
+		}
+		for _, r := range sent {
+			if _, err := EnqueueGovNotificationTx(sp, ws, GovNoticeAgentAskWithdrawn, askID, r.Channel, r.Recipient, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[agent-asks] workspace %s: ask %s: withdrawal notices not queued: %v", ws, askID, err)
+	}
 }
 
 // enqueueAskDeliveriesTx queues an ask's notices to its current deciders on

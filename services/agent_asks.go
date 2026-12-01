@@ -1776,7 +1776,8 @@ func (s *AgentAskService) Withdraw(ctx context.Context, ws, id, actor uuid.UUID,
 	return out, err
 }
 
-// closeAskTx withdraws or expires a live ask.
+// closeAskTx withdraws or expires a live ask. A withdrawal queues a
+// withdrawal notice to everyone the ask's notice reached.
 func closeAskTx(tx *gorm.DB, ws uuid.UUID, row *agentAskRow, state string, actor *uuid.UUID, reason string, now time.Time) (*agentAskRow, error) {
 	ev, gov := AskEventWithdrawn, GovEventAskWithdrawn
 	if state == AskStateExpired {
@@ -1809,6 +1810,10 @@ func closeAskTx(tx *gorm.DB, ws uuid.UUID, row *agentAskRow, state string, actor
 	}
 	if err := appendGovEvent(tx, ws, gov, govKind, actorID, govEventRefs{}, askGovPayload(after, map[string]any{"reason": reason})); err != nil {
 		return nil, err
+	}
+	if state == AskStateWithdrawn {
+		// PR #114 review fix L4: those the ask reached learn it was withdrawn.
+		enqueueAskWithdrawnNoticesTx(tx, ws, row.ID)
 	}
 	return after, closeAskPagesTx(tx, ws, row.ID, now)
 }
