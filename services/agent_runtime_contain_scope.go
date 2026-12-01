@@ -411,11 +411,7 @@ func containRollbackTx(tx *gorm.DB, ws uuid.UUID, r AgentContainment, events []a
 		return nil
 	}
 	c := containedOf(r)
-	skew := int64(0)
-	if r.ProofSkewMs != nil {
-		skew = *r.ProofSkewMs
-	}
-	cut := r.ReleasedAt.Add(agentcontain.ProofAllowance(skew))
+	cut := containRollbackCutoff(r)
 	deny := agentcontain.ContainPolicyName(r.UniqueID, r.ID)
 	var ok, bad *agentruntime.Event
 	for i := range events {
@@ -459,6 +455,48 @@ func containRollbackTx(tx *gorm.DB, ws uuid.UUID, r AgentContainment, events []a
 	return appendGovEvent(tx, ws, name, models.GovActorSystem, AgentContainVerifySinkName, govEventRefs{}, map[string]any{
 		"containment_id": r.ID, "level": r.Level, "identity_arn": r.IdentityARN, "event_id": hit.EventID, "event_time": hit.EventTime,
 		"event_source": hit.EventSource, "event_name": hit.EventName, "released_by": r.ReleasedBy, "release_reason": r.ReleaseReason, "note": note})
+}
+
+// containRollbackScope is verification.rollback_scope: the rollback's
+// cutoff, fixed at release (F2).
+type containRollbackScope struct {
+	CutoffAt time.Time `json:"cutoff_at"`
+	SkewMs   int64     `json:"skew_ms"`
+}
+
+// containRollbackScopeTx is what a released identity stop records for its
+// rollback verification (F2, §7.1 "Rules for every stop" applied to the
+// rollback): the cutoff = the release time (after the last restore) plus
+// the connector's evidence skew measured at release (DECISION C7-1's rule),
+// as a jsonb patch of verification.
+func containRollbackScopeTx(tx *gorm.DB, ws uuid.UUID, row *AgentContainment, releasedAt time.Time) (string, error) {
+	skew := int64(0)
+	if ok, _ := AgentEvidenceStatus(tx); ok {
+		var err error
+		if skew, err = containMeasuredSkewTx(tx, ws, row.ConnectorID, releasedAt); err != nil {
+			return "", err
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"rollback_scope": containRollbackScope{
+		CutoffAt: releasedAt.Add(agentcontain.ProofAllowance(skew)).UTC(), SkewMs: skew}})
+	return string(raw), err
+}
+
+// containRollbackCutoff is the time after which a call counts for or
+// against a released stop's rollback: the cutoff recorded at release, else
+// (a release before F2) released_at plus the stop's own allowance.
+func containRollbackCutoff(r AgentContainment) time.Time {
+	var v struct {
+		Scope *containRollbackScope `json:"rollback_scope"`
+	}
+	if json.Unmarshal(r.Verification, &v) == nil && v.Scope != nil && !v.Scope.CutoffAt.IsZero() {
+		return v.Scope.CutoffAt
+	}
+	skew := int64(0)
+	if r.ProofSkewMs != nil {
+		skew = *r.ProofSkewMs
+	}
+	return r.ReleasedAt.Add(agentcontain.ProofAllowance(skew))
 }
 
 // containRollbackWindowTx declares a pending rollback inconclusive once its
