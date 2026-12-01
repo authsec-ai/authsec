@@ -246,7 +246,7 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 		if al.EvidenceResult != result {
 			t.Errorf("%s: evidence_result %q, want %q", det, al.EvidenceResult, result)
 		}
-		if al.SubjectLabel != "unresolved" || al.SubjectAI || !strings.Contains(al.Title, "not an agent") {
+		if al.SubjectLabel != "unresolved" || al.SubjectAI || !strings.Contains(al.Title, "no agent label") {
 			t.Errorf("%s: subject %q ai %v title %q", det, al.SubjectLabel, al.SubjectAI, al.Title)
 		}
 		if al.CoverageState == "" {
