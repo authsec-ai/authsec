@@ -46,6 +46,7 @@ type Secret struct {
 	RotationEnabled bool
 	Current         string
 	Values          map[string]string // version -> value (never read by AuthSec)
+	LastRotated     *time.Time
 	next            int
 }
 
@@ -501,7 +502,7 @@ func (w Writer) DeleteAccessKey(ctx context.Context, user, keyID string) error {
 	return apiErr{code: "NoSuchEntity", msg: "key not found"}
 }
 
-func (w Writer) RotateSecret(ctx context.Context, secretARN string) (string, error) {
+func (w Writer) RotateSecret(ctx context.Context, secretARN, clientToken string) (string, error) {
 	a := w.A
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -519,13 +520,22 @@ func (w Writer) RotateSecret(ctx context.Context, secretARN string) (string, err
 	if !s.RotationEnabled {
 		return "", apiErr{code: "InvalidRequestException", msg: "rotation is not configured"}
 	}
+	if _, ok := s.Values[clientToken]; ok && clientToken != "" {
+		// The same ClientRequestToken: the version exists, no new rotation.
+		return clientToken, nil
+	}
 	s.next++
 	s.Current = fmt.Sprintf("ver-%d", s.next)
+	if clientToken != "" {
+		s.Current = clientToken
+	}
 	s.Values[s.Current] = "rotated-by-its-own-function"
+	at := a.Now()
+	s.LastRotated = &at
 	return s.Current, nil
 }
 
-func (w Writer) PutSecretValue(ctx context.Context, secretARN, value string) (string, error) {
+func (w Writer) PutSecretValue(ctx context.Context, secretARN, value, clientToken string) (string, error) {
 	a := w.A
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -540,8 +550,18 @@ func (w Writer) PutSecretValue(ctx context.Context, secretARN, value string) (st
 	if s == nil {
 		return "", apiErr{code: "ResourceNotFoundException", msg: "secret not found"}
 	}
+	if old, ok := s.Values[clientToken]; ok && clientToken != "" {
+		// AWS: the same token and value is ignored; another value is refused.
+		if old == value {
+			return clientToken, nil
+		}
+		return "", apiErr{code: "ResourceExistsException", msg: "a version with this ClientRequestToken exists with another value"}
+	}
 	s.next++
 	s.Current = fmt.Sprintf("ver-%d", s.next)
+	if clientToken != "" {
+		s.Current = clientToken
+	}
 	s.Values[s.Current] = value
 	return s.Current, nil
 }
@@ -651,8 +671,13 @@ func (a *Account) DescribeSecret(_ context.Context, arn string) (*awsremediate.S
 	if s == nil {
 		return nil, apiErr{code: "ResourceNotFoundException", msg: "secret not found"}
 	}
+	versions := map[string][]string{}
+	for v := range s.Values {
+		versions[v] = nil
+	}
+	versions[s.Current] = []string{"AWSCURRENT"}
 	return &awsremediate.SecretInfo{ARN: s.ARN, Name: strings.TrimSuffix(s.ARN[strings.LastIndex(s.ARN, ":")+1:], "-AbCdEf"),
-		RotationEnabled: s.RotationEnabled, CurrentVersion: s.Current, Tags: s.Tags}, nil
+		RotationEnabled: s.RotationEnabled, CurrentVersion: s.Current, Versions: versions, LastRotated: s.LastRotated, Tags: s.Tags}, nil
 }
 
 // Session returns the account as one remediation's Account: reads through
@@ -668,6 +693,19 @@ func (a *Account) Count(action string) int {
 	n := 0
 	for _, c := range a.Calls {
 		if c.Action == action {
+			n++
+		}
+	}
+	return n
+}
+
+// Writes is how many calls of action AWS applied (allowed, not failed).
+func (a *Account) Writes(action string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, c := range a.Calls {
+		if c.Action == action && c.Err == "" {
 			n++
 		}
 	}

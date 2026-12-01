@@ -208,16 +208,24 @@ func (l liveWriter) DeleteAccessKey(ctx context.Context, user, keyID string) err
 	return err
 }
 
-func (l liveWriter) RotateSecret(ctx context.Context, arn string) (string, error) {
-	out, err := l.secrets(arn).RotateSecret(ctx, &secretsmanager.RotateSecretInput{SecretId: aws.String(arn)})
+func (l liveWriter) RotateSecret(ctx context.Context, arn, clientToken string) (string, error) {
+	in := &secretsmanager.RotateSecretInput{SecretId: aws.String(arn)}
+	if clientToken != "" {
+		in.ClientRequestToken = aws.String(clientToken)
+	}
+	out, err := l.secrets(arn).RotateSecret(ctx, in)
 	if err != nil {
 		return "", err
 	}
 	return aws.ToString(out.VersionId), nil
 }
 
-func (l liveWriter) PutSecretValue(ctx context.Context, arn, value string) (string, error) {
-	out, err := l.secrets(arn).PutSecretValue(ctx, &secretsmanager.PutSecretValueInput{SecretId: aws.String(arn), SecretString: aws.String(value)})
+func (l liveWriter) PutSecretValue(ctx context.Context, arn, value, clientToken string) (string, error) {
+	in := &secretsmanager.PutSecretValueInput{SecretId: aws.String(arn), SecretString: aws.String(value)}
+	if clientToken != "" {
+		in.ClientRequestToken = aws.String(clientToken)
+	}
+	out, err := l.secrets(arn).PutSecretValue(ctx, in)
 	if err != nil {
 		return "", err
 	}
@@ -354,8 +362,10 @@ func (l liveReader) DescribeSecret(ctx context.Context, arn string) (*SecretInfo
 		return nil, err
 	}
 	info := &SecretInfo{ARN: aws.ToString(out.ARN), Name: aws.ToString(out.Name), RotationEnabled: aws.ToBool(out.RotationEnabled),
-		RotationLambdaARN: aws.ToString(out.RotationLambdaARN), LastRotated: out.LastRotatedDate, Tags: map[string]string{}}
+		RotationLambdaARN: aws.ToString(out.RotationLambdaARN), LastRotated: out.LastRotatedDate, Tags: map[string]string{},
+		Versions: map[string][]string{}}
 	for v, stages := range out.VersionIdsToStages {
+		info.Versions[v] = append([]string(nil), stages...)
 		for _, s := range stages {
 			switch s {
 			case "AWSCURRENT":
