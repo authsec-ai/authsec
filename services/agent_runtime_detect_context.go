@@ -175,6 +175,14 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	for _, f := range feed {
 		list = append(list, detect.Indicator{Kind: f.Kind, Value: f.Value, Source: f.Source})
 	}
+	// N1-8: the workspace's own live entries (agent_indicator_entries.go).
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		own, err := readWorkspaceIndicators(tx, ws, now)
+		list = append(list, own...)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	env.indicators = detect.NewIndicators(list)
 	return env, nil
 }
@@ -230,6 +238,7 @@ func ListAgentIndicators(ctx context.Context, db *gorm.DB) ([]AgentIndicator, er
 /* ------------------------------------------------------------------------- */
 
 type chainIssued struct {
+	EventID   string    `json:"event_id,omitempty"` // N1-3: the issuing call, cited by R-FAST-PIVOT
 	At        time.Time `json:"at"`
 	Issuer    string    `json:"issuer"`
 	Via       string    `json:"via"`
@@ -309,6 +318,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for ua := range places.uas {
 					c.IssuerUAs = append(c.IssuerUAs, ua)
 				}
+				c.EventID = e.EventID
 				st, _ := json.Marshal(c)
 				if err := upsertDetectState(tx, ws, uuid.Nil, "issued", e.RequestFacts[agentruntime.FactIssuedKeyID], st, now, true); err != nil {
 					return err
@@ -348,6 +358,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for _, ua := range c.IssuerUAs {
 					is.IssuerUAs[ua] = true
 				}
+				is.EventID = c.EventID
 				chain.Issued[r.Key] = is
 			case "signup":
 				var c chainSignUp
@@ -409,17 +420,13 @@ func loadAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Basel
 func saveAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Baseline, now time.Time) error {
 	for key, w := range b.DirtyWindows() {
 		w.Prune(now, 24*time.Hour)
+		// DECISION N1-2: a window past the row's bound drops its oldest
+		// entries, never the whole window (review §2: windows over 15 KB were
+		// wiped, so a long sweep lost what it had counted).
+		w.Bound(detect.WindowBudget)
 		st, err := json.Marshal(w)
 		if err != nil {
 			return err
-		}
-		if len(st) > 15000 {
-			// A window that grew past the row's bound keeps its scalar state
-			// and restarts its sets (never fails the batch).
-			*w = detect.Window{ListAt: w.ListAt, ModelAt: w.ModelAt, First: w.First, Rhythm: w.Rhythm, Fired: w.Fired}
-			if st, err = json.Marshal(w); err != nil {
-				return err
-			}
 		}
 		if err := upsertDetectState(tx, ws, identity, "window", key, st, now, false); err != nil {
 			return err

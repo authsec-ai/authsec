@@ -8,9 +8,11 @@
 // iga-backend §6.5.1: the AI-only gate is gone; labels are context), passes
 // what it knows about the subject in an EvalContext (EvaluateCtx),
 // deduplicates findings into alerts and delivers them
-// (services/agent_runtime_alerts.go). D1, D6 and D8 stay AI-only: reading a
-// secret is routine for an application and a signal for an agent, and D6 / D8
-// are about model use. Every other rule runs for every principal.
+// (services/agent_runtime_alerts.go). D6 and D8 stay AI-only: they are about
+// model use. Every other rule runs for every principal, D1 included
+// (DECISION N1-5, review §2: §6.5.1 removes the AI-only gate; a secret read
+// by any principal is evidence, and the alert's label says whether the
+// subject is an agent).
 //
 // The R-* rules (rules.go) are §6.5.3's; their state per key or session lives
 // in Baseline windows (persisted by the caller in agent_detect_state).
@@ -23,7 +25,10 @@
 // days of history therefore only builds the baseline; from the next day on,
 // something never seen raises a finding. D6's volume spike needs no learning
 // period: it fires only once BaselineMinHours of hourly history exist. D1-D5
-// are not about novelty and always evaluate.
+// are not about novelty and always evaluate. DECISION N1-4: the learning
+// period is D6-D8's only (§6.4); the widened D3, R-XACCOUNT and
+// R-MODEL-THEN-ACT have none (R-KEY-NEW-PLACE keeps its per-key one: a key's
+// first call has no place to compare with).
 package detect
 
 import (
@@ -89,8 +94,9 @@ var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, 
 	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
 	RIndicator, RGuardDuty}
 
-// AIOnly reports whether id runs only for AI-labelled subjects (D1, D6, D8).
-func AIOnly(id ID) bool { return id == D1 || id == D6 || id == D8 }
+// AIOnly reports whether id runs only for AI-labelled subjects (D6, D8:
+// model use). D1 runs for every principal (DECISION N1-5).
+func AIOnly(id ID) bool { return id == D6 || id == D8 }
 
 // Valid reports whether id is a known detection.
 func Valid(id ID) bool {
@@ -180,7 +186,8 @@ func Name(id ID) string {
 	case D4:
 		return "Weakened logging"
 	case D5:
-		return "Acted outside its grant"
+		// D5 counts refused calls only (§3: "attempted and refused").
+		return "Attempted outside its grant and refused"
 	case D6:
 		return "New model or volume spike"
 	case D7:
@@ -543,6 +550,26 @@ func (b *Baseline) hourlyMean(cur int64, minHours int) (mean float64, ok bool) {
 	return float64(sum) / float64(hours), true
 }
 
+// denialCrossing finds a window of minutes that holds minute cur and now
+// holds n denials, while no window holding cur held n before this one (one
+// denial was just added at cur). end is that window's last minute.
+func (b *Baseline) denialCrossing(cur int64, minutes, n int) (end int64, count int, ok bool) {
+	w := int64(minutes)
+	c := b.deniedInWindow(cur, minutes)
+	for last := cur; last <= cur+w-1; last++ {
+		if last > cur {
+			c += b.denied[last] - b.denied[last-w]
+		}
+		if c-1 >= n {
+			return 0, 0, false
+		}
+		if c >= n && !ok {
+			end, count, ok = last, c, true
+		}
+	}
+	return end, count, ok
+}
+
 func (b *Baseline) deniedInWindow(cur int64, minutes int) int {
 	n := 0
 	for m := cur - int64(minutes) + 1; m <= cur; m++ {
@@ -559,6 +586,9 @@ func (b *Baseline) deniedInWindow(cur int64, minutes int) int {
 type Finding struct {
 	Detection ID
 	Severity  string
+	// Cites are the events that made the finding fire, oldest first, at most
+	// MaxCites (N1-3); empty for a finding of the one event evaluated.
+	Cites []Cite
 	// Detail says what matched: the API name, the new model id, role ARN,
 	// source IP or region, or the counts of a burst or spike. It never
 	// carries a secret value (events carry none) nor a secret's name.
@@ -676,14 +706,20 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		b.denied[cur]++
 		b.note(KindDenied, MinuteKey(at), at.Truncate(time.Minute))
 		minutes := int(cfg.DenialWindow / time.Minute)
-		n := b.deniedInWindow(cur, minutes)
-		if n-1 < cfg.DenialBurst && n >= cfg.DenialBurst {
-			add(D5, SeverityMedium, fmt.Sprintf("%d authorization denials within %d minutes (last: %s)", n, minutes, api(e)))
+		// By event time (DECISION N1-1): any window of the rule's length
+		// that holds this denial, so a late, earlier denial completes it.
+		w := b.window(IdentityWindow)
+		w.Denials = insertEntry(w.Denials, entryOf(e, at, ""))
+		if end, n, ok := b.denialCrossing(cur, minutes, cfg.DenialBurst); ok {
+			r.cite(D5, span(w.Denials, (end-int64(minutes)+1)*60_000, (end+1)*60_000-1)...)
+			add(D5, SeverityMedium, fmt.Sprintf("%d authorization denials within %d minutes (including %s)", n, minutes, api(e)))
 		}
+		w.Denials = capEntries(w.Denials, MaxCites)
 	}
 
 	// The C4 rules (rules.go).
 	r.run()
+	r.attachCites(out)
 	return out
 }
 

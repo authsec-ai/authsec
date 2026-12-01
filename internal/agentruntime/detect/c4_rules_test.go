@@ -59,8 +59,9 @@ func crun(b *Baseline, x EvalContext, evs ...agentruntime.Event) []Finding {
 
 func TestC4AIOnlyRulesAndEveryPrincipal(t *testing.T) {
 	read := cev("secretsmanager.amazonaws.com", "GetSecretValue", c4Now)
-	if fs := crun(settled(), EvalContext{AI: false}, read); chas(fs, D1) {
-		t.Error("D1 fired for a principal that is not AI-labelled")
+	// N1-5: D1 runs for every principal (§6.5.1).
+	if fs := crun(settled(), EvalContext{AI: false}, read); !chas(fs, D1) {
+		t.Error("D1 did not fire for a principal that is not AI-labelled")
 	}
 	if fs := crun(settled(), EvalContext{AI: true}, read); !chas(fs, D1) {
 		t.Error("D1 did not fire for an AI subject")
@@ -98,8 +99,9 @@ func TestC4WidenedD2D3(t *testing.T) {
 	if chas(crun(b, EvalContext{}, code), D3) {
 		t.Error("D3: a routine UpdateFunctionCode must not raise again")
 	}
-	if chas(crun(NewBeginning(), EvalContext{}, code), D3) {
-		t.Error("D3: learning")
+	// N1-4: no learning period for the widened D3.
+	if !chas(crun(NewBeginning(), EvalContext{}, code), D3) {
+		t.Error("D3: a brand-new identity's first UpdateFunctionCode must raise D3")
 	}
 	env := cfacts(cev("lambda.amazonaws.com", "UpdateFunctionConfiguration20150331v2", c4Now), agentruntime.FactLambdaChange, "environment")
 	if chas(crun(settled(), EvalContext{}, env), D3) {
@@ -373,8 +375,9 @@ func TestC4XAccount(t *testing.T) {
 	if chas(crun(b, EvalContext{}, assume), RXAccount) {
 		t.Error("a known cross-account role")
 	}
-	if chas(crun(NewBeginning(), EvalContext{}, assume), RXAccount) {
-		t.Error("learning")
+	// N1-4: no learning period for R-XACCOUNT.
+	if !chas(crun(NewBeginning(), EvalContext{}, assume), RXAccount) {
+		t.Error("a new identity's first cross-account AssumeRole")
 	}
 	ext := cev("s3.amazonaws.com", "ListBuckets", c4Now)
 	ext.PrincipalAccountID, ext.PrincipalARN = "999999999999", "arn:aws:iam::999999999999:user/x"

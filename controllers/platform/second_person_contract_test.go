@@ -127,6 +127,7 @@ var a4Accepted = map[string]struct {
 	"discovery_github_controller.go":       {2, "async"},
 	"exposure_controller.go":               {1, "async"}, // the scan's audit record only
 	"iga_controller.go":                    {3, "async"},
+	"agent_indicator_controller.go":        {1, "second"}, // indicator early expiry (N1)
 }
 
 func TestA4EveryAcceptedAnswerIsClassified(t *testing.T) {

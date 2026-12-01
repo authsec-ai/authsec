@@ -325,6 +325,10 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentAlertSuppressionExpired, GovCatAgentAlert, GovObjAgentAlertSuppression, "A suppression reached its end."},
 	{GovEventAgentAlertSIEMDelivered, GovCatAgentAlert, GovObjAgentAlert, "An alert was delivered to a SIEM endpoint."},
 	{GovEventAgentAlertSIEMFailed, GovCatAgentAlert, GovObjAgentAlert, "An alert's delivery to a SIEM endpoint failed for good (the error carries no URL)."},
+	// Workspace R-INDICATOR entries (agent_indicator_entries.go, N1).
+	{GovEventAgentIndicatorAdded, GovCatAgentAlert, GovObjAgentIndicator, "A workspace member added an R-INDICATOR entry (an IP, CIDR or user-agent pattern) with its source and expiry."},
+	{GovEventAgentIndicatorExpireRequested, GovCatAgentAlert, GovObjAgentIndicator, "An early end of an indicator entry was requested; it waits for a second person (tier 3)."},
+	{GovEventAgentIndicatorExpired, GovCatAgentAlert, GovObjAgentIndicator, "An indicator entry was ended early (approved by a second person, or break-glass)."},
 	// Agent runtime cases (agent_runtime_cases.go).
 	{GovEventAgentCaseOpened, GovCatAgentCase, GovObjAgentCase, "A case was opened: by clustering (system) or by a member from alerts, or by a split."},
 	{GovEventAgentCaseAlertAdded, GovCatAgentCase, GovObjAgentCase, "An alert joined a case (clustered, moved in, or with a new case)."},
@@ -388,6 +392,8 @@ const (
 	// Audit governance (payload keys change_id, operator_id).
 	GovObjAuditChange = "audit_change"
 	GovObjOperator    = "operator"
+	// Workspace indicator entries (payload key indicator_id).
+	GovObjAgentIndicator = "agent_indicator_entry"
 )
 
 // govEventObjectFilters maps an object_kind to how an event names it: a
@@ -416,6 +422,7 @@ var govEventObjectFilters = map[string]struct{ column, payloadKey string }{
 	GovObjAuditChange:           {payloadKey: "change_id"},
 	GovObjOperator:              {payloadKey: "operator_id"},
 	GovObjAgent:                 {payloadKey: "agent_id"},
+	GovObjAgentIndicator:        {payloadKey: "indicator_id"},
 }
 
 // GovEventObjectKinds lists the object kinds the events API accepts.

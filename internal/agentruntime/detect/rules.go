@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -55,6 +54,16 @@ type EvalContext struct {
 // Window is one key's, session's or identity's rule state (persisted as
 // JSON in agent_detect_state). Times are unix seconds (Rhythm: millis).
 type Window struct {
+	// N1: the events each window rule saw, by event time (windows.go).
+	Refused []Entry `json:"dr,omitempty"` // R-REFUSED-SWEEP: K = service
+	Lists   []Entry `json:"sl,omitempty"` // R-SECRET-SWEEP: ListSecrets / DescribeParameters
+	Secrets []Entry `json:"sr,omitempty"` // R-SECRET-SWEEP: reads, K = hashed secret or parameter
+	Objects []Entry `json:"ob,omitempty"` // R-WRITE-DELETE: K = "p:" / "d:" (or "x:" once paired) + hashed object
+	Calls   []Entry `json:"yc,omitempty"` // R-RHYTHM: every call of the key or session
+	Denials []Entry `json:"dn,omitempty"` // D5: the identity's refusals (cited only)
+	ModelEv string  `json:"mi,omitempty"` // R-MODEL-THEN-ACT: the event id of the call at ModelAt
+
+	// Before N1 (read once, then moved into the lists above by upgrade).
 	Denied  map[string]int64 `json:"d,omitempty"` // service -> last refusal (R-REFUSED-SWEEP)
 	ListAt  int64            `json:"l,omitempty"` // last ListSecrets / DescribeParameters (R-SECRET-SWEEP)
 	Reads   map[string]int64 `json:"r,omitempty"` // secret or parameter hash -> last read
@@ -81,6 +90,7 @@ type Rhythm struct {
 // LoadWindow installs a stored window.
 func (b *Baseline) LoadWindow(key string, w *Window) {
 	if w != nil {
+		w.upgrade()
 		b.windows[key] = w
 	}
 }
@@ -121,6 +131,7 @@ func (w *Window) Prune(now time.Time, keep time.Duration) {
 	if w.ModelAt < cut {
 		w.ModelAt = 0
 	}
+	w.pruneEntries(cut)
 }
 
 // IdentityWindow is the key of the identity-wide window.
@@ -380,6 +391,7 @@ func (s *Indicators) Match(e agentruntime.Event) string {
 // Issued is one credential issuance the workspace saw: who obtained the key,
 // when, from where, and the places its issuer had used before.
 type Issued struct {
+	EventID   string // the issuing call's event id (N1-3: cited)
 	At        time.Time
 	Issuer    string // the issuing principal's attribution ARN
 	Via       string // "sts" | "cognito" | "iam"
@@ -441,6 +453,9 @@ func IsCognitoSignUp(e agentruntime.Event) bool {
 /* ------------------------------------------------------------------------- */
 
 type ruleRun struct {
+	// cites: the events each finding of this run cites (N1-3, windows.go).
+	cites map[ID][]Cite
+
 	cfg      Config
 	b        *Baseline
 	e        agentruntime.Event
@@ -503,8 +518,12 @@ func resourceKey(e agentruntime.Event) string {
 // widenedD3 is D3's Lambda and PassRole-use part (§6.5.2). DECISION C4-6:
 // these calls are routine for a deploying identity (a CI role updates its
 // functions every day), so they raise D3 only when the identity makes the
-// call, or passes the role, for the first time after its learning period; the
-// IAM user and group calls (ChangesIAM) always raise it.
+// call, or passes the role, for the first time; the IAM user and group calls
+// (ChangesIAM) always raise it. DECISION N1-4 (review §2: the learning period
+// applies to D6-D8 only, §6.4): no learning period here, so a user an
+// attacker just created that runs CreateFunction passing an admin role raises
+// D3 on its first call. The history a first scan reads is old enough to teach
+// the baseline without alerting (the alert sink's event age).
 func (r *ruleRun) widenedD3() {
 	e := r.e
 	var what []string
@@ -530,7 +549,7 @@ func (r *ruleRun) widenedD3() {
 		newRole = r.b.learn(KindPassRole, passed, r.at)
 		what = append(what, "passed role "+passed+" (iam:PassRole use)")
 	}
-	if len(what) == 0 || r.learning {
+	if len(what) == 0 {
 		return
 	}
 	if r.newAction || newRole {
@@ -573,6 +592,10 @@ func outcomeWord(e agentruntime.Event) string {
 	return "succeeded"
 }
 
+// refusedSweep is R-REFUSED-SWEEP by event time (DECISION N1-1): the
+// refusals of the key or session, wherever their events fall, and the first
+// window of the rule's length around this refusal that now holds n distinct
+// services. It cites every refusal in that window.
 func (r *ruleRun) refusedSweep() {
 	e := r.e
 	if !e.AuthorizationDenied || !r.self {
@@ -580,29 +603,15 @@ func (r *ruleRun) refusedSweep() {
 	}
 	th := r.cfg.threshold(RRefusedSweep)
 	w := r.b.window(SessionKey(e))
-	if w.Denied == nil {
-		w.Denied = map[string]int64{}
+	en := entryOf(e, r.at, service(e))
+	w.Refused = insertEntry(w.Refused, en)
+	if in, ok := crossing(w.Refused, en, r.cfg.window(RRefusedSweep).Milliseconds(), th.N); ok {
+		svcs := distinctKeys(in)
+		r.cite(RRefusedSweep, in...)
+		r.add(RRefusedSweep, SeverityHigh, fmt.Sprintf("attempted and refused on %d distinct services within %d minutes (%s; completed by %s)",
+			len(svcs), th.Minutes, strings.Join(svcs, ", "), api(e)))
 	}
-	cut := r.at.Add(-r.cfg.window(RRefusedSweep)).Unix()
-	count := func() (int, []string) {
-		var svcs []string
-		for s, t := range w.Denied {
-			if t >= cut && t <= r.at.Unix() {
-				svcs = append(svcs, s)
-			}
-		}
-		sort.Strings(svcs)
-		return len(svcs), svcs
-	}
-	before, _ := count()
-	if t, ok := w.Denied[service(e)]; !ok || t < r.at.Unix() {
-		w.Denied[service(e)] = r.at.Unix()
-	}
-	after, svcs := count()
-	if before < th.N && after >= th.N {
-		r.add(RRefusedSweep, SeverityHigh, fmt.Sprintf("attempted and refused on %d distinct services within %d minutes (%s; last %s)",
-			after, th.Minutes, strings.Join(svcs, ", "), api(e)))
-	}
+	w.Refused = capEntries(w.Refused, MaxWindowEntries)
 }
 
 func (r *ruleRun) logSecretSearch() {
@@ -655,47 +664,80 @@ func secretItems(e agentruntime.Event) []string {
 	return out
 }
 
+// secretSweep is R-SECRET-SWEEP by event time (DECISION N1-1): a listing,
+// then reads of n distinct secrets or parameters within the window after it,
+// whichever of them arrives last. It cites the listing and the reads.
 func (r *ruleRun) secretSweep() {
 	e := r.e
 	if !r.success || !r.self {
 		return
 	}
 	w := r.b.window(SessionKey(e))
-	if isSecretList(e) {
-		w.ListAt = r.at.Unix()
-		return
-	}
-	items := secretItems(e)
-	if len(items) == 0 {
-		return
-	}
-	if w.Reads == nil {
-		w.Reads = map[string]int64{}
-	}
 	th := r.cfg.threshold(RSecretSweep)
-	win := int64(th.Minutes) * 60
-	count := func() int {
-		n := 0
-		for _, t := range w.Reads {
-			if w.ListAt > 0 && t >= w.ListAt && t <= w.ListAt+win {
-				n++
+	win := int64(th.Minutes) * 60_000
+	t := r.at.UnixMilli()
+	isList := isSecretList(e)
+	if isList {
+		w.Lists = insertEntry(w.Lists, entryOf(e, r.at, ""))
+		if r.at.Unix() > w.ListAt {
+			w.ListAt = r.at.Unix()
+		}
+	} else {
+		items := secretItems(e)
+		if len(items) == 0 {
+			return
+		}
+		for _, h := range items {
+			w.Secrets = insertEntry(w.Secrets, entryOf(e, r.at, h))
+		}
+	}
+	defer func() {
+		w.Lists, w.Secrets = capEntries(w.Lists, MaxWindowEntries), capEntries(w.Secrets, MaxWindowEntries)
+	}()
+	// distinct is the distinct reads in the window after listing l, leaving
+	// out this event's own reads when without is set.
+	distinct := func(l Entry, without bool) (int, []Entry) {
+		reads := span(w.Secrets, l.T, l.T+win)
+		keys := map[string]bool{}
+		for _, x := range reads {
+			if !without || x.ID != e.EventID {
+				keys[x.K] = true
 			}
 		}
-		return n
+		return len(keys), reads
 	}
-	before := count()
-	for _, h := range items {
-		if t, ok := w.Reads[h]; !ok || t < r.at.Unix() {
-			w.Reads[h] = r.at.Unix()
+	var cited []Entry
+	for _, l := range w.Lists {
+		self := isList && l.ID == e.EventID
+		holds := self || (!isList && l.T <= t && t <= l.T+win)
+		if !holds {
+			// Another listing near this one that already completed a sweep:
+			// this listing adds nothing new.
+			if isList && abs64(l.T-t) <= win {
+				if n, _ := distinct(l, false); n >= th.N {
+					return
+				}
+			}
+			continue
+		}
+		before, _ := distinct(l, true)
+		if self {
+			before = 0
+		}
+		if before >= th.N {
+			return
+		}
+		if after, reads := distinct(l, false); after >= th.N && cited == nil {
+			cited = append([]Entry{l}, reads...)
 		}
 	}
-	if w.ListAt == 0 || r.at.Unix()-w.ListAt > win {
+	if cited == nil {
 		return
 	}
-	if after := count(); before < th.N && after >= th.N {
-		r.add(RSecretSweep, SeverityHigh, fmt.Sprintf("succeeded: listed secrets or parameters, then read %d distinct ones within %d minutes (last %s)",
-			after, th.Minutes, api(e)))
-	}
+	n := len(distinctKeys(cited[1:]))
+	r.cite(RSecretSweep, cited...)
+	r.add(RSecretSweep, SeverityHigh, fmt.Sprintf("succeeded: listed secrets or parameters, then read %d distinct ones within %d minutes (completed by %s)",
+		n, th.Minutes, api(e)))
 }
 
 // IsAnonymous reports whether e was made by an unauthenticated caller (an
@@ -724,9 +766,13 @@ func (r *ruleRun) anonS3() {
 	r.add(RAnonS3, SeverityMedium, detail)
 }
 
+// writeDelete is R-WRITE-DELETE by event time (DECISION N1-1): a PutObject
+// and a DeleteObject of the same object by the identity within the window,
+// whichever arrives first. A put and a delete pair once ("x:"); the alert
+// cites both.
 func (r *ruleRun) writeDelete() {
 	e := r.e
-	if !r.success || e.EventSource != "s3.amazonaws.com" {
+	if !r.success || e.EventSource != "s3.amazonaws.com" || (e.EventName != "PutObject" && e.EventName != "DeleteObject") {
 		return
 	}
 	b, k := e.RequestFacts[agentruntime.FactBucket], e.RequestFacts[agentruntime.FactObjectKey]
@@ -735,29 +781,56 @@ func (r *ruleRun) writeDelete() {
 	}
 	h := hashKey(b + "/" + k)
 	w := r.b.window(IdentityWindow)
-	switch e.EventName {
-	case "PutObject":
-		if w.Puts == nil {
-			w.Puts = map[string]int64{}
+	win := int64(r.cfg.threshold(RWriteDelete).Minutes) * 60_000
+	t := r.at.UnixMilli()
+	defer func() { w.Objects = capEntries(w.Objects, MaxWindowEntries) }()
+	put := e.EventName == "PutObject"
+	mine, want := "d:"+h, "p:"+h
+	if put {
+		mine, want = "p:"+h, "d:"+h
+	}
+	w.Objects = insertEntry(w.Objects, entryOf(e, r.at, mine))
+	// The partner: for a put, the first later delete in the window; for a
+	// delete, the latest earlier put in the window.
+	best := -1
+	for i, x := range w.Objects {
+		if x.K != want {
+			continue
 		}
-		w.Puts[h] = r.at.Unix()
-	case "DeleteObject":
-		t, ok := w.Puts[h]
-		if !ok {
-			return
+		gap := x.T - t
+		if !put {
+			gap = t - x.T
 		}
-		delete(w.Puts, h)
-		gap := r.at.Unix() - t
-		if gap >= 0 && gap <= int64(r.cfg.threshold(RWriteDelete).Minutes)*60 {
-			r.add(RWriteDelete, SeverityMedium, fmt.Sprintf("succeeded: s3:PutObject then s3:DeleteObject of the same object in bucket %s, %d s apart", b, gap))
+		if gap < 0 || gap > win {
+			continue
+		}
+		if best < 0 || (put && x.T < w.Objects[best].T) || (!put && x.T > w.Objects[best].T) {
+			best = i
 		}
 	}
+	if best < 0 {
+		return
+	}
+	partner := w.Objects[best]
+	for i := range w.Objects {
+		if (i == best) || (w.Objects[i].ID == e.EventID && w.Objects[i].K == mine) {
+			w.Objects[i].K = "x:" + h
+		}
+	}
+	gap := abs64(partner.T-t) / 1000
+	r.cite(RWriteDelete, partner, entryOf(e, r.at, ""))
+	r.add(RWriteDelete, SeverityMedium, fmt.Sprintf("succeeded: s3:PutObject then s3:DeleteObject of the same object in bucket %s, %d s apart", b, gap))
 }
 
-// rhythm is R-RHYTHM (DECISION C4-7): calls at most 2 s apart form a burst;
-// a burst of at least 2 calls followed by a pause of 20-60 s is a cycle; the
-// pauses must stay within 10 s of each other (regular), else the count
-// restarts. n cycles in a row fire, at most once a day per key or session.
+// rhythm is R-RHYTHM. DECISION N1-7 (replaces C4-7, whose bursts needed
+// two calls, so a one-call cycle reset the count and ARTEX's 48 s polling
+// never fired): every call of the key or session is kept by event time; a
+// burst is calls at most 2 s apart, ONE call included; a cycle is a pause of
+// 20-60 s between bursts; n consecutive cycles whose pauses lie within 10 s
+// of each other fire (windows.go rhythmRun), at most once a day per key or
+// session. Retry and backoff do not: exponential backoff's pauses grow, so
+// they leave the 20-60 s band or the 10 s spread within a cycle or two. A
+// late call completes the cycles it belongs to. It cites the cycles' calls.
 func (r *ruleRun) rhythm() {
 	e := r.e
 	if !r.self {
@@ -768,47 +841,24 @@ func (r *ruleRun) rhythm() {
 		w.Rhythm = &Rhythm{}
 	}
 	y := w.Rhythm
-	t := r.at.UnixMilli()
-	if y.Last == 0 {
-		y.Last, y.Burst = t, 1
+	en := entryOf(e, r.at, "")
+	w.Calls = insertEntry(w.Calls, en)
+	defer func() { w.Calls = capEntries(w.Calls, maxRhythmCalls) }()
+	run, pauses := rhythmRun(w.Calls, en.T, r.cfg.threshold(RRhythm).N)
+	if run == nil {
 		return
 	}
-	gap := t - y.Last
-	if gap < 0 {
-		return // out of order: ignored
+	if y.FiredAt != 0 && abs64(en.T-y.FiredAt) <= 24*3600*1000 {
+		return
 	}
-	y.Last = t
-	reset := func() { y.Cycles, y.Pauses, y.Burst = 0, nil, 1 }
-	switch {
-	case gap <= 2000:
-		y.Burst++
-	case gap >= 20000 && gap <= 60000:
-		if y.Burst < 2 {
-			reset()
-			break
-		}
-		if n := len(y.Pauses); n > 0 && abs64(gap-y.Pauses[n-1]) > 10000 {
-			y.Cycles, y.Pauses = 0, nil
-		}
-		y.Pauses = append(y.Pauses, gap)
-		if len(y.Pauses) > 8 {
-			y.Pauses = y.Pauses[len(y.Pauses)-8:]
-		}
-		y.Cycles++
-		y.Burst = 1
-	default:
-		reset()
+	y.FiredAt, y.Cycles, y.Last = en.T, len(pauses), run[len(run)-1].T
+	var ps []string
+	for _, p := range pauses {
+		ps = append(ps, fmt.Sprintf("%ds", (p+500)/1000))
 	}
-	n := r.cfg.threshold(RRhythm).N
-	if y.Cycles >= n && (y.FiredAt == 0 || t-y.FiredAt > 24*3600*1000) {
-		y.FiredAt = t
-		var ps []string
-		for _, p := range y.Pauses {
-			ps = append(ps, fmt.Sprintf("%ds", p/1000))
-		}
-		r.add(RRhythm, SeverityMedium, fmt.Sprintf("%d cycles of call bursts separated by regular pauses (%s), last %s",
-			y.Cycles, strings.Join(ps, ", "), api(e)))
-	}
+	r.cite(RRhythm, run...)
+	r.add(RRhythm, SeverityMedium, fmt.Sprintf("%d cycles of call bursts separated by regular pauses (%s), %d calls, including %s",
+		len(pauses), strings.Join(ps, ", "), len(run), api(e)))
 }
 
 func abs64(v int64) int64 {
@@ -854,6 +904,7 @@ func (r *ruleRun) fastPivot() {
 	if gap < 0 {
 		gap = 0
 	}
+	r.cite(RFastPivot, Entry{T: iss.At.UnixMilli(), ID: iss.EventID}, entryOf(e, r.at, ""))
 	r.add(RFastPivot, SeverityHigh, fmt.Sprintf("%s: credential %s issued by %s (%s) was first used %ds later from %s its issuer never used (%s)",
 		outcomeWord(e), e.AccessKeyID, iss.Issuer, iss.Via, int(gap.Seconds()), strings.Join(why, " and "), api(e)))
 }
@@ -985,7 +1036,9 @@ func (r *ruleRun) xAccount() {
 		return
 	}
 	caller := callerAccount(e)
-	quiet := r.learning && !r.x.Unresolved
+	// DECISION N1-4: no learning period (D6-D8 only); the first reach of an
+	// account fires once, then the account is known.
+	quiet := false
 	first := func(key string) bool { return r.b.learn(KindXAccount, key, r.at) && !quiet }
 	if e.EventSource == "sts.amazonaws.com" && strings.HasPrefix(e.EventName, "AssumeRole") {
 		if t := e.RequestFacts[agentruntime.FactTargetAccount]; t != "" && caller != "" && t != caller && first("assume:"+t) {
@@ -1023,10 +1076,15 @@ func (r *ruleRun) modelThenAct() {
 	}
 	w := r.b.window(IdentityWindow)
 	if e.IsModelCall() {
-		w.ModelAt = r.at.Unix()
+		// The latest model call by event time (a late, earlier call does not
+		// move it back).
+		if r.at.Unix() >= w.ModelAt {
+			w.ModelAt, w.ModelEv = r.at.Unix(), e.EventID
+		}
 		return
 	}
-	if !(r.x.Compute || r.x.AI) || w.ModelAt == 0 || r.learning || !r.newAction {
+	// DECISION N1-4: no learning period (D6-D8 only).
+	if !(r.x.Compute || r.x.AI) || w.ModelAt == 0 || !r.newAction {
 		return
 	}
 	gap := r.at.Unix() - w.ModelAt
@@ -1039,6 +1097,7 @@ func (r *ruleRun) modelThenAct() {
 	default:
 		return
 	}
+	r.cite(RModelThenAct, Entry{T: w.ModelAt * 1000, ID: w.ModelEv}, entryOf(e, r.at, ""))
 	r.add(RModelThenAct, SeverityHigh, fmt.Sprintf("succeeded: model call, then %s (%s, never seen for this identity) %ds later",
 		api(e), class, gap))
 }
