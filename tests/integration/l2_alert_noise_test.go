@@ -317,3 +317,77 @@ func TestL2HarmfulSuppressionScopedSecondPersonCapCountsHits(t *testing.T) {
 		t.Errorf("workspace B alerts: %d", n)
 	}
 }
+
+// TestL2CognitoChainLinksByPoolAndNewIdentity: R-COGNITO-CHAIN through the
+// stream (L2-6). A sign-up in a pool, then a NEW identity whose logins name
+// that pool gets credentials that make calls: it fires. An existing user's
+// identity (first seen hours before the sign-up) in the same account does
+// not, nor does a new identity of another pool. Cognito's principal-less
+// calls (SignUp with userIdentity type Unknown) still feed the chain.
+func TestL2CognitoChainLinksByPoolAndNewIdentity(t *testing.T) {
+	db := igaDB(t)
+	c4Setup(t, db)
+	w := c4NewWorld(t, db, "l2-cognito")
+	now := time.Now().UTC().Truncate(time.Second)
+	const pool, otherPool = "us-east-1_open", "us-east-1_staff"
+	anon := map[string]any{"type": "Unknown"}
+	poolRes := func(p string) []any {
+		return []any{map[string]any{"ARN": "arn:aws:cognito-idp:us-east-1:111111111111:userpool/" + p}}
+	}
+	logins := func(p string) map[string]any {
+		return map[string]any{"cognito-idp.us-east-1.amazonaws.com/" + p: "HIDDEN_DUE_TO_SECURITY_REASONS"}
+	}
+	getID := func(id string, at time.Time, p, identity string) map[string]any {
+		return c4Rec(id, at, "cognito-identity.amazonaws.com", "GetId", map[string]any{"type": "Unknown", "principalId": "Unknown"},
+			map[string]any{"requestParameters": map[string]any{"identityPoolId": "us-east-1:app", "logins": logins(p)},
+				"responseElements": map[string]any{"identityId": identity}})
+	}
+	creds := func(id string, at time.Time, p, identity, key string) map[string]any {
+		return c4Rec(id, at, "cognito-identity.amazonaws.com", "GetCredentialsForIdentity", map[string]any{"type": "Unknown", "principalId": "Unknown"},
+			map[string]any{"requestParameters": map[string]any{"identityId": identity, "logins": logins(p)},
+				"responseElements": map[string]any{"credentials": map[string]any{"accessKeyId": key}}})
+	}
+	call := func(id string, at time.Time, key string) map[string]any {
+		s := l2Session("arn:aws:iam::111111111111:role/Cognito_appAuth_Role", "CognitoIdentityCredentials", key, at,
+			map[string]any{"webIdFederationData": map[string]any{"federatedProvider": "cognito-identity.amazonaws.com"}})
+		return c4Rec(id, at, "s3.amazonaws.com", "ListBuckets", s, nil)
+	}
+	sfx := uuid.NewString()[:6]
+	recs := []map[string]any{
+		// An existing user, first seen three hours ago.
+		getID("l2c-old-id-"+sfx, now.Add(-3*time.Hour), pool, "us-east-1:old-user"),
+		// The sign-up (no principal), then the new user's identity.
+		c4Rec("l2c-signup-"+sfx, now.Add(-20*time.Minute), "cognito-idp.amazonaws.com", "SignUp", anon,
+			map[string]any{"requestParameters": map[string]any{"clientId": "abc"}, "resources": poolRes(pool)}),
+		getID("l2c-new-id-"+sfx, now.Add(-18*time.Minute), pool, "us-east-1:new-user"),
+		creds("l2c-new-cr-"+sfx, now.Add(-18*time.Minute+time.Second), pool, "us-east-1:new-user", "ASIACOGNITONEW000001"),
+		// The existing user logs in again after the sign-up.
+		creds("l2c-old-cr-"+sfx, now.Add(-17*time.Minute), pool, "us-east-1:old-user", "ASIACOGNITOOLD000001"),
+		// A new identity of another pool.
+		getID("l2c-oth-id-"+sfx, now.Add(-16*time.Minute), otherPool, "us-east-1:staff-user"),
+		creds("l2c-oth-cr-"+sfx, now.Add(-16*time.Minute+time.Second), otherPool, "us-east-1:staff-user", "ASIACOGNITOOTH000001"),
+	}
+	var envs []map[string]any
+	for _, r := range recs {
+		envs = append(envs, c4Envelope(r))
+	}
+	eng := c4Engine(db)
+	if code, body := c4Post(t, eng, w.secret, envs...); code != http.StatusAccepted {
+		t.Fatalf("ingest: %d %s", code, body)
+	}
+	// The calls arrive in a later delivery, as the stream would.
+	envs = []map[string]any{c4Envelope(call("l2c-call-new-"+sfx, now.Add(-15*time.Minute), "ASIACOGNITONEW000001")),
+		c4Envelope(call("l2c-call-old-"+sfx, now.Add(-15*time.Minute), "ASIACOGNITOOLD000001")),
+		c4Envelope(call("l2c-call-oth-"+sfx, now.Add(-15*time.Minute), "ASIACOGNITOOTH000001"))}
+	if code, body := c4Post(t, eng, w.secret, envs...); code != http.StatusAccepted {
+		t.Fatalf("ingest: %d %s", code, body)
+	}
+	var keys []string
+	db.Raw(`SELECT access_key_id FROM agent_alert WHERE workspace_id = ? AND detection = 'R-COGNITO-CHAIN' ORDER BY access_key_id`, w.g.ws).Scan(&keys)
+	if len(keys) != 1 || keys[0] != "ASIACOGNITONEW000001" {
+		t.Errorf("R-COGNITO-CHAIN alerts for keys %v, want only the new user's ASIACOGNITONEW000001", keys)
+	}
+	if n := arCount(t, db, `SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND detection = 'D2'`, w.g.ws); n != 0 {
+		t.Errorf("D2 fired on authenticated Cognito credentials: %d", n)
+	}
+}
