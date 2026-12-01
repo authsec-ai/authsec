@@ -71,6 +71,10 @@ func RegisterRemediationRoutes(g gin.IRoutes, ctl *RemediationController, requir
 	g.POST("/remediations/:id/apply", read, ctl.Apply)
 	g.GET("/remediations/:id/proof", read, ctl.Proof)
 	g.POST("/remediations/:id/cancel", read, ctl.Cancel)
+	// SecOps F1: a rotation's old key, explicit actions only.
+	g.GET("/remediations/:id/old-key", read, ctl.OldKey)
+	g.POST("/remediations/:id/old-key/deactivate", read, ctl.DeactivateOldKey)
+	g.POST("/remediations/:id/old-key/delete", read, ctl.DeleteOldKey)
 }
 
 func (ctl *RemediationController) svc() *services.RemediationService {

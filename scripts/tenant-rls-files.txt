@@ -226,3 +226,6 @@ services/iga_operations.go
 services/agent_event_stream_setup.go
 services/agent_alert_attribution.go
 services/agent_event_stream_enable.go
+services/agent_remediation_old_key.go
+services/agent_leaked_key.go
+controllers/platform/agent_leaked_key_controller.go

@@ -134,25 +134,28 @@ const (
 
 // Event names (category remediation).
 const (
-	GovCatRemediation                  = "remediation"
-	GovObjRemediation                  = "remediation"
-	GovEventRemediationRequested       = "remediation.requested"
-	GovEventRemediationApplyRequested  = "remediation.apply_requested"
-	GovEventRemediationApproved        = "remediation.approved"
-	GovEventRemediationBreakGlass      = "remediation.break_glass"
-	GovEventRemediationApplied         = "remediation.applied"
-	GovEventRemediationStepApplied     = "remediation.step_applied"
-	GovEventRemediationFailed          = "remediation.failed"
-	GovEventRemediationProven          = "remediation.proven"
-	GovEventRemediationCancelled       = "remediation.cancelled"
-	GovEventRemediationAskNeeded       = "remediation.ask_needed"
-	GovEventRemediationPROpened        = "remediation.pr_opened"
-	GovEventRemediationPRMerged        = "remediation.pr_merged"
-	GovEventRemediationPRClosed        = "remediation.pr_closed"
-	GovEventRemediationBindingCreated  = "remediation_binding.created"
-	GovEventRemediationBindingVerified = "remediation_binding.verified"
-	GovEventRemediationBindingFailed   = "remediation_binding.failed"
-	GovEventRemediationBindingRevoked  = "remediation_binding.revoked"
+	GovCatRemediation                 = "remediation"
+	GovObjRemediation                 = "remediation"
+	GovEventRemediationRequested      = "remediation.requested"
+	GovEventRemediationApplyRequested = "remediation.apply_requested"
+	GovEventRemediationApproved       = "remediation.approved"
+	GovEventRemediationBreakGlass     = "remediation.break_glass"
+	GovEventRemediationApplied        = "remediation.applied"
+	GovEventRemediationStepApplied    = "remediation.step_applied"
+	// SecOps F1: a time-scheduled step refused, an old key's delete asked.
+	GovEventRemediationTimerRefused          = "remediation.timer_refused"
+	GovEventRemediationOldKeyDeleteRequested = "remediation.old_key_delete_requested"
+	GovEventRemediationFailed                = "remediation.failed"
+	GovEventRemediationProven                = "remediation.proven"
+	GovEventRemediationCancelled             = "remediation.cancelled"
+	GovEventRemediationAskNeeded             = "remediation.ask_needed"
+	GovEventRemediationPROpened              = "remediation.pr_opened"
+	GovEventRemediationPRMerged              = "remediation.pr_merged"
+	GovEventRemediationPRClosed              = "remediation.pr_closed"
+	GovEventRemediationBindingCreated        = "remediation_binding.created"
+	GovEventRemediationBindingVerified       = "remediation_binding.verified"
+	GovEventRemediationBindingFailed         = "remediation_binding.failed"
+	GovEventRemediationBindingRevoked        = "remediation_binding.revoked"
 )
 
 var remediationVocabulary = []GovEventKind{
@@ -161,7 +164,9 @@ var remediationVocabulary = []GovEventKind{
 	{GovEventRemediationApproved, GovCatRemediation, GovObjRemediation, "A second person approved a remediation's write; it runs now."},
 	{GovEventRemediationBreakGlass, GovCatRemediation, GovObjRemediation, "A remediation was applied without a second person (no other approver); a review is due within 24 hours."},
 	{GovEventRemediationApplied, GovCatRemediation, GovObjRemediation, "A remediation's writes were made and read back (proof may still miss the change event)."},
-	{GovEventRemediationStepApplied, GovCatRemediation, GovObjRemediation, "A deferred remediation step ran (an old access key deactivated after its grace)."},
+	{GovEventRemediationStepApplied, GovCatRemediation, GovObjRemediation, "A held remediation step ran on an explicit request (an old access key deactivated or deleted); never by time."},
+	{GovEventRemediationTimerRefused, GovCatRemediation, GovObjRemediation, "A step scheduled to run by time (a rotation's old-key deactivation written before F1) was refused and held for an explicit action (DECISION F1-2)."},
+	{GovEventRemediationOldKeyDeleteRequested, GovCatRemediation, GovObjRemediation, "Deleting a rotation's old access key was requested; a second person must approve it (no break-glass)."},
 	{GovEventRemediationFailed, GovCatRemediation, GovObjRemediation, "A remediation step was refused or failed; the steps before it stay applied with their before-state."},
 	{GovEventRemediationProven, GovCatRemediation, GovObjRemediation, "A remediation is proven: every change event was received and a read shows the end state."},
 	{GovEventRemediationCancelled, GovCatRemediation, GovObjRemediation, "A remediation was cancelled before it changed anything."},
@@ -199,7 +204,12 @@ func RequireRemediation(db *gorm.DB) error {
 // RemediationCapabilities is /capabilities' remediation block.
 func RemediationCapabilities(db *gorm.DB) map[string]any {
 	ok, reason := RemediationStatus(db)
-	return map[string]any{"available": ok, "reason": nullable(reason), "kinds": RemediationKinds, "writers": RemediationWriters}
+	kw, kwReason := KeyWorkflowStatus(db)
+	return map[string]any{"available": ok, "reason": nullable(reason), "kinds": RemediationKinds, "writers": RemediationWriters,
+		// SecOps F1: a rotation's old key is never deactivated or deleted by
+		// time; both are explicit, the deletion with a second person.
+		"old_key": map[string]any{"available": ok && kw, "reason": nullable(kwReason), "timers": false, "deactivate": "explicit",
+			"delete": "explicit_second_person", "key_reactivation": "refused"}}
 }
 
 /* ---------------------------------- types ---------------------------------- */
@@ -832,7 +842,7 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		}
 		var asks []map[string]any
 		for _, st := range p.steps {
-			stepState := "pending"
+			stepState := remStepInitialState(p.kind, st)
 			if ask, ok := p.askSteps[st.Seq]; ok {
 				ask.RemediationID, ask.CaseID, ask.RequestedBy = p.id, req.CaseID, actor
 				ref, err := remediationAsks().CreateAsk(tx, ws, ask)
@@ -874,6 +884,26 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		return nil
 	})
 	return out, err
+}
+
+// remStepInitialState is a planned step's first state: a rotation's
+// old-key deactivation and deletion are held for an explicit action
+// (DECISION F1-1); a deactivation of a key already Inactive when planned is
+// skipped (a key stop got there first).
+func remStepInitialState(kind string, st awsremediate.Step) string {
+	if kind != RemediationRotateIAMKey {
+		return "pending"
+	}
+	switch st.Op {
+	case awsremediate.OpDeactivateAccessKey:
+		if st.Before["active"] == false {
+			return "skipped"
+		}
+		return RemStepHeld
+	case awsremediate.OpDeleteAccessKey:
+		return RemStepHeld
+	}
+	return "pending"
 }
 
 func insertRemediationStep(tx *gorm.DB, ws, id uuid.UUID, st awsremediate.Step, state string) error {
@@ -973,6 +1003,11 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 		p.collateral.Notes = append(p.collateral.Notes, "Consumers of the secret must read it from Secrets Manager (not a cached copy) to pick up the rotated value.")
 		return nil
 	case RemediationRotateIAMKey:
+		// Its old-key steps are held (migration 310): fail closed before it.
+		// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
+		if err := RequireKeyWorkflow(s.db); err != nil {
+			return err
+		}
 		id, err := remIdentityByARN(tx, ws, p.targetRef)
 		if err != nil {
 			return err
@@ -994,6 +1029,9 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 				return GovBadParam("target.detail.handover_secret_arn", "The handover secret must be a Secrets Manager secret in the user's account.")
 			}
 		}
+		// grace_hours is still validated (today's console sends it) but no
+		// longer schedules anything: the old key is deactivated only by an
+		// explicit action (DECISION F1-1).
 		if g, ok := detailInt(p.detail, "grace_hours", remediationDefaultGraceHours); !ok || g < 1 || g > 168 {
 			return GovBadParam("target.detail.grace_hours", "grace_hours must be 1..168.")
 		}
@@ -1003,7 +1041,9 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 		}
 		p.collateral.Workloads, p.collateral.Agents = nonNilWL(wls), nonNilIDs(agents)
 		p.collateral.Notes = append(p.collateral.Notes,
-			"Every consumer of the old key must switch to the new one (read from the handover secret) before the old key is deactivated.")
+			"Every consumer of the old key must switch to the new one (read from the handover secret) before the old key is deactivated.",
+			"The old key is never deactivated by time: AuthSec offers its deactivation once the new key is seen in use and the old one is not "+
+				"(POST /remediations/:id/old-key/deactivate), and its deletion once it has stayed Inactive with no successful use (a second person approves).")
 		return nil
 	}
 	return nil
@@ -1593,7 +1633,6 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 		pr, _ := awsremediate.PrincipalOf(p.targetRef)
 		old := detailString(p.detail, "access_key_id")
 		handover := detailString(p.detail, "handover_secret_arn")
-		grace, _ := detailInt(p.detail, "grace_hours", remediationDefaultGraceHours)
 		var keys []awsremediate.AccessKey
 		if r != nil {
 			k, err := r.ListAccessKeys(ctx, pr.Name)
@@ -1638,9 +1677,17 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 				"(the remediation role creates keys only for users you opted in); AuthSec sees the tag after the next discovery scan.")
 		}
 		rot := awsremediate.RotateKeyStep(pr, old, handover, keys)
-		rot.Before["grace_hours"] = grace
-		p.steps = append(p.steps, rot, awsremediate.DeactivateKeyStep(pr, old, nil))
-		p.collateral.Summary = fmt.Sprintf("Key %s of %s is replaced; the old key stops working %d hour(s) after the new one is handed over.", old, pr.Name, grace)
+		oldActive := true
+		for _, k := range keys {
+			if k.ID == old {
+				oldActive = k.Active
+			}
+		}
+		// The old key's deactivation and deletion are HELD steps: each runs
+		// only on an explicit request (DECISION F1-1), never by time.
+		p.steps = append(p.steps, rot, awsremediate.DeactivateKeyStep(pr, old, oldActive), awsremediate.DeleteKeyStep(pr, old))
+		p.collateral.Summary = fmt.Sprintf("Key %s of %s is replaced by a new key handed over through the secret store. The old key stays as it is "+
+			"until you deactivate it (offered once the new key is seen in use and the old one is not), then delete it (a second person approves).", old, pr.Name)
 		return nil
 	case RemediationRetireAgent:
 		users := remStrings(p.detail["_users"])
@@ -1661,7 +1708,7 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 			}
 			for _, k := range keys {
 				if k.Active {
-					keySteps = append(keySteps, awsremediate.DeactivateKeyStep(pr, k.ID, nil))
+					keySteps = append(keySteps, awsremediate.DeactivateKeyStep(pr, k.ID, true))
 				}
 			}
 		}

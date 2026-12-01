@@ -42,7 +42,7 @@ prepared change or a pull request, on every stack.
 | `iam:DeleteRolePolicy`, `iam:DeleteUserPolicy` | `remove_grant` (an inline policy whose only statement is the grant) | Delete an inline policy | Role/user in this account. Removing one statement of several needs `PutRolePolicy`, which the role does not have: that fix is prepared |
 | `iam:AttachRolePolicy`, `iam:AttachUserPolicy` | `retire_agent` | Block a retired agent's identities | `ArnEquals iam:PolicyARN` = this stack's `AuthSecRetireDenyAll-<suffix>` only, and an explicit deny of any other ARN. That policy only denies. The role cannot detach it again |
 | `iam:UpdateAccessKey` | `rotate_iam_key` (old key after its grace), `retire_agent` (every active key) | Deactivate a key | User in this account. IAM has no condition key for the new status; AuthSec's writer refuses `Active` before calling AWS, and a key is never reactivated |
-| `iam:CreateAccessKey`, `iam:DeleteAccessKey` | `rotate_iam_key` | Create the new key; delete it again if it could not be handed over | **Only users you tagged `authsec:key-rotation=true`** (`aws:ResourceTag`). Untagged user: the rotation is prepared |
+| `iam:CreateAccessKey`, `iam:DeleteAccessKey` | `rotate_iam_key` | Create the new key; delete it again if it could not be handed over; delete the old key once it is Inactive and unused (an explicit action a second person approves, F1) | **Only users you tagged `authsec:key-rotation=true`** (`aws:ResourceTag`). Untagged user: the rotation is prepared and the old-key delete is not offered (`key_rotation_not_enabled`) |
 | `secretsmanager:PutSecretValue` | `rotate_iam_key` | Hand the new key over (AuthSec never stores or returns it) | Only secrets you tagged `authsec:key-handover=true` |
 | `secretsmanager:RotateSecret` | `rotate_secret` | Start the rotation you configured | The request may not name a rotation function (`Null secretsmanager:RotationLambdaARN = true`) |
 | `cognito-idp:UpdateUserPool` | `cognito_disable_self_signup` | Admin-only sign-up | User pools in this account. AuthSec re-reads the pool and sends every other setting back unchanged |
@@ -75,7 +75,7 @@ AuthSec's own principals (`ManagedBy=AuthSec`).
 | `iam:Attach{Role,User}Policy` for any `/authsec/remediation/*` policy | Exact ARN of the stack's deny-all only | `retire_agent` |
 | `iam:Detach{Role,User}Policy` of `/authsec/remediation/*` (undo a retire) | **Removed**, explicitly denied | Undoing a retire is a person's change |
 | `iam:CreateAccessKey` on every user | Only users tagged `authsec:key-rotation=true` | `rotate_iam_key`; untagged: prepared |
-| `iam:DeleteAccessKey` on every user | Only users tagged `authsec:key-rotation=true` | `rotate_iam_key` cleanup |
+| `iam:DeleteAccessKey` on every user | Only users tagged `authsec:key-rotation=true` | `rotate_iam_key` cleanup and the old key's second-person delete |
 | `iam:ListAccessKeys`, `secretsmanager:DescribeSecret` | **Removed** (unused; reads go through the discovery role) | none |
 | `iam:TagRole`, `iam:TagUser` (`authsec:remediation*` keys) | **Removed** (unused), explicitly denied | none |
 | `cognito-identity:SetIdentityPoolRoles` + `iam:PassRole` to cognito-identity | **Removed**, explicitly denied | `cognito_set_identity_pool_roles` is prepared |

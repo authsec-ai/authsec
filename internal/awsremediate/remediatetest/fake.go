@@ -499,7 +499,7 @@ func (w Writer) CreateAccessKey(ctx context.Context, user string) (awsremediate.
 func (w Writer) UpdateAccessKey(ctx context.Context, user, keyID string, active bool) error {
 	if active {
 		// As the live writer: AuthSec never reactivates a key.
-		return awsremediate.ErrReactivateKey
+		return awsremediate.ErrKeyReactivation
 	}
 	a := w.A
 	a.mu.Lock()

@@ -1212,6 +1212,15 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("capabilities", contractArr(contractCapabilityScope)),
 	// Remediation (SPEC-secops-backend-upgrade.md W8, migration 230).
 	contractOpt("remediation", contractRemediationCapabilities),
+	// SecOps F1: the access-key workflows (310).
+	contractOpt("leaked_keys", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("delete_second_person", contractEnumBool(true)),
+		contractReq("delete_break_glass", contractEnumBool(false)), contractReq("key_reactivation", contractEnum("refused")),
+		contractReq("start_from", contractArrMin(3, contractNonEmpty)), contractReq("steps", contractArrMin(5, contractNonEmpty)),
+		contractReq("routes", contractFunc(contractNonEmptyStringMap)), contractReq("planned_rotation", contractFunc(contractNonEmptyStringMap)),
+		contractReq("switch_confirmed_when", contractNonEmpty), contractReq("delete_offered_when", contractNonEmpty),
+	)),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
 	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
@@ -1386,6 +1395,11 @@ var contractCapabilityScope = contractObj(
 // each provider's writer really does (a sentence per provider).
 var contractRemediationCapabilities = contractObj(
 	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	// SecOps F1: a rotation's old key is never handled by time.
+	contractOpt("old_key", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("deactivate", contractEnum("explicit")),
+		contractReq("delete", contractEnum("explicit_second_person")), contractReq("key_reactivation", contractEnum("refused")))),
 	contractReq("kinds", contractArrMin(1, contractNonEmpty)),
 	contractReq("writers", contractFunc(func(path string, v any, errs *[]string) {
 		m, ok := v.(map[string]any)
@@ -1559,4 +1573,27 @@ func contractRevisionStale(requested, current int64) contractShape {
 		contractReq("requested_rev", contractConst(requested)),
 		contractReq("current_rev", contractConst(current)),
 		contractReq("current_published_at", contractTime))
+}
+
+// contractEnumBool pins a boolean to one value.
+func contractEnumBool(want bool) contractShape {
+	return contractFunc(func(path string, v any, errs *[]string) {
+		if b, ok := v.(bool); !ok || b != want {
+			*errs = append(*errs, path+": want "+map[bool]string{true: "true", false: "false"}[want])
+		}
+	})
+}
+
+// contractNonEmptyStringMap: a non-empty object of non-empty strings.
+func contractNonEmptyStringMap(path string, v any, errs *[]string) {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		*errs = append(*errs, path+": want a non-empty object of strings")
+		return
+	}
+	for k, x := range m {
+		if s, ok := x.(string); !ok || s == "" {
+			*errs = append(*errs, path+"."+k+": want a non-empty string")
+		}
+	}
 }

@@ -52,7 +52,10 @@ type RemediationProof struct {
 	Steps         []RemediationStepProof `json:"steps"`
 	Missing       []string               `json:"missing"`
 	Unverifiable  []string               `json:"cannot_verify"`
-	CheckedAt     time.Time              `json:"checked_at"`
+	// Offered: steps held for an explicit action (a rotation's old-key
+	// deactivation and deletion, SecOps F1); they do not block the proof.
+	Offered   []string  `json:"offered"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // remProofSkew is how far before a step's own time its event may be dated
@@ -84,7 +87,8 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		return nil, err
 	}
 	now := s.now().UTC()
-	out := &RemediationProof{RemediationID: id, State: r.State, Steps: []RemediationStepProof{}, Missing: []string{}, Unverifiable: []string{}, CheckedAt: now}
+	out := &RemediationProof{RemediationID: id, State: r.State, Steps: []RemediationStepProof{}, Missing: []string{}, Unverifiable: []string{},
+		Offered: []string{}, CheckedAt: now}
 	switch r.State {
 	case RemediationApplied, RemediationProven, RemediationPRMerged, RemediationPrepared, RemediationFailed:
 	default:
@@ -128,11 +132,15 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		if row.AppliedAt != nil {
 			since = row.AppliedAt.Add(-remProofSkew)
 		}
+		if (row.State == RemStepHeld || row.State == "waiting") && remHeldByKind(r.Kind, row.Op) {
+			// DECISION F1-6: a rotation's old-key step waits for an explicit
+			// action; it does not block the rotation's proof (the new key was
+			// created and handed over); it is listed as offered.
+			out.Offered = append(out.Offered, fmt.Sprintf("step %d %s: held for an explicit action (GET /remediations/%s/old-key)", row.Seq, row.Op, r.ID))
+			continue
+		}
 		if r.Mode == RemediationModeWrite && row.State != "applied" && awsremediate.IsAWSOp(row.Op) {
 			why := "not applied yet (" + row.State + ")"
-			if row.State == "waiting" && row.DueAt != nil {
-				why = "due at " + row.DueAt.UTC().Format(time.RFC3339)
-			}
 			sp.Missing = append(sp.Missing, why)
 			out.Missing = append(out.Missing, fmt.Sprintf("step %d %s: %s", row.Seq, row.Op, why))
 			out.Steps = append(out.Steps, sp)

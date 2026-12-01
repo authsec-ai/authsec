@@ -196,9 +196,10 @@ func (l liveWriter) CreateAccessKey(ctx context.Context, user string) (NewKey, e
 
 func (l liveWriter) UpdateAccessKey(ctx context.Context, user, keyID string, active bool) error {
 	if active {
-		// The role's iam:UpdateAccessKey cannot be limited to Inactive by
-		// IAM: the refusal is here, before AWS is called.
-		return ErrReactivateKey
+		// Never reactivate a key (§7.1), whoever asks: the role's
+		// iam:UpdateAccessKey cannot be limited to Inactive by IAM, so the
+		// refusal is here, before AWS is called.
+		return ErrKeyReactivation
 	}
 	st := iamtypes.StatusTypeInactive
 	_, err := l.iam.UpdateAccessKey(ctx, &iam.UpdateAccessKeyInput{UserName: aws.String(user), AccessKeyId: aws.String(keyID), Status: st})

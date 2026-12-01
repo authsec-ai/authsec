@@ -1,7 +1,6 @@
 package awsremediate
 
 import (
-	"errors"
 	"strings"
 )
 
@@ -63,11 +62,6 @@ func IsRetireDenyARN(arn string) bool {
 
 // IsAuthSecPolicyARN reports whether arn is an AuthSec policy (path /authsec/).
 func IsAuthSecPolicyARN(arn string) bool { return strings.Contains(arn, ":policy/authsec/") }
-
-// ErrReactivateKey: AuthSec never sets an access key Active. The role's
-// iam:UpdateAccessKey cannot be limited to Inactive by IAM, so the writer
-// refuses it before AWS is called.
-var ErrReactivateKey = errors.New("AuthSec never reactivates an access key")
 
 // refusePreparedOnly is the engine's guard.
 func refusePreparedOnly(st *Step) error {

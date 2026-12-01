@@ -464,20 +464,22 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 	_, body = api.do("GET", "/remediations/"+id, nil)
 	r = remData(body)
 	steps := r["steps"].([]any)
-	if r["state"] != "applied" || steps[0].(map[string]any)["state"] != "applied" || steps[1].(map[string]any)["state"] != "waiting" {
+	if r["state"] != "applied" || steps[0].(map[string]any)["state"] != "applied" || steps[1].(map[string]any)["state"] != services.RemStepHeld ||
+		steps[2].(map[string]any)["state"] != services.RemStepHeld {
 		t.Fatalf("after rotation: %v %v", r["state"], steps)
 	}
 	if len(u.Keys) != 2 || !u.Keys[0].Active {
-		t.Fatalf("old key deactivated before its grace: %v", u.Keys)
+		t.Fatalf("old key deactivated with the rotation: %v", u.Keys)
 	}
-	// After the grace: the old key is deactivated.
+	// SecOps F1: no deactivation by time, whatever grace_hours said (the
+	// old key waits for an explicit action; f1_key_workflows_test.go).
 	now = now.Add(3 * time.Hour)
 	svc := services.NewRemediationService(db).WithClock(func() time.Time { return now })
 	if err := svc.RemediationSweep(context.Background(), w.ws); err != nil {
 		t.Fatal(err)
 	}
-	if u.Keys[0].Active {
-		t.Fatalf("old key still active after the grace: %v", u.Keys)
+	if !u.Keys[0].Active {
+		t.Fatalf("old key deactivated by time: %v", u.Keys)
 	}
 	remFeedTrail(t, db, w, "")
 	p, err := svc.Proof(context.Background(), w.ws, uuid.MustParse(id))

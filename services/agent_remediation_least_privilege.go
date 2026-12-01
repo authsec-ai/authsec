@@ -59,9 +59,11 @@ import (
 // the role could hand any role that trusts Cognito to a pool and then use
 // it. Turning guests off (UpdateIdentityPool) stays a write.
 //
-// DECISION F3-4: CreateAccessKey (and DeleteAccessKey, used only to delete
-// a key that could not be handed over) needs the customer's opt-in tag
-// authsec:key-rotation=true on the user. A role that can create a key for
+// DECISION F3-4: CreateAccessKey (and DeleteAccessKey, used to delete a key
+// that could not be handed over and, F1, a rotation's old key on its
+// second-person delete) needs the customer's opt-in tag
+// authsec:key-rotation=true on the user; the old-key delete of an untagged
+// user is not offered (oldKeyStatusTx, key_rotation_not_enabled). A role that can create a key for
 // any user can act as any user. The planner reads the tag from discovery's
 // stored attributes; a tag added since the last scan is seen on the next.
 //

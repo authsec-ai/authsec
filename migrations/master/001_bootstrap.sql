@@ -17836,3 +17836,79 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.iga_operation');
     END IF;
 END $$;
+
+-- secops fix-leaked-key (310-314)
+-- 310_leaked_key_workflow.sql: access-key workflows (SecOps review fix F1).
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight'));
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key (
+    id                    uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id          uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id          uuid        NOT NULL,
+    access_key_id         text        NOT NULL CHECK (access_key_id ~ '^AKIA[A-Z0-9]{16}$'),
+    identity_id           uuid,
+    owner_arn             text        NOT NULL CHECK (owner_arn ~ '^arn:aws[a-z-]*:iam::[0-9]{12}:user/' AND length(owner_arn) <= 2048),
+    origin_kind           text        NOT NULL CHECK (origin_kind IN ('alert', 'case', 'key')),
+    origin_alert_id       uuid,
+    origin_case_id        uuid,
+    suspected_compromised boolean     NOT NULL DEFAULT true,
+    state                 text        NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'closed')),
+    remediation_id        uuid,
+    reason                text        NOT NULL CHECK (btrim(reason) <> '' AND length(reason) <= 2000),
+    created_by            uuid        NOT NULL,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    closed_at             timestamptz,
+    closed_reason         text        NOT NULL DEFAULT '' CHECK (length(closed_reason) <= 2000),
+    CONSTRAINT agent_leaked_key_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_leaked_key_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_leaked_key_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_identity_fkey FOREIGN KEY (workspace_id, connector_id, identity_id)
+        REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (identity_id),
+    CONSTRAINT agent_leaked_key_alert_fkey FOREIGN KEY (workspace_id, origin_alert_id)
+        REFERENCES public.agent_alert (workspace_id, id) ON DELETE SET NULL (origin_alert_id),
+    CONSTRAINT agent_leaked_key_case_fkey FOREIGN KEY (workspace_id, origin_case_id)
+        REFERENCES public.agent_case (workspace_id, id) ON DELETE SET NULL (origin_case_id),
+    CONSTRAINT agent_leaked_key_remediation_fkey FOREIGN KEY (workspace_id, remediation_id)
+        REFERENCES public.agent_remediation (workspace_id, id) ON DELETE SET NULL (remediation_id),
+    CONSTRAINT agent_leaked_key_origin_chk CHECK (origin_kind <> 'key' OR (origin_alert_id IS NULL AND origin_case_id IS NULL)),
+    CONSTRAINT agent_leaked_key_closed_chk CHECK ((state = 'closed') = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_leaked_key_open
+    ON public.agent_leaked_key (workspace_id, access_key_id) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_list
+    ON public.agent_leaked_key (workspace_id, created_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_remediation
+    ON public.agent_leaked_key (workspace_id, remediation_id) WHERE remediation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key_stop (
+    workspace_id   uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    leaked_key_id  uuid        NOT NULL,
+    containment_id uuid        NOT NULL,
+    kind           text        NOT NULL CHECK (kind IN ('key', 'sessions_before')),
+    linked_by      uuid        NOT NULL,
+    linked_at      timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT agent_leaked_key_stop_pkey PRIMARY KEY (workspace_id, leaked_key_id, containment_id),
+    CONSTRAINT agent_leaked_key_stop_key_fkey FOREIGN KEY (workspace_id, leaked_key_id)
+        REFERENCES public.agent_leaked_key (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_stop_containment_fkey FOREIGN KEY (workspace_id, containment_id)
+        REFERENCES public.agent_containment (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_stop_containment
+    ON public.agent_leaked_key_stop (workspace_id, containment_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key');
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key_stop');
+    END IF;
+END $$;
+
+COMMENT ON TABLE public.agent_leaked_key IS
+    'Compromise recovery of one long-term access key (SecOps F1): scope, stops, blast radius, rotation, close. One open per key.';
+COMMENT ON TABLE public.agent_leaked_key_stop IS
+    'The C7 stops (key, sessions_before) a leaked-key workflow started or took over.';

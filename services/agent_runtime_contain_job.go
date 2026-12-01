@@ -310,7 +310,8 @@ func (j *containJob) openAWS(ctx context.Context) (*agentcontain.Engine, error) 
 		j.note(ctx, "enforcement session: "+msg)
 		return nil, PolicyJobRetryLater(2*time.Minute, "enforcement session: "+msg)
 	}
-	return &agentcontain.Engine{AWS: aws, Run: j.engineRun()}, nil
+	// Never reactivate a key, whatever a step asks (§7.1, SecOps F1).
+	return &agentcontain.Engine{AWS: agentcontain.RefuseReactivation(aws), Run: j.engineRun()}, nil
 }
 
 func (j *containJob) steps(ctx context.Context) ([]AgentContainmentStep, error) {

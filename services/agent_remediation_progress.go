@@ -83,6 +83,7 @@ var remediationRecoveries = map[string]RemediationRecovery{
 	awsremediate.OpDeletePolicyVersion: {RecoveryRecreate, &byPerson, "A deleted policy version cannot be restored: create a new version from the document kept in the before-state."},
 	awsremediate.OpRotateAccessKey:     {RecoveryRotate, &byPerson, "Rotate again. If the handover of the new key failed, AuthSec deleted the new key (after.new_key_deleted) and the old key is unchanged."},
 	awsremediate.OpDeactivateAccessKey: {RecoveryRotate, &byPerson, "AuthSec never reactivates a key (§7.1): issue a new key to the owner (rotate). Sessions issued from the key stay valid until they expire."},
+	awsremediate.OpDeleteAccessKey:     {RecoveryRotate, &byPerson, "A deleted key cannot be restored: its owner uses the key the rotation handed over."},
 	awsremediate.OpRotateSecret:        {RecoveryRotate, &byPerson, "Rotate the secret again, or move AWSCURRENT back to the AWSPREVIOUS version."},
 	awsremediate.OpCognitoAdminOnlySignUp: {RecoveryRollback, &byPerson,
 		"Allow self sign-up again (the previous setting, kept in the remediation's before-state)."},
@@ -163,7 +164,7 @@ func decorateRemediation(v *RemediationView) {
 			p.Skipped++
 		default:
 			p.NotRun++
-			if v.Steps[i].Status == "waiting" {
+			if v.Steps[i].Status == "waiting" || v.Steps[i].Status == RemStepHeld {
 				waiting = true
 			}
 		}
