@@ -3,7 +3,6 @@ package agentruntime
 import (
 	"encoding/json"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,14 +13,20 @@ import (
 // trail-bucket backfill, the Azure and Kubernetes collectors -- stores in
 // agent_evidence_event.body, and that exports return. It is built from the
 // normalised Event, redacted, then hashed: raw_hash is sha256 over the
-// record's canonical JSON (RecordHash), never over the raw CloudTrail record.
+// record's canonical JSON (Canonical, canonical.go), never over the raw
+// CloudTrail record. The stored body is that canonical JSON; jsonb reorders
+// its keys, and CanonicalJSON of the body read back (or exported) restores
+// the hashed bytes.
 // No requestParameters or responseElements blob, no error message (it can
 // echo input), no free text beyond the redacted fields below.
 
-// EvidenceRecordVersion is the record shape's version (body.v). Rows written
-// before the contract (migration 270's record_version 1) carry the older
-// shape and a hash over the raw record.
-const EvidenceRecordVersion = 2
+// EvidenceRecordVersion is the record's version (body.v and
+// agent_evidence_event.record_version). 3: the allowlisted record, hashed
+// over its canonical JSON (SecOps N2). 2: the same record, hashed over Go's
+// encoding of the struct (written before N2; still verifiable,
+// VerifyRecordHashVersion). 1: written before the contract (migration 270),
+// the older shape and a hash over the raw record.
+const EvidenceRecordVersion = 3
 
 // Provenance is where a record came from.
 type Provenance struct {
@@ -31,9 +36,7 @@ type Provenance struct {
 	SkewMS      int64  `json:"skew_ms"`     // received_at - event_time
 }
 
-// EvidenceRecord is the stored and exported evidence record. Field order is
-// the canonical order (encoding/json writes struct fields in order and map
-// keys sorted), so RecordHash is stable.
+// EvidenceRecord is the stored and exported evidence record.
 type EvidenceRecord struct {
 	V                  int               `json:"v"`
 	Provider           string            `json:"provider"`
@@ -148,26 +151,35 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 	return r
 }
 
-// Canonical is the record's canonical JSON (what is hashed and stored).
+// Canonical is the record's canonical JSON (CanonicalJSON): what is hashed,
+// stored and exported. Nil when the record does not encode (never for a
+// record of valid strings, bools and ints).
 func (r EvidenceRecord) Canonical() []byte {
 	b, err := json.Marshal(r)
-	if err != nil { // a record of strings, bools and ints always marshals
+	if err != nil {
 		return nil
 	}
-	return b
+	c, err := CanonicalJSON(b)
+	if err != nil {
+		return nil
+	}
+	return c
 }
 
 // Hash is sha256 of the canonical record, lower-case hex.
 func (r EvidenceRecord) Hash() string { return RawHash(r.Canonical()) }
 
-// VerifyRecordHash reports whether body (a stored record, e.g. read back from
-// jsonb, which reorders keys) hashes to hash once re-canonicalised.
+// VerifyRecordHash reports whether body (a stored or exported record, in any
+// key order, e.g. read back from jsonb) hashes to hash under the algorithm of
+// the record version it states (body.v).
 func VerifyRecordHash(body []byte, hash string) bool {
-	var r EvidenceRecord
-	if err := json.Unmarshal(body, &r); err != nil || r.V != EvidenceRecordVersion {
+	var v struct {
+		V int `json:"v"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
 		return false
 	}
-	return r.Hash() == strings.ToLower(hash)
+	return VerifyRecordHashVersion(v.V, body, hash)
 }
 
 // FactKeys lists the fact keys a record may keep, sorted (docs and tests).

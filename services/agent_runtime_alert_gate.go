@@ -56,10 +56,14 @@ type agentSchemaGate struct {
 	head      string
 	relations []string
 	columns   [][2]string // {table, column} a relation check cannot prove
-	ok        bool
-	reason    string
-	at        time.Time
-	logged    string // the reason last logged, so a wait logs once
+	// checks are CHECK constraints whose definition must contain a text
+	// ({table, constraint, text}): a widened constraint a column check
+	// cannot prove (355's record_version 3).
+	checks [][3]string
+	ok     bool
+	reason string
+	at     time.Time
+	logged string // the reason last logged, so a wait logs once
 }
 
 var (
@@ -91,6 +95,17 @@ func (g *agentSchemaGate) verify(db *gorm.DB) error {
 		}
 		if !ok {
 			missing = append(missing, c[0]+"."+c[1])
+		}
+	}
+	for _, c := range g.checks {
+		var def []string
+		// TENANT-EXEMPT: Postgres catalog (pg_constraint), a schema precondition check.
+		if err := db.Raw(`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+		                   WHERE c.conname = ? AND c.conrelid = to_regclass(?)`, c[1], "public."+c[0]).Scan(&def).Error; err != nil {
+			return fmt.Errorf("schema verification could not run: %w", err)
+		}
+		if len(def) != 1 || !strings.Contains(def[0], c[2]) {
+			missing = append(missing, c[0]+"."+c[1]+" admitting "+c[2])
 		}
 	}
 	if len(missing) > 0 {

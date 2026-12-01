@@ -1,7 +1,6 @@
 package services
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +19,7 @@ import (
 	"github.com/lib/pq"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -1713,9 +1713,12 @@ type AgentCaseBundle struct {
 }
 
 // AgentCaseExport is POST /cases/:id/export. SHA256 (hex) is over the
-// bundle's canonical JSON (AgentCaseCanonicalJSON: object keys sorted,
-// compact, no HTML escaping), so a receiver re-encodes the bundle it got
-// that way and compares.
+// bundle's canonical JSON (AgentCaseCanonicalJSON = agentruntime.CanonicalJSON:
+// object keys sorted, compact, no HTML escaping), so a receiver re-encodes
+// the bundle it got that way and compares. Because the evidence records are
+// hashed in the same form, each record's body in the bundle hashes, as it
+// stands, to its raw_hash when its hash_algorithm is sha256/canonical-json
+// (record_version 3; SecOps N2).
 type AgentCaseExport struct {
 	Bundle     json.RawMessage `json:"bundle"`
 	SHA256     string          `json:"sha256"`
@@ -1730,21 +1733,11 @@ func AgentCaseBundleHash(raw []byte) string {
 }
 
 // AgentCaseCanonicalJSON re-encodes JSON canonically: object keys sorted,
-// numbers as written, compact, without HTML escaping.
+// numbers as written, compact, without HTML escaping -- the evidence
+// record's canonical form (agentruntime.CanonicalJSON, SecOps N2), so the
+// records inside a bundle stay in their hashed form.
 func AgentCaseCanonicalJSON(raw []byte) ([]byte, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+	return agentruntime.CanonicalJSON(raw)
 }
 
 // Export is POST /cases/:id/export (tier 0, one case): the case's evidence
