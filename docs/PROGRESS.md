@@ -238,18 +238,6 @@ Branch `secops/a3-ci-session` (from `secops/batch1` @ `84bb1774`, PR #110). Loca
 
 ---
 
-## 2026-11-30 — Agent Kit credentials for sandboxed agents (branch `feat/agentkit-credentials`)
-
-- Migration 164: `agentkit_credential_grants` and `agentkit_credential_issuances` (RLS), token family `agentkit` on `native_tokens`. Bootstrap updated; schema parity holds (an authsec-staging database upgraded by 164 equals a fresh bootstrap).
-- Console: `GET/POST /authsec/discovery/agentkit/credential-grants`, `DELETE .../:id` (revokes the grant and its live tokens). Every reference (machine, resource server, agent client, user) must be in the admin's workspace.
-- Machine (actuation credential only): list its agent's grants, mint (capped at the grant's max TTL), revoke its own token.
-- Issuance reuses the jwt-bearer gates and the native issuer; resource servers accept the token through introspection unchanged.
-- Tests: `tests/integration/flows/agentkit_credentials_test.go` (happy path, cross-workspace refusals, introspection by the right and the wrong resource server, TTL cap, machine revoke, grant revoke kills live tokens), unit tests for the native-tokens-off answer and scope intersection. Tenant ratchet unchanged (70, baseline 72).
-- Proven against OpenShell 0.1.9: a provider profile with `auth_style: bearer` keeps the token out of the sandbox (the agent sees `openshell:resolve:env:...`), adds it only to the resource server's host, and `openshell provider update --credential` rotates it live.
-- Next: authsec-cli uses the machine API in `run --sandbox openshell`; console Credentials tab.
-
----
-
 ## 2026-11-18 — Machines are connections (branch `feat/agent-kit-control-plane`)
 
 - `GET /authsec/discovery/connections` lists each machine (discovery source `vm_sensor`, an authsec-cli daemon) as provider `machine`: connected while it reports (the cluster agent's heartbeat rule), its last report as the scan, its agent count as the scope, no graph, remove only. Unit test of the mapping; the cross-workspace connections test now seeds a machine per workspace (A sees its own, never B's).

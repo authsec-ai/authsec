@@ -302,16 +302,6 @@ func (s *OAuthASService) RegisterDCRClient(req DCRRequest, rs *models.ResourceSe
 }
 
 // GetOAuthClient looks up an MCP OAuth client by its public client_id.
-// GetClientByUUID looks up an OAuth client by its row id (an agent credential
-// grant names the client this way).
-func (s *OAuthASService) GetClientByUUID(ctx context.Context, id uuid.UUID) (*models.MCPOAuthClient, error) {
-	var c models.MCPOAuthClient
-	if err := s.db.WithContext(ctx).Where("id = ?", id).First(&c).Error; err != nil {
-		return nil, err
-	}
-	return &c, nil
-}
-
 func (s *OAuthASService) GetOAuthClient(clientID string) (*models.MCPOAuthClient, error) {
 	return s.authzCtx.GetMCPOAuthClientByClientID(clientID)
 }
