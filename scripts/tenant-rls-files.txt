@@ -125,6 +125,7 @@ services/agent_runtime_alert_delivery.go
 services/agent_runtime_alert_siem.go
 services/agent_runtime_alert_rules.go
 services/agent_runtime_alert_suppression.go
+services/agent_automation_identity.go
 controllers/platform/agent_runtime_cases_controller.go
 services/agent_runtime_cases.go
 services/agent_case_investigate.go
