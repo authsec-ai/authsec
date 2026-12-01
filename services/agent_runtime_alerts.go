@@ -914,8 +914,18 @@ func agentAlertTitle(subj agentruntime.Subject, d detect.ID, e agentruntime.Even
 			label = kind + ", not an agent"
 		}
 	}
-	return truncate(fmt.Sprintf("%s: %s (%s)", detect.Name(d), name, label), 300)
+	rule := detect.Name(d)
+	if d == detect.RKeyNewPlace && agentEvidenceResult(e) == "attempted" {
+		// F2: the key's calls from the new place were refused (§3): the
+		// title says so until one succeeds (agentKeyNewPlaceAttempted).
+		rule += agentKeyNewPlaceAttempted
+	}
+	return truncate(fmt.Sprintf("%s: %s (%s)", rule, name, label), 300)
 }
+
+// agentKeyNewPlaceAttempted qualifies R-KEY-NEW-PLACE's title while every
+// cited call from the new place was refused; removed when one succeeds.
+const agentKeyNewPlaceAttempted = ", attempted and refused"
 
 // agentEvidenceResult is what a cited call shows: "attempted" (refused or
 // failed) or "succeeded"; a GuardDuty finding is "reported".
@@ -1051,10 +1061,11 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		                       source_ips = CASE WHEN ? = '' OR ? = ANY(source_ips) OR cardinality(source_ips) >= 50
 		                                         THEN source_ips ELSE array_append(source_ips, ?::text) END,
 		                       evidence_result = CASE WHEN evidence_result = 'succeeded' OR ? = 'succeeded' THEN 'succeeded'
-		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END
+		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END,
+		                       title = CASE WHEN ? = 'succeeded' THEN replace(title, ?, '') ELSE title END
 		                 WHERE workspace_id = ? AND id = ?`,
 			at, at, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
-			keyID, keyID, keyID, ip, ip, ip, result, result, ws, cur.ID).Error; err != nil {
+			keyID, keyID, keyID, ip, ip, ip, result, result, result, agentKeyNewPlaceAttempted+":", ws, cur.ID).Error; err != nil {
 			return uuid.Nil, err
 		}
 		// A suppressed alert that now records a harmful outcome that

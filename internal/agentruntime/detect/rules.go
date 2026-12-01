@@ -63,6 +63,10 @@ type Window struct {
 	First   int64            `json:"f,omitempty"` // first call seen of this key or session
 	Rhythm  *Rhythm          `json:"y,omitempty"`
 	Fired   map[string]int64 `json:"x,omitempty"` // rule -> when it last fired for this window
+	// Tried: R-KEY-NEW-PLACE's refused or failed attempts of a long-term key
+	// from a place it never succeeded from ("n:<network>", "u:<family>" ->
+	// last attempt); never a baseline (DECISION F2-4).
+	Tried map[string]int64 `json:"k,omitempty"`
 }
 
 // Rhythm is R-RHYTHM's state.
@@ -104,7 +108,7 @@ func (b *Baseline) window(key string) *Window {
 // before persisting).
 func (w *Window) Prune(now time.Time, keep time.Duration) {
 	cut := now.Add(-keep).Unix()
-	for _, m := range []map[string]int64{w.Denied, w.Reads, w.Puts} {
+	for _, m := range []map[string]int64{w.Denied, w.Reads, w.Puts, w.Tried} {
 		for k, t := range m {
 			if t < cut {
 				delete(m, k)
@@ -855,23 +859,63 @@ func (r *ruleRun) fastPivot() {
 }
 
 // keyNewPlace is R-KEY-NEW-PLACE: a long-term key (AKIA) used from a network
-// or a user-agent family it never used, after the key's learning period.
+// or a user-agent family it never used, after the key's learning period,
+// whether the call succeeded or was refused (§3: a leaked key whose calls
+// are all refused is still a leaked key). The alert says "succeeded" or
+// "attempted and refused" (outcomeWord; agent_alert.evidence_result).
+//
+// DECISION F2-4 (what a refused call teaches): only a successful call
+// teaches the key's places (KindKeyNet / KindKeyUA); a refused or failed
+// call never does, so the attacker's place is never learned from attempts
+// and a later SUCCESS from that place still raises the rule ("succeeded").
+// Attempts are remembered per key, per place, in the key's rule window
+// (Window.Tried, pruned after 24 h with the window) so that a refused
+// sweep from one new place raises the rule once, not once per call; the
+// rate cap (C4-12) still bounds the alerts per identity and rule. The 24 h
+// learning period is kept and starts at the key's first observed call,
+// whatever its outcome (keyLearning): a key AuthSec first sees through an
+// attacker's refused calls is silent for its first 24 h (R-REFUSED-SWEEP and
+// R-INDICATOR still apply to those calls).
 func (r *ruleRun) keyNewPlace() {
 	e := r.e
 	k := e.AccessKeyID
-	if !r.success || !r.self || !strings.HasPrefix(k, "AKIA") {
+	if !r.self || !strings.HasPrefix(k, "AKIA") {
 		return
 	}
 	learning := r.b.keyLearning(r.cfg, k, r.at, r.now)
+	net, fam := NetworkOf(e.SourceIP), UAFamily(e.UserAgent)
 	var why []string
-	if n := NetworkOf(e.SourceIP); n != "" && r.b.learn(KindKeyNet, k+"|"+n, r.at) {
-		why = append(why, "network "+n+" (IP "+strings.TrimSpace(e.SourceIP)+")")
-	}
-	if f := UAFamily(e.UserAgent); f != "" && r.b.learn(KindKeyUA, k+"|"+f, r.at) {
-		why = append(why, "client "+f)
+	if r.success {
+		if net != "" && r.b.learn(KindKeyNet, k+"|"+net, r.at) {
+			why = append(why, "network "+net+" (IP "+strings.TrimSpace(e.SourceIP)+")")
+		}
+		if fam != "" && r.b.learn(KindKeyUA, k+"|"+fam, r.at) {
+			why = append(why, "client "+fam)
+		}
+	} else {
+		// Never learned; once per (key, place) per window.
+		if learning {
+			return
+		}
+		w := r.b.window(SessionKey(e))
+		if w.Tried == nil {
+			w.Tried = map[string]int64{}
+		}
+		tried := func(kind, place string) bool {
+			key := kind + ":" + place
+			_, done := w.Tried[key]
+			w.Tried[key] = r.at.Unix()
+			return done
+		}
+		if net != "" && !r.b.Seen(KindKeyNet, k+"|"+net) && !tried("n", net) {
+			why = append(why, "network "+net+" (IP "+strings.TrimSpace(e.SourceIP)+")")
+		}
+		if fam != "" && !r.b.Seen(KindKeyUA, k+"|"+fam) && !tried("u", fam) {
+			why = append(why, "client "+fam)
+		}
 	}
 	if len(why) > 0 && !learning {
-		r.add(RKeyNewPlace, SeverityMedium, fmt.Sprintf("long-term key %s used from new %s (%s)", k, strings.Join(why, " and "), api(e)))
+		r.add(RKeyNewPlace, SeverityMedium, fmt.Sprintf("%s: long-term key %s used from new %s (%s)", outcomeWord(e), k, strings.Join(why, " and "), api(e)))
 	}
 }
 
