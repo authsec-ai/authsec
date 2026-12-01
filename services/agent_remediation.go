@@ -177,14 +177,15 @@ var remediationVocabulary = []GovEventKind{
 
 func init() { GovEventVocabulary = append(GovEventVocabulary, remediationVocabulary...) }
 
-// RemediationSchemaHead is the migration remediation needs.
-const RemediationSchemaHead = "230"
+// RemediationSchemaHead is the migration remediation needs (341: steps in
+// flight and their reconcile).
+const RemediationSchemaHead = "341"
 
 var remediationGate = &agentSchemaGate{head: RemediationSchemaHead, relations: []string{
 	"cloud_remediation_binding", "agent_remediation", "agent_remediation_step", "pending_change"},
-	columns: [][2]string{{"agent_remediation", "lease_until"}}}
+	columns: [][2]string{{"agent_remediation", "lease_until"}, {"agent_remediation_step", "intent"}, {"agent_remediation_step", "reconcile"}}}
 
-// RemediationStatus is whether remediation can run (migration 230).
+// RemediationStatus is whether remediation can run (migrations 230, 341).
 func RemediationStatus(db *gorm.DB) (bool, string) { return remediationGate.status(db) }
 
 // RequireRemediation is nil while remediation can run, else the 503.
@@ -274,6 +275,13 @@ type RemediationStepView struct {
 	Status        string              `json:"status"`
 	ReadbackError *string             `json:"readback_error"`
 	Recovery      RemediationRecovery `json:"recovery"`
+	// Write safety (L3, 341): the intent recorded before the write (never
+	// a secret), when the step went in flight, how many writes were sent,
+	// and the last reconcile (result, observed, proposed action).
+	Intent     json.RawMessage `json:"intent"`
+	InFlightAt *time.Time      `json:"in_flight_at"`
+	Attempts   int             `json:"attempts"`
+	Reconcile  json.RawMessage `json:"reconcile"`
 }
 
 // RemediationPR is a remediation's pull request.
@@ -387,10 +395,16 @@ type remediationStepRow struct {
 	Error       string     `gorm:"column:error"`
 	DueAt       *time.Time `gorm:"column:due_at"`
 	AppliedAt   *time.Time `gorm:"column:applied_at"`
+	// In-flight machinery (341, agent_remediation_inflight.go).
+	Intent     string     `gorm:"column:intent"`
+	InFlightAt *time.Time `gorm:"column:in_flight_at"`
+	Attempts   int        `gorm:"column:attempts"`
+	Reconcile  string     `gorm:"column:reconcile"`
 }
 
 const remediationStepCols = `id, seq, op, target, event_source, event_name, before::text AS before, after::text AS after,
-	readback::text AS readback, state, error, due_at, applied_at`
+	readback::text AS readback, state, error, due_at, applied_at, intent::text AS intent, in_flight_at, attempts,
+	reconcile::text AS reconcile`
 
 func rawOr(s, d string) json.RawMessage {
 	if strings.TrimSpace(s) == "" {
@@ -417,7 +431,8 @@ func (r remediationRow) view() RemediationView {
 func (s remediationStepRow) view() RemediationStepView {
 	return RemediationStepView{Seq: s.Seq, Op: s.Op, Target: s.Target, EventSource: s.EventSource, EventName: s.EventName,
 		Before: rawOr(s.Before, "{}"), After: rawOr(s.After, "{}"), Readback: rawOr(s.Readback, "{}"), State: s.State, Error: s.Error,
-		DueAt: utcPtr(s.DueAt), AppliedAt: utcPtr(s.AppliedAt)}
+		DueAt: utcPtr(s.DueAt), AppliedAt: utcPtr(s.AppliedAt), Intent: rawOr(s.Intent, "{}"), InFlightAt: utcPtr(s.InFlightAt),
+		Attempts: s.Attempts, Reconcile: rawOr(s.Reconcile, "{}")}
 }
 
 // step is the engine's view of a stored step.
@@ -817,7 +832,7 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		if isUniqueViolation(err, "uq_agent_remediation_open") {
 			var ids []uuid.UUID
 			_ = tx.Raw(`SELECT id FROM agent_remediation WHERE workspace_id = ? AND kind = ? AND target_ref = ?
-			    AND state IN ('draft','prepared','awaiting_approval','applying','pr_open','pr_closed') LIMIT 1`, ws, p.kind, p.targetRef).Scan(&ids).Error
+			    AND state IN ('draft','prepared','awaiting_approval','applying','pr_open','pr_closed','needs_attention') LIMIT 1`, ws, p.kind, p.targetRef).Scan(&ids).Error
 			detail := map[string]any{}
 			if len(ids) > 0 {
 				detail["remediation_id"] = ids[0]

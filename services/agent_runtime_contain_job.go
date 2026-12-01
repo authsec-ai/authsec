@@ -385,6 +385,11 @@ func jsonOrEmpty(b json.RawMessage) json.RawMessage {
 }
 
 func (j *containJob) apply(ctx context.Context) error {
+	if j.row.NeedsAttentionAt != nil {
+		// L3 (DECISION L3-6): a step's outcome is unknown; nothing is
+		// written until a person releases it or contains again.
+		return nil
+	}
 	eng, err := j.open(ctx)
 	if err != nil {
 		return err
@@ -517,6 +522,22 @@ func (j *containJob) apply(ctx context.Context) error {
 			return PolicyJobRetryLater(time.Second, "the containment's state moved; reloading")
 		}
 		st := steps[i].engineStep()
+		// L3 (agent_runtime_contain_inflight.go): a step whose write may
+		// have been sent is reconciled by reading AWS first; the write is
+		// recorded in flight BEFORE it is sent.
+		write, rerr := j.reconcileInFlight(ctx, eng, steps[i], &st)
+		if errors.Is(rerr, errContainNeedsAttention) {
+			return nil // a person decides; the job writes nothing more
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if !write {
+			continue
+		}
+		if err := j.markInFlight(ctx, eng, steps[i]); err != nil {
+			return err
+		}
 		err := j.run.External(ctx, 0, func(ctx context.Context) error { return eng.Apply(ctx, &st) })
 		var se *agentcontain.StepError
 		switch {
@@ -529,20 +550,23 @@ func (j *containJob) apply(ctx context.Context) error {
 			j.note(ctx, "waiting for "+st.Kind+" "+st.Target+" to be applied")
 			return PolicyJobRetryLater(k8sPoll, "waiting for "+st.Target)
 		case errors.As(err, &se):
-			if err := j.stepUpdate(ctx, steps[i].ID, map[string]any{"state": agentcontain.StepFailed, "error": truncateReason(se.Error())},
+			if err := j.stepUpdate(ctx, steps[i].ID, map[string]any{"state": agentcontain.StepFailed, "error": truncateReason(se.Error()),
+				"in_flight_at": nil},
 				func(tx *gorm.DB) error {
 					return j.event(tx, j.ws, GovEventContainmentStepFailed, map[string]any{"kind": st.Kind, "target": st.Target, "error": se.Error()})
 				}); err != nil {
 				return err
 			}
 		case err != nil:
-			_ = j.stepUpdate(ctx, steps[i].ID, map[string]any{"error": truncateReason(err.Error())}, nil)
+			// No definitive answer: the step stays in flight; the next run
+			// reconciles it before sending anything (never a blind re-send).
+			_ = j.stepUpdate(ctx, steps[i].ID, map[string]any{"error": truncateReason("no definitive answer; reconciling before any retry: " + err.Error())}, nil)
 			j.note(ctx, "applying "+st.Kind+" "+st.Target+": "+err.Error())
 			return PolicyJobRetryLater(containRetry, err.Error())
 		default:
 			now := j.now()
 			if err := j.stepUpdate(ctx, steps[i].ID, map[string]any{"state": agentcontain.StepApplied, "after": string(jsonOrEmpty(st.After)),
-				"error": "", "applied_at": now}, func(tx *gorm.DB) error {
+				"error": "", "applied_at": now, "in_flight_at": nil}, func(tx *gorm.DB) error {
 				return j.event(tx, j.ws, GovEventContainmentStepApplied, map[string]any{"kind": st.Kind, "target": st.Target,
 					"before": json.RawMessage(jsonOrEmpty(st.Before)), "after": json.RawMessage(jsonOrEmpty(st.After))})
 			}); err != nil {

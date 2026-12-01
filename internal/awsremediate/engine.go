@@ -35,7 +35,10 @@ type SecretInfo struct {
 	// staged AWSPENDING (a rotation in progress), "" when none.
 	CurrentVersion string
 	PendingVersion string
-	Tags           map[string]string
+	// Versions maps every version id to its staging labels: what reconcile
+	// reads to find the version a write's ClientRequestToken created.
+	Versions map[string][]string
+	Tags     map[string]string
 }
 
 // NewKey is a freshly created access key. Its secret is unexported and
@@ -93,10 +96,16 @@ type Writer interface {
 	CreateAccessKey(ctx context.Context, userName string) (NewKey, error)
 	UpdateAccessKey(ctx context.Context, userName, keyID string, active bool) error
 	DeleteAccessKey(ctx context.Context, userName, keyID string) error
-	RotateSecret(ctx context.Context, secretARN string) (string, error)
+	// RotateSecret starts the secret's configured rotation. clientToken is
+	// the ClientRequestToken (the new version's id; "" lets AWS choose): a
+	// repeat with the same token does not start another rotation, and
+	// reconcile finds the version by it.
+	RotateSecret(ctx context.Context, secretARN, clientToken string) (string, error)
 	// PutSecretValue writes value as a new version of secretARN (the
 	// handover secret) and returns the version id. value is never logged.
-	PutSecretValue(ctx context.Context, secretARN, value string) (string, error)
+	// clientToken is the ClientRequestToken: the same token and value again
+	// is a no-op, so a lost answer can be retried.
+	PutSecretValue(ctx context.Context, secretARN, value, clientToken string) (string, error)
 }
 
 // Account is a remediation's view of one AWS account: reads through the
@@ -122,6 +131,10 @@ const (
 type StepError struct {
 	Code    string
 	Message string
+	// Unknown: AWS gave no definitive answer (a timeout, a connection
+	// error, a server fault): the write may or may not have been applied.
+	// The step is never written again before a reconcile (L3).
+	Unknown bool
 }
 
 func (e *StepError) Error() string { return e.Code + ": " + e.Message }
@@ -155,7 +168,9 @@ func writeErr(op string, err error) error {
 	if code == "" {
 		code = "error"
 	}
-	return stepErr(CodeFailed, "%s failed (%s)", op, code)
+	se := &StepError{Code: CodeFailed, Message: fmt.Sprintf("%s failed (%s)", op, code)}
+	se.Unknown = !Definitive(err)
+	return se
 }
 
 func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
@@ -274,10 +289,20 @@ func (e *Engine) Check(ctx context.Context, st *Step) error {
 	return nil
 }
 
-// Apply makes the step's write and returns what it produced (merged into
-// After by the caller): a new version id, a new key id. It never returns a
-// secret.
+// Apply makes the step's write without a recorded intent (no idempotency
+// tokens): ApplyIntent with none.
 func (e *Engine) Apply(ctx context.Context, st *Step) (map[string]any, error) {
+	return e.ApplyIntent(ctx, st, nil, nil)
+}
+
+// ApplyIntent makes the step's write and returns what it produced (merged
+// into After by the caller): a new version id, a new key id. It never
+// returns a secret. in is the intent recorded (in_flight) before the call
+// (PrepareIntent): its tokens are sent with the writes that take one.
+// checkpoint, when set, records what a multi-call op learnt before its next
+// call (rotate_access_key's new key id, before the handover); a failed
+// checkpoint stops nothing (the reconcile finds the key either way).
+func (e *Engine) ApplyIntent(ctx context.Context, st *Step, in Intent, checkpoint func(Intent) error) (map[string]any, error) {
 	a := st.After
 	p := principalOf(st.Before)
 	switch st.Op {
@@ -310,28 +335,11 @@ func (e *Engine) Apply(ctx context.Context, st *Step) (map[string]any, error) {
 	case OpDeletePolicyVersion:
 		return nil, writeErr("DeletePolicyVersion", e.A.DeletePolicyVersion(ctx, st.Target, str(a, "version_id")))
 	case OpRotateAccessKey:
-		key, err := e.A.CreateAccessKey(ctx, p.Name)
-		if err != nil {
-			return nil, writeErr("CreateAccessKey", err)
-		}
-		ver, err := e.A.PutSecretValue(ctx, str(a, "handover_secret_arn"), key.HandoverValue())
-		if err != nil {
-			// The new key could not be handed over and its secret is
-			// about to be forgotten: delete it, so no key exists that
-			// nobody can use.
-			derr := e.A.DeleteAccessKey(ctx, p.Name, key.ID)
-			msg := "the new key could not be written to the handover secret (" + awsenforce.ErrorCode(err) + "); it was deleted again"
-			if derr != nil {
-				msg = "the new key could not be written to the handover secret (" + awsenforce.ErrorCode(err) +
-					") and deleting it failed (" + awsenforce.ErrorCode(derr) + "): delete key " + key.ID + " by hand"
-			}
-			return map[string]any{"new_key_id": key.ID, "new_key_deleted": derr == nil}, stepErr(CodeHandover, "%s", msg)
-		}
-		return map[string]any{"new_key_id": key.ID, "handover_version_id": ver}, nil
+		return e.rotateKey(ctx, st, p, in, checkpoint)
 	case OpDeactivateAccessKey:
 		return nil, writeErr("UpdateAccessKey", e.A.UpdateAccessKey(ctx, p.Name, str(a, "key_id"), false))
 	case OpRotateSecret:
-		v, err := e.A.RotateSecret(ctx, st.Target)
+		v, err := e.A.RotateSecret(ctx, st.Target, in.str("client_token"))
 		if err != nil {
 			return nil, writeErr("RotateSecret", err)
 		}

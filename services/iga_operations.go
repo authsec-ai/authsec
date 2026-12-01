@@ -45,14 +45,30 @@ import (
 // still running is NOT made to wait: it gets 409 idempotency_in_progress with
 // Retry-After (and GET /operations/:key reports in_progress). An operation
 // still in_progress after OperationStaleAfter (longer than the server's 120 s
-// request timeout) is taken to have died with its process; a repeat then runs
-// it again ("abandoned", attempts counts the runs).
+// request timeout plus its grace) is taken to have died with its process.
+// Since L3 (DECISION L3-1) it is NOT run again: its outcome is unknown.
 //
-// DECISION A4-4 (which answers are kept): every answer is kept as the
-// operation's result, except those that mean the request was not taken in:
-// 401, 403, 408, 425, 429 and every 5xx. Those leave the operation "failed"
-// and a repeat with the same key and body runs again. A kept 4xx (400, 404,
-// 409 ...) is replayed like a 2xx: the client fixes the request under a new key.
+// DECISION A4-4 (which answers are kept), as amended by L3-1: every answer is
+// kept as the operation's result, except
+//   - 401, 403, 425 and 429 written before any external write started on the
+//     request (auth, tier, the route's permission, a rate limit, or a check
+//     inside a transaction the handler rolled back): "failed", and a repeat
+//     with the same key and body runs again -- nothing was done;
+//   - every 5xx, a panic, 408, a request that reached the server's deadline,
+//     a 401/403/425/429 written after an external write started, and an
+//     operation found in_progress past OperationStaleAfter: "outcome_unknown".
+// A kept 4xx (400, 404, 409 ...) is replayed like a 2xx: the client fixes the
+// request under a new key.
+//
+// DECISION L3-1 (never repeat on an unknown outcome; review of PR #114 §1.5,
+// plan §5.4.1): an outcome_unknown operation is never run again under its key.
+// A repeat answers 409 operation_outcome_unknown with the operation (its key
+// is its id), why its outcome is unknown, and how to reconcile: read the
+// operation and the record it changed (a fix's steps, a stop's state); only a
+// person who has confirmed it did not apply repeats it, under a NEW key. When
+// recording an answer fails after it was sent, the record is retried, then
+// marked outcome_unknown; if even that fails the operation stays in_progress
+// and becomes outcome_unknown once stale -- never re-run.
 //
 // DECISION A4-7 (secrets): an answer that carries a credential shown once
 // (Cache-Control: no-store, or an action of OperationSecretActions) is never
@@ -73,6 +89,19 @@ const (
 	OperationInProgress = "in_progress"
 	OperationCompleted  = "completed"
 	OperationFailed     = "failed"
+	// OperationOutcomeUnknown: the handler may have acted and its answer is
+	// not known (DECISION L3-1); never run again under the key.
+	OperationOutcomeUnknown = "outcome_unknown"
+)
+
+// Why an operation's outcome is unknown (iga_operation.outcome_reason, 340).
+const (
+	OutcomeReasonServerError  = "server_error"
+	OutcomeReasonPanic        = "panic"
+	OutcomeReasonTimeout      = "timeout"
+	OutcomeReasonAbandoned    = "abandoned"
+	OutcomeReasonFinishFailed = "finish_failed"
+	OutcomeReasonAfterWrite   = "refused_after_external_write"
 )
 
 // Operation limits (DECISIONS A4-3, A4-5).
@@ -85,14 +114,15 @@ const (
 	OperationMaxRequest = 1 << 20
 )
 
-// OperationsSchemaHead is the migration write recovery needs.
-const OperationsSchemaHead = "300"
+// OperationsSchemaHead is the migration write recovery needs (340: the
+// outcome_unknown state and outcome_reason).
+const OperationsSchemaHead = "340"
 
 var operationsGate = &agentSchemaGate{head: OperationsSchemaHead, relations: []string{"iga_operation"},
-	columns: [][2]string{{"iga_operation", "request_hash"}, {"iga_operation", "result_kept"}}}
+	columns: [][2]string{{"iga_operation", "request_hash"}, {"iga_operation", "result_kept"}, {"iga_operation", "outcome_reason"}}}
 
-// OperationsStatus is whether write recovery can serve (migration 300
-// verified). Without it a write carrying Idempotency-Key is refused 503
+// OperationsStatus is whether write recovery can serve (migrations 300 and
+// 340 verified). Without it a write carrying Idempotency-Key is refused 503
 // idempotency_unavailable (fail closed: the client asked for at-most-once and
 // the server cannot give it); a write without the header runs as before.
 func OperationsStatus(db *gorm.DB) (bool, string) { return operationsGate.status(db) }
@@ -109,6 +139,9 @@ func OperationsCapabilities(db *gorm.DB) map[string]any {
 		"abandoned_after_seconds": int(OperationStaleAfter.Seconds()),
 		"concurrent_duplicate":    OpCodeInProgress,
 		"conflict":                OpCodeConflict,
+		"outcome_unknown":         OpCodeOutcomeUnknown,
+		"rerun_after":             []int{401, 403, 425, 429},
+		"never_rerun":             "5xx, panic, 408, the server's deadline, in_progress past abandoned_after_seconds",
 		"routes":                  "every write route of the tier map (governance_tiers.go)",
 		"not_covered":             OperationsNotCovered}
 }
@@ -160,6 +193,9 @@ const (
 	OpCodeResultNotKept   = "idempotency_result_not_kept"
 	OpCodeUnavailable     = "idempotency_unavailable"
 	OpCodeRequestTooLarge = "idempotency_request_too_large"
+	// OpCodeOutcomeUnknown: the operation may have acted and its answer is
+	// unknown; it is never run again under this key (DECISION L3-1).
+	OpCodeOutcomeUnknown = "operation_outcome_unknown"
 )
 
 var operationKeyRe = regexp.MustCompile(`^[\x21-\x7e]{1,255}$`)
@@ -190,7 +226,8 @@ func OperationRequestHash(method, pathWithQuery string, body []byte) string {
 }
 
 // OperationKeptStatus reports whether an answer with status is kept as the
-// operation's result (DECISION A4-4); false leaves the operation failed.
+// operation's result (DECISION A4-4); false means it is not (failed or
+// outcome_unknown: OperationOutcomeOf decides).
 func OperationKeptStatus(status int) bool {
 	switch {
 	case status >= 500:
@@ -200,6 +237,38 @@ func OperationKeptStatus(status int) bool {
 		return false
 	}
 	return true
+}
+
+// OperationEnd is how a run operation's request ended.
+type OperationEnd struct {
+	Status int
+	// Panicked: the handler panicked (the recovery middleware answers 500).
+	Panicked bool
+	// Expired: the request reached the server's deadline (opsafety).
+	Expired bool
+	// ExternalWrite: an external write was started on the request.
+	ExternalWrite bool
+}
+
+// OperationOutcomeOf is the state an ended run leaves the operation in, and
+// why when outcome_unknown (DECISIONS A4-4, L3-1).
+func OperationOutcomeOf(e OperationEnd) (state, reason string) {
+	switch {
+	case e.Panicked:
+		return OperationOutcomeUnknown, OutcomeReasonPanic
+	case e.Expired || e.Status == http.StatusRequestTimeout:
+		return OperationOutcomeUnknown, OutcomeReasonTimeout
+	case e.Status >= 500:
+		return OperationOutcomeUnknown, OutcomeReasonServerError
+	case !OperationKeptStatus(e.Status):
+		// 401, 403, 425, 429: a refusal; re-runnable only when nothing was
+		// written outside AuthSec before it.
+		if e.ExternalWrite {
+			return OperationOutcomeUnknown, OutcomeReasonAfterWrite
+		}
+		return OperationFailed, ""
+	}
+	return OperationCompleted, ""
 }
 
 // Operation is one kept write (iga_operation, 300).
@@ -220,17 +289,21 @@ type Operation struct {
 	ResultKept          bool      `gorm:"column:result_kept" json:"result_kept"`
 	// ResultWithheld: why a completed answer was not kept ("" kept or not
 	// completed, too_large, secret).
-	ResultWithheld string     `gorm:"column:result_withheld" json:"result_withheld"`
-	CreatedAt      time.Time  `gorm:"column:created_at" json:"created_at"`
-	StartedAt      time.Time  `gorm:"column:started_at" json:"started_at"`
-	CompletedAt    *time.Time `gorm:"column:completed_at" json:"completed_at"`
-	ExpiresAt      time.Time  `gorm:"column:expires_at" json:"expires_at"`
+	ResultWithheld string `gorm:"column:result_withheld" json:"result_withheld"`
+	// OutcomeReason: why the outcome is unknown ("" otherwise; 340).
+	OutcomeReason string     `gorm:"column:outcome_reason" json:"outcome_reason"`
+	CreatedAt     time.Time  `gorm:"column:created_at" json:"created_at"`
+	StartedAt     time.Time  `gorm:"column:started_at" json:"started_at"`
+	CompletedAt   *time.Time `gorm:"column:completed_at" json:"completed_at"`
+	ExpiresAt     time.Time  `gorm:"column:expires_at" json:"expires_at"`
 }
 
 // OperationView is the GET /operations/:key answer's data.
 type OperationView struct {
 	Operation
-	// Abandoned: in_progress past OperationStaleAfter (a repeat runs again).
+	// Abandoned: in_progress past OperationStaleAfter. Since L3 its state
+	// reads outcome_unknown and a repeat is refused (409
+	// operation_outcome_unknown), never run again.
 	Abandoned bool `json:"abandoned"`
 	// Result is the kept answer's JSON body (null when none was kept, or it
 	// was not JSON).
@@ -258,7 +331,7 @@ func NewIGAOperations(db *gorm.DB) *IGAOperations { return &IGAOperations{db: db
 func (s *IGAOperations) Status() (bool, string) { return OperationsStatus(s.db) }
 
 const operationCols = `workspace_id, actor, idempotency_key, method, route, path, action, request_hash, state, attempts,
-	response_status, response_content_type, response_body, result_kept, result_withheld, created_at, started_at, completed_at, expires_at`
+	response_status, response_content_type, response_body, result_kept, result_withheld, outcome_reason, created_at, started_at, completed_at, expires_at`
 
 // Begin takes the operation (ws, actor, key) for a request, or says why not.
 func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, method, route, path, action, hash string) (OperationBegin, error) {
@@ -319,12 +392,27 @@ func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, met
 		case prior.State == OperationInProgress && !stale:
 			out.Err = operationInProgress(key)
 			return nil
+		case stale:
+			// Died with its process, or its answer could not be recorded:
+			// the outcome is unknown, never run again (DECISION L3-1).
+			if err := tx.Exec(`UPDATE iga_operation SET state = 'outcome_unknown', outcome_reason = ?, completed_at = now(),
+				expires_at = now() + make_interval(secs => ?)
+				WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'in_progress'`,
+				OutcomeReasonAbandoned, OperationRetention.Seconds(), ws, actor, key).Error; err != nil {
+				return err
+			}
+			prior.State, prior.OutcomeReason = OperationOutcomeUnknown, OutcomeReasonAbandoned
+			out.Err = OperationOutcomeUnknownError(&prior)
+			return nil
+		case prior.State == OperationOutcomeUnknown:
+			out.Err = OperationOutcomeUnknownError(&prior)
+			return nil
 		}
-		// failed, or abandoned: run again.
+		// failed (a refusal before anything was written): run again.
 		if err := tx.Exec(`UPDATE iga_operation SET state = 'in_progress', attempts = attempts + 1, started_at = now(),
-			response_status = NULL, response_content_type = '', response_body = NULL, result_kept = false, result_withheld = '', completed_at = NULL,
+			response_status = NULL, response_content_type = '', response_body = NULL, result_kept = false, result_withheld = '', outcome_reason = '', completed_at = NULL,
 			expires_at = now() + make_interval(secs => ?)
-			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ?`, OperationRetention.Seconds(), ws, actor, key).Error; err != nil {
+			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'failed'`, OperationRetention.Seconds(), ws, actor, key).Error; err != nil {
 			return err
 		}
 		out.Run = true
@@ -333,21 +421,36 @@ func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, met
 	return out, err
 }
 
+// OperationOutcomeUnknownError is the 409 a repeat of an outcome_unknown
+// operation gets (DECISION L3-1): the operation, why, and how to reconcile.
+func OperationOutcomeUnknownError(op *Operation) error {
+	return NewGovError(http.StatusConflict, OpCodeOutcomeUnknown,
+		"This operation may have acted and its outcome is not known, so it is not run again under this key. "+
+			"Read the operation and the record it changed; repeat it under a new key only once you have confirmed it did not apply.",
+		map[string]any{"key": op.Key, "operation_id": op.Key,
+			"operation": map[string]any{"key": op.Key, "method": op.Method, "route": op.Route, "path": op.Path, "action": op.Action,
+				"state": OperationOutcomeUnknown, "reason": op.OutcomeReason, "response_status": op.ResponseStatus,
+				"attempts": op.Attempts, "started_at": op.StartedAt},
+			"reconcile": map[string]any{
+				"read":   "/api/iga/v1/operations/" + op.Key,
+				"record": op.Path,
+				"hint":   "Read the record at `record` (a fix lists each step's state, a stop its effect): it shows whether the change applied. Repeat only under a new Idempotency-Key.",
+			}})
+}
+
 func operationInProgress(key string) error {
 	return NewGovError(http.StatusConflict, OpCodeInProgress,
 		"A request with this Idempotency-Key is still running; retry shortly or read GET /api/iga/v1/operations/{key}.",
 		map[string]any{"key": key, "retry_after_seconds": 1})
 }
 
-// Finish records the answer of a run operation: kept (completed) or not
-// (failed), per DECISION A4-4.
+// Finish records the answer of a run operation: kept (completed), failed
+// (a refusal before anything was written) or outcome_unknown, per DECISIONS
+// A4-4 and L3-1.
 // tooLarge: the answer exceeded OperationMaxBody and body is not all of it.
 // secret: the answer carries a credential shown once (DECISION A4-7).
-func (s *IGAOperations) Finish(ctx context.Context, ws uuid.UUID, actor, key string, status int, contentType string, body []byte, tooLarge, secret bool) error {
-	state := OperationFailed
-	if OperationKeptStatus(status) {
-		state = OperationCompleted
-	}
+func (s *IGAOperations) Finish(ctx context.Context, ws uuid.UUID, actor, key string, end OperationEnd, contentType string, body []byte, tooLarge, secret bool) error {
+	state, reason := OperationOutcomeOf(end)
 	withheld := ""
 	if state == OperationCompleted {
 		switch {
@@ -365,11 +468,26 @@ func (s *IGAOperations) Finish(ctx context.Context, ws uuid.UUID, actor, key str
 			stored = []byte{}
 		}
 	}
+	var status any
+	if end.Status >= 100 && end.Status <= 599 {
+		status = end.Status
+	}
 	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		return tx.Exec(`UPDATE iga_operation SET state = ?, response_status = ?, response_content_type = ?, response_body = ?,
-			result_kept = ?, result_withheld = ?, completed_at = now(), expires_at = now() + make_interval(secs => ?)
+			result_kept = ?, result_withheld = ?, outcome_reason = ?, completed_at = now(), expires_at = now() + make_interval(secs => ?)
 			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'in_progress'`,
-			state, status, truncate(contentType, 128), stored, kept, withheld, OperationRetention.Seconds(), ws, actor, key).Error
+			state, status, truncate(contentType, 128), stored, kept, withheld, reason, OperationRetention.Seconds(), ws, actor, key).Error
+	})
+}
+
+// MarkUnknown records an in_progress operation as outcome_unknown (its answer
+// could not be recorded; DECISION L3-1).
+func (s *IGAOperations) MarkUnknown(ctx context.Context, ws uuid.UUID, actor, key, reason string) error {
+	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+		return tx.Exec(`UPDATE iga_operation SET state = 'outcome_unknown', outcome_reason = ?, result_kept = false, response_body = NULL,
+			completed_at = now(), expires_at = now() + make_interval(secs => ?)
+			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'in_progress'`,
+			reason, OperationRetention.Seconds(), ws, actor, key).Error
 	})
 }
 
@@ -392,6 +510,10 @@ func (s *IGAOperations) Get(ctx context.Context, ws uuid.UUID, actor, key string
 	}
 	v := &OperationView{Operation: op, Result: json.RawMessage("null")}
 	v.Abandoned = op.State == OperationInProgress && time.Since(op.StartedAt) > OperationStaleAfter
+	if v.Abandoned {
+		// What a repeat would find (DECISION L3-1).
+		v.State, v.OutcomeReason = OperationOutcomeUnknown, OutcomeReasonAbandoned
+	}
 	if op.ResultKept && len(op.ResponseBody) > 0 && json.Valid(op.ResponseBody) {
 		v.Result = json.RawMessage(op.ResponseBody)
 	}
