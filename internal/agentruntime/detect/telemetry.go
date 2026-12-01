@@ -23,18 +23,18 @@ const (
 
 // Source needs: what a rule's coverage is computed from.
 const (
-	NeedTrail      = "trail"       // CloudTrail management events (stream or poll)
-	NeedReadOnly   = "read_only"   // ... including read-only events (CloudTrail readOnly true)
+	NeedTrail    = "trail"     // CloudTrail management events (stream or poll)
+	NeedReadOnly = "read_only" // ... including read-only events (CloudTrail readOnly true)
 	// NeedSecretReads: R-SECRET-SWEEP's own read-only calls recorded --
 	// ListSecrets, DescribeParameters, GetSecretValue, GetParameter(s).
 	NeedSecretReads = "secret_reads"
-	NeedLogSearch  = "log_search"  // CloudWatch Logs search calls recorded
-	NeedCognito    = "cognito"     // Cognito user-pool / identity calls recorded
-	NeedS3Data     = "s3_data"     // S3 data events on the buckets in scope
-	NeedAWSRanges  = "aws_ranges"  // AWS ip-ranges.json loaded and fresh
-	NeedModelCalls = "model_calls" // Bedrock model-call events
-	NeedIndicators = "indicators"  // the indicator feed, within its stated age
-	NeedGuardDuty  = "guardduty"   // GuardDuty findings through their own rule
+	NeedLogSearch   = "log_search"  // CloudWatch Logs search calls recorded
+	NeedCognito     = "cognito"     // Cognito user-pool / identity calls recorded
+	NeedS3Data      = "s3_data"     // S3 data events on the buckets in scope
+	NeedAWSRanges   = "aws_ranges"  // AWS ip-ranges.json loaded and fresh
+	NeedModelCalls  = "model_calls" // Bedrock model-call events
+	NeedIndicators  = "indicators"  // the indicator feed, within its stated age
+	NeedGuardDuty   = "guardduty"   // GuardDuty findings through their own rule
 )
 
 // Telemetry is one rule's row of the contract.
@@ -159,7 +159,7 @@ var TelemetryContract = []Telemetry{
 		Selectors: "Management events, read-only included: ListSecrets, GetSecretValue, BatchGetSecretValue, DescribeParameters, GetParameter(s)",
 		Fields:    []string{"event", "key", "secret/parameter ARN"},
 		Needs:     []string{NeedTrail, NeedSecretReads}, MissingState: CoverageUnavailable, Verification: "unverified",
-		Events:    evSecretReads},
+		Events: evSecretReads},
 	{Rules: []ID{RCognitoChain}, Producer: producerTrail, DetailType: detailAPICall,
 		Selectors: "Confirm how Cognito user-pool SignUp/InitiateAuth and identity GetId/GetCredentialsForIdentity are logged",
 		Fields:    []string{"pool ids", "identity id", "session issuer"}, Needs: []string{NeedTrail, NeedCognito},
