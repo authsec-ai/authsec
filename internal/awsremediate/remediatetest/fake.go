@@ -7,6 +7,7 @@ package remediatetest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -78,20 +79,55 @@ type Account struct {
 	Now       func() time.Time
 }
 
+// Suffix is the fake stack's NameSuffix: the remediation role is
+// AuthSecRemediation-<Suffix> (the integration tests' binding names the same
+// role) and its deny-all policy AuthSecRetireDenyAll-<Suffix>.
+const Suffix = "abcd1234"
+
 // New builds a fake account whose writes are authorised by the remediation
-// template's policy.
+// template's policy, with what the stack itself creates (its deny-all
+// policy) already in it.
 func New(account string) (*Account, error) {
 	tpl, err := enforcetest.ParseTemplate(awsdiscovery.RemediationCloudFormationTemplate)
 	if err != nil {
 		return nil, err
 	}
-	p, err := enforcetest.RolePolicy(tpl, "AuthSecRemediationRole", account)
+	p, err := enforcetest.RolePolicyWith(tpl, "AuthSecRemediationRole", account, map[string]string{"NameSuffix": Suffix})
 	if err != nil {
 		return nil, err
 	}
-	return &Account{AccountID: account, policy: p, Principals: map[string]*Principal{}, Policies: map[string]*Policy{},
+	a := &Account{AccountID: account, policy: p, Principals: map[string]*Principal{}, Policies: map[string]*Policy{},
 		Secrets: map[string]*Secret{}, Fail: map[string]string{}, LieOnRead: map[string]bool{},
-		stale: map[string]*Principal{}, staleP: map[string]*Policy{}, Now: time.Now}, nil
+		stale: map[string]*Principal{}, staleP: map[string]*Policy{}, Now: time.Now}
+	if doc, ok := stackDenyDocument(tpl); ok {
+		a.AddPolicy(a.RetireDenyARN(), doc, nil)
+	}
+	return a, nil
+}
+
+// RetireDenyARN is the stack's deny-all policy.
+func (a *Account) RetireDenyARN() string {
+	return awsdiscovery.RemediationRetireDenyARN("aws", a.AccountID, Suffix)
+}
+
+// Evaluate simulates one request against the role's policy (tests that
+// prove what the role can never do).
+func (a *Account) Evaluate(r enforcetest.Request) enforcetest.Decision {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policy.Evaluate(r)
+}
+
+func stackDenyDocument(tpl map[string]any) (string, bool) {
+	doc := enforcetest.Dig(tpl, "Resources", "AuthSecRetireDenyPolicy", "Properties", "PolicyDocument")
+	if doc == nil {
+		return "", false
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
 }
 
 // RemoveStatement drops a statement from the simulated policy (a stack
@@ -461,6 +497,10 @@ func (w Writer) CreateAccessKey(ctx context.Context, user string) (awsremediate.
 }
 
 func (w Writer) UpdateAccessKey(ctx context.Context, user, keyID string, active bool) error {
+	if active {
+		// As the live writer: AuthSec never reactivates a key.
+		return awsremediate.ErrReactivateKey
+	}
 	a := w.A
 	a.mu.Lock()
 	defer a.mu.Unlock()

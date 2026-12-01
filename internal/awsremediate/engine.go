@@ -81,7 +81,12 @@ type Reader interface {
 }
 
 // Writer is the remediation role's session: the writes the remediation
-// template allows, and nothing else.
+// template allows, and nothing else. CreatePolicy, PutInlinePolicy,
+// CreatePolicyVersion and DeletePolicyVersion stay on the interface for
+// stacks older than awsdiscovery.LeastPrivilegeTemplateVersion and for the
+// fakes, but the engine never calls them (PreparedOnlyReason); the current
+// role is refused them by its own policy. UpdateAccessKey with active=true
+// is refused by every writer (ErrReactivateKey).
 type Writer interface {
 	DetachPolicy(ctx context.Context, p Principal, policyARN string) error
 	AttachPolicy(ctx context.Context, p Principal, policyARN string) error
@@ -181,6 +186,9 @@ type Engine struct{ A Account }
 // since the remediation was planned): the before-state is what a revert
 // restores, so it must be true.
 func (e *Engine) Check(ctx context.Context, st *Step) error {
+	if err := refusePreparedOnly(st); err != nil {
+		return err
+	}
 	b := st.Before
 	p := principalOf(b)
 	switch st.Op {
@@ -278,6 +286,9 @@ func (e *Engine) Check(ctx context.Context, st *Step) error {
 // After by the caller): a new version id, a new key id. It never returns a
 // secret.
 func (e *Engine) Apply(ctx context.Context, st *Step) (map[string]any, error) {
+	if err := refusePreparedOnly(st); err != nil {
+		return nil, err
+	}
 	a := st.After
 	p := principalOf(st.Before)
 	switch st.Op {
