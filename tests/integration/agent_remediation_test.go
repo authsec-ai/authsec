@@ -495,6 +495,21 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 		t.Fatalf("old key deactivated by time: %v", u.Keys)
 	}
 	remFeedTrail(t, db, w, "")
+	// F1 x F2 (merge): the rotation is proven once the new key is created
+	// and read back; the held old-key steps are offered, not missing
+	// (DECISION F1-6).
+	if p, err := svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || !p.Proven || len(p.Offered) != 2 {
+		t.Fatalf("rotation with held old-key steps: %+v %v", p, err)
+	}
+	// The explicit deactivation (its offer is tested in
+	// f1_key_workflows_test.go) is then verified by F2's §7.1 key rule.
+	if err := svc.RunHeldStep(context.Background(), w.ws, uuid.MustParse(id), 2, w.requester, "explicit deactivation"); err != nil {
+		t.Fatal(err)
+	}
+	if u.Keys[0].Active {
+		t.Fatalf("old key still active after the explicit deactivation: %v", u.Keys)
+	}
+	remFeedTrail(t, db, w, "")
 	// F2 (§7.1 key row for a fix): the deactivation is verified only after
 	// the cutoff (the change plus the measured skew), with CloudTrail
 	// received up to the read, and no success signed by the key after it.
