@@ -187,6 +187,11 @@ var (
 	redisOnce   sync.Once
 )
 
+// DefaultBaseURL is BASE_URL when the environment does not set it. It is a
+// development default: console links never use it (services/console_link.go,
+// DECISION F4-9).
+const DefaultBaseURL = "https://app.authsec.dev"
+
 func LoadConfig() *Config {
 	// Return existing config if already loaded
 	if AppConfig != nil {
@@ -245,7 +250,7 @@ func LoadConfig() *Config {
 	smtpFromName := getEnv("SMTP_FROM_NAME", "AuthSec") // Display name shown in mail clients; doesn't affect deliverability
 
 	// Load Base URL for OIDC callbacks
-	baseURL := getEnv("BASE_URL", "https://app.authsec.dev")
+	baseURL := getEnv("BASE_URL", DefaultBaseURL)
 	oauthIssuerURL := getEnv("OAUTH_ISSUER_URL", baseURL)
 
 	// Runtime environment
@@ -546,6 +551,25 @@ func (c *Config) BuildUIRouteURLAt(origin, route string, query url.Values) strin
 	base.Path = joinURLPath(c.UIBasePath, route)
 	base.RawQuery = query.Encode()
 	return base.String()
+}
+
+// BuildReturnURL is where a browser goes back to after an outside sign-in
+// (Azure, GCP onboarding) started from origin: on the IGA console's origin
+// (IGA_UI_ORIGIN) the route at its root (the console has no
+// PUBLIC_UI_BASE_PATH); otherwise BuildUIRouteURLAt (a checked workspace
+// origin, or "" for the configured UI origin).
+func (c *Config) BuildReturnURL(origin, route string, query url.Values) string {
+	if IsConsoleOrigin(origin) {
+		ca, _ := Console()
+		u, err := url.Parse(ca.Origin)
+		if err != nil {
+			return ""
+		}
+		u.Path = joinURLPath("", route)
+		u.RawQuery = query.Encode()
+		return u.String()
+	}
+	return c.BuildUIRouteURLAt(origin, route, query)
 }
 
 func (c *Config) BuildUILoginURL(loginChallenge string) string {

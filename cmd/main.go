@@ -131,6 +131,27 @@ func main() {
 		log.Printf("[migration:phase6] workspaces=%d", workspaces)
 	}
 
+	// The IGA console's address (IGA_UI_ORIGIN, SecOps review fix F4): one
+	// setting for links, CORS, passkeys and the redirect allowlists. Invalid
+	// in production stops the process; the effective setting is logged.
+	if err := config.CheckConsoleAddressAtStartup(); err != nil {
+		log.Fatalf("[console] refusing to start: %v", err)
+	}
+	// Existing workspaces whose name is now reserved keep working; they are
+	// reported (AS-211).
+	if ws, err := services.ReservedWorkspaces(config.Database.DB); err != nil {
+		log.Printf("[console] reserved workspace names: could not check existing workspaces: %v", err)
+	} else if len(ws) > 0 {
+		log.Printf("[console] WARNING %d existing workspace(s) use a reserved name; they keep working, new ones cannot take it (AS-211):", len(ws))
+		for i, w := range ws {
+			if i == 50 {
+				log.Printf("[console]   ... and %d more", len(ws)-50)
+				break
+			}
+			log.Printf("[console]   workspace %s domain=%q slug=%q reserved=%q", w.ID, w.Domain, w.Slug, w.Reserved)
+		}
+	}
+
 	// Hydra reconciler: walks mcp_oauth_clients rows whose Hydra sync failed
 	// previously and converges them. Disabled when AUTHSEC_DISABLE_HYDRA_RECONCILER=true
 	// (e.g. unit-test boots without a Hydra). Interval defaults to 5 minutes
