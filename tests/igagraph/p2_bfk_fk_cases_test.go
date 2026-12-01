@@ -586,4 +586,14 @@ var bfkCases = []bfkCase{
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.
 	bfkAnchorCase("iga_operation_workspace_id_fkey", (*bfkSide).operation),
+	// 310 (fix F1): a leaked-key workflow names its account's connector and
+	// the key's owner, a collection fact of that account (B20). Its other
+	// references (alert, case, remediation, the stop table) point at agent_*
+	// tables, outside B9's scope; they are composite too.
+	{fk: "agent_leaked_key_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.leakedKey("connector_id", p.conn)
+	}},
+	{fk: "agent_leaked_key_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.leakedKey("identity_id", p.id("cuser"))
+	}},
 }

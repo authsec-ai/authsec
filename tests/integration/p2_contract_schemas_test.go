@@ -1212,6 +1212,13 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("capabilities", contractArr(contractCapabilityScope)),
 	// Remediation (SPEC-secops-backend-upgrade.md W8, migration 230).
 	contractOpt("remediation", contractRemediationCapabilities),
+	// SecOps F1: the access-key workflows (310).
+	contractOpt("leaked_keys", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("delete_second_person", contractEnumBool(true)),
+		contractReq("delete_break_glass", contractEnumBool(false)), contractReq("key_reactivation", contractEnum("refused")),
+		contractReq("start_from", contractArrMin(3, contractNonEmpty)), contractReq("steps", contractArrMin(5, contractNonEmpty)),
+	)),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
 	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
@@ -1559,4 +1566,13 @@ func contractRevisionStale(requested, current int64) contractShape {
 		contractReq("requested_rev", contractConst(requested)),
 		contractReq("current_rev", contractConst(current)),
 		contractReq("current_published_at", contractTime))
+}
+
+// contractEnumBool pins a boolean to one value.
+func contractEnumBool(want bool) contractShape {
+	return contractFunc(func(path string, v any, errs *[]string) {
+		if b, ok := v.(bool); !ok || b != want {
+			*errs = append(*errs, path+": want "+map[bool]string{true: "true", false: "false"}[want])
+		}
+	})
 }
