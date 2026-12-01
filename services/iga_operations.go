@@ -92,6 +92,17 @@ const (
 	// OperationOutcomeUnknown: the handler may have acted and its answer is
 	// not known (DECISION L3-1); never run again under the key.
 	OperationOutcomeUnknown = "outcome_unknown"
+	// Reservation states (N4, migration 365; iga_operations_reserve.go).
+	// OperationReserved: POST /operations reserved the key; the write has
+	// not started. OperationAbandoned: the deadline passed before the write
+	// started (nothing ran), or a reconcile read that it did not apply.
+	// OperationNeedsReconciliation: the write was still in flight past its
+	// deadline (and its stale window); never run again, the record is read.
+	// OperationReconcileFailed: reading the record could not decide it.
+	OperationReserved            = "reserved"
+	OperationAbandoned           = "abandoned"
+	OperationNeedsReconciliation = "needs_reconciliation"
+	OperationReconcileFailed     = "reconcile_failed"
 )
 
 // Why an operation's outcome is unknown (iga_operation.outcome_reason, 340).
@@ -102,6 +113,10 @@ const (
 	OutcomeReasonAbandoned    = "abandoned"
 	OutcomeReasonFinishFailed = "finish_failed"
 	OutcomeReasonAfterWrite   = "refused_after_external_write"
+	// N4 (365).
+	OutcomeReasonDeadlinePassed       = "deadline_passed"
+	OutcomeReasonInFlightPastDeadline = "in_flight_past_deadline"
+	OutcomeReasonReconciledNotApplied = "reconciled_not_applied"
 )
 
 // Operation limits (DECISIONS A4-3, A4-5).
@@ -115,11 +130,12 @@ const (
 )
 
 // OperationsSchemaHead is the migration write recovery needs (340: the
-// outcome_unknown state and outcome_reason).
-const OperationsSchemaHead = "340"
+// outcome_unknown state and outcome_reason; 365: the reservation model).
+const OperationsSchemaHead = "365"
 
 var operationsGate = &agentSchemaGate{head: OperationsSchemaHead, relations: []string{"iga_operation"},
-	columns: [][2]string{{"iga_operation", "request_hash"}, {"iga_operation", "result_kept"}, {"iga_operation", "outcome_reason"}}}
+	columns: [][2]string{{"iga_operation", "request_hash"}, {"iga_operation", "result_kept"}, {"iga_operation", "outcome_reason"},
+		{"iga_operation", "deadline_at"}, {"iga_operation", "reconcile_outcome"}}}
 
 // OperationsStatus is whether write recovery can serve (migrations 300 and
 // 340 verified). Without it a write carrying Idempotency-Key is refused 503
@@ -134,6 +150,12 @@ func OperationsCapabilities(db *gorm.DB) map[string]any {
 		"header":                  "Idempotency-Key",
 		"replayed_header":         "Idempotency-Replayed",
 		"read":                    "/api/iga/v1/operations/{key}",
+		"reserve":                 "/api/iga/v1/operations",
+		"list":                    "/api/iga/v1/operations?mine=1",
+		"deadline_seconds":        map[string]int{"default": int(OperationDeadlineDefault.Seconds()), "min": int(OperationDeadlineMin.Seconds()), "max": int(OperationDeadlineMax.Seconds())},
+		"states": []string{OperationReserved, OperationInProgress, OperationCompleted, OperationFailed, OperationOutcomeUnknown,
+			OperationAbandoned, OperationNeedsReconciliation, OperationReconcileFailed},
+		"not_yours":               OpCodeNotYours,
 		"scope":                   "workspace+actor",
 		"retention_seconds":       int(OperationRetention.Seconds()),
 		"abandoned_after_seconds": int(OperationStaleAfter.Seconds()),
@@ -141,7 +163,7 @@ func OperationsCapabilities(db *gorm.DB) map[string]any {
 		"conflict":                OpCodeConflict,
 		"outcome_unknown":         OpCodeOutcomeUnknown,
 		"rerun_after":             []int{401, 403, 425, 429},
-		"never_rerun":             "5xx, panic, 408, the server's deadline, in_progress past abandoned_after_seconds",
+		"never_rerun":             "5xx, panic, 408, the server's deadline, in_progress past abandoned_after_seconds, needs_reconciliation, reconcile_failed",
 		"routes":                  "every write route of the tier map (governance_tiers.go)",
 		"not_covered":             OperationsNotCovered}
 }
@@ -183,6 +205,9 @@ var OperationsNotCovered = []string{
 const (
 	OperationWithheldTooLarge = "too_large"
 	OperationWithheldSecret   = "secret"
+	// OperationWithheldReconciled: the outcome was read from the record the
+	// write changed (N4); the answer itself was never recorded.
+	OperationWithheldReconciled = "reconciled"
 )
 
 // Operation error codes.
@@ -196,6 +221,14 @@ const (
 	// OpCodeOutcomeUnknown: the operation may have acted and its answer is
 	// unknown; it is never run again under this key (DECISION L3-1).
 	OpCodeOutcomeUnknown = "operation_outcome_unknown"
+	// OpCodeNotYours: the key is held by another actor of the workspace
+	// (DECISION N4-2): never a new operation, never that actor's answer.
+	OpCodeNotYours = "operation_not_yours"
+	// OpCodeAbandoned: the reservation's deadline passed before the write
+	// started, or a reconcile read that the write did not apply.
+	OpCodeAbandoned = "operation_abandoned"
+	// OpCodeReservationsExhausted: too many live reservations for the actor.
+	OpCodeReservationsExhausted = "operation_reservations_exhausted"
 )
 
 var operationKeyRe = regexp.MustCompile(`^[\x21-\x7e]{1,255}$`)
@@ -296,6 +329,15 @@ type Operation struct {
 	StartedAt     time.Time  `gorm:"column:started_at" json:"started_at"`
 	CompletedAt   *time.Time `gorm:"column:completed_at" json:"completed_at"`
 	ExpiresAt     time.Time  `gorm:"column:expires_at" json:"expires_at"`
+	// Reservation (N4, 365): when the key was reserved (null: header-only)
+	// and the deadline the write had to start by.
+	ReservedAt *time.Time `gorm:"column:reserved_at" json:"reserved_at"`
+	DeadlineAt *time.Time `gorm:"column:deadline_at" json:"deadline_at"`
+	// Reconcile of a needs_reconciliation operation (365).
+	ReconcileOutcome  string     `gorm:"column:reconcile_outcome" json:"reconcile_outcome"`
+	ReconcileError    string     `gorm:"column:reconcile_error" json:"reconcile_error"`
+	ReconcileAttempts int        `gorm:"column:reconcile_attempts" json:"reconcile_attempts"`
+	ReconciledAt      *time.Time `gorm:"column:reconciled_at" json:"reconciled_at"`
 }
 
 // OperationView is the GET /operations/:key answer's data.
@@ -305,6 +347,13 @@ type OperationView struct {
 	// reads outcome_unknown and a repeat is refused (409
 	// operation_outcome_unknown), never run again.
 	Abandoned bool `json:"abandoned"`
+	// Reserved: the key was reserved by POST /operations (N4).
+	Reserved bool `json:"reserved"`
+	// Rerun is what a repeat under the key does: starts_on_first_write
+	// (reserved), runs_again (failed), replayed (completed), in_progress,
+	// or never (abandoned, outcome_unknown, needs_reconciliation,
+	// reconcile_failed: use a new key once the record is read).
+	Rerun string `json:"rerun"`
 	// Result is the kept answer's JSON body (null when none was kept, or it
 	// was not JSON).
 	Result json.RawMessage `json:"result"`
@@ -331,32 +380,96 @@ func NewIGAOperations(db *gorm.DB) *IGAOperations { return &IGAOperations{db: db
 func (s *IGAOperations) Status() (bool, string) { return OperationsStatus(s.db) }
 
 const operationCols = `workspace_id, actor, idempotency_key, method, route, path, action, request_hash, state, attempts,
-	response_status, response_content_type, response_body, result_kept, result_withheld, outcome_reason, created_at, started_at, completed_at, expires_at`
+	response_status, response_content_type, response_body, result_kept, result_withheld, outcome_reason, created_at, started_at, completed_at, expires_at,
+	reserved_at, deadline_at, reconcile_outcome, reconcile_error, reconcile_attempts, reconciled_at`
+
+// operationKeyLock serialises every use of one key in a workspace (any
+// actor), so the "held by another actor" check (DECISION N4-2) and the insert
+// cannot interleave. A transaction-scoped advisory lock: released at commit.
+func operationKeyLock(tx *gorm.DB, ws uuid.UUID, key string) error {
+	return tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('iga_operation/' || ?::text || '/' || ?::text, 0))`, ws.String(), key).Error
+}
+
+// operationPurge is the lazy retention (DECISION A4-5): a handful of this
+// workspace's expired operations, and this key's own if it expired.
+func operationPurge(tx *gorm.DB, ws uuid.UUID, actor, key string) error {
+	if err := tx.Exec(`DELETE FROM iga_operation WHERE workspace_id = ? AND (actor, idempotency_key) IN (
+		SELECT actor, idempotency_key FROM iga_operation WHERE workspace_id = ? AND expires_at < now() LIMIT 50)`, ws, ws).Error; err != nil {
+		return err
+	}
+	return tx.Exec(`DELETE FROM iga_operation WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND expires_at < now()`,
+		ws, actor, key).Error
+}
+
+// operationHeldByOther reports whether another actor of the workspace holds
+// a live operation under key (DECISION N4-2).
+func operationHeldByOther(tx *gorm.DB, ws uuid.UUID, actor, key string) (bool, error) {
+	var n int64
+	err := tx.Raw(`SELECT count(*) FROM iga_operation WHERE workspace_id = ? AND idempotency_key = ? AND actor <> ? AND expires_at >= now()`,
+		ws, key, actor).Scan(&n).Error
+	return n > 0, err
+}
+
+// OperationNotYoursError is the 403 for a key another actor of the workspace
+// holds (DECISION N4-2). It names nothing of that operation.
+func OperationNotYoursError(key string) error {
+	return NewGovError(http.StatusForbidden, OpCodeNotYours,
+		"This Idempotency-Key belongs to another person's operation in this workspace. Use a key of your own.",
+		map[string]any{"key": key})
+}
+
+// OperationEffectiveState is the state an operation reads as at now: a
+// reserved key past its deadline is abandoned; a reserved operation still in
+// flight past its deadline and its stale window needs reconciliation; a
+// header-only operation in flight past its stale window is outcome_unknown
+// (DECISIONS L3-1, N4-3). Otherwise the stored state.
+func OperationEffectiveState(op *Operation, now time.Time) (state, reason string) {
+	switch op.State {
+	case OperationReserved:
+		if op.DeadlineAt != nil && now.After(*op.DeadlineAt) {
+			return OperationAbandoned, OutcomeReasonDeadlinePassed
+		}
+	case OperationInProgress:
+		stale := now.Sub(op.StartedAt) > OperationStaleAfter
+		if op.DeadlineAt != nil {
+			if stale && now.After(*op.DeadlineAt) {
+				return OperationNeedsReconciliation, OutcomeReasonInFlightPastDeadline
+			}
+			return op.State, op.OutcomeReason
+		}
+		if stale {
+			return OperationOutcomeUnknown, OutcomeReasonAbandoned
+		}
+	}
+	return op.State, op.OutcomeReason
+}
+
+// operationSettle stores the effective state of op when it moved (lazily,
+// as the worker would), and sets it on op.
+func operationSettle(tx *gorm.DB, ws uuid.UUID, op *Operation, now time.Time) error {
+	state, reason := OperationEffectiveState(op, now)
+	if state == op.State {
+		return nil
+	}
+	if err := tx.Exec(`UPDATE iga_operation SET state = ?, outcome_reason = ?, completed_at = COALESCE(completed_at, now()),
+		expires_at = GREATEST(expires_at, now() + make_interval(secs => ?))
+		WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = ?`,
+		state, reason, OperationRetention.Seconds(), ws, op.Actor, op.Key, op.State).Error; err != nil {
+		return err
+	}
+	op.State, op.OutcomeReason = state, reason
+	return nil
+}
 
 // Begin takes the operation (ws, actor, key) for a request, or says why not.
 func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, method, route, path, action, hash string) (OperationBegin, error) {
 	var out OperationBegin
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		// Lazy retention (DECISION A4-5): a handful of this workspace's
-		// expired operations, and this key's own if it expired.
-		if err := tx.Exec(`DELETE FROM iga_operation WHERE workspace_id = ? AND (actor, idempotency_key) IN (
-			SELECT actor, idempotency_key FROM iga_operation WHERE workspace_id = ? AND expires_at < now() LIMIT 50)`, ws, ws).Error; err != nil {
+		if err := operationKeyLock(tx, ws, key); err != nil {
 			return err
 		}
-		if err := tx.Exec(`DELETE FROM iga_operation WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND expires_at < now()`,
-			ws, actor, key).Error; err != nil {
+		if err := operationPurge(tx, ws, actor, key); err != nil {
 			return err
-		}
-		res := tx.Exec(`INSERT INTO iga_operation (workspace_id, actor, idempotency_key, method, route, path, action, request_hash, state, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', now() + make_interval(secs => ?))
-			ON CONFLICT (workspace_id, actor, idempotency_key) DO NOTHING`,
-			ws, actor, key, method, route, truncate(path, 2048), action, hash, OperationRetention.Seconds())
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 1 {
-			out.Run = true
-			return nil
 		}
 		var prior Operation
 		if err := tx.Raw(`SELECT `+operationCols+` FROM iga_operation
@@ -364,8 +477,29 @@ func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, met
 			return err
 		}
 		if prior.Key == "" {
-			// Deleted between the insert and the read (retention): a new
-			// operation next time; this request is told to retry.
+			// Another actor's key is refused, never a new operation
+			// (DECISION N4-2; before N4 it simply started one).
+			other, err := operationHeldByOther(tx, ws, actor, key)
+			if err != nil {
+				return err
+			}
+			if other {
+				out.Err = OperationNotYoursError(key)
+				return nil
+			}
+			res := tx.Exec(`INSERT INTO iga_operation (workspace_id, actor, idempotency_key, method, route, path, action, request_hash, state, expires_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', now() + make_interval(secs => ?))
+				ON CONFLICT (workspace_id, actor, idempotency_key) DO NOTHING`,
+				ws, actor, key, method, route, truncate(path, 2048), action, hash, OperationRetention.Seconds())
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 1 {
+				out.Run = true
+				return nil
+			}
+			// Taken between the read and the insert (not under the key
+			// lock): this request is told to retry.
 			out.Err = operationInProgress(key)
 			return nil
 		}
@@ -375,43 +509,54 @@ func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, met
 				map[string]any{"key": key, "route": prior.Route, "path": prior.Path})
 			return nil
 		}
-		stale := prior.State == OperationInProgress && time.Since(prior.StartedAt) > OperationStaleAfter
-		switch {
-		case prior.State == OperationCompleted && prior.ResultKept:
-			out.Replay = &prior
+		if err := operationSettle(tx, ws, &prior, time.Now()); err != nil {
+			return err
+		}
+		switch prior.State {
+		case OperationReserved:
+			// The write starts under its reservation (DECISION N4-1).
+			res := tx.Exec(`UPDATE iga_operation SET state = 'in_progress', started_at = now(), route = ?, path = ?, action = ?
+				WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'reserved'`,
+				truncate(route, 512), truncate(path, 2048), action, ws, actor, key)
+			if res.Error != nil {
+				return res.Error
+			}
+			out.Run = res.RowsAffected == 1
+			if !out.Run {
+				out.Err = operationInProgress(key)
+			}
 			return nil
-		case prior.State == OperationCompleted:
+		case OperationAbandoned:
+			out.Err = OperationAbandonedError(&prior)
+			return nil
+		case OperationCompleted:
+			if prior.ResultKept {
+				out.Replay = &prior
+				return nil
+			}
 			msg := "This operation completed but its answer was too large to keep; read the record it changed."
-			if prior.ResultWithheld == OperationWithheldSecret {
+			switch prior.ResultWithheld {
+			case OperationWithheldSecret:
 				msg = "This operation completed; its answer carried a secret shown once and is never kept. Read the record, or repeat the action under a new key."
+			case OperationWithheldReconciled:
+				msg = "This operation applied (read from the record it changed); its answer was never recorded. Read the record."
 			}
 			out.Err = NewGovError(http.StatusConflict, OpCodeResultNotKept, msg,
 				map[string]any{"key": key, "response_status": prior.ResponseStatus, "path": prior.Path,
 					"withheld": prior.ResultWithheld})
 			return nil
-		case prior.State == OperationInProgress && !stale:
+		case OperationInProgress:
 			out.Err = operationInProgress(key)
 			return nil
-		case stale:
-			// Died with its process, or its answer could not be recorded:
-			// the outcome is unknown, never run again (DECISION L3-1).
-			if err := tx.Exec(`UPDATE iga_operation SET state = 'outcome_unknown', outcome_reason = ?, completed_at = now(),
-				expires_at = now() + make_interval(secs => ?)
-				WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'in_progress'`,
-				OutcomeReasonAbandoned, OperationRetention.Seconds(), ws, actor, key).Error; err != nil {
-				return err
-			}
-			prior.State, prior.OutcomeReason = OperationOutcomeUnknown, OutcomeReasonAbandoned
-			out.Err = OperationOutcomeUnknownError(&prior)
-			return nil
-		case prior.State == OperationOutcomeUnknown:
+		case OperationOutcomeUnknown, OperationNeedsReconciliation, OperationReconcileFailed:
+			// The outcome is unknown: never run again (DECISIONS L3-1, N4-3).
 			out.Err = OperationOutcomeUnknownError(&prior)
 			return nil
 		}
 		// failed (a refusal before anything was written): run again.
 		if err := tx.Exec(`UPDATE iga_operation SET state = 'in_progress', attempts = attempts + 1, started_at = now(),
 			response_status = NULL, response_content_type = '', response_body = NULL, result_kept = false, result_withheld = '', outcome_reason = '', completed_at = NULL,
-			expires_at = now() + make_interval(secs => ?)
+			expires_at = GREATEST(expires_at, now() + make_interval(secs => ?))
 			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'failed'`, OperationRetention.Seconds(), ws, actor, key).Error; err != nil {
 			return err
 		}
@@ -419,6 +564,17 @@ func (s *IGAOperations) Begin(ctx context.Context, ws uuid.UUID, actor, key, met
 		return nil
 	})
 	return out, err
+}
+
+// OperationAbandonedError is the 409 a write under an abandoned reservation
+// gets: nothing ran under the key; repeat under a new key.
+func OperationAbandonedError(op *Operation) error {
+	msg := "This reservation's deadline passed before the write started: nothing ran under this key. Reserve a new key and repeat."
+	if op.OutcomeReason == OutcomeReasonReconciledNotApplied {
+		msg = "Reading the record this write changes showed it did not apply: nothing will run under this key. Repeat under a new key."
+	}
+	return NewGovError(http.StatusConflict, OpCodeAbandoned, msg,
+		map[string]any{"key": op.Key, "operation_id": op.Key, "reason": op.OutcomeReason, "deadline_at": op.DeadlineAt})
 }
 
 // OperationOutcomeUnknownError is the 409 a repeat of an outcome_unknown
@@ -475,7 +631,7 @@ func (s *IGAOperations) Finish(ctx context.Context, ws uuid.UUID, actor, key str
 	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		return tx.Exec(`UPDATE iga_operation SET state = ?, response_status = ?, response_content_type = ?, response_body = ?,
 			result_kept = ?, result_withheld = ?, outcome_reason = ?, completed_at = now(), expires_at = now() + make_interval(secs => ?)
-			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state = 'in_progress'`,
+			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND state IN ('in_progress', 'needs_reconciliation')`,
 			state, status, truncate(contentType, 128), stored, kept, withheld, reason, OperationRetention.Seconds(), ws, actor, key).Error
 	})
 }
@@ -495,12 +651,20 @@ func (s *IGAOperations) MarkUnknown(ctx context.Context, ws uuid.UUID, actor, ke
 // the key (another workspace's or actor's, expired, or never used).
 var ErrOperationNotFound = errors.New("operation not found")
 
-// Get reads one operation of (ws, actor).
+// ErrOperationNotYours: the key is held by another actor of the workspace
+// (DECISION N4-2: 403 operation_not_yours; another workspace's is 404).
+var ErrOperationNotYours = errors.New("operation not yours")
+
+// Get reads one operation of (ws, actor). A live operation of another actor
+// of ws under the key is ErrOperationNotYours; nothing of it is returned.
 func (s *IGAOperations) Get(ctx context.Context, ws uuid.UUID, actor, key string) (*OperationView, error) {
 	var op Operation
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		// The caller's own first (two actors may hold one key from before
+		// N4).
 		return tx.Raw(`SELECT `+operationCols+` FROM iga_operation
-			WHERE workspace_id = ? AND actor = ? AND idempotency_key = ? AND expires_at >= now()`, ws, actor, key).Scan(&op).Error
+			WHERE workspace_id = ? AND idempotency_key = ? AND expires_at >= now()
+			ORDER BY (actor = ?) DESC LIMIT 1`, ws, key, actor).Scan(&op).Error
 	})
 	if err != nil {
 		return nil, err
@@ -508,14 +672,36 @@ func (s *IGAOperations) Get(ctx context.Context, ws uuid.UUID, actor, key string
 	if op.Key == "" {
 		return nil, ErrOperationNotFound
 	}
-	v := &OperationView{Operation: op, Result: json.RawMessage("null")}
-	v.Abandoned = op.State == OperationInProgress && time.Since(op.StartedAt) > OperationStaleAfter
-	if v.Abandoned {
-		// What a repeat would find (DECISION L3-1).
-		v.State, v.OutcomeReason = OperationOutcomeUnknown, OutcomeReasonAbandoned
+	if op.Actor != actor {
+		return nil, ErrOperationNotYours
 	}
-	if op.ResultKept && len(op.ResponseBody) > 0 && json.Valid(op.ResponseBody) {
+	return operationViewOf(op, time.Now(), true), nil
+}
+
+// operationViewOf is op as the API shows it at now: its effective state
+// (OperationEffectiveState) and, when withResult, its kept JSON answer.
+func operationViewOf(op Operation, now time.Time, withResult bool) *OperationView {
+	v := &OperationView{Operation: op, Result: json.RawMessage("null")}
+	if state, reason := OperationEffectiveState(&op, now); state != op.State {
+		// What a repeat (or the worker) would find (DECISIONS L3-1, N4-3).
+		v.Abandoned = op.DeadlineAt == nil && state == OperationOutcomeUnknown
+		v.State, v.OutcomeReason = state, reason
+	}
+	v.Reserved = op.ReservedAt != nil
+	switch v.State {
+	case OperationReserved:
+		v.Rerun = "starts_on_first_write"
+	case OperationFailed:
+		v.Rerun = "runs_again"
+	case OperationCompleted:
+		v.Rerun = "replayed"
+	case OperationInProgress:
+		v.Rerun = "in_progress"
+	default:
+		v.Rerun = "never"
+	}
+	if withResult && op.ResultKept && len(op.ResponseBody) > 0 && json.Valid(op.ResponseBody) {
 		v.Result = json.RawMessage(op.ResponseBody)
 	}
-	return v, nil
+	return v
 }

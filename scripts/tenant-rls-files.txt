@@ -228,3 +228,8 @@ services/iga_operations.go
 services/agent_event_stream_setup.go
 services/agent_alert_attribution.go
 services/agent_event_stream_enable.go
+# SecOps N4: write recovery reservations (reserve, list, sweep, reconcilers)
+# and the retry blocks of containment and fix reads (every statement on a
+# workspace tx; the worker lists workspace ids only, TENANT-EXEMPT).
+services/iga_operations_reserve.go
+services/step_retry.go
