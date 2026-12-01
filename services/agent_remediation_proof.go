@@ -2,12 +2,16 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentcontain"
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -58,9 +62,25 @@ type RemediationProof struct {
 	CheckedAt time.Time `json:"checked_at"`
 }
 
-// remProofSkew is how far before a step's own time its event may be dated
-// (clock skew between AuthSec and the provider).
-const remProofSkew = 5 * time.Minute
+// F2 (review of PR #114 §2 "Stops and fixes"): what counts for a fix's
+// proof, by event time (never received_at), so that an event delivered late
+// but dated before the change never counts:
+//
+//   - the CHANGE EVENT is dated strictly after the remediation was requested
+//     (created_at; there is no allowance before it: an earlier write of the
+//     same name is not this fix), and it must name the step's target in its
+//     typed request facts (role or user name, policy ARN, pool id, bucket,
+//     secret): in prepared and pull-request mode, where anyone in the account
+//     may make the change, at least one target fact must match and none may
+//     differ; in write mode the remediation's own session already ties it,
+//     and a fact that is present must still match (two steps with the same
+//     event name). DECISION F2-3.
+//   - a scoped VERIFICATION (§7.1 applied to fixes: Cognito sign-up off,
+//     access key deactivation) counts only events dated after the step's
+//     applied time (its applied_at or, for a change made by someone else,
+//     the change event's time, whichever is later) plus the connector's
+//     measured evidence skew (DECISION C7-1's allowance, at least the
+//     propagation grace). remediationCutoffTx.
 
 // Proof evaluates (and records) a remediation's proof. A remediation that
 // is proven by it becomes proven.
@@ -128,10 +148,8 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		}
 		sp := RemediationStepProof{Seq: row.Seq, Op: row.Op, Event: map[string]any{"found": false}, Read: map[string]any{"ok": false}, Missing: []string{}}
 		st := row.step()
-		since := r.CreatedAt.Add(-remProofSkew)
-		if row.AppliedAt != nil {
-			since = row.AppliedAt.Add(-remProofSkew)
-		}
+		// F2: change events strictly after the remediation was requested.
+		since := r.CreatedAt
 		if (row.State == RemStepHeld || row.State == "waiting") && remHeldByKind(r.Kind, row.Op) {
 			// DECISION F1-6: a rotation's old-key step waits for an explicit
 			// action; it does not block the rotation's proof (the new key was
@@ -179,14 +197,21 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 					sp.Read = map[string]any{"ok": true, "observed": obs}
 				}
 			}
-			if row.Op == awsremediate.OpCognitoAdminOnlySignUp && len(sp.Missing) == 0 {
-				v, err := s.verifySignUpOff(ctx, ws, st, since, account)
+			if (row.Op == awsremediate.OpCognitoAdminOnlySignUp || row.Op == awsremediate.OpDeactivateAccessKey) && len(sp.Missing) == 0 {
+				var v map[string]any
+				var err error
+				applied := remStepAppliedAt(row, sp.Event)
+				if row.Op == awsremediate.OpCognitoAdminOnlySignUp {
+					v, err = s.verifySignUpOff(ctx, ws, r, st, applied, account, now)
+				} else {
+					v, err = s.verifyKeyDeactivated(ctx, ws, r, st, applied, now)
+				}
 				switch {
 				case err != nil:
 					sp.Missing = append(sp.Missing, "verification: the evidence store could not be read")
 				case v["state"] == "failed":
 					sp.Verification = v
-					sp.Missing = append(sp.Missing, "verification: a SignUp succeeded after the change")
+					sp.Missing = append(sp.Missing, "verification: "+fmt.Sprint(v["reason"]))
 				default:
 					sp.Verification = v
 				}
@@ -241,7 +266,9 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 	return out, nil
 }
 
-// findChangeEvent looks the step's change event up in the evidence store.
+// findChangeEvent looks the step's change event up in the evidence store:
+// dated strictly after since (the request), naming the step's target
+// (DECISION F2-3).
 func (s *RemediationService) findChangeEvent(ctx context.Context, ws uuid.UUID, r *remediationRow, st awsremediate.Step,
 	since time.Time, account string) (map[string]any, error) {
 	type ev struct {
@@ -249,31 +276,218 @@ func (s *RemediationService) findChangeEvent(ctx context.Context, ws uuid.UUID, 
 		EventID         string    `gorm:"column:event_id"`
 		EventTime       time.Time `gorm:"column:event_time"`
 		PrincipalDetail string    `gorm:"column:principal_detail"`
+		Facts           string    `gorm:"column:facts"`
 	}
 	var rows []ev
-	match := "session"
+	bySession := r.Mode == RemediationModeWrite && r.SessionName != ""
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		q := `SELECT id, event_id, event_time, principal_detail FROM agent_evidence_event
-		    WHERE workspace_id = ? AND event_source = ? AND event_name = ? AND outcome = 'success' AND event_time >= ?`
+		q := `SELECT id, event_id, event_time, principal_detail, COALESCE(body->'facts', '{}'::jsonb)::text AS facts FROM agent_evidence_event
+		    WHERE workspace_id = ? AND event_source = ? AND event_name = ? AND outcome = 'success' AND event_time > ?`
 		args := []any{ws, st.EventSource, st.EventName, since}
-		if r.Mode == RemediationModeWrite && r.SessionName != "" {
+		if bySession {
 			q += ` AND principal_detail LIKE ?`
 			args = append(args, "%/"+r.SessionName)
-		} else {
-			match = "account_and_time"
-			if account != "" {
-				q += ` AND account_id = ?`
-				args = append(args, account)
-			}
+		} else if account != "" {
+			q += ` AND account_id = ?`
+			args = append(args, account)
 		}
-		q += ` ORDER BY event_time, id LIMIT 1`
+		q += ` ORDER BY event_time, id LIMIT 50`
 		return tx.Raw(q, args...).Scan(&rows).Error
 	})
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"found": true, "evidence_id": rows[0].ID, "event_id": rows[0].EventID,
-		"event_time": rows[0].EventTime.UTC(), "caller": rows[0].PrincipalDetail, "match": match}, nil
+	want := remStepFacts(st)
+	for _, row := range rows {
+		var facts map[string]string
+		_ = json.Unmarshal([]byte(row.Facts), &facts)
+		matched, differs := remFactsMatch(want, facts)
+		match := ""
+		switch {
+		case differs:
+			continue // another target's write
+		case bySession && matched > 0:
+			match = "session_and_target"
+		case bySession:
+			match = "session"
+		case matched > 0:
+			match = "target_and_time"
+		case len(want) == 0:
+			// No typed fact names this op's target (create_policy):
+			// account and time only, after the request.
+			match = "account_and_time"
+		default:
+			continue // names no target: not this fix's change
+		}
+		return map[string]any{"found": true, "evidence_id": row.ID, "event_id": row.EventID,
+			"event_time": row.EventTime.UTC(), "caller": row.PrincipalDetail, "match": match}, nil
+	}
+	return nil, nil
+}
+
+// remStepFacts are the typed request facts (§5.1.3, the evidence record's
+// "facts") a step's change event names its target by.
+func remStepFacts(st awsremediate.Step) map[string]string {
+	out := map[string]string{}
+	str := func(k string) string {
+		if v, ok := st.Before[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	if n := str("principal_name"); n != "" {
+		switch str("principal_kind") {
+		case awsremediate.PrincipalRole:
+			out[agentruntime.FactRoleName] = n
+		case awsremediate.PrincipalUser:
+			out[agentruntime.FactUserName] = n
+		}
+	}
+	if v := str("policy_arn"); v != "" {
+		out[agentruntime.FactPolicyARN] = v
+	}
+	switch st.Op {
+	case awsremediate.OpCreatePolicyVersion, awsremediate.OpDeletePolicyVersion:
+		out[agentruntime.FactPolicyARN] = st.Target
+	case awsremediate.OpCognitoAdminOnlySignUp:
+		if v := str("pool_id"); v != "" {
+			out[agentruntime.FactUserPoolID] = v
+		}
+	case awsremediate.OpCognitoDisableUnauth, awsremediate.OpCognitoSetRoles:
+		if v := str("pool_id"); v != "" {
+			out[agentruntime.FactIdentityPoolID] = v
+		}
+	case awsremediate.OpS3BlockPublicAccess:
+		if v := str("bucket"); v != "" {
+			out[agentruntime.FactBucket] = v
+		}
+	case awsremediate.OpRotateSecret:
+		out[agentruntime.FactSecretID] = st.Target
+	}
+	return out
+}
+
+// remFactsMatch counts the wanted facts the record names with the same value
+// and reports whether one it names differs. A secret id matches by ARN or
+// by name (the request may give either); values compare as stored
+// (redacted, §5.1).
+func remFactsMatch(want, have map[string]string) (matched int, differs bool) {
+	for k, v := range want {
+		got := have[k]
+		if got == "" {
+			continue
+		}
+		ok := strings.EqualFold(got, v) || got == agentruntime.RedactFree(v)
+		if !ok && k == agentruntime.FactSecretID {
+			if _, name, found := strings.Cut(v, ":secret:"); found {
+				base := name
+				if i := strings.LastIndex(name, "-"); i > 0 && len(name)-i == 7 {
+					base = name[:i]
+				}
+				ok = got == name || got == base || got == agentruntime.RedactFree(name) || got == agentruntime.RedactFree(base)
+			}
+		}
+		if ok {
+			matched++
+		} else {
+			differs = true
+		}
+	}
+	return matched, differs
+}
+
+// remStepAppliedAt is when a step's change took effect for a scoped
+// verification: the later of its applied_at (AuthSec's write, read back)
+// and the change event's time (a prepared change or a pull request is
+// applied by someone else, when its event says).
+func remStepAppliedAt(row remediationStepRow, event map[string]any) time.Time {
+	var at time.Time
+	if row.AppliedAt != nil {
+		at = row.AppliedAt.UTC()
+	}
+	if t, ok := event["event_time"].(time.Time); ok && t.After(at) {
+		at = t.UTC()
+	}
+	return at
+}
+
+// remediationCutoffTx is the verification cutoff of a step applied at
+// `applied`: plus the connector's measured evidence skew (p95 over the day
+// before), at least agentcontain.VerifyGrace, at most an hour (C7-1).
+func remediationCutoffTx(tx *gorm.DB, ws uuid.UUID, r *remediationRow, applied time.Time) (time.Time, int64, error) {
+	skew := int64(0)
+	if r.ConnectorID != nil {
+		var err error
+		if skew, err = containMeasuredSkewTx(tx, ws, *r.ConnectorID, applied); err != nil {
+			return time.Time{}, 0, err
+		}
+	}
+	return applied.Add(agentcontain.ProofAllowance(skew)).UTC(), skew, nil
+}
+
+// verifyKeyDeactivated is §7.1's key row for a fix that deactivates an
+// access key (review of PR #114: it was proven by read-back alone): verified
+// when the read-back holds (the caller checked it), no call signed by the
+// key succeeded after the cutoff, and CloudTrail was received up to now;
+// failed when one did; inconclusive before the cutoff or without coverage.
+// Calls dated before the cutoff never count, however late they arrive.
+func (s *RemediationService) verifyKeyDeactivated(ctx context.Context, ws uuid.UUID, r *remediationRow, st awsremediate.Step,
+	applied, now time.Time) (map[string]any, error) {
+	key, _ := st.Before["key_id"].(string)
+	v := map[string]any{"rule": "the key reads Inactive and no call signed by it succeeds after the change plus the measured skew (CloudTrail received up to the read)",
+		"access_key_id": key, "applied_at": applied}
+	if key == "" || applied.IsZero() {
+		v["state"], v["reason"] = "inconclusive", "the key or the change time is not known"
+		return v, nil
+	}
+	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		cut, skew, err := remediationCutoffTx(tx, ws, r, applied)
+		if err != nil {
+			return err
+		}
+		v["cutoff_at"], v["skew_ms"] = cut, skew
+		var rows []struct {
+			ID      uuid.UUID
+			EventID string
+			Outcome string
+		}
+		if err := tx.Raw(`SELECT id, event_id, outcome FROM agent_evidence_event WHERE workspace_id = ? AND provider = 'aws'
+		    AND access_key_id = ? AND event_time > ? ORDER BY event_time, id LIMIT 200`, ws, agentruntime.RedactMarkers(key), cut).
+			Scan(&rows).Error; err != nil {
+			return err
+		}
+		var ok, refused []string
+		for _, x := range rows {
+			if x.Outcome == "success" {
+				ok = append(ok, x.ID.String())
+			} else if len(refused) < 10 {
+				refused = append(refused, x.ID.String())
+			}
+		}
+		switch {
+		case len(ok) > 0:
+			v["state"], v["evidence_ids"] = "failed", ok
+			v["reason"] = "a call signed by the key succeeded after the change"
+			return nil
+		case !now.After(cut):
+			v["state"], v["reason"] = "inconclusive", "the cutoff (the change plus the measured skew) has not passed yet"
+			return nil
+		}
+		covered, src := false, ""
+		if r.ConnectorID != nil {
+			if covered, src, err = containEvidenceCovers(tx, ws, *r.ConnectorID, now); err != nil {
+				return err
+			}
+		}
+		if !covered {
+			v["state"], v["reason"] = "inconclusive", "CloudTrail events up to the read-back have not been received yet"
+			return nil
+		}
+		at := now.UTC().Format(time.RFC3339)
+		v["state"], v["evidence_ids"] = "verified", append([]string{"readback:" + at, "coverage:" + src + "@" + at}, refused...)
+		return nil
+	})
+	return v, err
 }
 
 // authSecProof proves a step AuthSec made on its own side.
@@ -289,7 +503,7 @@ func (s *RemediationService) authSecProof(ctx context.Context, ws uuid.UUID, r *
 			// IGA's change log through its own model: remediation is SecOps
 			// code and names no IGA table in SQL (ci-iga-isolation-check.sh).
 			if err := tx.Model(&models.IGAGovEvent{}).Select("id, occurred_at").
-				Where("workspace_id = ? AND event = ? AND payload->>'agent_id' = ? AND occurred_at >= ?", ws, GovEventAgentRetired, row.Target, since).
+				Where("workspace_id = ? AND event = ? AND payload->>'agent_id' = ? AND occurred_at > ?", ws, GovEventAgentRetired, row.Target, since).
 				Order("id").Limit(1).Scan(&evs).Error; err != nil {
 				return err
 			}
@@ -317,7 +531,7 @@ func (s *RemediationService) authSecProof(ctx context.Context, ws uuid.UUID, r *
 		case RemOpProviderKeyCreate, RemOpProviderKeyRotate:
 			var n int64
 			if err := tx.Raw(`SELECT count(*) FROM audit_events WHERE workspace_id = ? AND action = 'model_provider.rotate'
-			    AND resource_id = ? AND "timestamp" >= ?`, ws.String(), row.Target, since).Scan(&n).Error; err != nil {
+			    AND resource_id = ? AND "timestamp" > ?`, ws.String(), row.Target, since).Scan(&n).Error; err != nil {
 				return err
 			}
 			if n > 0 || (row.Op == RemOpProviderKeyRotate && row.State == "applied") {

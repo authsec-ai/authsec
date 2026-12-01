@@ -530,51 +530,113 @@ func exposureProofMissing(r *remediationRow) string {
 }
 
 // verifySignUpOff is §7.1's Cognito row: "sign-up off" is verified only by
-// a SignUp attempt on the pool after the change that was refused; a SignUp
-// that succeeded means the fix did not hold; no attempt is the normal case
-// and leaves the proof INCONCLUSIVE (applied and read back, not verified).
-// The pool is matched in the §5.1 record's request facts (user_pool_id) or
-// anywhere in the redacted body (TODO(§5.1): rely on the typed Cognito
-// request facts once the evidence contract lands; how CloudTrail records an
-// unauthenticated SignUp is a §5.2 "confirm" row, unverified here).
-func (s *RemediationService) verifySignUpOff(ctx context.Context, ws uuid.UUID, st awsremediate.Step, since time.Time, account string) (map[string]any, error) {
+// a SignUp attempt on the pool, dated after the change plus the measured
+// skew (remediationCutoffTx; an attempt dated before it never counts, even
+// when it is delivered after), that was refused BECAUSE sign-up is off; a
+// SignUp that succeeded after the cutoff means the fix did not hold; no such
+// attempt is the normal case and leaves the proof INCONCLUSIVE (applied and
+// read back, not verified).
+//
+// DECISION F2-2 (what refusal counts): only a refusal that self sign-up
+// being off produces -- Cognito's NotAuthorizedException ("SignUp is not
+// permitted for this user pool"; UNVERIFIED against a lab record, §5.2
+// confirm row) or an authorization refusal. A SignUp that failed for another
+// reason (InvalidPasswordException, UsernameExistsException,
+// InvalidParameterException, CodeDeliveryFailureException ...) would have
+// failed with sign-up open too and is set aside. "An action that succeeded
+// before" (C7-4) is the step's before state, read from AWS when the fix was
+// planned (AllowAdminCreateUserOnly false: the pool accepted sign-ups); and
+// if the latest SignUp on the pool before the change was already refused
+// with NotAuthorizedException, a refusal after it is "failing before" and
+// never verifies the fix. The pool is matched by the record's typed
+// user_pool_id fact (§5.1.3); a pre-v2 record by its body text.
+func (s *RemediationService) verifySignUpOff(ctx context.Context, ws uuid.UUID, r *remediationRow, st awsremediate.Step,
+	applied time.Time, account string, now time.Time) (map[string]any, error) {
 	poolID := fmt.Sprint(st.Before["pool_id"])
-	var rows []struct {
+	v := map[string]any{"rule": "a SignUp attempt on the pool after the change (plus the measured skew) is refused because sign-up is off",
+		"applied_at": applied}
+	if applied.IsZero() {
+		v["state"], v["reason"] = "inconclusive", "the change time is not known"
+		return v, nil
+	}
+	if closed, ok := st.Before["allow_admin_create_user_only"].(bool); ok && closed {
+		v["state"], v["reason"] = "inconclusive", "the pool already refused self sign-up before the change"
+		return v, nil
+	}
+	type row struct {
 		ID        uuid.UUID
 		EventID   string
 		EventTime time.Time
 		Outcome   string
+		ErrorCode string
 	}
+	poolPred := `(body->'facts'->>'user_pool_id' = ? OR (record_version < 2 AND strpos(body::text, ?) > 0))`
+	acct := ""
+	if account != "" {
+		acct = ` AND (account_id = ? OR account_id = '')`
+	}
+	var after []row
+	var before []row
+	var cut time.Time
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		q := `SELECT id, event_id, event_time, outcome FROM agent_evidence_event WHERE workspace_id = ? AND event_source = 'cognito-idp.amazonaws.com'
-		    AND event_name = 'SignUp' AND event_time >= ? AND (body->'request_facts'->>'user_pool_id' = ? OR strpos(body::text, ?) > 0)`
-		args := []any{ws, since, poolID, poolID}
+		var skew int64
+		var err error
+		if cut, skew, err = remediationCutoffTx(tx, ws, r, applied); err != nil {
+			return err
+		}
+		v["cutoff_at"], v["skew_ms"] = cut, skew
+		args := []any{ws, cut, poolID, poolID}
 		if account != "" {
-			q += ` AND (account_id = ? OR account_id = '')`
 			args = append(args, account)
 		}
-		return tx.Raw(q+` ORDER BY event_time, id LIMIT 50`, args...).Scan(&rows).Error
+		if err := tx.Raw(`SELECT id, event_id, event_time, outcome, error_code FROM agent_evidence_event WHERE workspace_id = ?
+		    AND event_source = 'cognito-idp.amazonaws.com' AND event_name = 'SignUp' AND event_time > ? AND `+poolPred+acct+
+			` ORDER BY event_time, id LIMIT 50`, args...).Scan(&after).Error; err != nil {
+			return err
+		}
+		args = []any{ws, applied, poolID, poolID}
+		if account != "" {
+			args = append(args, account)
+		}
+		return tx.Raw(`SELECT id, event_id, event_time, outcome, error_code FROM agent_evidence_event WHERE workspace_id = ?
+		    AND event_source = 'cognito-idp.amazonaws.com' AND event_name = 'SignUp' AND event_time < ? AND `+poolPred+acct+
+			` ORDER BY event_time DESC, id DESC LIMIT 1`, args...).Scan(&before).Error
 	})
 	if err != nil {
 		return nil, err
 	}
-	v := map[string]any{"rule": "a SignUp attempt on the pool after the change is refused", "since": since.UTC()}
-	var refused, succeeded []string
-	for _, r := range rows {
-		if r.Outcome == "success" {
-			succeeded = append(succeeded, r.ID.String())
-		} else {
-			refused = append(refused, r.ID.String())
+	signUpOffRefusal := func(x row) bool {
+		return x.Outcome == "denied" || x.ErrorCode == "NotAuthorizedException"
+	}
+	var refused, succeeded, aside []string
+	for _, x := range after {
+		switch {
+		case x.Outcome == "success":
+			succeeded = append(succeeded, x.ID.String())
+		case signUpOffRefusal(x):
+			refused = append(refused, x.ID.String())
+		default:
+			aside = append(aside, x.ID.String())
 		}
 	}
+	if len(aside) > 0 {
+		v["set_aside"] = map[string]any{"why": "refused for another reason than sign-up being off", "evidence_ids": aside}
+	}
+	failingBefore := len(before) == 1 && signUpOffRefusal(before[0])
 	switch {
 	case len(succeeded) > 0:
 		v["state"], v["evidence_ids"] = "failed", succeeded
+		v["reason"] = "a SignUp succeeded after the change"
+	case len(refused) > 0 && failingBefore:
+		v["state"], v["reason"] = "inconclusive", "SignUp was already refused on the pool before the change (failing before): a refusal after it is not proof"
+		v["prior_event_id"] = before[0].EventID
 	case len(refused) > 0:
 		v["state"], v["evidence_ids"] = "verified", refused
+	case !now.After(cut):
+		v["state"], v["reason"] = "inconclusive", "the cutoff (the change plus the measured skew) has not passed yet"
 	default:
 		v["state"] = "inconclusive"
-		v["reason"] = "no SignUp attempt observed since the change (the normal case)"
+		v["reason"] = "no SignUp attempt refused for sign-up being off was observed since the change (the normal case)"
 	}
 	return v, nil
 }

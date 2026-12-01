@@ -551,14 +551,40 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	if p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "inconclusive") {
 		t.Fatalf("sign-up off without a refused SignUp must be inconclusive: %v", p)
 	}
-	// A refused SignUp on the pool after the change verifies it.
-	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash, body)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'cognito-idp.amazonaws.com', 'SignUp', 'error', ?, ?::jsonb)`,
-		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 7), `{"request_facts":{"user_pool_id":"us-east-1_open"}}`)
+	// F2: only a SignUp dated after the change plus the measured skew, and
+	// refused because sign-up is off, verifies it. A refusal dated BEFORE the
+	// change (delivered now, the late-arriving case) and a SignUp refused for
+	// another reason after the cutoff do not.
+	var applied time.Time
+	if err := db.Raw(`SELECT applied_at FROM agent_remediation_step WHERE workspace_id = ? AND remediation_id = ?`, w.ws, id).Row().Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	signUp := func(n int, at time.Time, outcome, code string) {
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
+			    event_name, outcome, error_code, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, 'cognito-idp.amazonaws.com', 'SignUp', ?, ?, ?, ?::jsonb, 2)`,
+			w.ws, uuid.NewString(), w.conn, at, w.account, outcome, code, fmt.Sprintf("%064x", n), `{"facts":{"user_pool_id":"us-east-1_open"}}`)
+	}
+	signUp(7, applied.Add(-2*time.Minute), "error", "NotAuthorizedException")
+	signUp(9, applied.Add(time.Minute), "error", "NotAuthorizedException") // inside the propagation allowance
+	signUp(10, applied.Add(10*time.Minute), "error", "InvalidPasswordException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("a SignUp refusal from before the change, inside the allowance, or for another reason verified it: %v", p)
+	}
+	// In scope and after the cutoff, but the latest SignUp before the change
+	// was already refused (failing before): not proof.
+	signUp(11, applied.Add(10*time.Minute), "error", "NotAuthorizedException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "failing before") {
+		t.Fatalf("a refusal after a SignUp already refused before the change verified it: %v", p)
+	}
+	// A SignUp that succeeded before the change, delivered only now: it does
+	// not fail the fix, and the refusal after the cutoff now proves it.
+	signUp(12, applied.Add(-time.Minute), "success", "")
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
-		t.Fatalf("a refused SignUp must verify it: %v", p)
+		t.Fatalf("a SignUp refused for sign-up being off after the cutoff must verify it: %v", p)
 	}
 
 	// S3 Block Public Access: written and proven by the event and the read.
@@ -628,7 +654,8 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	// A person runs the prepared change: the user is gone and DeleteUser is recorded.
 	delete(x.Users, "bot-expf")
 	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?)`,
+		    event_name, outcome, raw_hash, body, record_version) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?,
+		    '{"facts":{"user_name":"bot-expf"}}'::jsonb, 2)`,
 		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 8))
 	_, body = api.do("GET", "/remediations/"+did+"/proof", nil)
 	if p := remData(body); p["proven"] != true {

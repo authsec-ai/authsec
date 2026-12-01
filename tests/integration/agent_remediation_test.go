@@ -354,13 +354,26 @@ func TestRemediationPreparedWithoutRole(t *testing.T) {
 	if p := remData(body); p["proven"] == true {
 		t.Fatalf("proven without an event: %v", p)
 	}
-	sum := sha256.Sum256([]byte(id))
-	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
-		    account_id, event_source, event_name, outcome, raw_hash)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'arn:aws:iam::x:user/ops', 'arn:aws:iam::x:user/ops', ?, 'iam.amazonaws.com', 'PutRolePolicy', 'success', ?)`,
-		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]))
+	roleName := strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/")
+	put := func(seed, at, role string) {
+		sum := sha256.Sum256([]byte(id + seed))
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, `+at+`, 'arn:aws:iam::x:user/ops', 'arn:aws:iam::x:user/ops', ?, 'iam.amazonaws.com', 'PutRolePolicy', 'success', ?,
+			        jsonb_build_object('facts', jsonb_build_object('role_name', ?::text)), 2)`,
+			w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]), role)
+	}
+	// F2-3: a PutRolePolicy of ANOTHER role after the request, and one of
+	// this role dated before the request (delivered now), prove nothing.
+	put("other-role", "now()", "someone-else")
+	put("before-request", "now() - interval '1 hour'", roleName)
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
-	if p := remData(body); p["proven"] != true {
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("proven by another target's write or one from before the request: %v", p)
+	}
+	put("this-role", "now()", roleName)
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] != true || !strings.Contains(fmt.Sprint(p["steps"]), "target_and_time") {
 		t.Fatalf("customer-run prepared change not proven: %v", p)
 	}
 }
@@ -482,9 +495,40 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 		t.Fatalf("old key deactivated by time: %v", u.Keys)
 	}
 	remFeedTrail(t, db, w, "")
+	// F2 (§7.1 key row for a fix): the deactivation is verified only after
+	// the cutoff (the change plus the measured skew), with CloudTrail
+	// received up to the read, and no success signed by the key after it.
+	deactivated := now
+	keyCall := func(n int, at time.Time, outcome string) {
+		sum := sha256.Sum256([]byte(fmt.Sprint(id, n)))
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, access_key_id)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, ?, ?, 's3.amazonaws.com', 'ListBuckets', ?, ?, 'AKIAOLDKEY0000000001')`,
+			w.ws, uuid.NewString(), w.conn, at, w.userARN, w.userARN, w.account, outcome, hex.EncodeToString(sum[:]))
+	}
 	p, err := svc.Proof(context.Background(), w.ws, uuid.MustParse(id))
+	if err != nil || p.Proven {
+		t.Fatalf("read back, before the cutoff: not proven yet: %+v %v", p, err)
+	}
+	// A success signed by the key dated BEFORE the change, delivered now
+	// (late), and one inside the allowance never fail it.
+	keyCall(1, deactivated.Add(-10*time.Minute), "success")
+	keyCall(2, deactivated.Add(time.Minute), "success")
+	if _, _, _, err := services.NewAgentRuntimeIngestService(db).EnableOrRotate(context.Background(), w.ws, w.conn, "f2", nil); err != nil {
+		t.Fatal(err)
+	}
+	arExec(t, db, `UPDATE agent_event_stream SET last_event_time = ? WHERE workspace_id = ? AND connector_id = ?`,
+		deactivated.Add(time.Hour), w.ws, w.conn)
+	now = deactivated.Add(20 * time.Minute)
+	p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id))
 	if err != nil || !p.Proven {
-		t.Fatalf("rotation proof: %+v %v", p, err)
+		t.Fatalf("rotation proof after the cutoff with coverage: %+v %v", p, err)
+	}
+	// A success signed by the key after the cutoff: the fix did not hold.
+	keyCall(3, deactivated.Add(10*time.Minute), "success")
+	if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven ||
+		!strings.Contains(strings.Join(p.Missing, ";"), "succeeded after the change") {
+		t.Fatalf("a success after the cutoff must fail the key's verification: %+v %v", p, err)
 	}
 	// No generated secret is in any row of the workspace.
 	var dump []string
@@ -615,9 +659,10 @@ func TestRemediationIaCPullRequestClosedReopens(t *testing.T) {
 	r.Attached = nil
 	sum := sha256.Sum256([]byte(id + "deploy"))
 	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
-		    account_id, event_source, event_name, outcome, raw_hash)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'cfn', 'cloudformation.amazonaws.com', ?, 'iam.amazonaws.com', 'DetachRolePolicy', 'success', ?)`,
-		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]))
+		    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'cfn', 'cloudformation.amazonaws.com', ?, 'iam.amazonaws.com', 'DetachRolePolicy', 'success', ?,
+		        jsonb_build_object('facts', jsonb_build_object('role_name', ?::text, 'policy_arn', ?::text)), 2)`,
+		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]), strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), pol)
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
 		t.Fatalf("merged and deployed: %v", p)
@@ -684,9 +729,21 @@ func TestRemediationRetireAgent(t *testing.T) {
 		t.Fatalf("gateway step %v", gw)
 	}
 	remFeedTrail(t, db, w, "")
+	// F2: the key deactivation is verified by §7.1's key rule: not before
+	// the cutoff (the change plus the measured skew) ...
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
-	if p := remData(body); p["proven"] != true {
-		t.Fatalf("retire proof: %v", p)
+	if p := remData(body); p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "has not passed yet") {
+		t.Fatalf("retire proof before the key's cutoff: %v", p)
+	}
+	// ... and after it, with CloudTrail received up to the read.
+	if _, _, _, err := services.NewAgentRuntimeIngestService(db).EnableOrRotate(context.Background(), w.ws, w.conn, "f2", nil); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().UTC().Add(20 * time.Minute)
+	arExec(t, db, `UPDATE agent_event_stream SET last_event_time = ? WHERE workspace_id = ? AND connector_id = ?`, later.Add(time.Minute), w.ws, w.conn)
+	p, err := services.NewRemediationService(db).WithClock(func() time.Time { return later }).Proof(context.Background(), w.ws, uuid.MustParse(id))
+	if err != nil || !p.Proven {
+		t.Fatalf("retire proof: %+v %v", p, err)
 	}
 }
 
