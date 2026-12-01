@@ -189,8 +189,17 @@ type postEventStreamBody struct {
 }
 
 // CreateEventStream handles POST .../aws/connectors/:id/event-stream: turns
-// the stream on, or rotates its secret. The secret is in this response and
-// nowhere else, ever.
+// the stream on. The secret is in this response and nowhere else, ever.
+//
+// DECISION F4-11 (SecOps review fix F4; SPEC §5.4 item 5 "stream setup never
+// rotates by accident"): this route no longer rotates. On a stream that is
+// already on it answers like POST .../event-stream/enable: 200, the stream,
+// data.secret null, data.rotated false, data.enabled false, and a meta note
+// naming POST .../event-stream/rotate. Today's console keeps working for
+// turning the stream on (its first call returns the secret as before); a
+// second call -- a retry, a double click, a page that "ensures" the stream --
+// no longer replaces the secret every deployed stack holds. Rotating is only
+// POST .../rotate.
 func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 	ws, id, actor, ok := ctl.eventStreamTarget(c)
 	if !ok {
@@ -222,32 +231,28 @@ func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 		awsP2Error(c, http.StatusUnprocessableEntity, "invalid_parameter", lerr.Error(), gin.H{"parameter": "launch_region"})
 		return
 	}
-	view, secret, rotated, err := ctl.svc.EnableOrRotate(c.Request.Context(), ws, id, actor, silentAfter)
+	view, secret, enabled, err := ctl.svc.Enable(c.Request.Context(), ws, id, actor, silentAfter)
 	if err != nil {
 		eventStreamError(c, err)
 		return
 	}
-	action := "enable_agent_event_stream"
-	if rotated {
-		action = "rotate_agent_event_stream"
-	}
 	// The audit record carries the view: the secret prefix, never the secret.
-	auditAdminMutation(c, ws.String(), action, "cloud_connector", id.String(), http.StatusOK, nil, view)
+	if enabled {
+		auditAdminMutation(c, ws.String(), "enable_agent_event_stream", "cloud_connector", id.String(), http.StatusOK, nil, view)
+	}
 
 	c.Header("Cache-Control", "no-store")
 	// DECISION A4-6: unchanged for today's console, deprecated for the new
 	// one (enable and rotate are separate routes; event_stream_setup_controller.go).
 	c.Header("Deprecation", "true")
 	c.Header("Link", `</authsec/discovery/aws/connectors/`+id.String()+`/event-stream/enable>; rel="successor-version"`)
-	resp := eventStreamCreatedBody(view, secret, rotated, id, time.Now().UTC())
+	// enable's body (the deploy links carry no secret: their parameter list
+	// names it by the same placeholder as the rest of this response).
+	resp := eventStreamSetupBody(view, secret, enabled, false, id, launch)
 	resp["meta"].(gin.H)["deprecated"] = gin.H{
 		"successors": []string{"POST .../event-stream/enable", "POST .../event-stream/rotate"},
-		"note":       "this route enables a stream that is not on and rotates one that is; use enable (idempotent) and rotate (explicit)",
+		"note":       "this route enables a stream that is not on and changes nothing else; rotate with POST .../event-stream/rotate",
 	}
-	// The deploy links carry no secret; their parameter list names the
-	// secret by the same placeholder as the rest of this response.
-	resp["data"].(gin.H)["cloudformation"].(gin.H)["deploy"] =
-		services.BuildEventStreamDeploy(id, launch, services.EventStreamSecretInResponse)
 	c.JSON(http.StatusOK, resp)
 }
 

@@ -112,10 +112,15 @@ func TestA4EventStreamEnableRotateSetup(t *testing.T) {
 	if a4SecretHash(t, e, a.ws, a.conn) != h2 {
 		t.Fatal("B's enable changed A's stream")
 	}
-	// The old POST: today's console behaviour (rotates an active stream), deprecated.
+	// The old POST, deprecated: on an active stream it no longer rotates
+	// (DECISION F4-11); it answers like enable.
 	code, body, _, hdr = a4Call(t, e, http.MethodPost, a4StreamPath(a.conn, ""), tok, "", nil)
-	if code != http.StatusOK || dig(body, "data", "rotated") != true || hdr.Get("Deprecation") != "true" || dig(body, "meta", "deprecated") == nil {
+	if code != http.StatusOK || dig(body, "data", "rotated") != false || dig(body, "data", "enabled") != false ||
+		dig(body, "data", "secret") != nil || hdr.Get("Deprecation") != "true" || dig(body, "meta", "deprecated") == nil {
 		t.Fatalf("old POST: %d %v %v", code, body, hdr)
+	}
+	if a4SecretHash(t, e, a.ws, a.conn) != h2 {
+		t.Fatal("the old POST rotated an active stream")
 	}
 
 	// GET: setup stages in order; the fixture's connector has a published
