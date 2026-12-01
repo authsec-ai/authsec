@@ -233,3 +233,6 @@ services/agent_event_stream_enable.go
 # workspace tx; the worker lists workspace ids only, TENANT-EXEMPT).
 services/iga_operations_reserve.go
 services/step_retry.go
+services/operation_reservation_worker.go
+services/operation_reconcilers.go
+services/agent_remediation_retry.go

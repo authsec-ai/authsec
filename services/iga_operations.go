@@ -579,13 +579,15 @@ func OperationAbandonedError(op *Operation) error {
 
 // OperationOutcomeUnknownError is the 409 a repeat of an outcome_unknown
 // operation gets (DECISION L3-1): the operation, why, and how to reconcile.
+// Since N4 also for needs_reconciliation and reconcile_failed (DECISION
+// N4-3): operation.state is the operation's own state.
 func OperationOutcomeUnknownError(op *Operation) error {
 	return NewGovError(http.StatusConflict, OpCodeOutcomeUnknown,
 		"This operation may have acted and its outcome is not known, so it is not run again under this key. "+
 			"Read the operation and the record it changed; repeat it under a new key only once you have confirmed it did not apply.",
 		map[string]any{"key": op.Key, "operation_id": op.Key,
 			"operation": map[string]any{"key": op.Key, "method": op.Method, "route": op.Route, "path": op.Path, "action": op.Action,
-				"state": OperationOutcomeUnknown, "reason": op.OutcomeReason, "response_status": op.ResponseStatus,
+				"state": op.State, "reason": op.OutcomeReason, "response_status": op.ResponseStatus,
 				"attempts": op.Attempts, "started_at": op.StartedAt},
 			"reconcile": map[string]any{
 				"read":   "/api/iga/v1/operations/" + op.Key,
