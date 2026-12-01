@@ -7,13 +7,19 @@ import (
 )
 
 // FromCloudTrail maps one normalised CloudTrail event to an activity row
-// (spec §4.1). ok is false for records that are not activity: an
+// (spec §4.1), redacted by the evidence record's rules. ok is false for records that are not activity: an
 // AwsServiceEvent (a streaming call's completion record, counted once by the
 // model-call evidence) or an event without an id.
 func FromCloudTrail(e agentruntime.Event) (Activity, bool) {
 	if e.EventID == "" || e.EventType == "AwsServiceEvent" {
 		return Activity{}, false
 	}
+	// The evidence record's redactor, before anything is copied (SecOps L1,
+	// PR #114 review item 4; DECISION L1-3): request facts, resources, the
+	// principal, user agent, session name and every other kept string are
+	// redacted exactly as agent_evidence_event.body keeps them, whatever
+	// producer built e.
+	e = agentruntime.RedactEvent(e)
 	source, kind := SourceCloudTrail, KindCloudAction
 	data := strings.EqualFold(e.EventCategory, "Data")
 	if data {

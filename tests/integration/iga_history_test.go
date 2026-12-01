@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/authsec-ai/authsec/middlewares"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -516,6 +517,7 @@ func histCall(t *testing.T, api *p3OwnersAPI, method, path, tok string, body any
 	req := httptest.NewRequest(method, "/api/iga/v1"+path, rd)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
 	w := httptest.NewRecorder()
 	api.eng.ServeHTTP(w, req)
 	var out map[string]any

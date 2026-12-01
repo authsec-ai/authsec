@@ -132,20 +132,88 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 		if r.Facts == nil {
 			r.Facts = map[string]string{}
 		}
-		if freeTextFacts[k] {
-			v = RedactFree(v)
-		} else {
-			v = RedactMarkers(v)
-		}
-		r.Facts[k] = clipRecord(v)
+		r.Facts[k] = clipRecord(RedactFact(k, v))
 	}
 	for _, res := range e.Resources {
 		if len(r.Resources) == recordItems {
 			break
 		}
-		r.Resources = append(r.Resources, clipRecord(RedactPrincipalARN(res)))
+		r.Resources = append(r.Resources, clipRecord(RedactResource(res)))
 	}
 	return r
+}
+
+// The record's redactor, shared (SecOps L1, PR #114 review item 4): every
+// sink that keeps event fields -- the evidence record, agent_activity, the
+// alerts -- redacts them by these rules, so no store keeps what the evidence
+// record would not. The CloudTrail parser applies RedactFact and
+// RedactResource to every fact and resource it extracts, so no sink ever
+// sees the raw value.
+//
+// DECISION L1-3: SSM parameter names (FactParameter) and Secrets Manager
+// secret ids and names (FactSecretID) are caller-chosen free text: RedactFree
+// (credential markers, "key=value" pairs and 40-character secret-key shapes
+// become "[redacted]"); the rest of the name -- its path, prefix and
+// separators -- is kept, so "/app/token=ghp_..." is stored as
+// "/app/token=[redacted]". No hash is kept of a redacted part: a hash of a
+// credential is a verifier for it. Joins and counts on these names (the
+// resource baseline, R-SECRET-SWEEP's distinct secrets) therefore see the
+// redacted name everywhere; two names that differ only inside a redacted
+// part count as one. In a resource ARN, the name of a Secrets Manager secret
+// or SSM parameter is redacted the same way, the rest of the ARN (partition,
+// service, region, account, resource type) by RedactMarkers only, so an
+// ordinary ARN is unchanged and still joins to the inventory.
+
+// RedactFact is the record's redaction of the request fact k's value.
+func RedactFact(k, v string) string {
+	if freeTextFacts[k] {
+		return RedactFree(v)
+	}
+	return RedactMarkers(v)
+}
+
+// RedactResource is the record's redaction of a resource ARN (DECISION
+// L1-3): RedactPrincipalARN, and RedactFree on the name of a Secrets Manager
+// secret or SSM parameter.
+func RedactResource(arn string) string {
+	arn = RedactPrincipalARN(arn)
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" {
+		return arn
+	}
+	switch {
+	case parts[2] == "secretsmanager" && strings.HasPrefix(parts[5], "secret:"):
+		return strings.Join(parts[:5], ":") + ":secret:" + RedactFree(strings.TrimPrefix(parts[5], "secret:"))
+	case parts[2] == "ssm" && strings.HasPrefix(parts[5], "parameter"):
+		return strings.Join(parts[:5], ":") + ":parameter" + RedactFree(strings.TrimPrefix(parts[5], "parameter"))
+	}
+	return arn
+}
+
+// RedactEvent is e with every field a sink may keep redacted by the record's
+// rules (the same calls NewEvidenceRecord makes). Facts and resources are
+// copied, never changed in place: other sinks share e's map and slice.
+func RedactEvent(e Event) Event {
+	e.EventSource, e.EventName = RedactMarkers(e.EventSource), RedactMarkers(e.EventName)
+	e.ErrorCode, e.InvokedBy = RedactMarkers(e.ErrorCode), RedactMarkers(e.InvokedBy)
+	e.PrincipalARN, e.AccessKeyID = RedactPrincipalARN(e.PrincipalARN), RedactMarkers(e.AccessKeyID)
+	e.SessionIssuerARN, e.SessionName = RedactMarkers(e.SessionIssuerARN), RedactFree(e.SessionName)
+	e.SourceIP, e.UserAgent = RedactFree(e.SourceIP), RedactFree(e.UserAgent)
+	if len(e.RequestFacts) > 0 {
+		facts := make(map[string]string, len(e.RequestFacts))
+		for k, v := range e.RequestFacts {
+			facts[k] = RedactFact(k, v)
+		}
+		e.RequestFacts = facts
+	}
+	if len(e.Resources) > 0 {
+		res := make([]string, len(e.Resources))
+		for i, r := range e.Resources {
+			res[i] = RedactResource(r)
+		}
+		e.Resources = res
+	}
+	return e
 }
 
 // Canonical is the record's canonical JSON (what is hashed and stored).

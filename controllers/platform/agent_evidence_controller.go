@@ -459,7 +459,7 @@ func (ctl *AgentEvidenceController) Declare(c *gin.Context) {
 		status = http.StatusOK // break-glass
 	}
 	auditAdminMutation(c, ws.String(), "coverage.declare", "agent_capability_state", id.String(), status, nil, res.Declaration)
-	c.JSON(status, withPending(c, gin.H{"data": res}, res))
+	answerPending(c, status, gin.H{"data": res}, res)
 }
 
 func (ctl *AgentEvidenceController) decide(c *gin.Context, approve bool) {

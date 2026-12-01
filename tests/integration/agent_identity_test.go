@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/authsec-ai/authsec/middlewares"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -161,6 +162,7 @@ func (a *aiAPI) do(method, path string, body any) (int, map[string]any) {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, "/api/iga/v1"+path, rd)
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -321,7 +321,9 @@ func (ctl *AgentRuntimeAlertsController) GetSettings(c *gin.Context) {
 // §5.0, DECISION A1-2): on 202, data is the STILL-ACTIVE settings (today's
 // console, which treats any 2xx as saved, shows the unchanged values, never
 // the pending ones) and pending_version, beside it, is the version waiting
-// for a second person.
+// for a second person. DECISION L1-1 overrides A1-2 for a client without
+// X-AuthSec-Client: a waiting change answers it 409 second_person_required
+// (answerPending), so today's console never shows "saved" for it.
 func (ctl *AgentRuntimeAlertsController) PutSettings(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -360,7 +362,7 @@ func (ctl *AgentRuntimeAlertsController) PutSettings(c *gin.Context) {
 	if ch.Pending && ch.Version != nil {
 		body["pending_version"] = ch.Version
 	}
-	c.JSON(status, withPending(c, body, ch))
+	answerPending(c, status, body, ch)
 }
 
 // ListRuleVersions handles GET /alert-settings/versions.
@@ -487,7 +489,7 @@ func (ctl *AgentRuntimeAlertsController) CreateSuppression(c *gin.Context) {
 	}
 	status := suppressionStatus(r)
 	auditAdminMutation(c, ws.String(), "agent_alert.suppression_request", "agent_alert_suppression", r.Suppression.ID.String(), status, nil, r)
-	c.JSON(status, withPending(c, gin.H{"data": r}, r))
+	answerPending(c, status, gin.H{"data": r}, r)
 }
 
 // ApproveSuppression handles POST /suppressions/:id/approve.
@@ -552,7 +554,7 @@ func (ctl *AgentRuntimeAlertsController) RenewSuppression(c *gin.Context) {
 	status := suppressionStatus(r)
 	auditAdminMutation(c, ws.String(), "agent_alert.suppression_renew", "agent_alert_suppression", r.Suppression.ID.String(), status,
 		map[string]any{"renewal_of": id}, r)
-	c.JSON(status, withPending(c, gin.H{"data": r}, r))
+	answerPending(c, status, gin.H{"data": r}, r)
 }
 
 // EndSuppression handles POST /suppressions/:id/end.

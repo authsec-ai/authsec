@@ -32,7 +32,10 @@ func matchesWildcardOrigin(origin, pattern string) bool {
 // Idempotency-Key and If-Match are the IGA console's write recovery and
 // optimistic concurrency headers (SPEC-authsec-iga-backend.md §5.4 item 1):
 // without them the preflight refuses every write that carries them.
-const CORSAllowedHeaders = "Content-Type, Authorization, Accept, X-Requested-With, X-CSRF-Token, workspace_id, Client-Id, client-id, X-Client-Id, X-Client-ID, X-Login-Ticket, Idempotency-Key, If-Match"
+// X-AuthSec-Client names the console (SecOps L1, DECISION L1-2): the new IGA
+// console sends it on every call, reads included, so without it the browser's
+// preflight refuses every request that console makes.
+const CORSAllowedHeaders = "Content-Type, Authorization, Accept, X-Requested-With, X-CSRF-Token, workspace_id, Client-Id, client-id, X-Client-Id, X-Client-ID, X-Login-Ticket, Idempotency-Key, If-Match, " + AuthSecClientHeader
 
 // CORSExposedHeaders are the response headers a cross-origin script may read:
 // ETag (the version If-Match sends back), Idempotency-Replayed (the answer is
