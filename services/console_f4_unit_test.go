@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 )
 
 // SecOps review fix F4: one console variable for links, returns and
@@ -110,5 +111,64 @@ func TestF4ReleaseApprovalLink(t *testing.T) {
 	if approvalConsoleLink(ws, approvalRow{Kind: ApprovalKindContainmentRelease, ID: rid, ParentID: &pid}) == "" ||
 		approvalConsoleLink(ws, approvalRow{Kind: ApprovalKindPendingChange, ID: rid}) != "" {
 		t.Fatal("only release requests carry a console link")
+	}
+}
+
+// DECISION F4-12: stack_launched from CloudFormation.
+func TestF4StackLaunchedFromDescribeStacks(t *testing.T) {
+	active := AgentEventStreamView{State: AgentEventStreamActive}
+	delivery := StreamDelivery{Available: true, Regions: []StreamRegionState{
+		{Region: "us-east-1", Expected: true, State: StreamRegionNeverSeen},
+		{Region: "eu-west-1", Expected: true, State: StreamRegionNeverSeen},
+		{Region: "ap-south-1", Expected: true, State: StreamRegionReceiving},
+	}}
+	base := buildEventStreamSetup(setupConnRow{}, setupScanRow{}, setupGraphRow{}, false, active, delivery)
+	stage := func(s EventStreamSetup) EventStreamSetupStage {
+		for _, st := range s.Stages {
+			if st.Stage == SetupStageStackLaunched {
+				return st
+			}
+		}
+		t.Fatal("no stack stage")
+		return EventStreamSetupStage{}
+	}
+	if b := stage(base); b.Basis != "first_delivery" {
+		t.Fatalf("without reads: %+v", b)
+	}
+	if got := withStackReads(base, active, delivery, nil); stage(got).Basis != "first_delivery" {
+		t.Fatal("nil reads changed the stage")
+	}
+	found := awsdiscovery.StackStatus{State: awsdiscovery.StackFound}
+	all := map[string]stackRead{"us-east-1": {Status: found}, "eu-west-1": {Status: found}, "ap-south-1": {Status: awsdiscovery.StackStatus{State: awsdiscovery.StackNotFound}}}
+	st := stage(withStackReads(base, active, delivery, all))
+	if st.State != SetupDone || st.Basis != StackBasisDescribeStacks {
+		t.Fatalf("all found (ap-south-1 by its deliveries): %+v", st)
+	}
+	missing := map[string]stackRead{"us-east-1": {Status: found}, "eu-west-1": {Status: awsdiscovery.StackStatus{State: awsdiscovery.StackNotFound}}}
+	st = stage(withStackReads(base, active, delivery, missing))
+	if st.State != SetupPartial {
+		t.Fatalf("one missing: %+v", st)
+	}
+	failed := map[string]stackRead{"us-east-1": {Status: awsdiscovery.StackStatus{State: awsdiscovery.StackFailed, StackStatus: "ROLLBACK_COMPLETE"}}}
+	st = stage(withStackReads(base, active, delivery, failed))
+	if st.State != SetupFailed || st.Reason == nil {
+		t.Fatalf("failed: %+v", st)
+	}
+	denied := map[string]stackRead{"us-east-1": {Err: awsdiscovery.ErrStackReadDenied}, "eu-west-1": {Err: awsdiscovery.ErrStackReadDenied}}
+	st = stage(withStackReads(base, active, delivery, denied))
+	if st.State != SetupPartial || st.Reason == nil {
+		t.Fatalf("denied: %+v", st)
+	}
+	none := map[string]stackRead{"us-east-1": {Status: awsdiscovery.StackStatus{State: awsdiscovery.StackNotFound}}, "eu-west-1": {Status: awsdiscovery.StackStatus{State: awsdiscovery.StackNotFound}}}
+	d2 := delivery
+	d2.Regions = delivery.Regions[:2]
+	st = stage(withStackReads(buildEventStreamSetup(setupConnRow{}, setupScanRow{}, setupGraphRow{}, false, active, d2), active, d2, none))
+	if st.State != SetupPending || st.Reason == nil {
+		t.Fatalf("none: %+v", st)
+	}
+	// A stream that is not on is not rewritten.
+	off := AgentEventStreamView{State: "revoked"}
+	if got := withStackReads(base, off, delivery, all); stage(got).Basis != "first_delivery" {
+		t.Fatal("rewrote a stream that is off")
 	}
 }
