@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/authsec-ai/authsec/middlewares"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +87,7 @@ func (a *askAPI) do(method, path string, body any) (int, map[string]any) {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, "/api/iga/v1"+path, rd)
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -503,7 +505,10 @@ func TestAgentAskSlackAnswerStepUp(t *testing.T) {
 	app := newP3sApp(t, db, pg)
 	team := "TASK" + strings.ToUpper(uuid.NewString()[:8]) // unique: a team is installed in one workspace
 	app.connectDirect(a.ws, team, "CASKS", a.admin)
-	t.Cleanup(func() { db.Exec(`DELETE FROM slack_user_link WHERE workspace_id = ?`, a.ws); db.Exec(`DELETE FROM workspace_slack_integration WHERE workspace_id = ?`, a.ws) })
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM slack_user_link WHERE workspace_id = ?`, a.ws)
+		db.Exec(`DELETE FROM workspace_slack_integration WHERE workspace_id = ?`, a.ws)
+	})
 	app.link(a.ws, "UAPPR", a.approver)
 	app.link(a.ws, "UHUMAN", a.human)
 	email := &p3Outbox{}
