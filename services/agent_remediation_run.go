@@ -133,9 +133,13 @@ func (s *RemediationService) ApplyRevision(ctx context.Context, ws, id, actor uu
 			openPR = r
 			return nil
 		}
-		if r.State != RemediationDraft && r.State != RemediationFailed {
-			return govConflict(RemCodeState, "Only a draft (or failed) remediation can be applied.", map[string]any{"state": r.State})
+		if r.State != RemediationDraft && r.State != RemediationFailed && r.State != RemediationNeedsAttention {
+			return govConflict(RemCodeState, "Only a draft, failed or needs-attention remediation can be applied.", map[string]any{"state": r.State})
 		}
+		// needs_attention (L3): applying again is a person's decision to
+		// reconcile the step whose outcome is unknown (written again only if
+		// it reads not applied), or to run its proposed action (remove an
+		// undelivered key). Its steps are left as they are.
 		if r.State == RemediationFailed {
 			if err := tx.Exec(`UPDATE agent_remediation_step SET state = 'pending', error = '', updated_at = now()
 			    WHERE workspace_id = ? AND remediation_id = ? AND state = 'failed'`, ws, id).Error; err != nil {
@@ -270,7 +274,7 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 		    WHERE workspace_id = ? AND id = ? AND (lease_until IS NULL OR lease_until < ?)
 		      AND (state = 'applying' OR (state = 'applied' AND EXISTS (SELECT 1 FROM agent_remediation_step st
 		            WHERE st.workspace_id = agent_remediation.workspace_id AND st.remediation_id = agent_remediation.id
-		              AND st.state = 'waiting' AND st.due_at <= ?)))
+		              AND ((st.state = 'waiting' AND st.due_at <= ?) OR st.state = 'in_flight'))))
 		    RETURNING id`, now.Add(remediationLease), ws, id, now, now).Scan(&ids).Error; err != nil {
 			return err
 		}
@@ -288,7 +292,10 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 	if err != nil || !claimed {
 		return err
 	}
+	// DECISION L3-5: the lease is renewed while the run lasts.
+	stopLease := s.holdLease(ws, id)
 	defer func() {
+		stopLease()
 		_ = tenancy.InWorkspace(context.Background(), s.db, ws, func(tx *gorm.DB) error {
 			return tx.Exec(`UPDATE agent_remediation SET lease_until = NULL WHERE workspace_id = ? AND id = ?`, ws, id).Error
 		})
@@ -299,7 +306,8 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 	var acct awsremediate.Account
 	needAWS := false
 	for _, st := range steps {
-		if awsremediate.IsAWSOp(st.Op) && (st.State == "pending" || (st.State == "waiting" && st.DueAt != nil && !st.DueAt.After(now))) {
+		if awsremediate.IsAWSOp(st.Op) && (st.State == "pending" || st.State == RemStepInFlight || st.State == RemStepNeedsAttention ||
+			(st.State == "waiting" && st.DueAt != nil && !st.DueAt.After(now))) {
 			needAWS = true
 		}
 	}
@@ -345,6 +353,14 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			if deferredOnly {
 				continue
 			}
+		case RemStepInFlight:
+			// Its write may have been sent: reconciled before anything else
+			// (agent_remediation_inflight.go), also on a deferred-only run.
+		case RemStepNeedsAttention:
+			// Only a run a person approved (applying) acts on it.
+			if deferredOnly {
+				continue
+			}
 		default:
 			continue
 		}
@@ -361,36 +377,34 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			continue
 		}
 		if awsremediate.IsAWSOp(row.Op) {
-			if err := eng.Check(ctx, &st); err != nil {
-				return s.fail(ctx, ws, id, row.Seq, awsremediate.CodeOf(err), err.Error())
-			}
-			out, aerr := eng.Apply(ctx, &st)
-			for k, v := range out {
-				st.After[k] = v
-			}
-			if aerr != nil {
-				_ = s.updateStep(ctx, ws, id, row.Seq, "failed", st.After, nil, aerr.Error(), nil, nil)
-				return s.fail(ctx, ws, id, row.Seq, awsremediate.CodeOf(aerr), aerr.Error())
-			}
-			ok, obs, rerr := awsremediate.Readback(ctx, acct, &st)
-			rb := map[string]any{"ok": ok, "observed": obs}
-			if rerr != nil {
-				rb["error"] = "the readback could not be made"
-			}
-			at := s.now().UTC()
-			if err := s.updateStep(ctx, ws, id, row.Seq, "applied", st.After, rb, "", nil, &at); err != nil {
+			// L3: in_flight before the write, reconcile instead of a blind
+			// re-send (agent_remediation_inflight.go).
+			res, err := s.runAWSStep(ctx, ws, r, row, &st, eng, acct)
+			if err != nil {
 				return err
 			}
+			if res == awsStepStopped {
+				return nil
+			}
+			at := s.now().UTC()
 			if row.Op == awsremediate.OpRotateAccessKey {
 				rotatedAt = &at
 				if g, ok := detailInt(st.Before, "grace_hours", grace); ok {
 					grace = g
 				}
 			}
-			if row.State == "waiting" {
+			if row.State == "waiting" || (deferredOnly && row.State == RemStepInFlight) {
 				ranDeferred++
 			}
 			continue
+		}
+		if row.State == RemStepInFlight || row.State == RemStepNeedsAttention {
+			// An AuthSec-side step that may have reached an outside service
+			// (a provider key rotation) and has no reconcile: a person
+			// decides (L3).
+			rec := &awsremediate.Reconciled{Result: awsremediate.ReconcileUnknown, Observed: map[string]any{},
+				Detail: "the step was interrupted while it ran and AuthSec cannot read back whether it took effect"}
+			return s.needsAttention(ctx, ws, r, row, nil, rec)
 		}
 		if err := s.runAuthSecStep(ctx, ws, r, row, st, actor); err != nil {
 			return s.fail(ctx, ws, id, row.Seq, "step_failed", err.Error())
@@ -459,6 +473,10 @@ func (s *RemediationService) runAuthSecStep(ctx context.Context, ws uuid.UUID, r
 		if rot == nil {
 			return fmt.Errorf("no central rotator for %v", st.Before["provider"])
 		}
+		if err := s.markInFlight(ctx, ws, r.ID, row.Seq, row.Attempts+1, awsremediate.Intent{"op": row.Op, "target": row.Target,
+			"started_at": at.Format(time.RFC3339Nano)}); err != nil {
+			return err
+		}
 		fp, err := rot.RotateAdminKey(ctx, ws, cid)
 		if err != nil {
 			return err
@@ -499,13 +517,13 @@ func (s *RemediationService) fail(ctx context.Context, ws, id uuid.UUID, seq int
 	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if seq > 0 {
 			if err := tx.Exec(`UPDATE agent_remediation_step SET state = 'failed', error = ?, updated_at = now()
-			    WHERE workspace_id = ? AND remediation_id = ? AND seq = ? AND state IN ('pending','waiting')`,
+			    WHERE workspace_id = ? AND remediation_id = ? AND seq = ? AND state IN ('pending','waiting','in_flight','needs_attention')`,
 				truncate(code+": "+msg, 2000), ws, id, seq).Error; err != nil {
 				return err
 			}
 		}
 		if err := tx.Exec(`UPDATE agent_remediation SET state = 'failed', error = ?, state_reason = ?, updated_at = now()
-		    WHERE workspace_id = ? AND id = ? AND state IN ('applying','applied')`, truncate(code+": "+msg, 2000), code, ws, id).Error; err != nil {
+		    WHERE workspace_id = ? AND id = ? AND state IN ('applying','applied','needs_attention')`, truncate(code+": "+msg, 2000), code, ws, id).Error; err != nil {
 			return err
 		}
 		return appendGovEvent(tx, ws, GovEventRemediationFailed, models.GovActorSystem, "remediation", govEventRefs{},
@@ -606,7 +624,7 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 		    AND (state IN ('applying', 'pr_open')
 		      OR (state IN ('applied', 'pr_merged', 'prepared') AND updated_at > ?)
 		      OR (state = 'applied' AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
-		            AND st.remediation_id = r.id AND st.state = 'waiting' AND st.due_at <= ?)))
+		            AND st.remediation_id = r.id AND ((st.state = 'waiting' AND st.due_at <= ?) OR st.state = 'in_flight'))))
 		    ORDER BY updated_at LIMIT 100`, ws, now.Add(-7*24*time.Hour), now).Scan(&rows).Error
 	}); err != nil {
 		return err

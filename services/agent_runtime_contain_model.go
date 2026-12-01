@@ -50,6 +50,10 @@ type AgentContainment struct {
 	Preview            json.RawMessage `json:"preview" gorm:"type:jsonb;not null;default:'{}'"`
 	CreatedAt          time.Time       `json:"created_at" gorm:"not null;default:now()"`
 	UpdatedAt          time.Time       `json:"updated_at" gorm:"not null;default:now()"`
+	// Write safety (L3, 342): a step's outcome could not be decided; the job
+	// writes nothing more until a person releases it (DECISION L3-6).
+	NeedsAttentionAt *time.Time      `json:"needs_attention_at"`
+	Attention        json.RawMessage `json:"attention" gorm:"type:jsonb;not null;default:'{}'"`
 	// Proof (migration 193, SecOps P4): requested -> applied -> proven |
 	// unproven | cannot_verify -> kept (agentcontain.ProofStateOf).
 	ProofState      string  `json:"proof_state" gorm:"not null;default:'requested'"`
@@ -106,6 +110,12 @@ type AgentContainmentStep struct {
 	RestoredAt    *time.Time      `json:"restored_at"`
 	CreatedAt     time.Time       `json:"created_at" gorm:"not null;default:now()"`
 	UpdatedAt     time.Time       `json:"updated_at" gorm:"not null;default:now()"`
+	// Write safety (L3, 342): set with the intent BEFORE the step's write is
+	// sent; a step found in flight is reconciled before anything else.
+	InFlightAt *time.Time      `json:"in_flight_at"`
+	Intent     json.RawMessage `json:"intent" gorm:"type:jsonb;not null;default:'{}'"`
+	Attempts   int             `json:"attempts" gorm:"not null;default:0"`
+	Reconcile  json.RawMessage `json:"reconcile" gorm:"type:jsonb;not null;default:'{}'"`
 }
 
 // TableName pins agent_containment_step.
@@ -191,7 +201,7 @@ func init() {
 }
 
 // AgentContainSchemaHead is the migration containment needs.
-const AgentContainSchemaHead = "290"
+const AgentContainSchemaHead = "342"
 
 var agentContainSchema struct {
 	sync.Mutex
@@ -235,14 +245,25 @@ func VerifyAgentContainSchema(db *gorm.DB) error {
 			missing = append(missing, "constraint "+tbl+"."+c.con+" admitting "+c.v)
 		}
 	}
-	// 290 (C7): the scoped proof, rollback and origin columns.
-	for _, col := range []string{"proof_cutoff_at", "proof_basis", "proof_evidence_ids", "rollback_state", "origin_alert_id", "origin_case_id"} {
+	// 290 (C7): the scoped proof, rollback and origin columns; 342 (L3):
+	// steps in flight and a containment that needs attention.
+	for _, col := range []string{"proof_cutoff_at", "proof_basis", "proof_evidence_ids", "rollback_state", "origin_alert_id", "origin_case_id",
+		"needs_attention_at", "attention"} {
 		ok, err := repositories.HasColumn(db, "agent_containment", col)
 		if err != nil {
 			return fmt.Errorf("agent containment schema verification could not run: %w", err)
 		}
 		if !ok {
 			missing = append(missing, "column agent_containment."+col)
+		}
+	}
+	for _, col := range []string{"in_flight_at", "intent", "attempts", "reconcile"} {
+		ok, err := repositories.HasColumn(db, "agent_containment_step", col)
+		if err != nil {
+			return fmt.Errorf("agent containment schema verification could not run: %w", err)
+		}
+		if !ok {
+			missing = append(missing, "column agent_containment_step."+col)
 		}
 	}
 	if len(missing) > 0 {

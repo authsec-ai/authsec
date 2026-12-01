@@ -323,6 +323,10 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentAlertSuppressionBreakGlass, GovCatAgentAlert, GovObjAgentAlertSuppression, "The workspace's only approver brought a suppression into force alone (break-glass); a review is due within 24 hours."},
 	{GovEventAgentAlertSuppressionEnded, GovCatAgentAlert, GovObjAgentAlertSuppression, "A suppression in force was ended early or replaced by its renewal."},
 	{GovEventAgentAlertSuppressionExpired, GovCatAgentAlert, GovObjAgentAlertSuppression, "A suppression reached its end."},
+	// Declared automation identities (agent_automation_identity.go, L2).
+	{GovEventAgentAutomationRequested, GovCatAgentAlert, GovObjAgentAutomation, "An automation identity declaration was requested; it waits for a second person (tier 3, no break-glass)."},
+	{GovEventAgentAutomationDeclared, GovCatAgentAlert, GovObjAgentAutomation, "A second person brought an automation identity declaration into force."},
+	{GovEventAgentAutomationEnded, GovCatAgentAlert, GovObjAgentAutomation, "An automation identity declaration was ended."},
 	{GovEventAgentAlertSIEMDelivered, GovCatAgentAlert, GovObjAgentAlert, "An alert was delivered to a SIEM endpoint."},
 	{GovEventAgentAlertSIEMFailed, GovCatAgentAlert, GovObjAgentAlert, "An alert's delivery to a SIEM endpoint failed for good (the error carries no URL)."},
 	// Agent runtime cases (agent_runtime_cases.go).
@@ -383,6 +387,8 @@ const (
 	// suppressions (payload key suppression_id).
 	GovObjAgentAlertRule        = "agent_alert_rule_version"
 	GovObjAgentAlertSuppression = "agent_alert_suppression"
+	// Declared automation identities (payload key automation_id).
+	GovObjAgentAutomation = "agent_automation_identity"
 	// Agent runtime cases (payload key case_id).
 	GovObjAgentCase = "agent_case"
 	// Audit governance (payload keys change_id, operator_id).
@@ -412,6 +418,7 @@ var govEventObjectFilters = map[string]struct{ column, payloadKey string }{
 	GovObjAgentAlert:            {payloadKey: "alert_id"},
 	GovObjAgentAlertRule:        {payloadKey: "rule_version_id"},
 	GovObjAgentAlertSuppression: {payloadKey: "suppression_id"},
+	GovObjAgentAutomation:       {payloadKey: "automation_id"},
 	GovObjAgentCase:             {payloadKey: "case_id"},
 	GovObjAuditChange:           {payloadKey: "change_id"},
 	GovObjOperator:              {payloadKey: "operator_id"},

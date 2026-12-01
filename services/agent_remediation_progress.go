@@ -25,7 +25,7 @@ import (
 //
 // and the remediation a "progress" block: counts per status and an outcome
 // (not_started, in_progress, complete, applied_not_confirmed, partial,
-// failed). "partial" is a run that wrote some steps and failed or stopped
+// failed, needs_attention: L3). "partial" is a run that wrote some steps and failed or stopped
 // before the rest -- the steps already written stay written (W8 never
 // undoes them by itself) and each one's recovery says how to undo it.
 //
@@ -68,6 +68,9 @@ type RemediationProgress struct {
 	// after its grace period) or asked; Skipped: not needed.
 	NotRun  int `json:"not_run"`
 	Skipped int `json:"skipped"`
+	// NeedsAttention: steps whose outcome is unknown (or with a key nobody
+	// received), waiting for a person (L3). In flight steps count as NotRun.
+	NeedsAttention int `json:"needs_attention"`
 }
 
 var byPerson = "person"
@@ -161,6 +164,8 @@ func decorateRemediation(v *RemediationView) {
 			p.Failed++
 		case "skipped":
 			p.Skipped++
+		case RemStepNeedsAttention:
+			p.NeedsAttention++
 		default:
 			p.NotRun++
 			if v.Steps[i].Status == "waiting" {
@@ -170,6 +175,8 @@ func decorateRemediation(v *RemediationView) {
 	}
 	written := p.AppliedConfirmed + p.AppliedNotConfirmed
 	switch {
+	case p.NeedsAttention > 0:
+		p.Outcome = RemStepNeedsAttention
 	case p.Steps == 0 || (written == 0 && p.Failed == 0):
 		p.Outcome = "not_started"
 		if v.State == "applying" {

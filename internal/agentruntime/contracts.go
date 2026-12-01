@@ -143,9 +143,14 @@ const (
 	FactCognitoIdentityID = "cognito_identity_id" // cognito-identity identityId
 	// FactCognitoLogins is "true" when GetCredentialsForIdentity / GetId
 	// named logins (an authenticated identity), "false" when it named none.
-	FactCognitoLogins   = "cognito_logins"
-	FactTargetAccount   = "target_account"    // sts: the account of roleArn
-	FactRoleSessionName = "role_session_name" // sts AssumeRole roleSessionName (redacted)
+	FactCognitoLogins = "cognito_logins"
+	// FactCognitoLoginPools are the user pool ids the logins of a
+	// cognito-identity call name (provider keys only, never tokens),
+	// comma-joined: how R-COGNITO-CHAIN links an identity to a pool's
+	// sign-ups (L2).
+	FactCognitoLoginPools = "cognito_login_pools"
+	FactTargetAccount     = "target_account"    // sts: the account of roleArn
+	FactRoleSessionName   = "role_session_name" // sts AssumeRole roleSessionName (redacted)
 	// FactPassedRole is the role ARN(s) a call hands to a service (iam:PassRole
 	// use): lambda role, cloudformation roleARN, ecs task/execution role.
 	FactPassedRole = "passed_role_arn"

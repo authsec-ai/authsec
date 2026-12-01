@@ -292,7 +292,7 @@ func (ctl *AuditGovernanceController) PutRetention(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(changeStatus(res), withPending(c, gin.H{"data": res}, res))
+	answerPending(c, changeStatus(res), gin.H{"data": res}, res)
 }
 
 // ListLegalHolds handles GET /audit/legal-holds.
@@ -369,7 +369,7 @@ func (ctl *AuditGovernanceController) ReleaseLegalHold(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(changeStatus(res), withPending(c, gin.H{"data": res}, res))
+	answerPending(c, changeStatus(res), gin.H{"data": res}, res)
 }
 
 // ListChanges handles GET /audit/changes.
@@ -545,5 +545,5 @@ func (ctl *AuditGovernanceController) Unsuspend(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(changeStatus(res), withPending(c, gin.H{"data": res}, res))
+	answerPending(c, changeStatus(res), gin.H{"data": res}, res)
 }

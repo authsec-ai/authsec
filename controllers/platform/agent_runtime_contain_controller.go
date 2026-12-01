@@ -255,7 +255,10 @@ func (ctl *IGAGovPolicyController) GetContainment(c *gin.Context) {
 // applied is false while the request waits for a second person: the
 // containment is then still in force (its state unchanged). Nothing is
 // released without a second person, or break-glass by the workspace's only
-// approver.
+// approver. A client without X-AuthSec-Client never gets this answer with
+// applied false: the waiting request answers it 409 second_person_required
+// (DECISION L1-1, answerPending); today's console would show "Release
+// started" for it.
 func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -282,7 +285,7 @@ func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
 	}
 	auditAdminMutation(c, ws.String(), "agent_containment_release", "agent_containment", id.String(), http.StatusOK, nil,
 		gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass})
-	c.JSON(http.StatusOK, withPending(c, ReleaseCompatBody(out), out))
+	answerPending(c, http.StatusOK, ReleaseCompatBody(out), out)
 }
 
 // ReleaseCompatBody is the answer of POST /containments/:id/release (see

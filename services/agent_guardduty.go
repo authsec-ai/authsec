@@ -261,7 +261,19 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			// A finding is evidence that GuardDuty delivers: the rule is
 			// available now, whatever the cached state said.
 			c.State, c.Reason = detect.CoverageAvailable, ""
-			alertID, err := upsertAgentAlert(tx, ws, subj, settings, agentAlertHit{f: fd, e: e}, window, now, nil,
+			// A suppression in force (identity or scope) covers the finding
+			// as it covers any other rule's (L2); its hits are counted.
+			sups, err := loadAgentSuppressions(tx, ws, now)
+			if err != nil {
+				return err
+			}
+			hit := agentAlertHit{f: fd, e: e, sup: sups.match(subj.IdentityID, detect.RGuardDuty, e)}
+			if hit.sup != nil {
+				if err := countAgentSuppressionHits(tx, ws, *hit.sup, 1, e.EventTime.UTC()); err != nil {
+					return err
+				}
+			}
+			alertID, err := upsertAgentAlert(tx, ws, subj, settings, hit, window, now, nil,
 				agentAlertCoverage{State: c.State, Reason: c.Reason})
 			if err != nil {
 				return err

@@ -103,7 +103,8 @@ func Valid(id ID) bool {
 }
 
 // Severities. No detection raises SeverityLow itself; a workspace's rules
-// may set it as a detection's severity (services' alert settings).
+// may set it as a detection's severity (services' alert settings), and an
+// iac automation declaration lowers D3 to it (automation.go).
 const (
 	SeverityHigh   = "high"
 	SeverityMedium = "medium"
@@ -145,9 +146,12 @@ func DefaultSeverity(id ID) string {
 // event they cite is a success. D5 counts refused calls (attempts); D6 and
 // D8 flag unusual but permitted model use, not a harmful outcome.
 //
-// DECISION (SecOps P6): an alert suppression never silences a harmful
-// outcome that succeeded, so suppressions may not name these detections,
-// and SucceededHarm guards the alert path as well.
+// DECISION L2-1 (PR #114 review §1.3; replaces SecOps P6's "never
+// suppressed"): these detections may be suppressed, but only by a SCOPED
+// suppression (a literal-account principal pattern narrowed by a session
+// name, user-agent product or OIDC provider), approved by a second person
+// with no break-glass, for at most 30 days; the suppressed hits are still
+// stored and counted. The daily cap applies to them as to every rule.
 //
 // C4 adds R-SECRET-SWEEP (secrets were read), R-XACCOUNT (a role in another
 // account was assumed, or a resource shared out), R-MODEL-THEN-ACT (the
@@ -260,10 +264,10 @@ type Threshold struct {
 // ParamSpec says which thresholds a rule takes and their defaults
 // (SPEC-authsec-iga-backend §6.5.3 table).
 type ParamSpec struct {
-	N, Minutes, K           bool
-	DefN, DefMinutes        int
-	DefK                    float64
-	MaxN, MaxMinutes        int
+	N, Minutes, K    bool
+	DefN, DefMinutes int
+	DefK             float64
+	MaxN, MaxMinutes int
 }
 
 // ParamSpecs are the rules that take thresholds. A rule not listed takes
@@ -563,6 +567,17 @@ type Finding struct {
 	// source IP or region, or the counts of a burst or spike. It never
 	// carries a secret value (events carry none) nor a secret's name.
 	Detail string
+	// Automation is the automation the event's record names
+	// (RecognizeAutomation): context only, never a severity change.
+	Automation string
+	// DeclaredBy is the automation declaration that changed this finding
+	// (lowered its severity, or made it Quiet).
+	DeclaredBy string
+	// Quiet: a declaration says this is the identity's normal automation
+	// (D3 of an iac declaration with effect quiet; R-SECRET-SWEEP of a
+	// secrets_sync declaration at its normal cadence). The caller opens no
+	// alert and counts the hit on the declaration.
+	Quiet bool
 }
 
 // Evaluate runs every detection on e for an AI-labelled identity (the
@@ -578,10 +593,29 @@ func Evaluate(cfg Config, b *Baseline, e agentruntime.Event, now time.Time) []Fi
 func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x EvalContext) []Finding {
 	cfg = cfg.normalised()
 	var out []Finding
+	auto := RecognizeAutomation(e)
+	// sweepQuiet is set by R-SECRET-SWEEP when a secrets_sync declaration
+	// covers the sweep at its normal cadence.
+	var sweepQuiet *Automation
 	add := func(id ID, sev, detail string) {
-		if cfg.Enabled(id) && (!AIOnly(id) || x.AI) {
-			out = append(out, Finding{Detection: id, Severity: sev, Detail: detail})
+		if !cfg.Enabled(id) || (AIOnly(id) && !x.AI) {
+			return
 		}
+		f := Finding{Detection: id, Severity: sev, Detail: detail, Automation: auto}
+		switch {
+		case id == D3:
+			if d := declared(x.Automations, DeclIaC, e); d != nil {
+				f.DeclaredBy = d.ID
+				if d.D3Effect == EffectQuiet {
+					f.Quiet = true
+				} else {
+					f.Severity = SeverityLow
+				}
+			}
+		case id == RSecretSweep && sweepQuiet != nil:
+			f.DeclaredBy, f.Quiet = sweepQuiet.ID, true
+		}
+		out = append(out, f)
 	}
 	// DECISION C4-3: AuthSec's own roles (discovery, enforcement,
 	// remediation) raise nothing and teach no baseline: they act on the
@@ -593,7 +627,8 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	at := e.EventTime.UTC()
 	success := e.ErrorCode == "" && e.IsAPICall()
 	self := e.InvokedBy == ""
-	r := &ruleRun{cfg: cfg, b: b, e: e, now: now, at: at, x: x, learning: learning, add: add, success: success, self: self}
+	r := &ruleRun{cfg: cfg, b: b, e: e, now: now, at: at, x: x, learning: learning, add: add, success: success, self: self,
+		sweepQuiet: &sweepQuiet}
 
 	// Baselines (§6.4) first: the first-seen rules below read whether this
 	// call is new.
@@ -767,9 +802,11 @@ func ChangesIAM(e agentruntime.Event) bool {
 }
 
 // UnauthenticatedCognitoCredentials is D2's widening (§6.5.2):
-// cognito-identity GetCredentialsForIdentity for an identity that named no
-// logins (an unauthenticated, guest identity). UNVERIFIED: how CloudTrail
-// records the call and whether it keeps the logins key (§5.2 confirm row).
+// cognito-identity GetCredentialsForIdentity for an identity that is
+// POSITIVELY unauthenticated: the record states an empty logins map
+// (FactCognitoLogins "false"). A record without logins sets no fact and
+// raises nothing (L2, review §5: otherwise every app login would fire if
+// CloudTrail leaves logins out). UNVERIFIED (§5.2 confirm row).
 func UnauthenticatedCognitoCredentials(e agentruntime.Event) bool {
 	return e.EventSource == "cognito-identity.amazonaws.com" && e.EventName == "GetCredentialsForIdentity" &&
 		e.RequestFacts[agentruntime.FactCognitoLogins] == "false"
