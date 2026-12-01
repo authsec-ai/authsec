@@ -14,7 +14,6 @@ package integration
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -398,5 +397,4 @@ func TestL3FixLostDroppedAndUnknown(t *testing.T) {
 	if code, _ := api.do("POST", "/remediations/"+id+"/cancel", map[string]any{"reason": "x"}); code != 409 {
 		t.Fatalf("cancel a fix that needs attention: %d", code)
 	}
-	fmt.Sprint() // keep fmt for debugging helpers
 }
