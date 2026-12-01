@@ -140,6 +140,10 @@ var govActions = map[string]GovAction{
 	"pending_change.reject":  gt3,
 	"approvals.review":       gt3,
 
+	// N1: a workspace indicator entry; adding tightens, ending early loosens.
+	"agent_indicator.add":    gt1,
+	"agent_indicator.expire": gt3,
+
 	// Evidence and coverage (W1).
 	"agent_evidence.retention.change":    gt1,
 	"agent_evidence.backfill.request":    gt1,
@@ -314,6 +318,9 @@ var govRouteActions = map[string]string{
 	"POST " + igaV1 + "/pending-changes/:id/approve": "pending_change.approve",
 	"POST " + igaV1 + "/pending-changes/:id/reject":  "pending_change.reject",
 	"POST " + igaV1 + "/approvals/reviews/:kind/:id": "approvals.review",
+
+	"POST " + arV1 + "/indicators":            "agent_indicator.add",
+	"POST " + arV1 + "/indicators/:id/expire": "agent_indicator.expire",
 
 	"PUT " + arV1 + "/evidence/retention":                  "agent_evidence.retention.change",
 	"POST " + arV1 + "/backfill":                           "agent_evidence.backfill.request",

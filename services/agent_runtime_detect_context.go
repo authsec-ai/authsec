@@ -175,6 +175,14 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	for _, f := range feed {
 		list = append(list, detect.Indicator{Kind: f.Kind, Value: f.Value, Source: f.Source})
 	}
+	// N1-8: the workspace's own live entries (agent_indicator_entries.go).
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		own, err := readWorkspaceIndicators(tx, ws, now)
+		list = append(list, own...)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	env.indicators = detect.NewIndicators(list)
 	return env, nil
 }

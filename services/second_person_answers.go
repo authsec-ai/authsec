@@ -59,6 +59,7 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 	{"PUT", arV1 + "/asks/policy", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
 	{"POST", igaV1 + "/exposures/:id/accept", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
 	{"POST", igaV1 + "/remediations/:id/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
+	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id"},
 }
 
 // SecondPersonRoute returns a route's entry (gin's full path).
