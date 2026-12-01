@@ -282,6 +282,9 @@ type RemediationStepView struct {
 	InFlightAt *time.Time      `json:"in_flight_at"`
 	Attempts   int             `json:"attempts"`
 	Reconcile  json.RawMessage `json:"reconcile"`
+	// Retry: when the step is tried next, and whether at all (N4-8,
+	// step_retry.go; null for a finished or not yet started step).
+	Retry *StepRetry `json:"retry"`
 }
 
 // RemediationPR is a remediation's pull request.
@@ -565,6 +568,11 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 		}
 		decorateRemediation(&v)
 		attachRemediationRevision(ws, &v, r.PlanHash, s.now())
+		lease, err := loadRemediationLease(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		decorateRemediationRetry(&v, lease, s.now())
 		return nil
 	})
 	if err != nil {

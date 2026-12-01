@@ -120,6 +120,9 @@ type AgentContainmentView struct {
 	// provider effect, proof by the operation's rule, release approval
 	// (§5.4 item 7, agent_contain_stop_state.go). Additive.
 	StopState *StopState `json:"stop_state"`
+	// Retry is the containment's job: when it runs next and whether it will
+	// (detail only; N4-8, step_retry.go).
+	Retry *StepRetry `json:"retry,omitempty"`
 }
 
 // containView is a row as the API returns it, with its scope and its
@@ -765,6 +768,11 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 		if len(out.ReleaseRequests) > 0 {
 			out.StopState.Approval = stopApprovalOf(&out.ReleaseRequests[0])
 		}
+		job, err := loadContainJob(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		decorateContainRetry(out, job)
 		return nil
 	})
 	return out, err
