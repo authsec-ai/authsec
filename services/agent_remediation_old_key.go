@@ -166,29 +166,32 @@ type KeyStepRefusal struct {
 // evidence id is an agent_evidence_event event id (CloudTrail), or a
 // "coverage:<source>@<time>" reference.
 type OldKeyStatus struct {
-	RemediationID     uuid.UUID            `json:"remediation_id"`
-	RemediationState  string               `json:"remediation_state"`
-	UserARN           string               `json:"user_arn"`
-	OldKeyID          string               `json:"old_key_id"`
-	NewKeyID          string               `json:"new_key_id"`
-	RotatedAt         *time.Time           `json:"rotated_at"`
-	OldKey            OldKeyKnownState     `json:"old_key"`
-	NewKeyInUse       bool                 `json:"new_key_in_use"`
-	NewKeyFirstUseAt  *time.Time           `json:"new_key_first_use_at"`
-	NewKeyEvidence    []string             `json:"new_key_evidence_ids"`
-	SwitchConfirmed   bool                 `json:"switch_confirmed"`
-	OldKeyAfterSwitch []string             `json:"old_key_success_after_switch_ids"`
-	Deactivation      *OldKeyDeactivation  `json:"deactivation"`
-	OldKeyAfterStop   []string             `json:"old_key_success_after_deactivation_ids"`
-	Coverage          []string             `json:"coverage_ids"`
-	Deactivate        OldKeyOffer          `json:"deactivate"`
-	Delete            OldKeyOffer          `json:"delete"`
-	Timers            bool                 `json:"timers"`
-	Reactivation      string               `json:"reactivation"`
-	steps             []remediationStepRow `json:"-"`
-	connectorID       *uuid.UUID
-	planHash          string
-	requestedBy       uuid.UUID
+	RemediationID     uuid.UUID        `json:"remediation_id"`
+	RemediationState  string           `json:"remediation_state"`
+	UserARN           string           `json:"user_arn"`
+	OldKeyID          string           `json:"old_key_id"`
+	NewKeyID          string           `json:"new_key_id"`
+	RotatedAt         *time.Time       `json:"rotated_at"`
+	OldKey            OldKeyKnownState `json:"old_key"`
+	NewKeyInUse       bool             `json:"new_key_in_use"`
+	NewKeyFirstUseAt  *time.Time       `json:"new_key_first_use_at"`
+	NewKeyEvidence    []string         `json:"new_key_evidence_ids"`
+	SwitchConfirmed   bool             `json:"switch_confirmed"`
+	OldKeyAfterSwitch []string         `json:"old_key_success_after_switch_ids"`
+	// OldKeyStillUsed: the old key's last success is not before the new
+	// key's last success (DECISION F1-5).
+	OldKeyStillUsed bool                 `json:"old_key_still_used"`
+	Deactivation    *OldKeyDeactivation  `json:"deactivation"`
+	OldKeyAfterStop []string             `json:"old_key_success_after_deactivation_ids"`
+	Coverage        []string             `json:"coverage_ids"`
+	Deactivate      OldKeyOffer          `json:"deactivate"`
+	Delete          OldKeyOffer          `json:"delete"`
+	Timers          bool                 `json:"timers"`
+	Reactivation    string               `json:"reactivation"`
+	steps           []remediationStepRow `json:"-"`
+	connectorID     *uuid.UUID
+	planHash        string
+	requestedBy     uuid.UUID
 }
 
 // oldKeyStatusTx computes the status from the database alone (no AWS call):
@@ -290,18 +293,31 @@ func oldKeyStatusTx(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (*OldKeyStatus
 				return nil, err
 			}
 			st.OldKeyAfterSwitch = old
+			// DECISION F1-5: switched = since the old key's last success
+			// (after the handover) the new key has succeeded, with CloudTrail
+			// received past that success. A consumer that went back to the
+			// old key turns it unconfirmed again.
+			newLast, err := keyLastSuccess(tx, ws, st.NewKeyID, *st.RotatedAt)
+			if err != nil {
+				return nil, err
+			}
+			oldLast, err := keyLastSuccess(tx, ws, st.OldKeyID, *st.RotatedAt)
+			if err != nil {
+				return nil, err
+			}
+			st.OldKeyStillUsed = oldLast != nil && newLast != nil && !oldLast.Before(*newLast)
 			covered := false
-			if r.ConnectorID != nil {
-				ok, src, err := containEvidenceCovers(tx, ws, *r.ConnectorID, *first)
+			if r.ConnectorID != nil && newLast != nil {
+				ok, src, err := containEvidenceCovers(tx, ws, *r.ConnectorID, *newLast)
 				if err != nil {
 					return nil, err
 				}
 				if ok {
 					covered = true
-					st.Coverage = append(st.Coverage, "coverage:"+src+"@"+first.UTC().Format(time.RFC3339))
+					st.Coverage = append(st.Coverage, "coverage:"+src+"@"+newLast.UTC().Format(time.RFC3339))
 				}
 			}
-			st.SwitchConfirmed = len(old) == 0 && covered
+			st.SwitchConfirmed = !st.OldKeyStillUsed && covered
 		}
 	}
 	deactCovered := false
@@ -346,8 +362,8 @@ func oldKeyStatusTx(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (*OldKeyStatus
 		switch {
 		case st.OldKey.State == "inactive" || st.OldKey.State == "deleted":
 			refuse(&st.Deactivate, RemCodeOldKeyAlreadyInactive, "The old key is already "+st.OldKey.State+" ("+st.OldKey.Source+").")
-		case st.NewKeyInUse && len(st.OldKeyAfterSwitch) > 0:
-			refuse(&st.Deactivate, RemCodeOldKeyStillUsed, "A call signed by the old key succeeded after the new key's first use: a consumer has not switched.")
+		case st.NewKeyInUse && st.OldKeyStillUsed:
+			refuse(&st.Deactivate, RemCodeOldKeyStillUsed, "The latest successful call is signed by the old key: a consumer has not switched to the new key.")
 		case st.NewKeyInUse && !st.SwitchConfirmed:
 			refuse(&st.Deactivate, RemCodeEvidenceNotReceived, "CloudTrail has not been received past the new key's first use; the switch cannot be confirmed yet.")
 		}
@@ -855,4 +871,22 @@ func (s *RemediationService) runApprovedHeldSteps(ctx context.Context, ws uuid.U
 func closeLeakedKeysTx(tx *gorm.DB, ws, remediationID uuid.UUID, at time.Time) error {
 	return tx.Exec(`UPDATE agent_leaked_key SET state = 'closed', closed_at = ?, closed_reason = 'the old key was deleted', updated_at = now()
 	    WHERE workspace_id = ? AND remediation_id = ? AND state = 'open'`, at, ws, remediationID).Error
+}
+
+// keyLastSuccess is the time of the newest successful call signed by key at
+// or after since (nil: none).
+func keyLastSuccess(tx *gorm.DB, ws uuid.UUID, key string, since time.Time) (*time.Time, error) {
+	if key == "" {
+		return nil, nil
+	}
+	var ts []time.Time
+	if err := tx.Raw(`SELECT event_time FROM agent_evidence_event WHERE workspace_id = ? AND access_key_id = ? AND outcome = 'success'
+	    AND event_time >= ? ORDER BY event_time DESC LIMIT 1`, ws, key, since.UTC()).Scan(&ts).Error; err != nil {
+		return nil, err
+	}
+	if len(ts) == 0 {
+		return nil, nil
+	}
+	t := ts[0].UTC()
+	return &t, nil
 }
