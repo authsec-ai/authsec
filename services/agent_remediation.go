@@ -590,6 +590,9 @@ type remPlan struct {
 	mode, modeReason    string
 	iacSourceID         *uuid.UUID
 	previousFingerprint string
+	// keyRotationOptIn: the user to rotate is tagged authsec:key-rotation=true
+	// (DECISION F3-4).
+	keyRotationOptIn bool
 }
 
 // remIdentity is a cloud_identity row.
@@ -982,6 +985,7 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 			return GovNotFound()
 		}
 		p.targetKind = "iam_user"
+		p.keyRotationOptIn = keyRotationOptedIn(id)
 		if detailString(p.detail, "access_key_id") == "" {
 			return GovBadParam("target.detail.access_key_id", "target.detail.access_key_id is required: the key to replace.")
 		}
@@ -1626,6 +1630,13 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 			p.notes = append(p.notes, "Name a Secrets Manager secret (tagged "+awsdiscovery.RemediationKeyHandoverTag+"=true) as handover_secret_arn: "+
 				"AuthSec hands a new key over only through a secret store, never in a response.")
 		}
+		if !p.keyRotationOptIn && p.forcePrepared == "" {
+			// DECISION F3-4: the remediation role creates keys only for users
+			// the customer opted in.
+			p.forcePrepared = RemReasonKeyRotationNotEnabled
+			p.notes = append(p.notes, "Tag the user "+awsdiscovery.RemediationKeyRotationTag+"=true to let AuthSec create its new key "+
+				"(the remediation role creates keys only for users you opted in); AuthSec sees the tag after the next discovery scan.")
+		}
 		rot := awsremediate.RotateKeyStep(pr, old, handover, keys)
 		rot.Before["grace_hours"] = grace
 		p.steps = append(p.steps, rot, awsremediate.DeactivateKeyStep(pr, old, nil))
@@ -1830,6 +1841,7 @@ func (s *RemediationService) decideMode(ctx context.Context, ws uuid.UUID, p *re
 		return nil
 	}
 	p.mode = RemediationModeWrite
+	leastPrivilegeMode(ctx, remReader(ctx, ws, p.connectorID), p, b)
 	exposureFixMode(p, b)
 	return nil
 }

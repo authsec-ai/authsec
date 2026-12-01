@@ -136,6 +136,16 @@ func (s *RemediationService) ApplyRevision(ctx context.Context, ws, id, actor uu
 		if r.State != RemediationDraft && r.State != RemediationFailed {
 			return govConflict(RemCodeState, "Only a draft (or failed) remediation can be applied.", map[string]any{"state": r.State})
 		}
+		// DECISION F3-5: a write planned before the remediation role became
+		// removal-only, with a step the role may no longer make.
+		planned, err := readRemediationSteps(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		if why := remReplanReason(planned); why != "" {
+			return govConflict(RemCodeReplan, "This remediation was planned as a write AuthSec no longer makes ("+why+
+				"). Cancel it and create it again: it becomes a prepared change.", nil)
+		}
 		if r.State == RemediationFailed {
 			if err := tx.Exec(`UPDATE agent_remediation_step SET state = 'pending', error = '', updated_at = now()
 			    WHERE workspace_id = ? AND remediation_id = ? AND state = 'failed'`, ws, id).Error; err != nil {

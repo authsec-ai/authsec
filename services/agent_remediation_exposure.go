@@ -34,7 +34,11 @@ import (
 //	cognito_set_identity_pool_roles  identity pool ARN, detail.roles
 //	                                 {authenticated?, unauthenticated?}: the
 //	                                 roles after the change (one left out is
-//	                                 removed); role mappings are kept.
+//	                                 removed); role mappings are kept. ALWAYS
+//	                                 a prepared change since template
+//	                                 2026-12-01 (DECISION F3-3: it needs
+//	                                 iam:PassRole, which IAM cannot limit to
+//	                                 the pool's own roles).
 //	s3_block_public_access           bucket ARN; every Block Public Access
 //	                                 flag of the bucket on.
 //	iam_delete_user                  IAM user ARN (a user an attacker
@@ -77,8 +81,9 @@ var exposureFixKinds = []string{RemediationCognitoSignUp, RemediationCognitoUnau
 
 func init() {
 	RemediationKinds = append(RemediationKinds, exposureFixKinds...)
-	RemediationWriters["aws"] = RemediationWriters["aws"] + "; exposure fixes (Cognito sign-up and identity pools, S3 Block Public Access) " +
-		"need remediation template " + awsdiscovery.ExposureFixTemplateVersion + "; deleting an IAM user is always a prepared change approved by a second person"
+	RemediationWriters["aws"] = RemediationWriters["aws"] + "; exposure fixes (Cognito sign-up off, identity pool guests off, S3 Block Public Access) " +
+		"need remediation template " + awsdiscovery.ExposureFixTemplateVersion + "; changing an identity pool's roles is always a prepared change; " +
+		"deleting an IAM user is always a prepared change approved by a second person"
 	registerPendingChangeKind(PendingChangeKindPreparedApprv, applyPreparedApproval)
 }
 
