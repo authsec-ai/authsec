@@ -86,3 +86,29 @@ func TestF4RedirectAllowlistsTakeTheConsole(t *testing.T) {
 }
 
 var _ = context.Background
+
+// Approval links carry release=<request id> (REVIEW-pr114 §2 "Links").
+func TestF4ReleaseApprovalLink(t *testing.T) {
+	prev := config.AppConfig
+	config.AppConfig = &config.Config{BaseURL: "https://app.authsec.test"}
+	t.Cleanup(func() { config.AppConfig = prev })
+	ws, cid, rid := uuid.New(), uuid.New(), uuid.New()
+	t.Setenv(IGAUIOriginEnv, "https://iga.authsec.test")
+	got := ReleaseApprovalConsoleLink(ws, cid, rid)
+	want := "https://iga.authsec.test/agent-runtime/containments/" + cid.String() + "?release=" + rid.String() + "&ws=" + ws.String()
+	if got != want {
+		t.Fatalf("console: %q, want %q", got, want)
+	}
+	t.Setenv(IGAUIOriginEnv, "")
+	if got := ReleaseApprovalConsoleLink(ws, cid, rid); got != "https://app.authsec.test/iga/agent-runtime/containments/"+cid.String()+"?release="+rid.String()+"&ws="+ws.String() {
+		t.Fatalf("fallback: %q", got)
+	}
+	if ReleaseApprovalConsoleLink(ws, uuid.Nil, rid) != "" {
+		t.Fatal("a link without a containment")
+	}
+	pid := cid
+	if approvalConsoleLink(ws, approvalRow{Kind: ApprovalKindContainmentRelease, ID: rid, ParentID: &pid}) == "" ||
+		approvalConsoleLink(ws, approvalRow{Kind: ApprovalKindPendingChange, ID: rid}) != "" {
+		t.Fatal("only release requests carry a console link")
+	}
+}

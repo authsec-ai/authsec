@@ -192,6 +192,33 @@ type ApprovalLinks struct {
 	Approve string `json:"approve,omitempty"`
 	Reject  string `json:"reject,omitempty"`
 	Review  string `json:"review,omitempty"`
+	// Console is the absolute console page of the item (ConsoleLink, with
+	// ws=): for a containment release request, the containment's page with
+	// release=<request id> so the page opens that request (SPEC §5.4 item 4;
+	// SecOps review fix F4). "" for kinds without a page, or without an origin.
+	Console string `json:"console,omitempty"`
+}
+
+// ReleaseRequestParam names the release request on a containment's console
+// page.
+const ReleaseRequestParam = "release"
+
+// ReleaseApprovalConsoleLink is the console page that answers a containment
+// release request: the containment's page with release=<request id> and
+// ws=<workspace> ("" without a console origin).
+func ReleaseApprovalConsoleLink(ws, containmentID, requestID uuid.UUID) string {
+	if containmentID == uuid.Nil || requestID == uuid.Nil {
+		return ""
+	}
+	return ConsoleLink(ws, "/iga/agent-runtime/containments/"+containmentID.String()+"?"+ReleaseRequestParam+"="+requestID.String())
+}
+
+// approvalConsoleLink is an item's console page (release requests only).
+func approvalConsoleLink(ws uuid.UUID, r approvalRow) string {
+	if r.Kind != ApprovalKindContainmentRelease || r.ParentID == nil {
+		return ""
+	}
+	return ReleaseApprovalConsoleLink(ws, *r.ParentID, r.ID)
 }
 
 // ApprovalItem is a pending second-person request in the inbox.
@@ -299,7 +326,8 @@ func (s *ApprovalsService) Pending(ctx context.Context, ws uuid.UUID, kind strin
 		out = append(out, ApprovalItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ExpiresAt: utcPtr(r.ExpiresAt),
 			ContainmentID: r.ParentID, CaseID: r.CaseID,
-			Links: ApprovalLinks{Approve: approvalLink(spec.approve, r.ID, r.ParentID), Reject: approvalLink(spec.reject, r.ID, r.ParentID)}})
+			Links: ApprovalLinks{Approve: approvalLink(spec.approve, r.ID, r.ParentID), Reject: approvalLink(spec.reject, r.ID, r.ParentID),
+				Console: approvalConsoleLink(ws, r)}})
 	}
 	return out, nil
 }
@@ -343,7 +371,7 @@ func (s *ApprovalsService) Reviews(ctx context.Context, ws uuid.UUID, kind strin
 		out = append(out, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ReviewDueAt: r.ReviewDueAt.UTC(), Overdue: overdue,
 			ContainmentID: r.ParentID, CaseID: r.CaseID,
-			Links: ApprovalLinks{Review: ApprovalReviewLink(r.Kind, r.ID)}})
+			Links: ApprovalLinks{Review: ApprovalReviewLink(r.Kind, r.ID), Console: approvalConsoleLink(ws, r)}})
 	}
 	return out, nil
 }
