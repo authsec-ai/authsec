@@ -15,6 +15,7 @@
 package awsremediate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,14 +39,18 @@ const (
 	// the customer's handover secret in one step: the secret is never kept.
 	OpRotateAccessKey     = "rotate_access_key"
 	OpDeactivateAccessKey = "deactivate_access_key"
-	OpRotateSecret        = "rotate_secret"
+	// OpDeleteAccessKey deletes an access key that is already Inactive
+	// (SecOps F1: the close of a key workflow, an explicit second-person
+	// step; never on a timer).
+	OpDeleteAccessKey = "delete_access_key"
+	OpRotateSecret    = "rotate_secret"
 )
 
 // IsAWSOp reports whether op is a step this package applies.
 func IsAWSOp(op string) bool {
 	switch op {
 	case OpDetachPolicy, OpAttachPolicy, OpCreatePolicy, OpPutInlinePolicy, OpDeleteInlinePolicy,
-		OpCreatePolicyVersion, OpDeletePolicyVersion, OpRotateAccessKey, OpDeactivateAccessKey, OpRotateSecret:
+		OpCreatePolicyVersion, OpDeletePolicyVersion, OpRotateAccessKey, OpDeactivateAccessKey, OpDeleteAccessKey, OpRotateSecret:
 		return true
 	}
 	return IsExposureOp(op)
@@ -154,6 +159,8 @@ func EventOf(op, principalKind string) (source, name string) {
 		return SourceIAM, "CreateAccessKey"
 	case OpDeactivateAccessKey:
 		return SourceIAM, "UpdateAccessKey"
+	case OpDeleteAccessKey:
+		return SourceIAM, "DeleteAccessKey"
 	case OpRotateSecret:
 		return SourceSecrets, "RotateSecret"
 	}
@@ -277,13 +284,53 @@ func RotateKeyStep(user Principal, oldKeyID, handoverSecretARN string, keys []Ac
 		principalFields(user, map[string]any{"handover_secret_arn": handoverSecretARN, "new_key_active": true}))
 }
 
-// DeactivateKeyStep deactivates user's key keyID once due.
-func DeactivateKeyStep(user Principal, keyID string, due *time.Time) Step {
-	st := newStep(OpDeactivateAccessKey, user.ARN, PrincipalUser,
-		principalFields(user, map[string]any{"key_id": keyID, "active": true}),
+// DeactivateKeyStep deactivates user's key keyID; active is the key's state
+// when the step was planned. It is never scheduled: Step.DueAt stays nil
+// (SecOps F1, DECISION F1-1; rows written before F1 may carry one, and the
+// executor refuses to run them by time).
+func DeactivateKeyStep(user Principal, keyID string, active bool) Step {
+	return newStep(OpDeactivateAccessKey, user.ARN, PrincipalUser,
+		principalFields(user, map[string]any{"key_id": keyID, "active": active}),
 		principalFields(user, map[string]any{"key_id": keyID, "active": false}))
-	st.DueAt = due
-	return st
+}
+
+// DeleteKeyStep deletes user's key keyID, which must be Inactive when the
+// step runs (Check refuses an Active key).
+func DeleteKeyStep(user Principal, keyID string) Step {
+	return newStep(OpDeleteAccessKey, user.ARN, PrincipalUser,
+		principalFields(user, map[string]any{"key_id": keyID, "exists": true, "active": false}),
+		principalFields(user, map[string]any{"key_id": keyID, "exists": false}))
+}
+
+// ErrKeyReactivation refuses any write that would set an access key Active
+// again (SPEC-authsec-iga-backend §7.1: a stopped or replaced key may have
+// leaked; its recovery is a new key, never the old one). It is returned
+// before AWS is called.
+var ErrKeyReactivation = &StepError{Code: CodeKeyReactivation,
+	Message: "AuthSec never reactivates an access key: issue a new key to the owner (rotate) instead"}
+
+// RefuseReactivation wraps an account so that UpdateAccessKey with
+// active=true is refused (ErrKeyReactivation) without calling AWS. Every
+// account the remediation executor writes through is wrapped (services),
+// and the live writer refuses it as well.
+func RefuseReactivation(a Account) Account {
+	if a == nil {
+		return nil
+	}
+	if _, ok := a.(noReactivation); ok {
+		return a
+	}
+	return noReactivation{a}
+}
+
+type noReactivation struct{ Account }
+
+// UpdateAccessKey only ever deactivates.
+func (n noReactivation) UpdateAccessKey(ctx context.Context, userName, keyID string, active bool) error {
+	if active {
+		return ErrKeyReactivation
+	}
+	return n.Account.UpdateAccessKey(ctx, userName, keyID, false)
 }
 
 // RotateSecretStep starts the configured rotation of a secret.

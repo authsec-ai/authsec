@@ -266,12 +266,14 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 	claimed := false
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		var ids []uuid.UUID
+		// An applied (or proven) remediation is claimed only to refuse a
+		// step written before F1 to run by time ('waiting'): it is held.
 		if err := tx.Raw(`UPDATE agent_remediation SET lease_until = ?
 		    WHERE workspace_id = ? AND id = ? AND (lease_until IS NULL OR lease_until < ?)
-		      AND (state = 'applying' OR (state = 'applied' AND EXISTS (SELECT 1 FROM agent_remediation_step st
+		      AND (state = 'applying' OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st
 		            WHERE st.workspace_id = agent_remediation.workspace_id AND st.remediation_id = agent_remediation.id
-		              AND st.state = 'waiting' AND st.due_at <= ?)))
-		    RETURNING id`, now.Add(remediationLease), ws, id, now, now).Scan(&ids).Error; err != nil {
+		              AND st.state = 'waiting')))
+		    RETURNING id`, now.Add(remediationLease), ws, id, now).Scan(&ids).Error; err != nil {
 			return err
 		}
 		if len(ids) == 0 {
@@ -293,13 +295,14 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			return tx.Exec(`UPDATE agent_remediation SET lease_until = NULL WHERE workspace_id = ? AND id = ?`, ws, id).Error
 		})
 	}()
-	deferredOnly := r.State == RemediationApplied
+	deferredOnly := r.State == RemediationApplied || r.State == RemediationProven
 
-	// Open the account only when an AWS step will run.
+	// Open the account only when an AWS step will run. A 'waiting' step
+	// never runs (DECISION F1-2), and a held one only on request.
 	var acct awsremediate.Account
 	needAWS := false
 	for _, st := range steps {
-		if awsremediate.IsAWSOp(st.Op) && (st.State == "pending" || (st.State == "waiting" && st.DueAt != nil && !st.DueAt.After(now))) {
+		if awsremediate.IsAWSOp(st.Op) && st.State == "pending" && !deferredOnly && !remHeldByKind(r.Kind, st.Op) {
 			needAWS = true
 		}
 	}
@@ -316,46 +319,39 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			}
 			return s.fail(ctx, ws, id, 0, code, msg)
 		}
-		acct = a
+		// Never reactivate a key, whatever a step says (§7.1).
+		acct = awsremediate.RefuseReactivation(a)
 	}
 	eng := &awsremediate.Engine{A: acct}
 	actor := r.RequestedBy
 	if r.ApprovedBy != nil {
 		actor = *r.ApprovedBy
 	}
-	var rotatedAt *time.Time
-	grace := remediationDefaultGraceHours
-	ranDeferred := 0
+	refused := 0
 	for _, row := range steps {
 		st := row.step()
 		switch row.State {
-		case "applied", "skipped", "asked":
-			if row.Op == awsremediate.OpRotateAccessKey && row.State == "applied" {
-				rotatedAt = row.AppliedAt
-				if g, ok := detailInt(st.Before, "grace_hours", grace); ok {
-					grace = g
-				}
-			}
-			continue
 		case "waiting":
-			if row.DueAt != nil && row.DueAt.After(now) {
-				continue
+			// DECISION F1-2: nothing runs by time alone. A step scheduled
+			// before F1 (a rotation's old-key deactivation after its
+			// grace) is refused and held for an explicit action.
+			if err := s.refuseTimedStep(ctx, ws, r, row); err != nil {
+				return err
 			}
+			refused++
+			continue
 		case "pending":
 			if deferredOnly {
 				continue
 			}
 		default:
+			// applied, skipped, asked, held, in_flight, failed
 			continue
 		}
-		// The old key is deactivated only after its grace: the first run
-		// schedules it.
-		if r.Kind == RemediationRotateIAMKey && row.Op == awsremediate.OpDeactivateAccessKey && row.State == "pending" {
-			if rotatedAt == nil {
-				return s.fail(ctx, ws, id, row.Seq, "out_of_order", "The new key was not handed over; the old key stays active.")
-			}
-			due := rotatedAt.Add(time.Duration(grace) * time.Hour)
-			if err := s.updateStep(ctx, ws, id, row.Seq, "waiting", nil, nil, "", &due, nil); err != nil {
+		// A rotation's old-key deactivation or deletion planned before F1
+		// as 'pending' is held now, never run with the rotation.
+		if remHeldByKind(r.Kind, row.Op) {
+			if err := s.updateStep(ctx, ws, id, row.Seq, RemStepHeld, nil, nil, "", nil, nil); err != nil {
 				return err
 			}
 			continue
@@ -381,29 +377,17 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			if err := s.updateStep(ctx, ws, id, row.Seq, "applied", st.After, rb, "", nil, &at); err != nil {
 				return err
 			}
-			if row.Op == awsremediate.OpRotateAccessKey {
-				rotatedAt = &at
-				if g, ok := detailInt(st.Before, "grace_hours", grace); ok {
-					grace = g
-				}
-			}
-			if row.State == "waiting" {
-				ranDeferred++
-			}
 			continue
 		}
 		if err := s.runAuthSecStep(ctx, ws, r, row, st, actor); err != nil {
 			return s.fail(ctx, ws, id, row.Seq, "step_failed", err.Error())
 		}
 	}
-	// Applied: every step applied, skipped, asked or waiting.
+	// Applied: every step applied, skipped, asked or held.
 	err = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if deferredOnly {
-			if ranDeferred == 0 {
-				return nil
-			}
-			return appendGovEvent(tx, ws, GovEventRemediationStepApplied, models.GovActorSystem, "remediation", govEventRefs{},
-				map[string]any{"remediation_id": id, "steps": ranDeferred})
+			_ = refused
+			return nil
 		}
 		if err := tx.Exec(`UPDATE agent_remediation SET state = 'applied', state_reason = '', error = '', applied_at = COALESCE(applied_at, ?),
 		        updated_at = now() WHERE workspace_id = ? AND id = ? AND state = 'applying'`, s.now().UTC(), ws, id).Error; err != nil {
@@ -605,9 +589,9 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 		return tx.Raw(`SELECT id, state FROM agent_remediation r WHERE workspace_id = ?
 		    AND (state IN ('applying', 'pr_open')
 		      OR (state IN ('applied', 'pr_merged', 'prepared') AND updated_at > ?)
-		      OR (state = 'applied' AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
-		            AND st.remediation_id = r.id AND st.state = 'waiting' AND st.due_at <= ?)))
-		    ORDER BY updated_at LIMIT 100`, ws, now.Add(-7*24*time.Hour), now).Scan(&rows).Error
+		      OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
+		            AND st.remediation_id = r.id AND st.state = 'waiting')))
+		    ORDER BY updated_at LIMIT 100`, ws, now.Add(-7*24*time.Hour)).Scan(&rows).Error
 	}); err != nil {
 		return err
 	}
@@ -618,7 +602,8 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 			err = s.Execute(ctx, ws, r.ID)
 		case RemediationPROpen:
 			err = s.SyncPR(ctx, ws, r.ID)
-		case RemediationApplied:
+		case RemediationApplied, RemediationProven:
+			// Execute only refuses time-scheduled steps here (F1-2).
 			if err = s.Execute(ctx, ws, r.ID); err == nil {
 				_, err = s.Proof(ctx, ws, r.ID)
 			}
@@ -629,6 +614,8 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 			log.Printf("[remediation] workspace %s remediation %s: %v", ws, r.ID, err)
 		}
 	}
+	// An approved old-key deletion the process did not run (SecOps F1).
+	s.runApprovedHeldSteps(ctx, ws)
 	return nil
 }
 

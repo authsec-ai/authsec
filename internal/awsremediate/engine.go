@@ -116,6 +116,10 @@ const (
 	CodeKeyLimit      = "access_key_limit"
 	CodeHandover      = "handover_failed"
 	CodeFailed        = "aws_error"
+	// CodeKeyActive: a key to delete is still Active (deactivate it first).
+	CodeKeyActive = "access_key_active"
+	// CodeKeyReactivation: a write would reactivate a key (never done).
+	CodeKeyReactivation = "key_reactivation_refused"
 )
 
 // StepError is a refused or failed step.
@@ -257,6 +261,20 @@ func (e *Engine) Check(ctx context.Context, st *Step) error {
 			}
 		}
 		return stepErr(CodeTargetChanged, "the key %s no longer exists", str(b, "key_id"))
+	case OpDeleteAccessKey:
+		keys, err := e.A.ListAccessKeys(ctx, p.Name)
+		if err != nil {
+			return writeErr("list access keys", err)
+		}
+		for _, k := range keys {
+			if k.ID == str(b, "key_id") {
+				if k.Active {
+					return stepErr(CodeKeyActive, "the key %s is Active: deactivate it before deleting it", k.ID)
+				}
+				return nil
+			}
+		}
+		return stepErr(CodeTargetChanged, "the key %s no longer exists", str(b, "key_id"))
 	case OpRotateSecret:
 		info, err := e.A.DescribeSecret(ctx, st.Target)
 		if err != nil {
@@ -330,6 +348,8 @@ func (e *Engine) Apply(ctx context.Context, st *Step) (map[string]any, error) {
 		return map[string]any{"new_key_id": key.ID, "handover_version_id": ver}, nil
 	case OpDeactivateAccessKey:
 		return nil, writeErr("UpdateAccessKey", e.A.UpdateAccessKey(ctx, p.Name, str(a, "key_id"), false))
+	case OpDeleteAccessKey:
+		return nil, writeErr("DeleteAccessKey", e.A.DeleteAccessKey(ctx, p.Name, str(a, "key_id")))
 	case OpRotateSecret:
 		v, err := e.A.RotateSecret(ctx, st.Target)
 		if err != nil {
@@ -425,6 +445,19 @@ func Readback(ctx context.Context, r Reader, st *Step) (bool, map[string]any, er
 		}
 		// A deactivated key that was deleted meanwhile is also not usable.
 		return st.Op == OpDeactivateAccessKey, obs, nil
+	case OpDeleteAccessKey:
+		keys, err := r.ListAccessKeys(ctx, p.Name)
+		if err != nil {
+			return false, obs, err
+		}
+		ks := make([]any, 0, len(keys))
+		gone := true
+		for _, k := range keys {
+			ks = append(ks, map[string]any{"id": k.ID, "active": k.Active})
+			gone = gone && k.ID != str(a, "key_id")
+		}
+		obs["keys"], obs["exists"] = ks, !gone
+		return gone, obs, nil
 	case OpRotateSecret:
 		info, err := r.DescribeSecret(ctx, st.Target)
 		if err != nil {
@@ -528,12 +561,15 @@ func Prepare(st Step) Prepared {
 			"aws secretsmanager put-secret-value --secret-id %s --secret-string file:///dev/stdin",
 			shq(p.Name), shq(nonEmpty(str(a, "handover_secret_arn"), "<your-handover-secret>")))}
 	case OpDeactivateAccessKey:
-		out.Description = fmt.Sprintf("After every consumer reads the new key, deactivate the old key %s of user %s", str(a, "key_id"), p.Name)
+		out.Description = fmt.Sprintf("Once every consumer uses the new key (AuthSec shows when it sees the switch), deactivate the old key %s of user %s. Never reactivate it.",
+			str(a, "key_id"), p.Name)
 		out.Params = map[string]any{"user_name": p.Name, "access_key_id": str(a, "key_id"), "status": "Inactive"}
 		out.CLI = []string{fmt.Sprintf("aws iam update-access-key --user-name %s --access-key-id %s --status Inactive", shq(p.Name), shq(str(a, "key_id")))}
-		if st.DueAt != nil {
-			out.NotBefore = st.DueAt.UTC().Format(time.RFC3339)
-		}
+	case OpDeleteAccessKey:
+		out.Description = fmt.Sprintf("After the old key %s of user %s has stayed Inactive with no successful use, delete it (a second person approves)",
+			str(a, "key_id"), p.Name)
+		out.Params = map[string]any{"user_name": p.Name, "access_key_id": str(a, "key_id")}
+		out.CLI = []string{fmt.Sprintf("aws iam delete-access-key --user-name %s --access-key-id %s", shq(p.Name), shq(str(a, "key_id")))}
 	case OpRotateSecret:
 		out.Params = map[string]any{"secret_id": st.Target}
 		region := ARNRegion(st.Target)
