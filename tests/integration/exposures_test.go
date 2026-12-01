@@ -577,6 +577,34 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 		t.Fatalf("s3 proof %v", p)
 	}
 
+	// F3 (DECISION F3-3): changing an identity pool's roles is a prepared
+	// change on every stack (it needs iam:PassRole); turning guests off is
+	// a write.
+	ipool := x.AddIdentityPool("us-east-1", "us-east-1:2222", true, map[string]string{
+		"authenticated": x.RoleARN("Auth"), "unauthenticated": x.RoleARN("Guest")})
+	arExec(t, db, `INSERT INTO cloud_cognito_identity_pool (workspace_id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated)
+		VALUES (?, ?, ?, 'us-east-1', 'us-east-1:2222', ?, 'pool', true)`, w.ws, w.conn, w.account, ipool.ARN)
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoSetRoles,
+		"reason": "guests get a wide role", "target": map[string]any{"provider": "aws", "ref": ipool.ARN,
+			"detail": map[string]any{"roles": map[string]any{"authenticated": x.RoleARN("Auth")}}}})
+	if code != 200 || remData(body)["mode"] != "prepared" || remData(body)["mode_reason"] != services.RemReasonGrantingWrite {
+		t.Fatalf("set roles: %d %v", code, body)
+	}
+	if code, body := api.as(w.ws, w.requester, w.requesterM).do("POST", "/remediations/"+remData(body)["id"].(string)+"/apply", nil); code != 409 {
+		t.Fatalf("apply a prepared role change: %d %v", code, body)
+	}
+	if x.Count("cognito-identity:SetIdentityPoolRoles") != 0 || x.Count("iam:PassRole") != 0 || len(ipool.Roles) != 2 {
+		t.Fatal("AuthSec changed an identity pool's roles")
+	}
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth,
+		"reason": "guests", "target": map[string]any{"provider": "aws", "ref": ipool.ARN}})
+	if code != 200 || remData(body)["mode"] != "write" {
+		t.Fatalf("guests off: %d %v", code, body)
+	}
+	if got := expApply(t, api, db, w, remData(body)["id"].(string)); got["state"] != "applied" || ipool.AllowUnauthenticated {
+		t.Fatalf("guests off apply %v", got["state"])
+	}
+
 	// IAM user deletion: prepared only; a second person approves; AuthSec
 	// never deletes.
 	x.Users["bot-expf"] = &awsremediate.IAMUserState{Name: "bot-expf", Exists: true, Keys: []awsremediate.AccessKey{{ID: "AKIAINTRUDER0000001", Active: true}}}

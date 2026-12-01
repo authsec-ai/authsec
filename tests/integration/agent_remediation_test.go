@@ -30,6 +30,7 @@ import (
 	"gorm.io/gorm"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
 	"github.com/authsec-ai/authsec/internal/awsremediate/remediatetest"
 	"github.com/authsec-ai/authsec/internal/iacpr"
@@ -429,7 +430,7 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 	remInstall(t, db, w.fake, &now)
 	w.fake.Now = func() time.Time { return now } // the account's clock is the test's (event times)
 	user := strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/")
-	u := w.fake.AddUser(user, nil, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
+	u := w.fake.AddUser(user, map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
 	sec := w.fake.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
 	// Without a handover secret: prepared.
@@ -439,6 +440,16 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 		t.Fatalf("no handover: %v", r)
 	}
 	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	// F3: a user the customer has not opted in (authsec:key-rotation=true):
+	// prepared, and nothing is written.
+	_, body = api.do("POST", "/remediations", map[string]any{"kind": "rotate_iam_key", "reason": "key leaked",
+		"target": map[string]any{"ref": w.userARN, "detail": map[string]any{"access_key_id": "AKIAOLDKEY0000000001",
+			"handover_secret_arn": sec.ARN}}})
+	if r := remData(body); r["mode"] != "prepared" || r["mode_reason"] != services.RemReasonKeyRotationNotEnabled {
+		t.Fatalf("not opted in: %v", r)
+	}
+	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	arExec(t, db, `UPDATE cloud_identity SET attrs = attrs || '{"tags":{"authsec:key-rotation":"true"}}'::jsonb WHERE id = ?`, w.userIdentity)
 	_, body = api.do("POST", "/remediations", map[string]any{"kind": "rotate_iam_key", "reason": "key leaked",
 		"target": map[string]any{"ref": w.userARN, "detail": map[string]any{"access_key_id": "AKIAOLDKEY0000000001",
 			"handover_secret_arn": sec.ARN, "grace_hours": 2}}})
@@ -616,17 +627,34 @@ func TestRemediationRetireAgent(t *testing.T) {
 	w := remSeed(t, db, "ret", true)
 	arExec(t, db, `DELETE FROM role_permissions WHERE role_id = (SELECT role_id FROM workspace_memberships WHERE id = ?)`, w.approverM)
 	remInstall(t, db, w.fake, nil)
-	w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
+	role := w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
 	u := w.fake.AddUser(strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/"), nil, awsremediate.AccessKey{ID: "AKIARETIRE0000000001", Active: true})
 	agent := uuid.New()
 	arExec(t, db, `INSERT INTO agent (id, workspace_id, display_name, kind) VALUES (?, ?, 'old bot', 'iga')`, agent, w.ws)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
-	code, body := api.do("POST", "/remediations", map[string]any{"kind": "retire_agent", "reason": "decommissioned",
-		"target": map[string]any{"provider": "authsec", "ref": agent.String(), "detail": map[string]any{"identity_arns": []string{w.roleARN, w.userARN}}}})
-	if code != 200 {
+	retire := map[string]any{"kind": "retire_agent", "reason": "decommissioned",
+		"target": map[string]any{"provider": "authsec", "ref": agent.String(), "detail": map[string]any{"identity_arns": []string{w.roleARN, w.userARN}}}}
+	// F3: the binding's stack predates the deny-all policy: prepared (its
+	// prepared change still creates and attaches a deny, for a person).
+	code, body := api.do("POST", "/remediations", retire)
+	if code != 200 || remData(body)["mode"] != "prepared" || remData(body)["mode_reason"] != services.RemReasonTemplateOutdated {
+		t.Fatalf("old stack: %d %v", code, body)
+	}
+	if prep, _ := json.Marshal(remData(body)["prepared"]); !strings.Contains(string(prep), "create-policy") {
+		t.Fatalf("old stack prepared change %s", prep)
+	}
+	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	arExec(t, db, `UPDATE cloud_remediation_binding SET template_version = ? WHERE workspace_id = ?`, awsdiscovery.LeastPrivilegeTemplateVersion, w.ws)
+	code, body = api.do("POST", "/remediations", retire)
+	if code != 200 || remData(body)["mode"] != "write" {
 		t.Fatalf("create: %d %v", code, body)
 	}
 	id := remData(body)["id"].(string)
+	for _, s := range remData(body)["steps"].([]any) {
+		if op := s.(map[string]any)["op"]; op == awsremediate.OpCreatePolicy {
+			t.Fatalf("a retire on the least-privilege stack creates a policy: %v", s)
+		}
+	}
 	if code, body := api.do("POST", "/remediations/"+id+"/apply", nil); code != 200 {
 		t.Fatalf("apply: %d %v", code, body)
 	}
@@ -638,8 +666,11 @@ func TestRemediationRetireAgent(t *testing.T) {
 	if u.Keys[0].Active {
 		t.Fatal("key still active")
 	}
-	if w.fake.Count("iam:AttachRolePolicy") != 1 || w.fake.Count("iam:AttachUserPolicy") != 1 {
+	if w.fake.Count("iam:AttachRolePolicy") != 1 || w.fake.Count("iam:AttachUserPolicy") != 1 || w.fake.Count("iam:CreatePolicy") != 0 {
 		t.Fatalf("deny not attached to both identities: %v", w.fake.Calls)
+	}
+	if len(role.Attached) != 1 || role.Attached[0] != w.fake.RetireDenyARN() {
+		t.Fatalf("the role holds %v, want the stack's deny-all policy", role.Attached)
 	}
 	var state string
 	db.Raw(`SELECT state FROM agent WHERE workspace_id = ? AND id = ?`, w.ws, agent).Scan(&state)
@@ -716,9 +747,19 @@ func TestRemediationRevertSnapshot(t *testing.T) {
 		t.Fatalf("collateral %v", loses)
 	}
 	id := r["id"].(string)
-	api.do("POST", "/remediations/"+id+"/apply", nil)
-	if !awsremediate.SameDocument(role.Inline["inline-s3"], old) {
-		t.Fatalf("not reverted: %s", role.Inline["inline-s3"])
+	// F3: restoring a snapshot writes a policy document, which AuthSec's
+	// role never does: prepared, with the exact document and command.
+	if r["mode"] != "prepared" || r["mode_reason"] != services.RemReasonGrantingWrite {
+		t.Fatalf("revert mode %v %v", r["mode"], r["mode_reason"])
+	}
+	if code, body := api.do("POST", "/remediations/"+id+"/apply", nil); code != 409 || remErrCode(body) != services.RemCodePrepared {
+		t.Fatalf("apply a prepared revert: %d %v", code, body)
+	}
+	if awsremediate.SameDocument(role.Inline["inline-s3"], old) || len(w.fake.Calls) != 0 {
+		t.Fatalf("AuthSec wrote the revert: %v", w.fake.Calls)
+	}
+	if prep, _ := json.Marshal(r["prepared"]); !strings.Contains(string(prep), "put-role-policy") || strings.Contains(string(prep), "DeleteBucket") {
+		t.Fatalf("prepared revert %s", prep)
 	}
 	_, body = api.do("GET", "/remediations/"+id, nil)
 	step := remData(body)["steps"].([]any)[0].(map[string]any)
@@ -726,6 +767,7 @@ func TestRemediationRevertSnapshot(t *testing.T) {
 	if !strings.Contains(string(before), "DeleteBucket") {
 		t.Fatalf("the before-state does not keep the replaced document: %s", before)
 	}
+	api.do("POST", "/remediations/"+id+"/cancel", nil)
 	// Before the snapshot existed: 404.
 	if code, _ := api.do("POST", "/remediations", map[string]any{"kind": "revert_snapshot", "reason": "x",
 		"target": map[string]any{"ref": stable, "detail": map[string]any{"as_of": "2026-10-01"}}}); code != 404 {
