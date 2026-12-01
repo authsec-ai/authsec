@@ -185,6 +185,8 @@ func (ctl *IGAGovPolicyController) CreateContainment(c *gin.Context) {
 		if err := bindBody(c, &req, "{identity_id, workload_ids?, level, reason, target?, case_id?}"); err != nil {
 			return nil, nil, err
 		}
+		// N4-7: the new console must send the preview's revision.
+		req.RequireRevision = isNewIGAConsole(c)
 		// W5: an automation identity names the case of its stop; a case
 		// named must be an open case of this workspace (W2 parses and stores
 		// it as the first hold).

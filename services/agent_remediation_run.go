@@ -89,6 +89,14 @@ func (s *RemediationService) Apply(ctx context.Context, ws, id, actor uuid.UUID,
 // expired one, is 409 preview_stale with the remediation as it is now and
 // its new revision (preview_revision.go, DECISION A4-14).
 func (s *RemediationService) ApplyRevision(ctx context.Context, ws, id, actor uuid.UUID, note, revision string) (*RemediationApplyResult, error) {
+	return s.ApplyWithRevision(ctx, ws, id, actor, note, revision, false)
+}
+
+// ApplyWithRevision is ApplyRevision where required says the caller must
+// have sent the revision (the new console, DECISION N4-7): a fix that has a
+// preview (a write-mode draft or failed fix) applied without one is 400
+// preview_revision_required.
+func (s *RemediationService) ApplyWithRevision(ctx context.Context, ws, id, actor uuid.UUID, note, revision string, required bool) (*RemediationApplyResult, error) {
 	// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
 	if err := RequireRemediation(s.db); err != nil {
 		return nil, err
@@ -109,6 +117,10 @@ func (s *RemediationService) ApplyRevision(ctx context.Context, ws, id, actor uu
 		if strings.TrimSpace(revision) != "" {
 			if err := checkRemediationRevision(tx, ws, r, revision, now); err != nil {
 				return err
+			}
+		} else if required {
+			if v := r.view(); RemediationPreviewRevision(ws, &v, r.PlanHash, now) != nil {
+				return previewRevisionRequired("GET /api/iga/v1/remediations/" + id.String())
 			}
 		}
 		ok, err := holdsRemediate(tx, ws, actor)

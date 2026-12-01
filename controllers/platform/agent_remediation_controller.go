@@ -235,7 +235,7 @@ func (ctl *RemediationController) Apply(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := ctl.svc().ApplyRevision(c.Request.Context(), ws, id, actor, note, revision)
+		res, err := ctl.svc().ApplyWithRevision(c.Request.Context(), ws, id, actor, note, revision, isNewIGAConsole(c))
 		if err != nil {
 			return nil, nil, err
 		}

@@ -95,6 +95,9 @@ type AgentContainRequest struct {
 	// item 2; optional, DECISION A4-15): a stale or expired one is 409
 	// preview_stale with the new preview (preview_revision.go).
 	PreviewRevision string `json:"preview_revision"`
+	// RequireRevision: the request came from the new console, which must
+	// send PreviewRevision (DECISION N4-7). Never bound from a body.
+	RequireRevision bool `json:"-"`
 }
 
 // AgentContainReleaseRequest is POST /containments/:id/release.
@@ -511,6 +514,10 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 		if err := s.checkContainRevision(ctx, ws, req); err != nil {
 			return nil, err
 		}
+	} else if agentcontain.FamilyOf(level) == agentcontain.FamilyAWS && req.RequireRevision && PreviewRevisionsAvailable() {
+		// The new console sends the revision of the preview it showed
+		// (DECISION N4-7).
+		return nil, previewRevisionRequired("POST /api/iga/v1/agent-runtime/containments/preview")
 	}
 	if level != agentcontain.LevelWorkload && len(req.WorkloadIDs) > 0 {
 		// Identity and model levels act on the identity: workloads are not

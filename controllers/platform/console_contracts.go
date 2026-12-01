@@ -49,6 +49,9 @@ func consoleCapabilities(db *gorm.DB) gin.H {
 			"recovery": services.RemediationRecoveryOps()},
 		"preview_revision": gin.H{"available": services.PreviewRevisionsAvailable(),
 			"ttl_seconds": int(services.PreviewRevisionTTL.Seconds()), "required": false,
+			// N4 (DECISION N4-7): required from a client naming itself
+			// X-AuthSec-Client: iga-console/<v>; optional for today's console.
+			"required_for": []string{"iga-console"}, "missing": services.GovCodePreviewRevisionRequired,
 			"previews": []string{"POST /api/iga/v1/agent-runtime/containments/preview", "POST /api/iga/v1/remediations", "GET /api/iga/v1/remediations/{id}"},
 			"applies":  []string{"POST /api/iga/v1/agent-runtime/containments", "POST /api/iga/v1/remediations/{id}/apply"},
 			"stale":    services.GovCodePreviewStale},
