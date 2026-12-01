@@ -163,6 +163,9 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"capabilities":   scopes,
 		"agent_evidence": services.AgentEvidenceCapabilities(ctl.db()),
 		"remediation":    services.RemediationCapabilities(ctl.db()),
+		// SecOps F1: the access-key workflows (planned rotation and
+		// compromise recovery, migration 310).
+		"leaked_keys": services.LeakedKeyCapabilities(ctl.db()),
 		// Exposures (track c6, migrations 265-267).
 		"exposures":        services.ExposureCapabilities(ctl.db()),
 		"graph_projection": mode,

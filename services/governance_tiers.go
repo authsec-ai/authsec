@@ -235,6 +235,14 @@ var govActions = map[string]GovAction{
 	"remediation.binding.verify": gt1,
 	"remediation.binding.revoke": gt1,
 	GovActionRemediationApply:    gt4,
+	// SecOps F1: a rotation's old key. Deactivating is a tier-4 write
+	// offered once the switch is confirmed (no second person, DECISION
+	// F1-3); deleting is tier 4 with a second person and no break-glass
+	// (F1-4). Neither ever runs by time.
+	"remediation.old_key.deactivate": gt4,
+	"remediation.old_key.delete":     gt4,
+	// SecOps F1: flagging a leaked key starts its stops (tier 1, as a stop).
+	"agent_leaked_key.start": gt1,
 
 	// Exposures (track c6): scanning reads only; accepting a risk is a
 	// suppression (tier 3, a second person); reopening tightens.
@@ -399,12 +407,23 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/gateway-holds/:id/decide":         "agent_gateway.hold.decide",
 	"PUT " + arV1 + "/join-settings":                     "agent_join.settings.change",
 
-	"POST " + igaV1 + "/remediations":                     "remediation.prepare",
-	"POST " + igaV1 + "/remediations/:id/apply":           GovActionRemediationApply,
-	"POST " + igaV1 + "/remediations/:id/cancel":          "remediation.cancel",
-	"POST " + igaV1 + "/remediations/bindings":            "remediation.binding.set",
-	"POST " + igaV1 + "/remediations/bindings/:id/verify": "remediation.binding.verify",
-	"DELETE " + igaV1 + "/remediations/bindings/:id":      "remediation.binding.revoke",
+	"POST " + igaV1 + "/remediations":                        "remediation.prepare",
+	"POST " + igaV1 + "/remediations/:id/apply":              GovActionRemediationApply,
+	"POST " + igaV1 + "/remediations/:id/cancel":             "remediation.cancel",
+	"POST " + igaV1 + "/remediations/bindings":               "remediation.binding.set",
+	"POST " + igaV1 + "/remediations/bindings/:id/verify":    "remediation.binding.verify",
+	"DELETE " + igaV1 + "/remediations/bindings/:id":         "remediation.binding.revoke",
+	"POST " + igaV1 + "/remediations/:id/old-key/deactivate": "remediation.old_key.deactivate",
+	"POST " + igaV1 + "/remediations/:id/old-key/delete":     "remediation.old_key.delete",
+
+	// SecOps F1: compromise recovery of a leaked key; each step is the
+	// action of the engine it reuses.
+	"POST " + arV1 + "/leaked-keys":                    "agent_leaked_key.start",
+	"POST " + arV1 + "/leaked-keys/:id/stop":           "agent_containment.create",
+	"POST " + arV1 + "/leaked-keys/:id/sessions-stop":  "agent_containment.create",
+	"POST " + arV1 + "/leaked-keys/:id/rotate":         "remediation.prepare",
+	"POST " + arV1 + "/leaked-keys/:id/rotate/apply":   GovActionRemediationApply,
+	"POST " + arV1 + "/leaked-keys/:id/delete-old-key": "remediation.old_key.delete",
 
 	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
 	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",
