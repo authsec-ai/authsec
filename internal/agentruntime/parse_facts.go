@@ -109,6 +109,14 @@ var sharingCalls = map[string]map[string]bool{
 	"backup.amazonaws.com":         {"PutBackupVaultAccessPolicy": true},
 }
 
+// EC2PassRoleCalls are the EC2 calls that attach an instance profile to an
+// instance -- at launch, or to a running instance -- and so use iam:PassRole
+// on the profile's role.
+var EC2PassRoleCalls = map[string]bool{
+	"RunInstances": true, "RequestSpotInstances": true,
+	"AssociateIamInstanceProfile": true, "ReplaceIamInstanceProfileAssociation": true,
+}
+
 // IsSharingCall reports whether e is a call that can share a resource with
 // another account (sharingCalls).
 func IsSharingCall(e Event) bool { return sharingCalls[e.EventSource][e.EventName] }
@@ -201,7 +209,22 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 			setFact(e, FactLambdaChange, strings.Join(changed, ","))
 		}
 	case "ec2.amazonaws.com":
-		if v, ok := req["iamInstanceProfile"]; ok {
+		// The EC2 calls that hand an instance profile, so its role, to an
+		// instance (iam:PassRole use; SecOps N2). The record keeps the
+		// profile; detection resolves it to its role(s) from the inventory.
+		if !EC2PassRoleCalls[name] {
+			break
+		}
+		v, ok := req["iamInstanceProfile"]
+		if !ok && name == "RequestSpotInstances" {
+			var spec struct {
+				P json.RawMessage `json:"iamInstanceProfile"`
+			}
+			if json.Unmarshal(req["launchSpecification"], &spec) == nil && len(spec.P) > 0 {
+				v, ok = spec.P, true
+			}
+		}
+		if ok {
 			var p struct {
 				ARN  string `json:"arn"`
 				Name string `json:"name"`
