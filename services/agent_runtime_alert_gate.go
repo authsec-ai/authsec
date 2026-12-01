@@ -26,9 +26,9 @@ const (
 	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
-	// (271), correlation with confidence (285) and suggested links (286,
-	// SecOps C5).
-	AgentCasesSchemaHead = "186, 193, 271, 285, 286"
+	// (271), correlation with confidence (285), suggested links (286,
+	// SecOps C5) and the case revision (345, the close rule).
+	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 345"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -68,7 +68,8 @@ var (
 			{"agent_alert", "coverage_state"}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
-			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"}}}
+			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},
+			{"agent_case", "revision"}}}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}
 )

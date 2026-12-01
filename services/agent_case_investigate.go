@@ -265,6 +265,16 @@ func agentCaseScopeWhere(sc *AgentCaseTimelineScope) (string, []any) {
 	if sc.Reason != nil || sc.From == nil {
 		return "", nil
 	}
+	cred, args := agentCaseCredentialWhere(sc)
+	if cred == "" {
+		return "", nil
+	}
+	return ` AND event_time >= ? AND event_time <= ? AND ` + cred, append([]any{*sc.From, *sc.To}, args...)
+}
+
+// agentCaseCredentialWhere is the parenthesised condition selecting the
+// records of the scope's keys and complete sessions ("" when it names none).
+func agentCaseCredentialWhere(sc *AgentCaseTimelineScope) (string, []any) {
 	var or []string
 	var args []any
 	if len(sc.AccessKeys) > 0 {
@@ -278,8 +288,7 @@ func agentCaseScopeWhere(sc *AgentCaseTimelineScope) (string, []any) {
 	if len(or) == 0 {
 		return "", nil
 	}
-	return ` AND event_time >= ? AND event_time <= ? AND (` + strings.Join(or, " OR ") + `)`,
-		append([]any{*sc.From, *sc.To}, args...)
+	return `(` + strings.Join(or, " OR ") + `)`, args
 }
 
 // agentCaseCitations maps each event id to the case's alerts citing it (the

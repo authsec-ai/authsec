@@ -265,6 +265,10 @@ type AgentCase struct {
 	CloseReason    string     `json:"close_reason" gorm:"column:close_reason"`
 	ReopenedCount  int        `json:"reopened_count" gorm:"column:reopened_count"`
 	UpdatedAt      time.Time  `json:"updated_at" gorm:"column:updated_at"`
+	// Revision rises on every change to the case (migration 345, PR #114
+	// review fix L4); a write may name the revision it was based on and is
+	// refused with 409 case_changed when the case moved on.
+	Revision       int64      `json:"revision" gorm:"column:revision"`
 	AlertCount     int        `json:"alert_count" gorm:"column:alert_count"`
 	LastActivityAt *time.Time `json:"last_activity_at" gorm:"column:last_activity_at"`
 	// Confidence is the weakest automatic join among the case's alerts
@@ -373,6 +377,9 @@ type AgentCaseView struct {
 	Notes []AgentCaseNote     `json:"notes"`
 	Links []AgentCaseLink     `json:"links"`
 	Log   []AgentCaseLogEntry `json:"log"`
+	// Impact is what closing the case leaves behind (L4; null when it
+	// could not be read, and in an export).
+	Impact *AgentCaseImpact `json:"impact"`
 }
 
 // agentCaseActor is who makes a change: the clustering ("system") or a user.
@@ -413,7 +420,7 @@ func tryLockAgentCases(tx *gorm.DB, ws uuid.UUID) (bool, error) {
 
 const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.severity, c.state, c.outcome, c.assignee_user_id,
 	c.classified_at, c.classified_by, c.exercise_id, c.opened_by, c.opened_at, c.closed_by, c.closed_at, c.close_reason,
-	c.reopened_count, c.updated_at,
+	c.reopened_count, c.updated_at, c.revision,
 	(SELECT count(*) FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS alert_count,
 	(SELECT max(a.last_seen) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at,
@@ -598,6 +605,8 @@ func moveAlertToAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseAlertRow
 	return addAlertToAgentCase(tx, ws, caseID, a, a.CaseID, act, now, AgentCaseJoinManual, nil)
 }
 
+// touchAgentCase records a change to the case: updated_at, and (the 345
+// trigger, on every update of the row) its revision.
 func touchAgentCase(tx *gorm.DB, ws, caseID uuid.UUID, now time.Time) error {
 	return tx.Exec(`UPDATE agent_case SET updated_at = GREATEST(updated_at, ?) WHERE workspace_id = ? AND id = ?`, now, ws, caseID).Error
 }
@@ -631,6 +640,12 @@ func linkAgentCases(tx *gorm.DB, ws, caseID, other uuid.UUID, relation string, a
 		ws, caseID, other, relation, act.by, now, why, pq.StringArray(indicators))
 	if res.Error != nil || res.RowsAffected == 0 {
 		return res.Error
+	}
+	// A link changes both cases (their revisions, L4).
+	for _, c := range []uuid.UUID{caseID, other} {
+		if err := touchAgentCase(tx, ws, c, now); err != nil {
+			return err
+		}
 	}
 	out := map[string]any{"case_id": caseID, "other_case_id": other, "relation": relation, "direction": "outgoing"}
 	in := map[string]any{"case_id": other, "other_case_id": caseID, "relation": relation, "direction": "incoming"}
@@ -884,6 +899,9 @@ func clusterNewAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) {
 type AgentCaseService struct {
 	db  *gorm.DB
 	now func() time.Time
+	// expect is the revision the next write is based on (ExpectRevision;
+	// nil: unconditional).
+	expect *int64
 }
 
 // NewAgentCaseService builds the service over db.
@@ -1018,7 +1036,11 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 		out = v
 		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	out.Impact = s.impactBestEffort(ctx, ws, id)
+	return out, nil
 }
 
 type agentCaseMemberRow struct {
@@ -1353,25 +1375,13 @@ func (s *AgentCaseService) Create(ctx context.Context, ws, actor uuid.UUID, in A
 	return out, err
 }
 
-// openAgentCaseForWrite reads a case that must be open.
-func openAgentCaseForWrite(tx *gorm.DB, ws, id uuid.UUID) (*AgentCase, error) {
-	c, err := getAgentCase(tx, ws, id)
-	if err != nil {
-		return nil, err
-	}
-	if c.State != AgentCaseOpen {
-		return nil, errAgentCaseClosed(c.State)
-	}
-	return c, nil
-}
-
 // Assign is POST /cases/:id/assign: assignee must be an active member of
 // ws; nil unassigns.
 func (s *AgentCaseService) Assign(ctx context.Context, ws, id, actor uuid.UUID, assignee *uuid.UUID) (*AgentCase, error) {
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		c, err := openAgentCaseForWrite(tx, ws, id)
+		c, err := s.caseForWrite(tx, ws, id, true)
 		if err != nil {
 			return err
 		}
@@ -1417,7 +1427,7 @@ func (s *AgentCaseService) AddNote(ctx context.Context, ws, id, actor uuid.UUID,
 	act := agentCaseUserActor(actor)
 	var out *AgentCaseNote
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		if _, err := getAgentCase(tx, ws, id); err != nil {
+		if _, err := s.caseForWrite(tx, ws, id, false); err != nil {
 			return err
 		}
 		var notes []AgentCaseNote
@@ -1473,7 +1483,7 @@ func (s *AgentCaseService) Split(ctx context.Context, ws, id, actor uuid.UUID, a
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
 	err = s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		src, err := openAgentCaseForWrite(tx, ws, id)
+		src, err := s.caseForWrite(tx, ws, id, true)
 		if err != nil {
 			return err
 		}
@@ -1520,7 +1530,7 @@ func (s *AgentCaseService) MoveAlerts(ctx context.Context, ws, id, actor uuid.UU
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
 	err = s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		if _, err := openAgentCaseForWrite(tx, ws, id); err != nil {
+		if _, err := s.caseForWrite(tx, ws, id, true); err != nil {
 			return err
 		}
 		rows, err := movableAgentCaseAlerts(tx, ws, ids)
@@ -1538,91 +1548,10 @@ func (s *AgentCaseService) MoveAlerts(ctx context.Context, ws, id, actor uuid.UU
 	return out, err
 }
 
-// AgentCaseClose is POST /cases/:id/close.
-type AgentCaseClose struct {
-	Outcome     string     `json:"outcome"`
-	Reason      string     `json:"reason"`
-	DuplicateOf *uuid.UUID `json:"duplicate_of"`
-}
-
-// ValidAgentCaseOutcome reports whether o is an outcome code.
-func ValidAgentCaseOutcome(o string) bool {
-	switch o {
-	case AgentCaseOutcomeTruePositive, AgentCaseOutcomeBenign, AgentCaseOutcomeFalsePositive, AgentCaseOutcomeDuplicate:
-		return true
-	}
-	return false
-}
-
-// Close is POST /cases/:id/close: an outcome is required; the case's
-// current evidence is pinned.
-func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, in AgentCaseClose) (*AgentCase, error) {
-	in.Outcome = strings.TrimSpace(in.Outcome)
-	in.Reason = strings.TrimSpace(in.Reason)
-	if in.Outcome == "" {
-		return nil, GovBadParam("outcome", "Closing a case needs an outcome: true_positive, benign, false_positive or duplicate.")
-	}
-	if !ValidAgentCaseOutcome(in.Outcome) {
-		return nil, GovBadParam("outcome", "outcome must be true_positive, benign, false_positive or duplicate.")
-	}
-	if utf8.RuneCountInString(in.Reason) > agentCaseMaxReason {
-		return nil, GovBadParam("reason", "reason must be at most 1000 characters.")
-	}
-	if in.Outcome == AgentCaseOutcomeDuplicate && in.DuplicateOf == nil {
-		return nil, GovBadParam("duplicate_of", "outcome duplicate needs duplicate_of: the case this one duplicates.")
-	}
-	if in.Outcome != AgentCaseOutcomeDuplicate && in.DuplicateOf != nil {
-		return nil, GovBadParam("duplicate_of", "duplicate_of goes with outcome duplicate only.")
-	}
-	if in.DuplicateOf != nil && *in.DuplicateOf == id {
-		return nil, GovBadParam("duplicate_of", "A case cannot duplicate itself.")
-	}
-	act := agentCaseUserActor(actor)
-	var out *AgentCase
-	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		c, err := openAgentCaseForWrite(tx, ws, id)
-		if err != nil {
-			return err
-		}
-		if in.DuplicateOf != nil {
-			ok, err := AgentCaseExistsTx(tx, ws, *in.DuplicateOf)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return govErr(http.StatusNotFound, "not_found", "Not found.", map[string]any{"duplicate_of": *in.DuplicateOf})
-			}
-		}
-		if err := pinAgentCaseEvidenceNow(tx, ws, id, act.by, now); err != nil {
-			return err
-		}
-		if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
-		                          classified_at = COALESCE(classified_at, ?), classified_by = COALESCE(classified_by, ?), updated_at = ?
-		                    WHERE workspace_id = ? AND id = ?`,
-			in.Outcome, actor, now, in.Reason, now, actor, now, ws, id).Error; err != nil {
-			return err
-		}
-		if in.DuplicateOf != nil {
-			if err := linkAgentCases(tx, ws, id, *in.DuplicateOf, AgentCaseLinkDuplicateOf, act, now, "", nil); err != nil {
-				return err
-			}
-		}
-		payload := map[string]any{"case_id": id, "outcome": in.Outcome, "reason": in.Reason, "alert_count": c.AlertCount,
-			"severity": c.Severity}
-		if in.DuplicateOf != nil {
-			payload["duplicate_of"] = *in.DuplicateOf
-		}
-		if err := appendGovEvent(tx, ws, GovEventAgentCaseClosed, act.kind, act.id, govEventRefs{}, payload); err != nil {
-			return err
-		}
-		out, err = getAgentCase(tx, ws, id)
-		return err
-	})
-	return out, err
-}
-
 // Reopen is POST /cases/:id/reopen: closed -> open; the outcome is cleared
-// (the log keeps it) and the reopen counted.
+// (the log keeps it) and the reopen counted. The alerts the close resolved
+// stay resolved and its asks stay withdrawn (DECISION L4-5): each alert is
+// reopened on its own.
 func (s *AgentCaseService) Reopen(ctx context.Context, ws, id, actor uuid.UUID, reason string) (*AgentCase, error) {
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > agentCaseMaxReason {
@@ -1631,7 +1560,7 @@ func (s *AgentCaseService) Reopen(ctx context.Context, ws, id, actor uuid.UUID, 
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		c, err := getAgentCase(tx, ws, id)
+		c, err := s.caseForWrite(tx, ws, id, false)
 		if err != nil {
 			return err
 		}
@@ -1663,7 +1592,7 @@ func (s *AgentCaseService) RaiseSeverity(ctx context.Context, ws, id, actor uuid
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		c, err := openAgentCaseForWrite(tx, ws, id)
+		c, err := s.caseForWrite(tx, ws, id, true)
 		if err != nil {
 			return err
 		}

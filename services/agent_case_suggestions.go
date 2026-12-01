@@ -111,6 +111,9 @@ func suggestAgentCaseLink(tx *gorm.DB, ws, caseID, alertID, alertCase uuid.UUID,
 		return nil
 	}
 	for _, c := range []uuid.UUID{caseID, alertCase} {
+		if err := touchAgentCase(tx, ws, c, now); err != nil {
+			return err
+		}
 		if err := appendGovEvent(tx, ws, GovEventAgentCaseLinkSuggested, act.kind, act.id, govEventRefs{},
 			map[string]any{"case_id": c, "suggestion_id": ids[0], "suggested_case_id": caseID, "alert_id": alertID,
 				"alert_case_id": alertCase, "strength": AgentCaseStrengthMedium, "indicators": matched}); err != nil {
@@ -207,6 +210,9 @@ func decideAgentCaseSuggestion(tx *gorm.DB, ws uuid.UUID, sg *AgentCaseSuggestio
 		cases = append(cases, *from)
 	}
 	for _, c := range cases {
+		if err := touchAgentCase(tx, ws, c, now); err != nil {
+			return err
+		}
 		if err := appendGovEvent(tx, ws, GovEventAgentCaseSuggestionDecided, act.kind, act.id, govEventRefs{},
 			map[string]any{"case_id": c, "suggestion_id": sg.ID, "suggested_case_id": sg.CaseID, "alert_id": sg.AlertID,
 				"decision": state, "reason": reason}); err != nil {
@@ -235,7 +241,7 @@ func (s *AgentCaseService) AcceptSuggestion(ctx context.Context, ws, id, sid, ac
 	act := agentCaseUserActor(actor)
 	var out *AgentCaseSuggestion
 	err = s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		if _, err := openAgentCaseForWrite(tx, ws, id); err != nil {
+		if _, err := s.caseForWrite(tx, ws, id, true); err != nil {
 			return err
 		}
 		sg, err := pendingAgentCaseSuggestion(tx, ws, id, sid)
@@ -283,30 +289,6 @@ func (s *AgentCaseService) AcceptSuggestion(ctx context.Context, ws, id, sid, ac
 	return out, err
 }
 
-// closeEmptiedAgentCase closes an open case left without alerts as a
-// duplicate of into (DECISION C5-9).
-func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseActor, now time.Time) error {
-	c, err := getAgentCase(tx, ws, id)
-	if err != nil {
-		return err
-	}
-	if c.State != AgentCaseOpen || c.AlertCount > 0 || act.user == nil {
-		return nil
-	}
-	const why = "Its only alert joined another case through an accepted suggested link."
-	if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = 'duplicate', closed_by = ?, closed_at = ?, close_reason = ?,
-	                          classified_at = COALESCE(classified_at, ?), classified_by = COALESCE(classified_by, ?), updated_at = ?
-	                    WHERE workspace_id = ? AND id = ?`, *act.user, now, why, now, *act.user, now, ws, id).Error; err != nil {
-		return err
-	}
-	if err := linkAgentCases(tx, ws, id, into, AgentCaseLinkDuplicateOf, act, now, "", nil); err != nil {
-		return err
-	}
-	return appendGovEvent(tx, ws, GovEventAgentCaseClosed, act.kind, act.id, govEventRefs{},
-		map[string]any{"case_id": id, "outcome": AgentCaseOutcomeDuplicate, "reason": why, "alert_count": 0,
-			"severity": c.Severity, "duplicate_of": into})
-}
-
 // RejectSuggestion is POST /cases/:id/suggestions/:sid/reject: the alert
 // stays where it is and the pair is never suggested again.
 func (s *AgentCaseService) RejectSuggestion(ctx context.Context, ws, id, sid, actor uuid.UUID, reason string) (*AgentCaseSuggestion, error) {
@@ -317,7 +299,7 @@ func (s *AgentCaseService) RejectSuggestion(ctx context.Context, ws, id, sid, ac
 	act := agentCaseUserActor(actor)
 	var out *AgentCaseSuggestion
 	err = s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
-		if _, err := getAgentCase(tx, ws, id); err != nil {
+		if _, err := s.caseForWrite(tx, ws, id, false); err != nil {
 			return err
 		}
 		sg, err := pendingAgentCaseSuggestion(tx, ws, id, sid)
