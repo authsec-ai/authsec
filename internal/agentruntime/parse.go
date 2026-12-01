@@ -171,8 +171,16 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 	serviceFacts(&e, r.RequestParameters, r.ResponseElements)
 	// Caller-chosen free text is redacted at the parser, so no sink sees it
 	// (SPEC-authsec-iga-backend §5.1.2; the evidence record redacts again).
+	// Every request fact and resource ARN gets the record's redaction too
+	// (DECISION L1-3): SSM parameter names and secret ids are free text.
 	e.UserAgent, e.SessionName = RedactFree(e.UserAgent), RedactFree(e.SessionName)
 	e.PrincipalARN = RedactPrincipalARN(e.PrincipalARN)
+	for k, v := range e.RequestFacts {
+		e.RequestFacts[k] = RedactFact(k, v)
+	}
+	for i, res := range e.Resources {
+		e.Resources[i] = RedactResource(res)
+	}
 	if e.PrincipalAccountID == "" && e.PrincipalType != "AWSService" {
 		e.PrincipalAccountID = AccountOfARN(e.PrincipalARN)
 	}
