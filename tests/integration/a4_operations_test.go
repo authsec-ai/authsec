@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/authsec-ai/authsec/middlewares"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ func a4Call(t *testing.T, e *agEnv, method, path, tok, key string, body any) (in
 	req := httptest.NewRequest(method, path, rd)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}

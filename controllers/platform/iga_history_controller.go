@@ -135,7 +135,7 @@ func (ctl *IGAHistoryController) write(c *gin.Context, fn func(ws, actor uuid.UU
 	if au != nil {
 		auditAdminMutation(c, ws.String(), au.action, au.resource, au.id, status, au.before, au.after)
 	}
-	c.JSON(status, withPending(c, gin.H{"data": data, "meta": gin.H{}}, data))
+	answerPending(c, status, gin.H{"data": data, "meta": gin.H{}}, data)
 }
 
 func historyParamID(c *gin.Context) (uuid.UUID, error) {
