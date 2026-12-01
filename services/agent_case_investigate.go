@@ -12,6 +12,7 @@ import (
 	"github.com/lib/pq"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/internal/tenancy"
@@ -191,9 +192,15 @@ type AgentCaseTimelineScope struct {
 // citing it.
 type AgentCaseTimelineEntry struct {
 	AgentEvidenceEvent
-	Result   string      `json:"result"`
-	Rules    []string    `json:"rules"`
-	AlertIDs []uuid.UUID `json:"alert_ids"`
+	// HashAlgorithm says how raw_hash re-computes from body, by
+	// record_version (agentruntime.RecordHashAlgorithm; SecOps N2):
+	// sha256/canonical-json (3: sha256 of the body as exported, or of
+	// agentruntime.CanonicalJSON of any copy), sha256/go-struct-json-v2 (2)
+	// or sha256/raw-record-v1 (1: over the raw record, not kept).
+	HashAlgorithm string      `json:"hash_algorithm"`
+	Result        string      `json:"result"`
+	Rules         []string    `json:"rules"`
+	AlertIDs      []uuid.UUID `json:"alert_ids"`
 }
 
 // agentCaseCallResult maps a record's outcome (agentruntime.EventOutcome).
@@ -330,7 +337,7 @@ func agentCaseCitations(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 
 func agentCaseTimelineEntry(r AgentEvidenceEvent, cites map[string][]AgentCaseAlert) AgentCaseTimelineEntry {
 	e := AgentCaseTimelineEntry{AgentEvidenceEvent: r, Result: agentCaseCallResult(r.Outcome, r.ErrorCode),
-		Rules: []string{}, AlertIDs: []uuid.UUID{}}
+		HashAlgorithm: agentruntime.RecordHashAlgorithm(r.RecordVersion), Rules: []string{}, AlertIDs: []uuid.UUID{}}
 	var rules []string
 	for _, a := range cites[r.EventID] {
 		rules = append(rules, a.Detection)

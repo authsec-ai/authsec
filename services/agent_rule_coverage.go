@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/awsranges"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -26,6 +30,13 @@ import (
 // (GET /coverage/rules), and recorded on every alert when it opens
 // (agent_alert.coverage_state). A rule whose source is missing is never
 // silently quiet: it reads "unavailable" with the reason.
+//
+// SecOps N2 (PR #114 review §2): every rule also names the exact management
+// events it reads (detect.Telemetry.Events), and a connection covers it only
+// when a receiving feeder delivers them: the scan's CloudTrail read (event
+// history), or the event stream when it forwards every management event or
+// its selection names them (ForwardAllManagementEvents 'false'; DECISION
+// N2-2). R-SECRET-SWEEP needs its own read-only calls (DECISION N2-1).
 //
 // DECISION C4-13: "not seen" stands in for "not logged" where AuthSec cannot
 // read the trail's selectors: no CloudWatch Logs search (30 days), no Cognito
@@ -71,8 +82,33 @@ const (
 	ruleCoverageCacheFor      = 5 * time.Minute
 )
 
-// ruleCoverageFacts are the needs' states for one workspace.
-type ruleCoverageFacts map[string]struct{ state, reason string }
+// needState is one need's state and why.
+type needState struct{ state, reason string }
+
+// ruleCoverageFacts are the needs' states for one workspace, and how each
+// AWS connection's CloudTrail reaches AuthSec (the per-rule event check,
+// SecOps N2).
+type ruleCoverageFacts struct {
+	needs map[string]needState
+	feeds []trailFeed
+}
+
+// trailFeed is how one AWS connection's management events reach AuthSec.
+type trailFeed struct {
+	Account string
+	// Stream: the event stream is receiving.
+	Stream bool
+	// ForwardAll: the stream forwards every management event
+	// (ForwardAllManagementEvents 'true'), as observed (DECISION N2-2).
+	ForwardAll bool
+	// Poll: a scan read CloudTrail's event history within 8 days (every
+	// management event, read-only included; no data event).
+	Poll bool
+}
+
+func (f ruleCoverageFacts) set(need, state, reason string) {
+	f.needs[need] = needState{state, reason}
+}
 
 var ruleCoverageCache struct {
 	sync.Mutex
@@ -92,19 +128,98 @@ func existsTx(tx *gorm.DB, q string, args ...any) (bool, error) {
 func ruleCoverageNeeds(tx *gorm.DB, ws uuid.UUID, now time.Time) (ruleCoverageFacts, error) {
 	conns, _, err := readAWSSources(tx, ws, coverageMaxConnectors)
 	if err != nil {
-		return nil, err
+		return ruleCoverageFacts{}, err
 	}
 	return ruleCoverageNeedsWith(tx, ws, conns, now)
+}
+
+// streamSelectionSQL is a predicate over agent_evidence_event that holds for
+// every event the stream's selection could have forwarded (an event whose
+// readOnly or invokedBy the record does not state is counted as possibly
+// selected). An event delivered by the stream that fails it can only have
+// come through the ForwardAllManagementEvents branch.
+func streamSelectionSQL() (string, []any, bool) {
+	sel, err := awsdiscovery.StreamSelection()
+	if err != nil || len(sel) == 0 {
+		return "", nil, false
+	}
+	keys := func(m map[string]bool) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	var parts []string
+	var args []any
+	for _, b := range sel {
+		p := `(event_source IN ?`
+		args = append(args, keys(b.Sources))
+		if b.WritesOnly {
+			p += ` AND COALESCE(body->>'read_only', 'false') = 'false'`
+		}
+		if b.Names != nil {
+			p += ` AND event_name IN ?`
+			args = append(args, keys(b.Names))
+		}
+		if b.ErrorCodes != nil {
+			p += ` AND error_code IN ?`
+			args = append(args, keys(b.ErrorCodes))
+		}
+		if b.CallerOnly {
+			p += ` AND COALESCE(body->>'invoked_by', '') = ''`
+		}
+		parts = append(parts, p+`)`)
+	}
+	return `(` + strings.Join(parts, ` OR `) + `)`, args, true
+}
+
+// trailFeeds reads how each connection's management events reach AuthSec.
+//
+// DECISION N2-2: this base cannot read the stack's ForwardAllManagementEvents
+// parameter (no DescribeStacks; the stream row keeps no template parameters),
+// so the forwarding is read from what the stream actually delivered: an
+// event received through the stream in the last 8 days that the template's
+// selection (awsdiscovery.StreamSelection, parsed from the embedded template)
+// would not forward proves the stack forwards every management event.
+// Without such an event the stream is taken to forward only its selection
+// (fail closed): the rules reading other calls read degraded or unavailable
+// unless a scan's CloudTrail read covers the connection.
+func trailFeeds(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now time.Time) ([]trailFeed, error) {
+	out := make([]trailFeed, 0, len(conns))
+	sel, selArgs, selOK := streamSelectionSQL()
+	for i := range conns {
+		c := &conns[i]
+		f := trailFeed{Account: c.AccountID,
+			Stream: c.streamSource(now).State == StreamRegionReceiving,
+			Poll:   c.pollSource(now).State == StreamRegionReceiving}
+		if f.Stream && selOK {
+			ok, err := existsTx(tx, `SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND connector_id = ? AND source = ?
+			                           AND event_time >= ? AND NOT `+sel,
+				append([]any{ws, c.ID, agentruntime.DeliveryAWSStream, now.Add(-ruleCoverageTrailLookback)}, selArgs...)...)
+			if err != nil {
+				return nil, err
+			}
+			f.ForwardAll = ok
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // ruleCoverageNeedsWith computes the needs from ws's AWS connections as read
 // by readAWSSources (SecOps A2: the trail and GuardDuty needs follow the
 // sources' states, DECISIONS A2-2 and A2-3).
 func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now time.Time) (ruleCoverageFacts, error) {
-	f := ruleCoverageFacts{}
-	set := func(need, state, reason string) { f[need] = struct{ state, reason string }{state, reason} }
+	f := ruleCoverageFacts{needs: map[string]needState{}}
 	ts, tr := trailNeed(conns, now)
-	set(detect.NeedTrail, ts, tr)
+	f.set(detect.NeedTrail, ts, tr)
+	feeds, err := trailFeeds(tx, ws, conns, now)
+	if err != nil {
+		return f, err
+	}
+	f.feeds = feeds
 	evidence := func(need, q string, since time.Duration, missing, reason string, args ...any) error {
 		ok, err := existsTx(tx, `SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND event_time >= ? AND `+q,
 			append([]any{ws, now.Add(-since)}, args...)...)
@@ -112,55 +227,155 @@ func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector
 			return err
 		}
 		if ok {
-			set(need, detect.CoverageAvailable, "")
+			f.set(need, detect.CoverageAvailable, "")
 		} else {
-			set(need, missing, reason)
+			f.set(need, missing, reason)
 		}
 		return nil
 	}
-	if err := evidence(detect.NeedReadOnly, `(event_name LIKE 'List%' OR event_name LIKE 'Describe%' OR event_name LIKE 'Get%')`,
-		ruleCoverageTrailLookback, detect.CoverageDegraded, "No read-only management event received in the last 8 days."); err != nil {
-		return nil, err
+	// Read-only management events: the record's readOnly flag; a record
+	// that does not state it counts by its name (List*, Describe*, Get*).
+	// R-REFUSED-SWEEP lists it in Degrades, so its absence only degrades it.
+	if err := evidence(detect.NeedReadOnly, `(body->>'read_only' = 'true' OR (body->>'read_only' IS NULL
+	      AND (event_name LIKE 'List%' OR event_name LIKE 'Describe%' OR event_name LIKE 'Get%')))`,
+		ruleCoverageTrailLookback, detect.CoverageUnavailable, "No read-only management event received in the last 8 days."); err != nil {
+		return f, err
+	}
+	// R-SECRET-SWEEP's own calls (DECISION N2-1): only a listing or a read of
+	// secrets or parameters proves the trail logs, and the feeders deliver,
+	// the read-only calls the rule reads; any other read-only event does not.
+	if err := evidence(detect.NeedSecretReads, `((event_source = 'secretsmanager.amazonaws.com'
+	                                               AND event_name IN ('ListSecrets', 'GetSecretValue', 'BatchGetSecretValue'))
+	                                           OR (event_source = 'ssm.amazonaws.com'
+	                                               AND event_name IN ('DescribeParameters', 'GetParameter', 'GetParameters', 'GetParametersByPath')))`,
+		ruleCoverageRareLookback, detect.CoverageUnavailable,
+		"No ListSecrets, GetSecretValue, DescribeParameters or GetParameter(s) call recorded in the last 30 days: the trail may not log "+
+			"read-only management events (or nobody made such a call)."); err != nil {
+		return f, err
 	}
 	if err := evidence(detect.NeedLogSearch, `event_source = 'logs.amazonaws.com' AND event_name IN ('FilterLogEvents', 'StartQuery', 'GetLogEvents', 'StartLiveTail')`,
 		ruleCoverageRareLookback, detect.CoverageUnavailable,
 		"No CloudWatch Logs search recorded in the last 30 days (whether CloudTrail records these calls is unconfirmed)."); err != nil {
-		return nil, err
+		return f, err
 	}
 	if err := evidence(detect.NeedCognito, `event_source IN ('cognito-idp.amazonaws.com', 'cognito-identity.amazonaws.com')`,
 		ruleCoverageRareLookback, detect.CoverageUnavailable,
 		"No Cognito user-pool or identity call recorded in the last 30 days (how CloudTrail records them is unconfirmed)."); err != nil {
-		return nil, err
+		return f, err
 	}
 	if err := evidence(detect.NeedS3Data, `event_source = 's3.amazonaws.com' AND event_name IN ('GetObject', 'PutObject', 'DeleteObject', 'HeadObject')`,
 		ruleCoverageS3Lookback, detect.CoverageUnavailable,
 		"No S3 data event received in the last 7 days: the trail does not log S3 data events for the buckets in scope."); err != nil {
-		return nil, err
+		return f, err
 	}
 	if err := evidence(detect.NeedModelCalls, `event_source IN ('bedrock.amazonaws.com', 'bedrock-agentcore.amazonaws.com')
 	                                           AND event_name IN ('InvokeModel', 'InvokeModelWithResponseStream', 'Converse', 'ConverseStream',
 	                                                              'InvokeAgent', 'InvokeInlineAgent', 'RetrieveAndGenerate', 'InvokeFlow')`,
 		ruleCoverageRareLookback, detect.CoverageDegraded, "No model call received in the last 30 days."); err != nil {
-		return nil, err
+		return f, err
 	}
 	gs, gr, err := guardDutyNeed(tx, ws, conns, now)
 	if err != nil {
-		return nil, err
+		return f, err
 	}
-	set(detect.NeedGuardDuty, gs, gr)
+	f.set(detect.NeedGuardDuty, gs, gr)
 	st, reason := awsranges.State(now)
-	set(detect.NeedAWSRanges, st, reason)
+	f.set(detect.NeedAWSRanges, st, reason)
 	return f, nil
 }
 
-// ruleCoverageFrom combines the needs into each rule's state.
+// eventReaches reports whether ev reaches AuthSec from feed: a scan's read
+// of the event history holds every management event; the stream holds them
+// all when it forwards every management event, else only what its
+// selection names.
+func eventReaches(feed trailFeed, ev detect.EventNeed) bool {
+	switch {
+	case feed.Poll, feed.Stream && feed.ForwardAll:
+		return true
+	case !feed.Stream || ev.Source == detect.AnySource:
+		return false
+	case ev.Refusals:
+		return awsdiscovery.StreamSelectedForwardsRefusal(ev.Source, "AccessDenied")
+	}
+	return awsdiscovery.StreamSelectedForwards(ev.Source, ev.Names, ev.Write)
+}
+
+// eventsCoverage is the state of t's exact events over the connections whose
+// CloudTrail reaches AuthSec (a connection with no feeder is NeedTrail's).
+// An event group missing from every fed connection is t.MissingState unless
+// it only degrades the rule; missing from some is degraded.
+func eventsCoverage(t detect.Telemetry, feeds []trailFeed) (string, string) {
+	var fed []trailFeed
+	for _, f := range feeds {
+		if f.Stream || f.Poll {
+			fed = append(fed, f)
+		}
+	}
+	if len(fed) == 0 || len(t.Events) == 0 {
+		return detect.CoverageAvailable, ""
+	}
+	state := detect.CoverageAvailable
+	var whats []string
+	accounts := map[string]bool{}
+	for _, ev := range t.Events {
+		var missing []string
+		for _, f := range fed {
+			if !eventReaches(f, ev) {
+				missing = append(missing, f.Account)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		s := detect.CoverageDegraded
+		if !ev.Degrade && len(missing) == len(fed) {
+			s = t.MissingState
+		}
+		if coverageRank(s) > coverageRank(state) {
+			state, whats = s, nil
+		}
+		if s == state {
+			whats = append(whats, ev.What)
+			for _, a := range missing {
+				accounts[a] = true
+			}
+		}
+	}
+	if state == detect.CoverageAvailable {
+		return state, ""
+	}
+	accts := make([]string, 0, len(accounts))
+	for a := range accounts {
+		accts = append(accts, a)
+	}
+	sort.Strings(accts)
+	if len(accts) > 10 {
+		accts = append(accts[:10], "...")
+	}
+	return state, "Not forwarded from account(s) " + strings.Join(accts, ", ") + ": " + strings.Join(whats, "; ") +
+		". The event stream forwards only its selection (ForwardAllManagementEvents 'false', or no event outside the selection " +
+		"received in the last 8 days) and no scan read CloudTrail in the last 8 days."
+}
+
+// ruleCoverageFrom combines the needs and the exact events into each rule's
+// state.
 func ruleCoverageFrom(f ruleCoverageFacts, indicatorState, indicatorReason string) map[detect.ID]RuleCoverage {
-	f[detect.NeedIndicators] = struct{ state, reason string }{indicatorState, indicatorReason}
+	if f.needs == nil {
+		f.needs = map[string]needState{}
+	}
+	f.set(detect.NeedIndicators, indicatorState, indicatorReason)
 	out := map[detect.ID]RuleCoverage{}
 	for _, t := range detect.TelemetryContract {
 		state, reason := detect.CoverageAvailable, ""
+		worse := func(s, r string) {
+			if coverageRank(s) > coverageRank(state) {
+				state, reason = s, r
+			} else if s == state && reason == "" {
+				reason = r
+			}
+		}
 		for _, need := range t.Needs {
-			n, ok := f[need]
+			n, ok := f.needs[need]
 			if !ok || n.state == detect.CoverageAvailable {
 				continue
 			}
@@ -174,11 +389,10 @@ func ruleCoverageFrom(f ruleCoverageFacts, indicatorState, indicatorReason strin
 			if degradeOnly && s == detect.CoverageUnavailable {
 				s = detect.CoverageDegraded
 			}
-			if coverageRank(s) > coverageRank(state) {
-				state, reason = s, n.reason
-			} else if s == state && reason == "" {
-				reason = n.reason
-			}
+			worse(s, n.reason)
+		}
+		if es, er := eventsCoverage(t, f.feeds); es != detect.CoverageAvailable {
+			worse(es, er)
 		}
 		for _, id := range t.Rules {
 			out[id] = RuleCoverage{ID: string(id), Name: detect.Name(id), State: state, Reason: reason, Producer: t.Producer,

@@ -49,6 +49,10 @@ type EvalContext struct {
 	Outside func(sourceIP string) (outside, ok bool)
 	// Chain is the workspace's issuance and Cognito sign-up state (nil: none).
 	Chain *Chain
+	// ProfileRoles resolves an EC2 instance profile (ARN or name) in account
+	// to the role(s) it holds, from the inventory (nil, or no answer: the
+	// profile is unresolved and D3 learns the profile itself).
+	ProfileRoles func(account, profile string) []string
 }
 
 // Window is one key's, session's or identity's rule state (persisted as
@@ -541,13 +545,11 @@ func (r *ruleRun) widenedD3() {
 		}
 	}
 	newRole := false
-	passed := e.RequestFacts[agentruntime.FactPassedRole]
-	if passed == "" {
-		passed = e.RequestFacts[agentruntime.FactInstanceProfile]
-	}
-	if passed != "" {
-		newRole = r.b.learn(KindPassRole, passed, r.at)
-		what = append(what, "passed role "+passed+" (iam:PassRole use)")
+	for _, p := range r.passedRoles() {
+		if r.b.learn(KindPassRole, p.key, r.at) {
+			newRole = true
+		}
+		what = append(what, p.text)
 	}
 	if len(what) == 0 {
 		return
@@ -555,6 +557,40 @@ func (r *ruleRun) widenedD3() {
 	if r.newAction || newRole {
 		r.add(D3, SeverityHigh, api(e)+": "+strings.Join(what, "; ")+" for the first time")
 	}
+}
+
+// passedRole is one role a call passed: what D3 learns, and how it says so.
+type passedRole struct{ key, text string }
+
+// passedRoles are the roles e hands to a service (SecOps N2): the role ARNs
+// the request names (Lambda, ECS, CloudFormation), else the roles of the
+// EC2 instance profile it attaches, resolved from the inventory. A profile
+// the inventory does not resolve is learned as itself ("profile:<ref>"), so
+// it is still first-seen once, and says it is unresolved.
+func (r *ruleRun) passedRoles() []passedRole {
+	e := r.e
+	var out []passedRole
+	for _, p := range strings.Split(e.RequestFacts[agentruntime.FactPassedRole], ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, passedRole{key: p, text: "passed role " + p + " (iam:PassRole use)"})
+		}
+	}
+	profile := strings.TrimSpace(e.RequestFacts[agentruntime.FactInstanceProfile])
+	if len(out) > 0 || profile == "" {
+		return out
+	}
+	var roles []string
+	if r.x.ProfileRoles != nil {
+		roles = r.x.ProfileRoles(e.AccountID, profile)
+	}
+	if len(roles) == 0 {
+		return []passedRole{{key: "profile:" + profile,
+			text: "passed instance profile " + profile + " (iam:PassRole use; its role is not in the inventory)"}}
+	}
+	for _, role := range roles {
+		out = append(out, passedRole{key: role, text: "passed role " + role + " through instance profile " + profile + " (iam:PassRole use)"})
+	}
+	return out
 }
 
 // run evaluates the R-* rules.

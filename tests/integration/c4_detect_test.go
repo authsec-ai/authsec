@@ -305,7 +305,7 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 				t.Errorf("stored evidence keeps %q: %s", m, r.Body)
 			}
 		}
-		if r.RecordVersion != 2 || !agentruntime.VerifyRecordHash([]byte(r.Body), r.RawHash) {
+		if r.RecordVersion != agentruntime.EvidenceRecordVersion || !agentruntime.VerifyRecordHash([]byte(r.Body), r.RawHash) {
 			t.Errorf("record v%d does not verify against its hash", r.RecordVersion)
 		}
 	}

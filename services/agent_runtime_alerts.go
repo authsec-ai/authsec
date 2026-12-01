@@ -654,6 +654,10 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	for i := range targets {
 		targets[i].own = len(targets[i].events) > 0 && env.isOwn(targets[i].events[0])
 	}
+	// TENANT-EXEMPT: not a statement here: loadInstanceProfileRoles reads in its own workspace transaction.
+	if env.profileRoles, err = loadInstanceProfileRoles(ctx, s.db, workspaceID, targets); err != nil {
+		return fmt.Errorf("agent alerts: instance profiles: %w", err)
+	}
 	// TENANT-EXEMPT: not a statement here: recordAgentChain writes in its own workspace transaction.
 	if env.chain, err = recordAgentChain(ctx, s.db, workspaceID, targets, now); err != nil {
 		return fmt.Errorf("agent alerts: chain: %w", err)

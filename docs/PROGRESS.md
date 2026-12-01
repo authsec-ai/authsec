@@ -103,6 +103,47 @@ From `origin/authsec-staging` @ `e85212bc` (PR #114 merged). Migration 350. Loca
 
 ---
 
+## 2026-12-01 — PR #114 review §2, N2 coverage and evidence (branch `secops/next-coverage-evidence`)
+
+From `origin/authsec-staging` @ e85212bc (includes PR #114). Migration 355. Local commits only, nothing pushed. Scope: REVIEW-pr114-full.md §2 "Coverage and evidence"; SPEC-authsec-iga-backend §5.1, §5.2, §7.4, §8.
+
+- **R-SECRET-SWEEP coverage (§5.2).** The rule now has its own need, `secret_reads`: a ListSecrets, GetSecretValue, BatchGetSecretValue, DescribeParameters or GetParameter(s) call recorded in the last 30 days. Without one the rule reads **unavailable** with the reason. It never reads degraded, and an unrelated List*/Describe*/Get* call does not count (DECISION N2-1). `read_only` now reads the record's `readOnly` flag (the name prefix only when the flag is absent). Only R-REFUSED-SWEEP uses it, and its absence degrades that rule.
+- **Exact sources per rule (§5.2).** Each `detect.TelemetryContract` row names the management events it reads (`Events`). D3 and D5 now have their own rows. A connection covers a rule only when a receiving feeder delivers those events:
+  - the scan's CloudTrail read within 8 days (the event history holds every management event, read-only included, and no data events); or
+  - the event stream, when it forwards every management event or its selection names the events.
+  An event group missing from every fed connection takes the row's missing state unless it only degrades the rule; missing from some connections is degraded, naming the accounts.
+- **ForwardAllManagementEvents=false (§5.2).** The selection is parsed from the embedded template at runtime (`awsdiscovery.StreamSelection`, `AuthSecEventRule` `$or` branches without the `!If`), so it cannot drift from what customers deploy. DECISION N2-2: this base cannot read the stack parameter (no DescribeStacks, and no stored template parameters), so "forwards everything" is observed. It holds when the stream delivered, within 8 days, an event that no selection branch could have forwarded (`streamSelectionSQL`; an unstated readOnly or invokedBy counts as possibly selected). Otherwise the stream is selection-only, which fails closed. With the selection only and no scan read, these read degraded with the reason:
+  - D3: PassRole through EC2, ECS and CloudFormation;
+  - D5 and R-REFUSED-SWEEP: refusals outside the selection;
+  - R-XACCOUNT: the EC2, RDS, SNS, SQS, RAM, ECR and Backup sharing calls;
+  - R-RHYTHM, R-FAST-PIVOT, R-KEY-NEW-PLACE, R-OFF-AWS-ROLE-CREDS, R-MODEL-THEN-ACT, R-INDICATOR and R-COGNITO-CHAIN: calls outside the selection.
+  D1/D2/D4/D6-D8, R-SECRET-SWEEP and R-LOG-SECRET-SEARCH stay available, because their calls are in the selection. AS-222 tracks reading the parameter.
+- **EC2 PassRole (§5.1.3, §6.5).**
+  - The EC2 PassRole calls are RunInstances, RequestSpotInstances (the profile nested in launchSpecification), AssociateIamInstanceProfile and ReplaceIamInstanceProfileAssociation (`agentruntime.EC2PassRoleCalls`). Other EC2 calls no longer keep a profile fact.
+  - The record keeps the profile. Detection resolves it to its role(s) from the IAM scan's inventory (`cloud_identity.attrs.instance_profiles`; one RLS read per batch that attaches a profile; a bare name resolves only in the call's account; `loadInstanceProfileRoles`). D3 learns and names the role ("passed role R through instance profile P").
+  - An unresolved profile is learned as `profile:<ref>`, and the alert says its role is not in the inventory. ECS's two passed roles are learned one by one.
+- **raw_hash over canonical JSON (§5.1.2, §8 "Redacted export").**
+  - `agentruntime.CanonicalJSON` defines the form: keys sorted by UTF-8 bytes, compact, `"` `\` and the controls escaped (short forms for \b \t \n \f \r, else `\u00xx`), everything else literal UTF-8 (`<>&`, U+2028 included), numbers as written, invalid UTF-8 and duplicate keys refused.
+  - The record is hashed, stored and exported in this form.
+  - The case export's `AgentCaseCanonicalJSON` is now the same function, so a record's body inside a bundle hashes to its `raw_hash` as it stands, and a body read from jsonb re-hashes after canonicalisation.
+  - New rows are `record_version` 3. Version 2 rows keep their Go-encoding hash and still verify (`VerifyRecordHashVersion`).
+  - Timeline and export entries carry `hash_algorithm` (`sha256/canonical-json`, `sha256/go-struct-json-v2`, `sha256/raw-record-v1`).
+  - Migration 355 (bootstrap mirrored under `-- secops next-coverage (355-359)`) widens `agent_evidence_event_typed_len_chk` to admit 3. The evidence gate checks the constraint (head `170, 270, 355`), so a server without 355 fails closed instead of failing every insert.
+- **Traced lines (§5.1.5, §9).** `docs/pr114-traced-paths.md`: for each producer (stream, poll, backfill, Azure, Kubernetes), the chain route → handler → parser → `Dispatch` → writer → allowlist/redact → canonicalise → hash → insert, with file:line; and for each §5.2 rule, its producer, exact events, consumer and missing state.
+- **Tests (one focused test per item, as the lead asked):**
+  - `services` TestN2RuleCoverageExactSources (items 1 and 2: R-SECRET-SWEEP unavailable without its reads; the selection-only stream degrades the listed rules with reasons that name the account and the services; forward-all observed or a scan read makes every rule available; two connections; the parsed selection; the selection SQL).
+  - `internal/agentruntime/detect` TestN2PassRoleThroughInstanceProfileAssociation (item 3, through the real parser).
+  - Integration TestN2EvidenceCanonicalHashRoundTripsThroughJSONB (item 4: through the evidence writer and Postgres jsonb, the export form, and a version 2 row still verifying).
+  - Existing tests adjusted: TestC4RuleCoverageStates (facts type), c4_detect_test (version 3), and the a2_overview_test stream fixture now states `readOnly: true` (a real ListBuckets does; without it the record cannot prove forward-all).
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_n2*` databases, `GOFLAGS=-p=1`):
+  - `go build ./...` and `go vet ./...`: ok.
+  - `go test ./internal/agentruntime/...` and the three TestN2 tests: ok.
+  - Ratchet: 70 (baseline 72), with no hit in a changed file. IGA isolation check: passed.
+  - B9: `tests/igagraph -run TestB9` on `secops_n2_b9`, ok.
+  - Bootstrap parity (`ORIG_REF=e85212bc`): b == c, c == c2, and a0 == a byte for byte (only 355 added). a != b only on `oauth_consent_grants.time_limited`'s column position: 301 at the base adds the column last on the numbered path while the bootstrap declares it mid-table. This predates N2, and N2 does not touch it.
+  - Not run, by the lead's instruction: the neighbouring C4/A2/coverage/export integration suites.
+  - Nothing was tried against real AWS.
+
 ## 2026-11-30 — SecOps batch 3, integration (branch `secops/b3-integration`; started 2026-11-27)
 
 From `secops/c5-attacker-cases-b3` (PR #110 head 84bb1774 + C4 + C3 + C5). Local commits only, nothing pushed.
