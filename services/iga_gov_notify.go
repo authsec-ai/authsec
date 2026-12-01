@@ -264,6 +264,23 @@ func EnqueueGovNotificationTx(tx *gorm.DB, ws uuid.UUID, subjectKind string, sub
 	return &n, nil
 }
 
+// GovSentNotification is where one notice was delivered.
+type GovSentNotification struct {
+	Channel   string
+	Recipient string
+}
+
+// SentGovNotificationsTx lists the channels and recipients a subject's
+// notice was sent to (state sent), at most limit of them (L4: an ask's
+// withdrawal notice goes exactly there).
+func SentGovNotificationsTx(tx *gorm.DB, ws uuid.UUID, subjectKind string, subjectID uuid.UUID, limit int) ([]GovSentNotification, error) {
+	var out []GovSentNotification
+	err := tx.Raw(`SELECT channel, recipient FROM iga_gov_notification
+	                WHERE workspace_id = ? AND subject_kind = ? AND subject_id = ? AND state = 'sent'
+	                ORDER BY channel, recipient LIMIT ?`, ws, subjectKind, subjectID, limit).Scan(&out).Error
+	return out, err
+}
+
 // GovWebhookTarget is the workspace's notification webhook.
 type GovWebhookTarget struct {
 	URL    string

@@ -129,6 +129,8 @@ services/agent_runtime_cases.go
 services/agent_case_investigate.go
 services/agent_case_suggestions.go
 services/agent_runtime_case_log.go
+services/agent_case_close.go
+services/agent_case_impact.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
 services/agent_runtime_live.go

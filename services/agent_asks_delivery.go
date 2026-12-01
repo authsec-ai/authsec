@@ -210,14 +210,9 @@ func renderAgentAskWithdrawnNotice(db *gorm.DB, n *models.IGAGovNotification, _ 
 // withdrawal: it runs in a savepoint and a failure is logged (before 346 the
 // outbox refuses the kind).
 func enqueueAskWithdrawnNoticesTx(tx *gorm.DB, ws, askID uuid.UUID) {
-	var sent []struct {
-		Channel   string
-		Recipient string
-	}
 	err := tx.Transaction(func(sp *gorm.DB) error {
-		if err := sp.Raw(`SELECT channel, recipient FROM iga_gov_notification
-		                   WHERE workspace_id = ? AND subject_kind = ? AND subject_id = ? AND state = 'sent'
-		                   ORDER BY channel, recipient LIMIT ?`, ws, GovNoticeAgentAsk, askID, 3*askMaxDeliveries+1).Scan(&sent).Error; err != nil {
+		sent, err := SentGovNotificationsTx(sp, ws, GovNoticeAgentAsk, askID, 3*askMaxDeliveries+1)
+		if err != nil {
 			return err
 		}
 		for _, r := range sent {
