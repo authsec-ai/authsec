@@ -17836,3 +17836,40 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.iga_operation');
     END IF;
 END $$;
+
+-- secops l4-case-close (345-349)
+-- 345_case_revision.sql: agent_case.revision, bumped on every update of the row (PR #114 review, the case close rule).
+ALTER TABLE public.agent_case ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_revision_chk;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_revision_chk CHECK (revision >= 1);
+
+CREATE OR REPLACE FUNCTION public.agent_case_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.revision := OLD.revision + 1;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS agent_case_revision_bump ON public.agent_case;
+CREATE TRIGGER agent_case_revision_bump BEFORE UPDATE ON public.agent_case
+  FOR EACH ROW EXECUTE FUNCTION public.agent_case_bump_revision();
+
+-- 346_ask_withdrawn_notice.sql: the outbox delivers ask withdrawal notices (subject_kind agent_ask_withdrawn).
+DO $$
+DECLARE
+    def  text;
+    vals text[];
+BEGIN
+    IF to_regclass('public.iga_gov_notification') IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT pg_get_constraintdef(c.oid) INTO def FROM pg_constraint c
+     WHERE c.conrelid = 'public.iga_gov_notification'::regclass AND c.conname = 'iga_gov_notification_subject_kind_check';
+    IF def IS NULL OR def ~ '''agent_ask_withdrawn''' THEN
+        RETURN;
+    END IF;
+    SELECT array_agg(m.v[1] ORDER BY m.n) INTO vals
+      FROM regexp_matches(def, '''([a-z_]+)''', 'g') WITH ORDINALITY AS m(v, n);
+    vals := COALESCE(vals, ARRAY[]::text[]) || ARRAY['agent_ask_withdrawn'];
+    ALTER TABLE public.iga_gov_notification DROP CONSTRAINT iga_gov_notification_subject_kind_check;
+    EXECUTE format('ALTER TABLE public.iga_gov_notification ADD CONSTRAINT iga_gov_notification_subject_kind_check CHECK (subject_kind IN (%s))',
+        (SELECT string_agg(quote_literal(v), ', ' ORDER BY n) FROM unnest(vals) WITH ORDINALITY AS u(v, n)));
+END $$;
