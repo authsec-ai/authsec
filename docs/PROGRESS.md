@@ -36,7 +36,14 @@ From `origin/authsec-staging` @ e85212bc (includes PR #114). Migration 355. Loca
   - `internal/agentruntime/detect` TestN2PassRoleThroughInstanceProfileAssociation (item 3, through the real parser).
   - Integration TestN2EvidenceCanonicalHashRoundTripsThroughJSONB (item 4: through the evidence writer and Postgres jsonb, the export form, and a version 2 row still verifying).
   - Existing tests adjusted: TestC4RuleCoverageStates (facts type), c4_detect_test (version 3), and the a2_overview_test stream fixture now states `readOnly: true` (a real ListBuckets does; without it the record cannot prove forward-all).
-- **Checks:** see the final report. Not run, by the lead's instruction: the neighbouring C4/A2/coverage/export integration suites. Nothing was tried against real AWS.
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_n2*` databases, `GOFLAGS=-p=1`):
+  - `go build ./...` and `go vet ./...`: ok.
+  - `go test ./internal/agentruntime/...` and the three TestN2 tests: ok.
+  - Ratchet: 70 (baseline 72), with no hit in a changed file. IGA isolation check: passed.
+  - B9: `tests/igagraph -run TestB9` on `secops_n2_b9`, ok.
+  - Bootstrap parity (`ORIG_REF=e85212bc`): b == c, c == c2, and a0 == a byte for byte (only 355 added). a != b only on `oauth_consent_grants.time_limited`'s column position: 301 at the base adds the column last on the numbered path while the bootstrap declares it mid-table. This predates N2, and N2 does not touch it.
+  - Not run, by the lead's instruction: the neighbouring C4/A2/coverage/export integration suites.
+  - Nothing was tried against real AWS.
 
 ## 2026-11-30 — SecOps batch 3, integration (branch `secops/b3-integration`; started 2026-11-27)
 
