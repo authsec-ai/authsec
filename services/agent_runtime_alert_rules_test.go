@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -167,9 +166,13 @@ func TestAgentAlertTransitions(t *testing.T) {
 	}
 }
 
-func TestSucceededHarmNeverSuppressed(t *testing.T) {
+// TestHarmfulDetectionSuppressionNeedsScope: since L2 (DECISION L2-1) every
+// detection may be suppressed, but one that records a harmful outcome that
+// succeeded only with a narrow scope, for at most 30 days.
+func TestHarmfulDetectionSuppressionNeedsScope(t *testing.T) {
 	ok := agentruntime.Event{EventID: "e"}
 	refused := agentruntime.Event{EventID: "r", ErrorCode: "AccessDenied", AuthorizationDenied: true}
+	const tf = "arn:aws:iam::111111111111:role/terraform-ci"
 	for _, id := range detect.All {
 		harmful := detect.HarmfulOnSuccess(id)
 		if got := detect.SucceededHarm(detect.Finding{Detection: id}, ok); got != harmful {
@@ -182,16 +185,61 @@ func TestSucceededHarmNeverSuppressed(t *testing.T) {
 		err := req.validate()
 		var ge *GovError
 		if harmful {
-			if !errors.As(err, &ge) || ge.Code != GovCodeSuppressionNotAllowed {
-				t.Errorf("suppression of %s: %v, want suppression_not_allowed", id, err)
+			if !errors.As(err, &ge) || ge.Code != GovCodeSuppressionScopeRequired {
+				t.Errorf("identity suppression of %s: %v, want suppression_scope_required", id, err)
 			}
 		} else if err != nil {
 			t.Errorf("suppression of %s: %v", id, err)
 		}
+		scoped := AgentAlertSuppressionRequest{Detection: string(id), PrincipalPattern: tf, UserAgentProduct: "Terraform", Reason: "IaC"}
+		if err := scoped.validate(); err != nil {
+			t.Errorf("scoped suppression of %s: %v", id, err)
+		} else if harmful && scoped.Days != AgentSuppressionHarmfulMaxDays {
+			t.Errorf("%s: default days %d", id, scoped.Days)
+		} else if scoped.UserAgentProduct != "terraform" {
+			t.Errorf("user_agent_product not lower-cased: %q", scoped.UserAgentProduct)
+		}
 	}
-	// The sink's match never runs a query for a harmful detection.
-	if id, err := matchAgentAlertSuppression(nil, uuid.New(), uuid.New(), detect.D1, "", time.Now()); id != nil || err != nil {
-		t.Fatalf("match D1: %v %v", id, err)
+	for name, r := range map[string]AgentAlertSuppressionRequest{
+		"no narrowing":       {Detection: "D3", PrincipalPattern: tf, Reason: "x"},
+		"wildcard account":   {Detection: "D3", PrincipalPattern: "arn:aws:iam::*:role/terraform-ci", UserAgentProduct: "terraform", Reason: "x"},
+		"everything":         {Detection: "D3", PrincipalPattern: "arn:*", UserAgentProduct: "terraform", Reason: "x"},
+		"31 days":            {Detection: "D3", PrincipalPattern: tf, UserAgentProduct: "terraform", Reason: "x", Days: 31},
+		"identity and scope": {Detection: "D6", IdentityID: uuid.New(), PrincipalPattern: tf, Reason: "x"},
+		"not an ARN":         {Detection: "D6", PrincipalPattern: "terraform-*", Reason: "x"},
+		"digest on a scope":  {Detection: "D6", PrincipalPattern: tf, InstanceDigest: "sha256:a", Reason: "x"},
+		"bad UA product":     {Detection: "D6", PrincipalPattern: tf, UserAgentProduct: "terra form", Reason: "x"},
+	} {
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func TestAgentSuppressionSetMatch(t *testing.T) {
+	ident := uuid.New()
+	tfRole := "arn:aws:iam::111111111111:role/terraform-ci"
+	e := agentruntime.Event{EventID: "e", PrincipalType: "AssumedRole", SessionIssuerARN: tfRole,
+		PrincipalARN: "arn:aws:sts::111111111111:assumed-role/terraform-ci/run", UserAgent: "APN/1.0 HashiCorp/1.0 Terraform/1.9.0"}
+	idSup, scoped := uuid.New(), uuid.New()
+	set := agentSuppressionSet{
+		{ID: idSup, IdentityID: &ident, Detection: "D3"}, // a pre-L2 identity row of a harmful detection: never matches
+		{ID: idSup, IdentityID: &ident, Detection: "D5"},
+		{ID: scoped, Detection: "D3", PrincipalPattern: "arn:aws:iam::111111111111:role/terraform-*", UserAgentProduct: "terraform"},
+	}
+	if got := set.match(ident, detect.D5, e); got == nil || *got != idSup {
+		t.Errorf("identity suppression of D5: %v", got)
+	}
+	if got := set.match(ident, detect.D3, e); got == nil || *got != scoped {
+		t.Errorf("scoped D3 suppression: %v", got)
+	}
+	cli := e
+	cli.UserAgent = "aws-cli/2.15.0"
+	if got := set.match(ident, detect.D3, cli); got != nil {
+		t.Errorf("the role from aws-cli is outside the scope: %v", got)
+	}
+	if got := set.match(uuid.New(), detect.D5, e); got != nil {
+		t.Errorf("another identity: %v", got)
 	}
 }
 
@@ -204,12 +252,12 @@ func TestAgentAlertSuppressionRequestValidation(t *testing.T) {
 		t.Fatalf("default days: %v %d", err, r.Days)
 	}
 	for name, mut := range map[string]func(*AgentAlertSuppressionRequest){
-		"no identity":   func(r *AgentAlertSuppressionRequest) { r.IdentityID = uuid.Nil },
-		"bad detection": func(r *AgentAlertSuppressionRequest) { r.Detection = "D9" },
-		"no reason":     func(r *AgentAlertSuppressionRequest) { r.Reason = " " },
-		"91 days":       func(r *AgentAlertSuppressionRequest) { r.Days = 91 },
-		"negative days": func(r *AgentAlertSuppressionRequest) { r.Days = -1 },
-		"bad digest":    func(r *AgentAlertSuppressionRequest) { r.InstanceDigest = "a b" },
+		"no identity or scope": func(r *AgentAlertSuppressionRequest) { r.IdentityID = uuid.Nil },
+		"bad detection":        func(r *AgentAlertSuppressionRequest) { r.Detection = "D9" },
+		"no reason":            func(r *AgentAlertSuppressionRequest) { r.Reason = " " },
+		"91 days":              func(r *AgentAlertSuppressionRequest) { r.Days = 91 },
+		"negative days":        func(r *AgentAlertSuppressionRequest) { r.Days = -1 },
+		"bad digest":           func(r *AgentAlertSuppressionRequest) { r.InstanceDigest = "a b" },
 	} {
 		r := good()
 		mut(&r)

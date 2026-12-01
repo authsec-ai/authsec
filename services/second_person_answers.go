@@ -43,6 +43,7 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 	{"PUT", arV1 + "/alert-settings", ApprovalKindRuleVersion, http.StatusAccepted, "pending_version.id"},
 	{"POST", arV1 + "/suppressions", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id"},
 	{"POST", arV1 + "/suppressions/:id/renew", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id"},
+	{"POST", arV1 + "/automation-identities", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id"},
 	{"PUT", arV1 + "/gateways/:id/runtime", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id"},
 	{"PUT", igaV1 + "/coverage/capabilities/:id/declare", ApprovalKindCoverageDeclare, http.StatusAccepted, "data.declaration.id"},
 	{"PUT", igaV1 + "/audit/retention", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id"},
@@ -98,6 +99,14 @@ func (r AgentAlertSuppressionResult) PendingRef() (string, uuid.UUID, bool) {
 // PendingRef implements PendingAnswer.
 func (r AgentGatewayRuntimeResult) PendingRef() (string, uuid.UUID, bool) {
 	if !r.Applied && r.PendingChange != nil && r.PendingChange.State == pendingState {
+		return ApprovalKindPendingChange, r.PendingChange.ID, true
+	}
+	return "", uuid.Nil, false
+}
+
+// PendingRef implements PendingAnswer.
+func (r AgentAutomationRequestResult) PendingRef() (string, uuid.UUID, bool) {
+	if r.Pending && r.PendingChange.State == pendingState {
 		return ApprovalKindPendingChange, r.PendingChange.ID, true
 	}
 	return "", uuid.Nil, false

@@ -18,7 +18,8 @@ import (
 // validation and failed the INSERT (500). Through the production route table:
 // every suppressible detection is requested (202, a proposed row with that
 // detection), every one that records a succeeded harmful outcome is refused
-// (400 suppression_not_allowed), and workspace B cannot name A's identity.
+// by identity (400 suppression_scope_required, L2-1) and accepted with a
+// narrow scope, and workspace B cannot name A's identity.
 func TestB3SuppressionAdmitsEveryDetection(t *testing.T) {
 	db := igaDB(t)
 	a := p3NewGov(t, db, "b3-sup-a")
@@ -42,8 +43,15 @@ func TestB3SuppressionAdmitsEveryDetection(t *testing.T) {
 		body := map[string]any{"identity_id": id, "detection": string(d), "reason": "b3 suppression " + string(d), "days": 7}
 		code, resp := arCall(t, api, http.MethodPost, "/suppressions", tokA, body)
 		if detect.HarmfulOnSuccess(d) {
-			if code != http.StatusBadRequest || digs(resp, "error", "code") != "suppression_not_allowed" {
-				t.Errorf("%s (harmful on success): %d %v, want 400 suppression_not_allowed", d, code, resp)
+			// L2-1: never by identity; with a narrow scope it waits for a
+			// second person like any other.
+			if code != http.StatusBadRequest || digs(resp, "error", "code") != "suppression_scope_required" {
+				t.Errorf("%s (harmful on success) by identity: %d %v, want 400 suppression_scope_required", d, code, resp)
+			}
+			code, resp = arCall(t, api, http.MethodPost, "/suppressions", tokA, map[string]any{"detection": string(d),
+				"principal_pattern": role, "user_agent_product": "terraform", "reason": "b3 scoped " + string(d), "days": 7})
+			if code != http.StatusAccepted || digs(resp, "data", "suppression", "state") != "proposed" {
+				t.Errorf("%s (harmful on success) scoped: %d %v, want 202 proposed", d, code, resp)
 			}
 			continue
 		}
