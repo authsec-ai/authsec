@@ -314,13 +314,49 @@ var ErrKeyReactivation = &StepError{Code: CodeKeyReactivation,
 // account the remediation executor writes through is wrapped (services),
 // and the live writer refuses it as well.
 func RefuseReactivation(a Account) Account {
-	if a == nil {
+	switch x := a.(type) {
+	case nil:
 		return nil
-	}
-	if _, ok := a.(noReactivation); ok {
+	case noReactivation, noReactivationRW, noReactivationR:
 		return a
+	case exposureRW:
+		// Keep the exposure reads and writes the engine type-asserts.
+		return noReactivationRW{x}
+	case exposureR:
+		return noReactivationR{x}
 	}
 	return noReactivation{a}
+}
+
+type exposureRW interface {
+	Account
+	ExposureReader
+	ExposureWriter
+}
+
+type exposureR interface {
+	Account
+	ExposureReader
+}
+
+type noReactivationRW struct{ exposureRW }
+
+// UpdateAccessKey only ever deactivates.
+func (n noReactivationRW) UpdateAccessKey(ctx context.Context, userName, keyID string, active bool) error {
+	if active {
+		return ErrKeyReactivation
+	}
+	return n.exposureRW.UpdateAccessKey(ctx, userName, keyID, false)
+}
+
+type noReactivationR struct{ exposureR }
+
+// UpdateAccessKey only ever deactivates.
+func (n noReactivationR) UpdateAccessKey(ctx context.Context, userName, keyID string, active bool) error {
+	if active {
+		return ErrKeyReactivation
+	}
+	return n.exposureR.UpdateAccessKey(ctx, userName, keyID, false)
 }
 
 type noReactivation struct{ Account }

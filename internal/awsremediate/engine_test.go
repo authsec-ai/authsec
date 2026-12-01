@@ -237,7 +237,8 @@ func TestRotateAccessKeyHandsOverThroughSecretOnly(t *testing.T) {
 func TestRefuseReactivation(t *testing.T) {
 	a := fake(t)
 	u := a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: false})
-	acct := awsremediate.RefuseReactivation(a.Session("authsec-remediate-test"))
+	inner := a.Session("authsec-remediate-test")
+	acct := awsremediate.RefuseReactivation(inner)
 	err := acct.UpdateAccessKey(context.Background(), "bot", "AKIAOLD0000000000001", true)
 	if awsremediate.CodeOf(err) != awsremediate.CodeKeyReactivation {
 		t.Fatalf("reactivation: %v", err)
@@ -250,6 +251,15 @@ func TestRefuseReactivation(t *testing.T) {
 	}
 	if awsremediate.RefuseReactivation(acct) != acct {
 		t.Fatal("wrapped twice")
+	}
+	// The wrapper keeps the exposure reads and writes the account has (C6
+	// fixes type-assert them).
+	_, iw := inner.(awsremediate.ExposureWriter)
+	_, ir := inner.(awsremediate.ExposureReader)
+	_, ow := acct.(awsremediate.ExposureWriter)
+	_, or := acct.(awsremediate.ExposureReader)
+	if iw != ow || ir != or {
+		t.Fatalf("the wrapper changed the exposure interfaces: writer %v->%v reader %v->%v", iw, ow, ir, or)
 	}
 }
 

@@ -262,7 +262,11 @@ func oldKeyStatusTx(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (*OldKeyStatus
 		st.OldKey = OldKeyKnownState{State: "deleted", Source: "deletion readback", ObservedAt: utcPtr(del.AppliedAt)}
 	}
 	// A C7 key stop of the same key is a deactivation too (compromise
-	// recovery stops the key before the rotation).
+	// recovery stops the key before the rotation). DECISION F1-7: the
+	// deactivation's cutoff is the EARLIEST of the step's applied time plus
+	// the propagation grace and every key stop's C7 cutoff; "no success
+	// since" needs CloudTrail received past that cutoff (C7's
+	// containEvidenceCovers), else the delete is not offered.
 	var stops []AgentContainment
 	if err := tx.Where("workspace_id = ? AND level = ? AND target = ? AND identity_arn = ? AND contained_at IS NOT NULL",
 		ws, agentcontain.LevelKey, st.OldKeyID, r.TargetRef).Order("contained_at").Find(&stops).Error; err != nil {

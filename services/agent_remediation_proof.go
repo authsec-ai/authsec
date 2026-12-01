@@ -133,8 +133,9 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 			since = row.AppliedAt.Add(-remProofSkew)
 		}
 		if (row.State == RemStepHeld || row.State == "waiting") && remHeldByKind(r.Kind, row.Op) {
-			// A rotation's old-key step waits for an explicit action (F1):
-			// it does not block the rotation's proof; it is listed.
+			// DECISION F1-6: a rotation's old-key step waits for an explicit
+			// action; it does not block the rotation's proof (the new key was
+			// created and handed over); it is listed as offered.
 			out.Offered = append(out.Offered, fmt.Sprintf("step %d %s: held for an explicit action (GET /remediations/%s/old-key)", row.Seq, row.Op, r.ID))
 			continue
 		}

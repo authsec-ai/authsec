@@ -452,6 +452,11 @@ func (s *LeakedKeyService) resolveOwner(ctx context.Context, ws uuid.UUID, req *
 	return out, nil
 }
 
+// DECISION F1-8: flagging a key starts its stops at once (the key stop and
+// the owner's sessions_before, each opt-out), as compromise recovery asks;
+// each stop keeps its own preview, refusals and tier, and its outcome is
+// reported per action.
+//
 // Start is POST /leaked-keys: flag the key suspected compromised, start its
 // workflow (or return the open one), and by default stop the key and the
 // owner's sessions issued before now. Each stop's outcome is reported; a
