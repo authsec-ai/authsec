@@ -118,7 +118,7 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 		}
 	}
 	title := agentAlertTitle(agentruntime.Subject{Name: "ci-deployer"}, detect.RRefusedSweep, agentruntime.Event{PrincipalType: "AssumedRole"})
-	if !strings.Contains(title, "attempted and refused") || !strings.Contains(title, "IAM role, not an agent") {
+	if !strings.Contains(title, "attempted and refused") || !strings.Contains(title, "IAM role, no agent label") {
 		t.Errorf("title %q", title)
 	}
 	title = agentAlertTitle(agentruntime.Subject{Name: "bot", Label: agentruntime.LabelAgent}, detect.RLogSecretSearch, agentruntime.Event{})

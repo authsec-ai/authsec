@@ -196,6 +196,7 @@ services/secops_wiring.go
 # SecOps C4 (watch and detect): every statement in a workspace transaction;
 # the platform-wide indicator feed read carries its TENANT-EXEMPT reason.
 services/agent_runtime_detect_context.go
+services/agent_alert_citations.go
 services/agent_rule_coverage.go
 services/agent_guardduty.go
 services/agent_access_keys.go
