@@ -163,17 +163,23 @@ func TestA4IdempotencyInProgressAbandonedAndFailed(t *testing.T) {
 		digs(op, "data", "state") != "in_progress" || dig(op, "data", "abandoned") != false {
 		t.Fatalf("in-progress read: %d %v", code, op)
 	}
-	// Abandoned (past the stale bound): the repeat runs again (here the
-	// alert is already resolved, so the run answers 409 and that is kept).
+	// Abandoned (past the stale bound): its outcome is unknown, so the
+	// repeat is refused and the handler is NOT run again (L3, DECISION L3-1;
+	// before L3 it ran again).
 	p3exec(t, e.db, `UPDATE iga_operation SET started_at = now() - interval '10 minutes' WHERE workspace_id = ? AND idempotency_key = ?`, a.ws, key)
+	if code, op, _, _ := a4Call(t, e, http.MethodGet, "/api/iga/v1/operations/"+key, tok, "", nil); code != http.StatusOK ||
+		digs(op, "data", "state") != "outcome_unknown" || dig(op, "data", "abandoned") != true {
+		t.Fatalf("abandoned read: %d %v", code, op)
+	}
 	code, out, _, hdr = a4Call(t, e, http.MethodPost, path, tok, key, body)
-	if hdr.Get("Idempotency-Replayed") != "" || code == http.StatusOK {
-		t.Fatalf("abandoned rerun: %d %v", code, out)
+	if hdr.Get("Idempotency-Replayed") != "" || code != http.StatusConflict || digs(out, "error", "code") != "operation_outcome_unknown" ||
+		digs(out, "error", "detail", "operation_id") != key || digs(out, "error", "detail", "operation", "reason") != "abandoned" {
+		t.Fatalf("abandoned repeat: %d %v", code, out)
 	}
 	var attempts int
 	e.db.Raw(`SELECT attempts FROM iga_operation WHERE workspace_id = ? AND idempotency_key = ?`, a.ws, key).Scan(&attempts)
-	if attempts != 2 {
-		t.Fatalf("attempts after the rerun: %d", attempts)
+	if attempts != 1 {
+		t.Fatalf("attempts after the refused repeat: %d", attempts)
 	}
 
 	// 403 (the route's own permission) is not kept: failed, and the same key

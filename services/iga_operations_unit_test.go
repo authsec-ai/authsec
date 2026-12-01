@@ -59,3 +59,38 @@ func TestA4ValidOperationKey(t *testing.T) {
 		}
 	}
 }
+
+// TestL3OperationOutcomeOf pins DECISIONS A4-4 and L3-1: only a refusal
+// written before any external write is re-runnable; a 5xx, a panic, 408, the
+// server's deadline and a refusal after an external write are
+// outcome_unknown and never run again.
+func TestL3OperationOutcomeOf(t *testing.T) {
+	cases := []struct {
+		end    OperationEnd
+		state  string
+		reason string
+	}{
+		{OperationEnd{Status: 200}, OperationCompleted, ""},
+		{OperationEnd{Status: 202, ExternalWrite: true}, OperationCompleted, ""},
+		{OperationEnd{Status: 409}, OperationCompleted, ""},
+		{OperationEnd{Status: 401}, OperationFailed, ""},
+		{OperationEnd{Status: 403}, OperationFailed, ""},
+		{OperationEnd{Status: 425}, OperationFailed, ""},
+		{OperationEnd{Status: 429}, OperationFailed, ""},
+		{OperationEnd{Status: 403, ExternalWrite: true}, OperationOutcomeUnknown, OutcomeReasonAfterWrite},
+		{OperationEnd{Status: 429, ExternalWrite: true}, OperationOutcomeUnknown, OutcomeReasonAfterWrite},
+		{OperationEnd{Status: 500}, OperationOutcomeUnknown, OutcomeReasonServerError},
+		{OperationEnd{Status: 502}, OperationOutcomeUnknown, OutcomeReasonServerError},
+		{OperationEnd{Status: 503}, OperationOutcomeUnknown, OutcomeReasonServerError},
+		{OperationEnd{Status: 408}, OperationOutcomeUnknown, OutcomeReasonTimeout},
+		{OperationEnd{Status: 200, Expired: true}, OperationOutcomeUnknown, OutcomeReasonTimeout},
+		{OperationEnd{Status: 403, Expired: true}, OperationOutcomeUnknown, OutcomeReasonTimeout},
+		{OperationEnd{Status: 500, Panicked: true}, OperationOutcomeUnknown, OutcomeReasonPanic},
+	}
+	for _, c := range cases {
+		st, why := OperationOutcomeOf(c.end)
+		if st != c.state || why != c.reason {
+			t.Errorf("%+v: got %s/%s, want %s/%s", c.end, st, why, c.state, c.reason)
+		}
+	}
+}
