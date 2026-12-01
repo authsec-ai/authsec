@@ -497,3 +497,6 @@ func (e *Engine) KeyGone(ctx context.Context, userName, keyID string) (bool, err
 	}
 	return true, nil
 }
+
+// Op is the intent's operation.
+func (in Intent) Op() string { return in.str("op") }

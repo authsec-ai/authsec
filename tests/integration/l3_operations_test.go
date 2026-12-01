@@ -49,11 +49,11 @@ func newL3OpsEnv(t *testing.T, db *gorm.DB) *l3OpsEnv {
 	e := &l3OpsEnv{t: t, db: db, runs: map[string]int{}, writes: map[string]int{}}
 	platform.SetOperationsDB(func() *gorm.DB { return db })
 	prevGrace := middlewares.TimeoutWriteGrace
-	middlewares.TimeoutWriteGrace = 2 * time.Second
+	middlewares.TimeoutWriteGrace = 4 * time.Second
 	t.Cleanup(func() { middlewares.TimeoutWriteGrace = prevGrace })
 	eng := gin.New()
 	eng.Use(middlewares.RecoveryMiddleware())
-	eng.Use(middlewares.TimeoutMiddleware(150 * time.Millisecond))
+	eng.Use(middlewares.TimeoutMiddleware(1500 * time.Millisecond))
 	g := eng.Group("/api/iga/v1")
 	g.Use(func(c *gin.Context) {
 		tenancy.Set(c, tenancy.Context{WorkspaceID: e.ws, PrincipalKind: "user"})
@@ -95,7 +95,7 @@ func newL3OpsEnv(t *testing.T, db *gorm.DB) *l3OpsEnv {
 			e.mu.Lock()
 			e.writes[id]++
 			e.mu.Unlock()
-			time.Sleep(400 * time.Millisecond)
+			time.Sleep(2500 * time.Millisecond)
 			end()
 			write()
 			<-c.Request.Context().Done()
@@ -150,10 +150,11 @@ func TestL3WriteRecoveryNeverRerunsAnUnknownOutcome(t *testing.T) {
 	} {
 		id := c.mode + "-" + uuid.NewString()
 		key := "l3-" + c.mode + "-" + uuid.NewString()
-		first, _ := e.call(http.MethodPost, path(id), key)
+		first, fb := e.call(http.MethodPost, path(id), key)
 		if first == http.StatusOK {
 			t.Fatalf("%s: first answer 200", c.mode)
 		}
+		t.Logf("%s: first answer %d %v", c.mode, first, fb)
 		code, op := e.call(http.MethodGet, "/api/iga/v1/operations/"+key, "")
 		if code != http.StatusOK || digs(op, "data", "state") != "outcome_unknown" || digs(op, "data", "outcome_reason") != c.reason {
 			t.Fatalf("%s: operation %d %v", c.mode, code, op)
