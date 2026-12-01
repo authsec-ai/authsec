@@ -4,6 +4,28 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-01 — PR #114 review fixes, next-PR branch (F1-F4)
+
+Branch `secops/next-pr114-fixes` (worktree `wt/next-merge`) from `origin/authsec-staging` @ e85212bc (PR #114 merged as 4acd98f8, then #115/#116; highest staging migration 301). Local only, nothing pushed. The land-first branch (`secops/land-pr114-fixes`, L1-L4) is merged in later, so the next PR sits on top of it.
+
+- **Merges** (one `--no-ff` commit each, in this order; the entries below are each track's own):
+  - F3 `secops/fix-remediation-role` @ b4f7eeea: clean.
+  - F1 `secops/fix-leaked-key` @ b0a27c63 (migration 310; bootstrap block "secops fix-leaked-key (310-314)" byte-identical). Conflict in `internal/awsremediate/live.go`: both tracks refused UpdateAccessKey Active. **One implementation kept:** F1's `awsremediate.ErrKeyReactivation` (`StepError`, code `key_reactivation_refused`) plus `RefuseReactivation`; F3's `ErrReactivateKey` is gone and its users (live writer, fake writer, `TestRoleCannotEscalate`) use `ErrKeyReactivation`. (`agentcontain.ErrKeyReactivation` stays the containment engine's own.) `rotate_iam_key` planning merged without a text conflict and was checked: F3's prepared-only for a user without `authsec:key-rotation=true` (`key_rotation_not_enabled`) and F1's held deactivate/delete steps, no timer.
+  - F2 `secops/fix-proofs-detect` @ 1636e392. Conflict in the proof step loop: kept F2's change-event window (strictly after the request, DECISION F2-3) and F1's held-step skip (DECISION F1-6).
+  - F4 `secops/fix-console-address` @ 86fbf978: docs only. Template versions stay distinct and consistent: discovery 2026-12-01 (F4), remediation 2026-12-01 (F3).
+- **Added at the merge (F1's suggested rule):** a rotation's old-key delete is not offered for a user not tagged `authsec:key-rotation=true`. `oldKeyStatusTx` adds the refusal `key_rotation_not_enabled` with a sentence naming the tag, so `POST .../old-key/delete` and `/leaked-keys/:id/delete-old-key` answer 409 and the pending-change applier re-checks it. The reason: F3's role holds `DeleteAccessKey` only on opted-in users. Deactivation stays offered for every user. `docs/remediation-role.md` and DECISION F3-4 now name the old-key delete.
+- **Tests adjusted for the combination:**
+  - F1's test user is tagged, because the role creates keys only for opted-in users.
+  - `TestF1PlannedRotationNeverDeactivatesByTime` also checks the untagged refusal: the delete is not offered, the request gets 409, and no request or delete is recorded.
+  - `TestRemediationRotateIAMKeyNoSecretAnywhere`: F2's key-deactivation check assumed the timed deactivation. The test now checks that the rotation is proven with two offered steps, runs the held deactivation explicitly, then keeps F2's cutoff and late-event checks.
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_next*` databases only, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`; reduced set on the lead's instruction):
+  - `go build ./...` after each merge; `go vet ./...` and `go vet -tags integration ./tests/...` clean.
+  - Unit tests pass: `internal/awsremediate/...`, `internal/agentcontain`, `internal/awsdiscovery`, `internal/agentruntime/...`, `internal/awsenforce/...`, `config`, `middlewares`, `routes`. In `services`, only the 7 known cgo/sqlite resource-server failures.
+  - Integration (`secops_next` from the merged `001_bootstrap.sql`) passes: `TestF1*` (5), `TestF2*` (4), `TestF3*` (1), `TestRemediation*` (10), `TestExposure*` (3), `TestP2ContractEveryRouteFieldByField`, `TestP3T302CapabilitiesPolicyBlock`, and `TestC7|TestAgentContain|TestContainW2` (29).
+  - `tests/igagraph` (B9) ok. IGA isolation check passes. Ratchet 70 (baseline 72).
+  - Bootstrap parity passes (`scripts/bootstrap-parity-check.sh`, `BASE_REF=e85212bc`, `DB_PREFIX=secops_next_par`). It compares e85212bc's 001 plus the chain through 310, the merged 001 alone, a full runner pass, and the chain re-applied: 0 schema and 0 data differences.
+  - Not run yet: `flows`, onboarding (F4's reserved-name test), other neighbouring suites, and the full integration package. These run once, after the land-first merge.
+
 ## 2026-12-01 — SecOps review fix F3, least-privilege remediation role (branch `secops/fix-remediation-role`)
 
 From `secops/b3-integration` @ 885c167d (PR #114 head). Review of PR #114 §3: "the remediation role is admin-equivalent" (PutRolePolicy/PutUserPolicy on every role and user, policy-version writes on every customer policy, CreateAccessKey on every user). AS-208 (fixed), AS-209 (residual, open). No migration (block 320-324 unused). Local commits only, nothing pushed.
