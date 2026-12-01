@@ -25,6 +25,18 @@ Branch `secops/next-pr114-fixes` (worktree `wt/next-merge`) from `origin/authsec
   - `tests/igagraph` (B9) ok. IGA isolation check passes. Ratchet 70 (baseline 72).
   - Bootstrap parity passes (`scripts/bootstrap-parity-check.sh`, `BASE_REF=e85212bc`, `DB_PREFIX=secops_next_par`). It compares e85212bc's 001 plus the chain through 310, the merged 001 alone, a full runner pass, and the chain re-applied: 0 schema and 0 data differences.
   - Not run yet: `flows`, onboarding (F4's reserved-name test), other neighbouring suites, and the full integration package. These run once, after the land-first merge.
+- **N1-N3 merged on top** (one `--no-ff` commit each). These tracks branched from e85212bc.
+  - **Bootstrap:** each branch's block is appended byte-identical, in migration-number order: 310, then 350, 355, 360. Git's text merge interleaved the 310 and 350 blocks (F1's RLS/COMMENT tail landed after N1's block), so the file was rewritten as staging's bootstrap plus each branch's own tail.
+  - N1 `secops/next-detection` @ bff8281e (migration 350). `second_person_answers` is a union of F1's three routes and N1's `/indicators/:id/expire`. N1's `Window.Bound` (the 15 KB bound, N1-2) also trims F2's R-KEY-NEW-PLACE attempt map `Window.Tried`. F2's refused-call rule is unchanged; N1 keeps that rule's 24 h key learning period (AS-206 still open).
+  - N2 `secops/next-coverage-evidence` @ e8028c06 (migration 355): docs and bootstrap only. `docs/pr114-traced-paths.md` cites lines at N2's own tip, as it says; they are not re-anchored to this tree.
+  - N3 `secops/next-correlation-exposures` @ cb05c483 (migration 360): docs and bootstrap only.
+- **Checks after N1-N3** (fresh `secops_next3` from the merged bootstrap):
+  - `go build`, `go vet ./...` and `go vet -tags integration` on tests/integration and tests/igagraph: clean.
+  - Unit tests pass: `internal/agentruntime/...`, `internal/awsdiscovery`, services `N1|N2|N3|C4|Alert|Coverage|Correlation|Exposure|Case`, `controllers/platform`, `routes`.
+  - Integration passes: `TestN1*`, `TestN2*`, `TestN3*` (3), `TestF1*`/`TestF2*`/`TestF3*`, `TestC4*`, `TestC5*`, `TestA2*`, `TestExposure*`, contract field-by-field, capabilities policy block.
+  - B9 ok. Isolation passes. Ratchet 70 (baseline 72).
+  - Parity vs e85212bc (chain through 360): 0 differences.
+- **Not merged yet:** `secops/land-pr114-fixes` and N4 `secops/next-operations`. The land-first merge was refused by the session's permission system, so it waits for the user.
 
 ## 2026-12-01 — SecOps review fix F3, least-privilege remediation role (branch `secops/fix-remediation-role`)
 
