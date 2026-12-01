@@ -100,6 +100,11 @@ type agentDetectEnv struct {
 	indicators       *detect.Indicators
 	chain            *detect.Chain
 	coverage         map[detect.ID]RuleCoverage
+	// L2: the workspace's connected AWS accounts, its automation
+	// declarations and its suppressions in force.
+	ownAccounts  map[string]bool
+	automations  []detect.Automation
+	suppressions agentSuppressionSet
 }
 
 // isOwn reports whether e was made by one of AuthSec's own roles.
@@ -123,6 +128,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own bool) dete
 		return x
 	}
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
+	x.OwnAccounts, x.Automations = env.ownAccounts, env.automations
 	if set := awsranges.Current(); set != nil {
 		x.Outside = func(ip string) (bool, bool) {
 			inside, ok := awsranges.InsideAWSOrPrivate(set, ip)
@@ -135,7 +141,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own bool) dete
 // loadAgentDetectEnv reads the connected account, AuthSec's own roles and
 // the indicator list for ws.
 func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, now time.Time) (*agentDetectEnv, error) {
-	env := &agentDetectEnv{ownRoles: map[string]bool{}}
+	env := &agentDetectEnv{ownRoles: map[string]bool{}, ownAccounts: map[string]bool{}}
 	var feed []agentIndicatorRow
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		if connectorID != uuid.Nil {
@@ -162,7 +168,22 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 		for _, a := range arns {
 			env.ownRoles[strings.ToLower(strings.TrimSpace(a))] = true
 		}
-		return nil
+		// L2: every connected AWS account of the workspace is its own for
+		// R-XACCOUNT.
+		var accts []string
+		if err := tx.Raw(`SELECT scope_id FROM cloud_connector WHERE workspace_id = ? AND provider = 'aws' AND scope_id <> ''`,
+			ws).Scan(&accts).Error; err != nil {
+			return err
+		}
+		for _, a := range accts {
+			env.ownAccounts[strings.TrimSpace(a)] = true
+		}
+		var err error
+		if env.automations, err = loadAgentAutomations(tx, ws); err != nil {
+			return err
+		}
+		env.suppressions, err = loadAgentSuppressions(tx, ws, now)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -237,11 +258,38 @@ type chainIssued struct {
 	IssueUA   string    `json:"ua,omitempty"`
 	IssuerIPs []string  `json:"issuer_ips,omitempty"`
 	IssuerUAs []string  `json:"issuer_uas,omitempty"`
+	// Cognito issuance: the identity id and the user pools its logins named.
+	CognitoIdentity string   `json:"cognito_identity,omitempty"`
+	UserPools       []string `json:"user_pools,omitempty"`
 }
 
+// chainSignUp is one successful SignUp (L2-6: keyed by its user pool).
 type chainSignUp struct {
 	At      time.Time `json:"at"`
 	Account string    `json:"account"`
+	Pool    string    `json:"pool,omitempty"`
+}
+
+// chainCognitoID is the first sighting of a Cognito identity id (kind
+// 'cognito_id', kept cognitoIDTTL so an existing user is not taken for a
+// new one).
+type chainCognitoID struct {
+	FirstSeen    time.Time `json:"first_seen"`
+	IdentityPool string    `json:"identity_pool,omitempty"`
+	UserPools    []string  `json:"user_pools,omitempty"`
+}
+
+// cognitoIDTTL is how long a Cognito identity's first sighting is kept.
+const cognitoIDTTL = 30 * 24 * time.Hour
+
+func splitPools(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 type detectStateRow struct {
@@ -257,10 +305,16 @@ type detectStateRow struct {
 // keys it uses and the sign-ups of its accounts. Rows are inserted ON
 // CONFLICT DO NOTHING (the first delivery of an issuance wins), so poll and
 // stream deliveries of the same events change nothing.
+//
+// L2-6: Cognito sign-ups are keyed by their user pool (a sign-up whose
+// record names no pool cannot be linked and is not recorded), and every
+// cognito-identity call that names an identity id records the identity's
+// first sighting with its pools (kind 'cognito_id'). Calls with no principal
+// (Cognito's unauthenticated APIs) arrive as targets without a subject: they
+// feed the chain only.
 func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []agentAlertTarget, now time.Time) (*detect.Chain, error) {
 	chain := detect.NewChain()
 	keys := map[string]bool{}
-	accounts := map[string]bool{}
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		for _, t := range targets {
 			var places struct {
@@ -271,15 +325,23 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				if e.AccessKeyID != "" {
 					keys[e.AccessKeyID] = true
 				}
-				if e.AccountID != "" {
-					accounts[e.AccountID] = true
-				}
-				if detect.IsCognitoSignUp(e) && e.AccountID != "" {
-					st, _ := json.Marshal(chainSignUp{At: e.EventTime.UTC(), Account: e.AccountID})
-					if err := upsertDetectState(tx, ws, uuid.Nil, "signup", e.AccountID+"|"+e.EventID, st, now, true); err != nil {
-						return err
+				if detect.IsCognitoSignUp(e) {
+					if pool := e.RequestFacts[agentruntime.FactUserPoolID]; pool != "" {
+						st, _ := json.Marshal(chainSignUp{At: e.EventTime.UTC(), Account: e.AccountID, Pool: pool})
+						if err := upsertDetectState(tx, ws, uuid.Nil, "signup", pool+"|"+e.EventID, st, now, true); err != nil {
+							return err
+						}
 					}
 					continue
+				}
+				if e.EventSource == "cognito-identity.amazonaws.com" && e.ErrorCode == "" {
+					if id := e.RequestFacts[agentruntime.FactCognitoIdentityID]; id != "" {
+						st, _ := json.Marshal(chainCognitoID{FirstSeen: e.EventTime.UTC(), IdentityPool: e.RequestFacts[agentruntime.FactIdentityPoolID],
+							UserPools: splitPools(e.RequestFacts[agentruntime.FactCognitoLoginPools])})
+						if err := upsertDetectStateTTL(tx, ws, uuid.Nil, "cognito_id", id, st, now, true, cognitoIDTTL); err != nil {
+							return err
+						}
+					}
 				}
 				via, ok := detect.IsIssuance(e)
 				if !ok || e.InvokedBy != "" || t.own {
@@ -303,6 +365,10 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				}
 				c := chainIssued{At: e.EventTime.UTC(), Issuer: issuerName(e), Via: via, IssueIP: strings.TrimSpace(e.SourceIP),
 					IssueUA: detect.UAFamily(e.UserAgent)}
+				if via == "cognito" {
+					c.CognitoIdentity = e.RequestFacts[agentruntime.FactCognitoIdentityID]
+					c.UserPools = splitPools(e.RequestFacts[agentruntime.FactCognitoLoginPools])
+				}
 				for ip := range places.ips {
 					c.IssuerIPs = append(c.IssuerIPs, ip)
 				}
@@ -315,23 +381,64 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				}
 			}
 		}
-		if len(keys) == 0 && len(accounts) == 0 {
+		if len(keys) == 0 {
 			return nil
 		}
 		var rows []detectStateRow
-		var keyList, acctList []string
+		var keyList []string
 		for k := range keys {
 			keyList = append(keyList, k)
 		}
-		for a := range accounts {
-			acctList = append(acctList, a+"|%")
-		}
-		q := tx.Raw(`SELECT scope_id, kind, key, state FROM agent_detect_state
-		              WHERE workspace_id = ? AND scope_id = ? AND expires_at > ?
-		                AND ((kind = 'issued' AND key = ANY(?)) OR (kind = 'signup' AND key LIKE ANY(?)))`,
-			ws, uuid.Nil, now, pq.StringArray(keyList), pq.StringArray(acctList))
-		if err := q.Scan(&rows).Error; err != nil {
+		if err := tx.Raw(`SELECT scope_id, kind, key, state FROM agent_detect_state
+		                   WHERE workspace_id = ? AND scope_id = ? AND expires_at > ? AND kind = 'issued' AND key = ANY(?)`,
+			ws, uuid.Nil, now, pq.StringArray(keyList)).Scan(&rows).Error; err != nil {
 			return err
+		}
+		// The Cognito identities those keys were issued for, then the
+		// sign-ups of their user pools.
+		ids, pools := map[string]bool{}, map[string]bool{}
+		for _, r := range rows {
+			var c chainIssued
+			if json.Unmarshal(r.State, &c) == nil && c.Via == "cognito" && c.CognitoIdentity != "" {
+				ids[c.CognitoIdentity] = true
+				for _, p := range c.UserPools {
+					pools[p] = true
+				}
+			}
+		}
+		if len(ids) > 0 {
+			var idList []string
+			for id := range ids {
+				idList = append(idList, id)
+			}
+			var idRows []detectStateRow
+			if err := tx.Raw(`SELECT scope_id, kind, key, state FROM agent_detect_state
+			                   WHERE workspace_id = ? AND scope_id = ? AND expires_at > ? AND kind = 'cognito_id' AND key = ANY(?)`,
+				ws, uuid.Nil, now, pq.StringArray(idList)).Scan(&idRows).Error; err != nil {
+				return err
+			}
+			for _, r := range idRows {
+				var c chainCognitoID
+				if json.Unmarshal(r.State, &c) == nil {
+					for _, p := range c.UserPools {
+						pools[p] = true
+					}
+				}
+			}
+			rows = append(rows, idRows...)
+		}
+		if len(pools) > 0 {
+			var poolList []string
+			for p := range pools {
+				poolList = append(poolList, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)+"|%")
+			}
+			var suRows []detectStateRow
+			if err := tx.Raw(`SELECT scope_id, kind, key, state FROM agent_detect_state
+			                   WHERE workspace_id = ? AND scope_id = ? AND expires_at > ? AND kind = 'signup' AND key LIKE ANY(?)`,
+				ws, uuid.Nil, now, pq.StringArray(poolList)).Scan(&suRows).Error; err != nil {
+				return err
+			}
+			rows = append(rows, suRows...)
 		}
 		for _, r := range rows {
 			switch r.Kind {
@@ -341,7 +448,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 					continue
 				}
 				is := detect.Issued{At: c.At, Issuer: c.Issuer, Via: c.Via, IssueIP: c.IssueIP, IssueUA: c.IssueUA,
-					IssuerIPs: map[string]bool{}, IssuerUAs: map[string]bool{}}
+					IssuerIPs: map[string]bool{}, IssuerUAs: map[string]bool{}, CognitoIdentity: c.CognitoIdentity, UserPools: c.UserPools}
 				for _, ip := range c.IssuerIPs {
 					is.IssuerIPs[ip] = true
 				}
@@ -350,9 +457,16 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				}
 				chain.Issued[r.Key] = is
 			case "signup":
+				// Rows written before L2 are keyed by account and name no
+				// pool: they link nothing (and expire within 25 hours).
 				var c chainSignUp
-				if json.Unmarshal(r.State, &c) == nil && c.Account != "" {
-					chain.SignUps[c.Account] = append(chain.SignUps[c.Account], c.At)
+				if json.Unmarshal(r.State, &c) == nil && c.Pool != "" {
+					chain.SignUps[c.Pool] = append(chain.SignUps[c.Pool], c.At)
+				}
+			case "cognito_id":
+				var c chainCognitoID
+				if json.Unmarshal(r.State, &c) == nil {
+					chain.CognitoIDs[r.Key] = detect.CognitoIdentity{FirstSeen: c.FirstSeen, IdentityPool: c.IdentityPool, UserPools: c.UserPools}
 				}
 			}
 		}
@@ -375,6 +489,12 @@ func issuerName(e agentruntime.Event) string {
 // upsertDetectState writes one agent_detect_state row; keepFirst leaves an
 // existing row unchanged (chain rows), else the state is replaced.
 func upsertDetectState(tx *gorm.DB, ws, scope uuid.UUID, kind, key string, state json.RawMessage, now time.Time, keepFirst bool) error {
+	return upsertDetectStateTTL(tx, ws, scope, kind, key, state, now, keepFirst, detectStateTTL)
+}
+
+// upsertDetectStateTTL is upsertDetectState with the row's own lifetime.
+func upsertDetectStateTTL(tx *gorm.DB, ws, scope uuid.UUID, kind, key string, state json.RawMessage, now time.Time, keepFirst bool,
+	ttl time.Duration) error {
 	if key == "" {
 		return nil
 	}
@@ -385,7 +505,7 @@ func upsertDetectState(tx *gorm.DB, ws, scope uuid.UUID, kind, key string, state
 	return tx.Exec(`INSERT INTO agent_detect_state (workspace_id, scope_id, kind, key, state, updated_at, expires_at)
 	                VALUES (?, ?, ?, ?, ?::jsonb, ?, ?)
 	                ON CONFLICT (workspace_id, scope_id, kind, key) `+conflict,
-		ws, scope, kind, truncate(key, 2600), string(state), now, now.Add(detectStateTTL)).Error
+		ws, scope, kind, truncate(key, 2600), string(state), now, now.Add(ttl)).Error
 }
 
 // loadAgentDetectWindows installs the identity's live rule windows into b.

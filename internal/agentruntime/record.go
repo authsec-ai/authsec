@@ -70,7 +70,8 @@ var recordFacts = map[string]bool{
 	FactBucket: true, FactWithDecryption: true, FactSecretContext: true,
 	FactQueryClass: true, FactLimit: true, FactLogGroup: true, FactObjectKey: true, FactUserPoolID: true,
 	FactClientID: true, FactIdentityPoolID: true, FactCognitoIdentityID: true, FactCognitoLogins: true,
-	FactTargetAccount: true, FactRoleSessionName: true, FactPassedRole: true, FactInstanceProfile: true,
+	FactCognitoLoginPools: true,
+	FactTargetAccount:     true, FactRoleSessionName: true, FactPassedRole: true, FactInstanceProfile: true,
 	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true,
 	// Collectors' facts (Azure, Kubernetes).
 	FactNamespace: true, FactImpersonatedUser: true, FactCorrelationID: true, FactAppID: true,

@@ -43,7 +43,7 @@ func l1Path(route string) string {
 
 func TestL1EverySecondPersonRouteAnswersBothClients(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	if len(services.SecondPersonAnswers) != 19 {
+	if len(services.SecondPersonAnswers) != 20 {
 		t.Fatalf("enumeration has %d routes; this test covers each one, update it with the table", len(services.SecondPersonAnswers))
 	}
 	for _, route := range services.SecondPersonAnswers {
@@ -136,9 +136,10 @@ func TestL1SecondPersonAnswersGoThroughAnswerPending(t *testing.T) {
 		calls += strings.Count(src, "answerPending(c, ")
 	}
 	// alert-settings, suppressions x2, gateway runtime, coverage declare,
-	// audit x3, history write, govMutation, arCall, containment release.
-	if calls != 12 {
-		t.Errorf("answerPending call sites: %d, want 12 (classify a new one here)", calls)
+	// audit x3, history write, govMutation, arCall, containment release,
+	// automation identity declaration (L2).
+	if calls != 13 {
+		t.Errorf("answerPending call sites: %d, want 13 (classify a new one here)", calls)
 	}
 }
 

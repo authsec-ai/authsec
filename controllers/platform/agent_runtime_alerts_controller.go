@@ -106,6 +106,9 @@ func RegisterAgentRuntimeAlertRoutes(g gin.IRoutes, ctl *AgentRuntimeAlertsContr
 	g.POST("/suppressions/:id/reject", decide, ctl.requireSchema, ctl.RejectSuppression)
 	g.POST("/suppressions/:id/renew", write, ctl.requireSchema, ctl.RenewSuppression)
 	g.POST("/suppressions/:id/end", write, ctl.requireSchema, ctl.EndSuppression)
+	g.GET("/automation-identities", read, ctl.requireSchema, ctl.ListAutomationIdentities)
+	g.POST("/automation-identities", write, ctl.requireSchema, ctl.CreateAutomationIdentity)
+	g.POST("/automation-identities/:id/end", write, ctl.requireSchema, ctl.EndAutomationIdentity)
 	g.GET("/siem-endpoints", read, ctl.requireSchema, ctl.ListSIEMEndpoints)
 	g.POST("/siem-endpoints", write, ctl.requireSchema, ctl.CreateSIEMEndpoint)
 	g.DELETE("/siem-endpoints/:id", write, ctl.requireSchema, ctl.DeleteSIEMEndpoint)
@@ -479,7 +482,7 @@ func (ctl *AgentRuntimeAlertsController) CreateSuppression(c *gin.Context) {
 	}
 	var req services.AgentAlertSuppressionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {identity_id, detection, instance_digest?, reason, days?}."))
+		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {identity_id | principal_pattern (+ session_name_pattern?, user_agent_product?, oidc_provider?), detection, instance_digest?, reason, days?}."))
 		return
 	}
 	r, err := ctl.svc().RequestSuppression(c.Request.Context(), ws, actor, req)

@@ -57,6 +57,8 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 		"The suppression is not in force: it needs a second person's approval."},
 	{"POST", arV1 + "/suppressions/:id/renew", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id",
 		"The suppression was not renewed: renewing it needs a second person's approval."},
+	{"POST", arV1 + "/automation-identities", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
+		"The automation identity was not declared: declaring it needs a second person's approval."},
 	{"PUT", arV1 + "/gateways/:id/runtime", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
 		"The gateway settings were not changed: loosening them needs a second person's approval."},
 	{"PUT", igaV1 + "/coverage/capabilities/:id/declare", ApprovalKindCoverageDeclare, http.StatusAccepted, "data.declaration.id",
@@ -128,6 +130,14 @@ func (r AgentAlertSuppressionResult) PendingRef() (string, uuid.UUID, bool) {
 // PendingRef implements PendingAnswer.
 func (r AgentGatewayRuntimeResult) PendingRef() (string, uuid.UUID, bool) {
 	if !r.Applied && r.PendingChange != nil && r.PendingChange.State == pendingState {
+		return ApprovalKindPendingChange, r.PendingChange.ID, true
+	}
+	return "", uuid.Nil, false
+}
+
+// PendingRef implements PendingAnswer.
+func (r AgentAutomationRequestResult) PendingRef() (string, uuid.UUID, bool) {
+	if r.Pending && r.PendingChange.State == pendingState {
 		return ApprovalKindPendingChange, r.PendingChange.ID, true
 	}
 	return "", uuid.Nil, false

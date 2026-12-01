@@ -447,14 +447,16 @@ func TestC4NormalDayRaisesNoNewHighAlert(t *testing.T) {
 	// Day 1, two days ago (the sink's clock with it): the identities are new
 	// and learn.
 	sinkDay1 := services.NewAgentAlertSink(db).WithClock(func() time.Time { return now.Add(-50 * time.Hour) })
-	agentruntime.ResetSinks()
+	agentruntime.ResetSinks() // also clears the resolver (L2: without it the sink saw nothing and the test passed vacuously)
+	agentruntime.SetResolver(r)
 	agentruntime.RegisterSink(services.NewAgentEvidenceSink(db))
 	agentruntime.RegisterSink(sinkDay1)
 	c4Poll(t, w.g.ws, w.g.conn, day(now.Add(-49*time.Hour), "ASIACIDAY1KEY000001")...)
 	var before int64
 	db.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND severity = 'high'`, w.g.ws).Scan(&before)
 	// Day 2, now: the same work, through the stream.
-	agentruntime.ResetSinks()
+	agentruntime.ResetSinks() // also clears the resolver (L2: without it the sink saw nothing and the test passed vacuously)
+	agentruntime.SetResolver(r)
 	agentruntime.RegisterSink(services.NewAgentEvidenceSink(db))
 	agentruntime.RegisterSink(services.NewAgentAlertSink(db))
 	var envs []map[string]any

@@ -87,17 +87,21 @@ var govActions = map[string]GovAction{
 	"agent_containment.release": gt1,
 
 	// Alerts, detection rules, suppressions, SIEM delivery.
-	"agent_alert.acknowledge":          gt1,
-	"agent_alert.resolve":              gt0, // close with an outcome
-	"agent_alert.reopen":               gt1,
-	"agent_alert.rules.change":         gt13,
-	"agent_alert.rules.approve":        gt3,
-	"agent_alert.rules.reject":         gt3,
-	"agent_alert.suppression.request":  gt3,
-	"agent_alert.suppression.renew":    gt3,
-	"agent_alert.suppression.approve":  gt3,
-	"agent_alert.suppression.reject":   gt3,
-	"agent_alert.suppression.end":      gt1, // tightens
+	"agent_alert.acknowledge":         gt1,
+	"agent_alert.resolve":             gt0, // close with an outcome
+	"agent_alert.reopen":              gt1,
+	"agent_alert.rules.change":        gt13,
+	"agent_alert.rules.approve":       gt3,
+	"agent_alert.rules.reject":        gt3,
+	"agent_alert.suppression.request": gt3,
+	"agent_alert.suppression.renew":   gt3,
+	"agent_alert.suppression.approve": gt3,
+	"agent_alert.suppression.reject":  gt3,
+	"agent_alert.suppression.end":     gt1, // tightens
+	// L2: declaring an automation identity loosens detection (a second
+	// person, no break-glass); ending one tightens.
+	"agent_automation.declare":         gt3,
+	"agent_automation.end":             gt1,
 	"agent_alert.siem_endpoint.create": gt1,
 	"agent_alert.siem_endpoint.delete": gt1,
 	"agent_alert.siem_endpoint.test":   gt1,
@@ -275,6 +279,8 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/suppressions/:id/reject":             "agent_alert.suppression.reject",
 	"POST " + arV1 + "/suppressions/:id/renew":              "agent_alert.suppression.renew",
 	"POST " + arV1 + "/suppressions/:id/end":                "agent_alert.suppression.end",
+	"POST " + arV1 + "/automation-identities":               "agent_automation.declare",
+	"POST " + arV1 + "/automation-identities/:id/end":       "agent_automation.end",
 	"POST " + arV1 + "/siem-endpoints":                      "agent_alert.siem_endpoint.create",
 	"DELETE " + arV1 + "/siem-endpoints/:id":                "agent_alert.siem_endpoint.delete",
 	"POST " + arV1 + "/siem-endpoints/:id/test":             "agent_alert.siem_endpoint.test",
