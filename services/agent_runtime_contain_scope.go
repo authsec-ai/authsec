@@ -464,7 +464,7 @@ type containRollbackScope struct {
 	SkewMs   int64     `json:"skew_ms"`
 }
 
-// containRollbackScopeTx is what a released identity stop records for its
+// containRollbackScopeTx (DECISION F2-5) is what a released identity stop records for its
 // rollback verification (F2, §7.1 "Rules for every stop" applied to the
 // rollback): the cutoff = the release time (after the last restore) plus
 // the connector's evidence skew measured at release (DECISION C7-1's rule),

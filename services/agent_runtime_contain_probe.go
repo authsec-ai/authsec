@@ -139,7 +139,7 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	case !brokered:
 		return nil, probeNotPossible("the role is not bound for AuthSec's broker (bind it for brokered sessions so AuthSec may assume it)")
 	}
-	// F2 (§7.1 "Rules for every stop"): a probe counts only after the
+	// DECISION F2-1 (§7.1 "Rules for every stop"): a probe counts only after the
 	// cutoff (the applied time plus the measured skew, at least IAM's
 	// propagation): before it, an allowed call may only mean the deny has not
 	// propagated yet, and must not mark the stop not in effect.
@@ -181,7 +181,7 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	case awsenforce.IsAccessDenied(callErr):
 		res.ErrorCode = awsenforce.ErrorCode(callErr)
 		p := agentcontain.ProbeProves(c, callErr.Error())
-		// §7.1: a refusal proves the stop only for an action the identity
+		// DECISION F2-1, §7.1: a refusal proves the stop only for an action the identity
 		// performed successfully before it (DECISION C7-4), here
 		// s3:ListAllMyBuckets (CloudTrail's ListBuckets).
 		ok := false
