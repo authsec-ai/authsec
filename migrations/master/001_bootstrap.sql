@@ -17998,3 +17998,10 @@ ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_type
 
 COMMENT ON COLUMN public.agent_evidence_event.record_version IS
     '3: body is the allowlisted evidence record in canonical JSON and raw_hash is sha256 over it after redaction; 2: the same record hashed over its Go encoding; 1: written before the contract.';
+
+-- secops next-correlation (360-364)
+-- 360_case_alert_outcome_at_join.sql (N3-2): the alert's outcome when it joined its case.
+ALTER TABLE public.agent_case_alert ADD COLUMN IF NOT EXISTS outcome_class text;
+ALTER TABLE public.agent_case_alert DROP CONSTRAINT IF EXISTS agent_case_alert_outcome_class_chk;
+ALTER TABLE public.agent_case_alert ADD CONSTRAINT agent_case_alert_outcome_class_chk
+    CHECK (outcome_class IS NULL OR outcome_class IN ('success', 'attempt', 'signal'));

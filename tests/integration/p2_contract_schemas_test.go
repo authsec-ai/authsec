@@ -1336,6 +1336,8 @@ var contractCaseCorrelationCapabilities = contractObj(
 	contractReq("weak", contractEnum("related_link")),
 	contractReq("split_rule", contractEnum("success_after_attempts")),
 	contractReq("one_per_attacker", contractBool),
+	contractReq("confidences", contractArrMin(4, contractEnum("operator", "medium", "unrecorded", "strong"))),
+	contractReq("medium_across_credentials", contractBool), contractReq("split_by", contractEnum("evidence_result")),
 	contractReq("timeline_route", contractNonEmpty), contractReq("reach_route", contractNonEmpty),
 	contractReq("reach_claim", contractEnum("configured_path")),
 	contractReq("export_format", contractEnum("authsec.agent_case.v2")),
