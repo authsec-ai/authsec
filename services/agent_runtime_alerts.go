@@ -1392,71 +1392,82 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 	}
 	var out *AgentAlert
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		var rows []AgentAlert
-		if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? FOR UPDATE`, ws, id).Scan(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return errAgentAlertNotFound()
-		}
-		a := rows[0]
-		ok, same := agentAlertTransitionAllowed(a.State, to)
-		if same {
-			out = &a
-			return nil
-		}
-		if !ok {
-			msg := fmt.Sprintf("An alert in state %s cannot be %s.", a.State, to)
-			if a.State == AgentAlertResolved {
-				msg = "The alert is already resolved."
-			}
-			return govErr(http.StatusConflict, "invalid_state", msg, map[string]any{"state": a.State})
-		}
-		now := s.now().UTC()
-		var (
-			set   string
-			event string
-			oc    *string
-		)
-		args := []any{to, actor, now, reason, actor, now}
-		switch to {
-		case AgentAlertAcknowledged:
-			set, event = `acknowledged_by = ?, acknowledged_at = ?`, GovEventAgentAlertAcknowledged
-			a.AcknowledgedBy, a.AcknowledgedAt = &actor, &now
-		case AgentAlertResolved:
-			oc = &outcome
-			set, event = `resolved_by = ?, resolved_at = ?, outcome = ?`, GovEventAgentAlertResolved
-			args = append(args, outcome)
-			a.ResolvedBy, a.ResolvedAt, a.Outcome = &actor, &now, oc
-		case AgentAlertReopened:
-			// The previous resolution stays in agent_alert_transition.
-			set, event = `reopened_by = ?, reopened_at = ?, reopen_count = reopen_count + 1,
-			              resolved_by = NULL, resolved_at = NULL, outcome = NULL`, GovEventAgentAlertReopened
-			a.ReopenedBy, a.ReopenedAt, a.ReopenCount = &actor, &now, a.ReopenCount+1
-			a.ResolvedBy, a.ResolvedAt, a.Outcome = nil, nil, nil
-		}
-		args = append(args, ws, id)
-		if err := tx.Exec(`UPDATE agent_alert SET state = ?, state_changed_by = ?, state_changed_at = ?, reason = ?, `+set+`
-		                    WHERE workspace_id = ? AND id = ?`, args...).Error; err != nil {
-			return err
-		}
-		if err := tx.Exec(`INSERT INTO agent_alert_transition (workspace_id, alert_id, from_state, to_state, actor_id, outcome, reason, at)
-		                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, actor, oc, reason, now).Error; err != nil {
-			return err
-		}
-		payload := map[string]any{"alert_id": id, "detection": a.Detection, "identity_id": a.IdentityID, "from": a.State,
-			"reason": reason, "event_count": a.EventCount}
-		if oc != nil {
-			payload["outcome"] = *oc
-		}
-		if err := appendGovEvent(tx, ws, event, models.GovActorUser, actor.String(), govEventRefs{}, payload); err != nil {
-			return err
-		}
-		a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, &actor, &now, reason
-		out = &a
-		return nil
+		a, err := transitionAgentAlertTx(tx, ws, id, actor, to, outcome, reason, s.now().UTC(), nil)
+		out = a
+		return err
 	})
 	return out, err
+}
+
+// transitionAgentAlertTx moves alert id of ws to state to on tx (a
+// transaction under RLS for ws), locking the alert row: the transition row,
+// the alert's columns and the iga_gov_event entry. extra is merged into the
+// event's payload (the case close rule names its case). reason must already
+// be trimmed and at most 1000 bytes.
+func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
+	var rows []AgentAlert
+	if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? FOR UPDATE`, ws, id).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errAgentAlertNotFound()
+	}
+	a := rows[0]
+	ok, same := agentAlertTransitionAllowed(a.State, to)
+	if same {
+		return &a, nil
+	}
+	if !ok {
+		msg := fmt.Sprintf("An alert in state %s cannot be %s.", a.State, to)
+		if a.State == AgentAlertResolved {
+			msg = "The alert is already resolved."
+		}
+		return nil, govErr(http.StatusConflict, "invalid_state", msg, map[string]any{"state": a.State})
+	}
+	var (
+		set   string
+		event string
+		oc    *string
+	)
+	args := []any{to, actor, now, reason, actor, now}
+	switch to {
+	case AgentAlertAcknowledged:
+		set, event = `acknowledged_by = ?, acknowledged_at = ?`, GovEventAgentAlertAcknowledged
+		a.AcknowledgedBy, a.AcknowledgedAt = &actor, &now
+	case AgentAlertResolved:
+		oc = &outcome
+		set, event = `resolved_by = ?, resolved_at = ?, outcome = ?`, GovEventAgentAlertResolved
+		args = append(args, outcome)
+		a.ResolvedBy, a.ResolvedAt, a.Outcome = &actor, &now, oc
+	case AgentAlertReopened:
+		// The previous resolution stays in agent_alert_transition.
+		set, event = `reopened_by = ?, reopened_at = ?, reopen_count = reopen_count + 1,
+		              resolved_by = NULL, resolved_at = NULL, outcome = NULL`, GovEventAgentAlertReopened
+		a.ReopenedBy, a.ReopenedAt, a.ReopenCount = &actor, &now, a.ReopenCount+1
+		a.ResolvedBy, a.ResolvedAt, a.Outcome = nil, nil, nil
+	}
+	args = append(args, ws, id)
+	if err := tx.Exec(`UPDATE agent_alert SET state = ?, state_changed_by = ?, state_changed_at = ?, reason = ?, `+set+`
+	                    WHERE workspace_id = ? AND id = ?`, args...).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Exec(`INSERT INTO agent_alert_transition (workspace_id, alert_id, from_state, to_state, actor_id, outcome, reason, at)
+	                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, actor, oc, reason, now).Error; err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"alert_id": id, "detection": a.Detection, "identity_id": a.IdentityID, "from": a.State,
+		"reason": reason, "event_count": a.EventCount}
+	if oc != nil {
+		payload["outcome"] = *oc
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	if err := appendGovEvent(tx, ws, event, models.GovActorUser, actor.String(), govEventRefs{}, payload); err != nil {
+		return nil, err
+	}
+	a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, &actor, &now, reason
+	return &a, nil
 }
 
 // Settings is GET /alert-settings: the active detection rule version (or
