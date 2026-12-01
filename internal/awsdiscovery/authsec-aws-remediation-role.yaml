@@ -3,23 +3,24 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   AuthSec remediation - a SEPARATE, customer-consented stack that lets AuthSec
   carry out a remediation a person in AuthSec requested and a second person
-  approved: remove a grant (detach a policy, rewrite or delete an inline or
-  customer-managed policy), rotate an IAM user's access key (the new key is
-  handed over ONLY through a Secrets Manager secret you tagged
-  authsec:key-handover=true), start a Secrets Manager rotation you configured,
-  block a retired agent's identity with an AuthSec deny policy, and close
-  an exposure (Cognito admin-only sign-up, identity pool guests and roles,
-  S3 Block Public Access on one bucket). It can
-  never read a secret value, never change an AuthSec-owned policy outside
-  /authsec/remediation/, and never touch service-linked roles, AWS reserved
-  roles, AuthSec's own roles or anything tagged authsec:protected=true.
-  Without this stack AuthSec only prepares changes (exact API calls, documents
-  and CLI commands) or opens pull requests. Deleting it removes AuthSec's
-  ability to remediate.
+  approved. The role can only TAKE ACCESS AWAY: detach a policy, delete an
+  inline policy, deactivate an access key, attach this stack's own deny-all
+  policy to a retired agent's identity, start a Secrets Manager rotation you
+  configured, turn Cognito self sign-up or guest identities off, and turn S3
+  Block Public Access on for one bucket. It creates a new access key only for
+  a user you tagged authsec:key-rotation=true and hands it over only through a
+  secret you tagged authsec:key-handover=true. It can never write a policy
+  document, create a policy or a role, pass a role, read a secret value, or
+  touch service-linked roles, AWS reserved roles, AuthSec's own roles or
+  anything tagged authsec:protected=true. A change that would write a policy
+  document (rewrite one statement, restore a snapshot) is a prepared change or
+  a pull request a person runs. Without this stack AuthSec only prepares
+  changes; deleting it removes AuthSec's ability to remediate. The permission
+  table is in docs/remediation-role.md.
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-27'
+    TemplateVersion: '2026-12-01'
     Kind: remediation
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -58,11 +59,33 @@ Parameters:
     Type: String
     Description: >-
       The suffix AuthSec gave this binding. Names the remediation role
-      (AuthSecRemediation-<suffix>).
+      (AuthSecRemediation-<suffix>) and its deny-all policy
+      (/authsec/remediation/AuthSecRetireDenyAll-<suffix>).
     AllowedPattern: '^[a-z0-9]{1,16}$'
     ConstraintDescription: must be the suffix shown in the AuthSec console.
 
 Resources:
+
+  # The one policy the remediation role may attach: deny everything. Its
+  # document is written HERE, by CloudFormation (that is, by you); the role
+  # cannot create, version or edit any policy, so what it attaches can only
+  # take permissions away. AuthSec attaches it to the identities of an agent
+  # you retire.
+  AuthSecRetireDenyPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'AuthSecRetireDenyAll-${NameSuffix}'
+      Path: /authsec/remediation/
+      Description: >-
+        Attached by AuthSec to the identities of a retired agent. Denies every
+        action. Detach it to undo the retire.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AuthSecRetiredDenyAll
+            Effect: Deny
+            Action: '*'
+            Resource: '*'
 
   AuthSecRemediationRole:
     Type: AWS::IAM::Role
@@ -70,8 +93,9 @@ Resources:
       RoleName: !Sub 'AuthSecRemediation-${NameSuffix}'
       Description: >-
         Write-only role assumed by AuthSec to carry out approved remediations.
-        It cannot read anything (AuthSec reads through its discovery role) and
-        can never read a secret value.
+        It can only remove access (and rotate the keys of users you opted
+        in); it cannot read anything, write a policy document or read a
+        secret value.
       MaxSessionDuration: 3600
 
       AssumeRolePolicyDocument:
@@ -86,49 +110,24 @@ Resources:
               StringEquals:
                 sts:ExternalId: !Ref ExternalId
 
-      # The complete permission set. Nothing else is granted: no reads, no
-      # managed policies. Protection is by PATH and TAG, never by name.
+      # The complete permission set; docs/remediation-role.md has it as a
+      # table (permission, writer, why, condition). Nothing else is granted:
+      # no reads, no managed policies, no permissions boundary (the document
+      # says why). Every permission-granting IAM action is ALSO denied
+      # explicitly, so a policy attached to this role later cannot widen it.
       Policies:
         - PolicyName: AuthSecRemediationWrites
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
 
-              # ------------------------------------------- retire: block
-
-              # AuthSec's own deny policies for a retired agent's identity,
-              # and only those: every policy AuthSec writes here lives under
-              # /authsec/remediation/. Never versioned (see the deny below).
-              - Sid: ManageRemediationPolicies
-                Effect: Allow
-                Action:
-                  - iam:CreatePolicy
-                  - iam:TagPolicy
-                  - iam:DeletePolicy
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/remediation/*'
-
-              # Attach (and, to undo, detach) an AuthSec remediation policy
-              # to a role or a user, and no other policy by this statement.
-              - Sid: AttachRemediationPolicies
-                Effect: Allow
-                Action:
-                  - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
-                  - iam:AttachUserPolicy
-                  - iam:DetachUserPolicy
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
-                Condition:
-                  ArnLike:
-                    iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/remediation/*'
-
-              # ------------------------------------- remove a grant: detach
+              # ------------------------------ remove a grant (remove_grant)
 
               # Detach a managed policy (yours or an AWS managed one) from a
-              # role or a user. Never an AuthSec policy: the condition keeps
-              # AuthSec's containment, boundary and grant policies out of
-              # reach of a remediation.
+              # role or a user. Removal only. Never an AuthSec policy: the
+              # condition (and DenyDetachingAuthSecPolicies) keeps AuthSec's
+              # containment, access and retire denies attached, because
+              # detaching a deny gives access back.
               - Sid: DetachCustomerPolicies
                 Effect: Allow
                 Action:
@@ -141,58 +140,66 @@ Resources:
                   ArnNotLike:
                     iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/*'
 
-              # ------------------------- remove a grant: rewrite or revert
-
-              # Rewrite one statement of a customer-managed policy (a new
-              # default version), restore a version from a snapshot, and
-              # delete the oldest non-default version when the policy already
-              # has five. AuthSec policies are excluded by DenyAuthSecPolicyVersions.
-              - Sid: VersionCustomerManagedPolicies
+              # Delete an inline policy of a role or a user whose only
+              # statement is the grant. Removal only: the role cannot WRITE an
+              # inline policy (no PutRolePolicy / PutUserPolicy), so removing
+              # one statement of several, and restoring a snapshot, are
+              # prepared changes or pull requests.
+              - Sid: DeleteInlinePolicies
                 Effect: Allow
                 Action:
-                  - iam:CreatePolicyVersion
-                  - iam:SetDefaultPolicyVersion
-                  - iam:DeletePolicyVersion
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/*'
-
-              # Rewrite, restore or delete an inline policy of a role or a
-              # user.
-              #
-              # BREADTH, stated plainly (as enforcement DECISION R2-14): IAM
-              # has no condition key that limits PutRolePolicy /
-              # DeleteRolePolicy (or the user forms) to a policy NAME or a
-              # document, so this grant lets the role write any inline
-              # policy to any unprotected role or user. AuthSec's code only
-              # ever writes back the policy it read with one statement
-              # removed, or the document of a snapshot a person chose. The
-              # Protect* denies below still keep service-linked, AWS reserved,
-              # AuthSec-owned and authsec:protected principals out of reach.
-              - Sid: RewriteInlinePolicies
-                Effect: Allow
-                Action:
-                  - iam:PutRolePolicy
                   - iam:DeleteRolePolicy
-                  - iam:PutUserPolicy
                   - iam:DeleteUserPolicy
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
 
-              # ----------------------------------- rotate an IAM user's key
+              # ------------------------------ retire an agent (retire_agent)
 
-              # Create the new key, deactivate the old one after its grace,
-              # and delete the new key again if it could not be handed over
-              # (its secret is never stored by AuthSec). ListAccessKeys is a
-              # read the rotation needs on the same session to count keys
-              # (IAM allows two per user).
-              - Sid: RotateUserAccessKeys
+              # Attach THIS stack's deny-all policy to a retired agent's role
+              # or user, and no other policy (exact ARN). It can only take
+              # permissions away. The role cannot detach it again: undoing a
+              # retire is a person's change.
+              - Sid: AttachRetireDeny
                 Effect: Allow
                 Action:
-                  - iam:ListAccessKeys
-                  - iam:CreateAccessKey
+                  - iam:AttachRolePolicy
+                  - iam:AttachUserPolicy
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/remediation/AuthSecRetireDenyAll-${NameSuffix}'
+
+              # ------------------- stop a key (rotate_iam_key, retire_agent)
+
+              # Deactivate an access key: the old key after a rotation's
+              # grace, and every active key of a retired agent's user. IAM has
+              # no condition key for the new status; AuthSec's writer refuses
+              # to set a key Active.
+              - Sid: DeactivateUserAccessKeys
+                Effect: Allow
+                Action:
                   - iam:UpdateAccessKey
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
+
+              # ------------------------ rotate a user's key (rotate_iam_key)
+
+              # Create the new key, and delete it again if it could not be
+              # handed over, ONLY for a user you tagged
+              # authsec:key-rotation=true. A role that could create a key for
+              # any user could act as any user; for an untagged user the
+              # rotation is a prepared change.
+              - Sid: RotateKeysOfOptedInUsers
+                Effect: Allow
+                Action:
+                  - iam:CreateAccessKey
                   - iam:DeleteAccessKey
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/authsec:key-rotation: 'true'
 
               # Hand the new key over: write it as a new version of a secret
               # YOU created and tagged authsec:key-handover=true, and no other
@@ -206,65 +213,42 @@ Resources:
                   StringEquals:
                     aws:ResourceTag/authsec:key-handover: 'true'
 
-              # ------------------------------------------ rotate a secret
+              # ---------------------------- rotate a secret (rotate_secret)
 
-              # Start the rotation YOU configured on a secret (its own
-              # rotation function or managed rotation), and read its metadata
-              # (rotation enabled, last rotated, version stages) -- never its
-              # value.
-              - Sid: StartSecretRotation
+              # Start the rotation YOU configured on a secret. The request may
+              # not name a rotation function (the Null condition), so AuthSec
+              # can never point a secret at another Lambda function.
+              - Sid: StartConfiguredSecretRotation
                 Effect: Allow
                 Action:
                   - secretsmanager:RotateSecret
-                  - secretsmanager:DescribeSecret
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:*'
-
-              # ----------------------------------------------- tagging
-
-              # Mark a remediated role or user with authsec:remediation=<id>
-              # (only tags whose key starts with authsec:remediation).
-              - Sid: TagRemediatedPrincipals
-                Effect: Allow
-                Action:
-                  - iam:TagRole
-                  - iam:TagUser
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
-                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*'
                 Condition:
-                  ForAllValues:StringLike:
-                    aws:TagKeys: 'authsec:remediation*'
+                  'Null':
+                    secretsmanager:RotationLambdaARN: 'true'
 
-              # --------------------------- close an exposure (template 2026-11-27)
+              # ------------------------------------------ close an exposure
 
-              # Turn a Cognito user pool's self sign-up off (admin-only sign-up).
-              # AuthSec reads the pool through its discovery role and sends
-              # every other setting back unchanged.
+              # Turn a Cognito user pool's self sign-up off (admin-only
+              # sign-up). AuthSec reads the pool through its discovery role
+              # and sends every other setting back unchanged. Cognito has no
+              # condition key for the setting itself; docs/remediation-role.md
+              # states what else UpdateUserPool could change.
               - Sid: CloseCognitoUserPoolSignUp
                 Effect: Allow
                 Action:
                   - cognito-idp:UpdateUserPool
                 Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:*:${AWS::AccountId}:userpool/*'
 
-              # Stop an identity pool's guest identities, or replace or remove
-              # the roles it hands out.
-              - Sid: RestrictCognitoIdentityPools
+              # Stop an identity pool's guest identities. Changing the ROLES a
+              # pool hands out (SetIdentityPoolRoles, which needs iam:PassRole)
+              # is not granted: IAM cannot limit it to the pool's own roles,
+              # so it is a prepared change.
+              - Sid: DisableCognitoGuestIdentities
                 Effect: Allow
                 Action:
                   - cognito-identity:UpdateIdentityPool
-                  - cognito-identity:SetIdentityPoolRoles
                 Resource: !Sub 'arn:${AWS::Partition}:cognito-identity:*:${AWS::AccountId}:identitypool/*'
-
-              # SetIdentityPoolRoles passes the roles it keeps to Cognito: only
-              # to cognito-identity.amazonaws.com, never to any other service.
-              - Sid: PassRolesToCognitoIdentityOnly
-                Effect: Allow
-                Action:
-                  - iam:PassRole
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: cognito-identity.amazonaws.com
 
               # Turn every Block Public Access setting on for one bucket.
               - Sid: BlockBucketPublicAccess
@@ -284,26 +268,97 @@ Resources:
                   - secretsmanager:BatchGetSecretValue
                 Resource: '*'
 
-              # AuthSec's own policies are versioned by the enforcement stack
-              # only; a remediation never rewrites them.
-              - Sid: DenyAuthSecPolicyVersions
+              # Never grant: every IAM action that writes a policy document,
+              # creates or passes a role, creates a user or a credential other
+              # than an opted-in user's access key, changes a trust, a
+              # boundary or an identity provider, changes the tags the
+              # conditions here rely on, or assumes a role. Denied
+              # explicitly, so it stays denied even if a broader policy is
+              # ever attached to this role.
+              - Sid: NeverGrantPermissions
                 Effect: Deny
                 Action:
+                  - iam:PutRolePolicy
+                  - iam:PutUserPolicy
+                  - iam:PutGroupPolicy
+                  - iam:AttachGroupPolicy
+                  - iam:CreatePolicy
                   - iam:CreatePolicyVersion
                   - iam:SetDefaultPolicyVersion
-                  - iam:DeletePolicyVersion
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/*'
+                  - iam:PutRolePermissionsBoundary
+                  - iam:PutUserPermissionsBoundary
+                  - iam:DeleteRolePermissionsBoundary
+                  - iam:DeleteUserPermissionsBoundary
+                  - iam:CreateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PassRole
+                  - iam:CreateServiceLinkedRole
+                  - iam:CreateUser
+                  - iam:AddUserToGroup
+                  - iam:CreateLoginProfile
+                  - iam:UpdateLoginProfile
+                  - iam:CreateServiceSpecificCredential
+                  - iam:ResetServiceSpecificCredential
+                  - iam:UploadSSHPublicKey
+                  - iam:UploadSigningCertificate
+                  - iam:CreateOpenIDConnectProvider
+                  - iam:AddClientIDToOpenIDConnectProvider
+                  - iam:UpdateOpenIDConnectProviderThumbprint
+                  - iam:CreateSAMLProvider
+                  - iam:UpdateSAMLProvider
+                  - iam:DeactivateMFADevice
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:TagUser
+                  - iam:UntagUser
+                  - iam:TagPolicy
+                  - iam:UntagPolicy
+                  - sts:AssumeRole
+                  - cognito-identity:SetIdentityPoolRoles
+                Resource: '*'
+
+              # Attach nothing but this stack's deny-all policy.
+              - Sid: NeverAttachOtherPolicies
+                Effect: Deny
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:AttachUserPolicy
+                Resource: '*'
+                Condition:
+                  ArnNotEquals:
+                    iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/remediation/AuthSecRetireDenyAll-${NameSuffix}'
+
+              # Never detach an AuthSec policy (a containment deny, an access
+              # policy, a retire deny): that would give access back.
+              - Sid: DenyDetachingAuthSecPolicies
+                Effect: Deny
+                Action:
+                  - iam:DetachRolePolicy
+                  - iam:DetachUserPolicy
+                Resource: '*'
+                Condition:
+                  ArnLike:
+                    iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/authsec/*'
+
+              # Never this role itself, another remediation role, the
+              # discovery role (its default name), the enforcement roles or
+              # the event stream roles -- by NAME, so it holds even if a tag
+              # is removed. A discovery role you renamed is covered by its
+              # ManagedBy=AuthSec tag (ProtectAuthSecPrincipals).
+              - Sid: ProtectAuthSecRolesByName
+                Effect: Deny
+                Action: 'iam:*'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AuthSecRemediation-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AuthSecCloudDiscovery*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AuthSecEnforcement*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/AuthSecStream*'
 
               # Never service-linked roles or AWS reserved (SSO) roles, by
               # path.
               - Sid: ProtectServiceRoles
                 Effect: Deny
-                Action:
-                  - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
-                  - iam:PutRolePolicy
-                  - iam:DeleteRolePolicy
-                  - iam:TagRole
+                Action: 'iam:*'
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*'
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-reserved/*'
@@ -314,15 +369,11 @@ Resources:
                 Effect: Deny
                 Action:
                   - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
-                  - iam:PutRolePolicy
-                  - iam:DeleteRolePolicy
-                  - iam:TagRole
                   - iam:AttachUserPolicy
+                  - iam:DetachRolePolicy
                   - iam:DetachUserPolicy
-                  - iam:PutUserPolicy
+                  - iam:DeleteRolePolicy
                   - iam:DeleteUserPolicy
-                  - iam:TagUser
                   - iam:CreateAccessKey
                   - iam:UpdateAccessKey
                   - iam:DeleteAccessKey
@@ -332,31 +383,24 @@ Resources:
                     aws:ResourceTag/ManagedBy: AuthSec
 
               # Never anything you have tagged authsec:protected=true: roles,
-              # users, customer-managed policies and secrets.
+              # users, secrets, user and identity pools, and buckets (where
+              # the service evaluates resource tags).
               - Sid: ProtectTaggedResources
                 Effect: Deny
                 Action:
                   - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
-                  - iam:PutRolePolicy
-                  - iam:DeleteRolePolicy
-                  - iam:TagRole
                   - iam:AttachUserPolicy
+                  - iam:DetachRolePolicy
                   - iam:DetachUserPolicy
-                  - iam:PutUserPolicy
+                  - iam:DeleteRolePolicy
                   - iam:DeleteUserPolicy
-                  - iam:TagUser
                   - iam:CreateAccessKey
                   - iam:UpdateAccessKey
                   - iam:DeleteAccessKey
-                  - iam:CreatePolicyVersion
-                  - iam:SetDefaultPolicyVersion
-                  - iam:DeletePolicyVersion
                   - secretsmanager:RotateSecret
                   - secretsmanager:PutSecretValue
                   - cognito-idp:UpdateUserPool
                   - cognito-identity:UpdateIdentityPool
-                  - cognito-identity:SetIdentityPoolRoles
                   - s3:PutBucketPublicAccessBlock
                 Resource: '*'
                 Condition:
@@ -377,10 +421,16 @@ Outputs:
       secret.
     Value: !GetAtt AuthSecRemediationRole.Arn
 
+  RetireDenyPolicyArn:
+    Description: >-
+      The deny-all policy AuthSec attaches to a retired agent's identities.
+      Not secret.
+    Value: !Ref AuthSecRetireDenyPolicy
+
   AccountId:
     Description: The AWS account this remediation binding covers.
     Value: !Ref 'AWS::AccountId'
 
   TemplateVersion:
     Description: Identifies which remediation permission set this stack granted.
-    Value: '2026-11-27'
+    Value: '2026-12-01'

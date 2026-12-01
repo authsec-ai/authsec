@@ -163,6 +163,12 @@ func (st Statement) matches(r Request) bool {
 	for op, kv := range st.Condition {
 		for key, vals := range kv {
 			got, present := r.Context[key]
+			if op == "Null" {
+				if !nullHolds(present, vals) {
+					return false
+				}
+				continue
+			}
 			if !present {
 				// IAM: a negated operator, and a ForAllValues set
 				// operator, hold on a key absent from the request. Every
@@ -181,15 +187,35 @@ func (st Statement) matches(r Request) bool {
 }
 
 // absentHolds reports the operators that hold when their key is absent from
-// the request (ArnNotLike, ForAllValues:StringLike). Only the operators the
-// remediation template uses are modelled; the enforcement templates use
-// neither, so their simulated decisions are unchanged.
+// the request (ArnNotLike, ArnNotEquals, ForAllValues:StringLike). Only the
+// operators the remediation template uses are modelled; the enforcement
+// templates use none of them, so their simulated decisions are unchanged.
+// Null is decided in matches (it is about presence, not a value).
 func absentHolds(op string) bool {
-	return op == "ArnNotLike" || op == "ForAllValues:StringLike"
+	return op == "ArnNotLike" || op == "ArnNotEquals" || op == "ForAllValues:StringLike"
+}
+
+// nullHolds is IAM's Null operator: "true" holds when the key is absent from
+// the request, "false" when it is present.
+func nullHolds(present bool, vals []string) bool {
+	for _, v := range vals {
+		if (v == "true" && !present) || (v == "false" && present) {
+			return true
+		}
+	}
+	return false
 }
 
 func conditionHolds(op, got string, vals []string) bool {
 	switch op {
+	case "ArnNotEquals":
+		// Holds when the value equals none of the values.
+		for _, v := range vals {
+			if got == v {
+				return false
+			}
+		}
+		return true
 	case "ArnNotLike":
 		// Holds when the value matches none of the patterns.
 		for _, v := range vals {
