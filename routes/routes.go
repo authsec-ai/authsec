@@ -207,6 +207,13 @@ func SetupRoutes(
 	identityProvidersController := adminCtrl.NewIdentityProvidersController()
 	applicationIDPPoliciesController := adminCtrl.NewApplicationIDPPoliciesController()
 
+	// WebAuthn Related Origin Requests (SecOps review fix F4, DECISION F4-4):
+	// the IGA console's origin may use the app's RP ID. 404 without a console
+	// (IGA_UI_ORIGIN unset), as before. The ingress must route
+	// https://<RP ID>/.well-known/webauthn here when the console is outside
+	// the RP ID (startup logs that URL).
+	r.GET("/.well-known/webauthn", WebAuthnRelatedOrigins)
+
 	// RFC 8414 — AS Metadata discovery (must be at root)
 	r.GET("/.well-known/oauth-authorization-server", oauthASController.CanonicalIssuerOnly(), oauthASController.ASMetadata)
 	// OpenID Connect Discovery 1.0 — same superset metadata. Relaxed host

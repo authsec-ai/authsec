@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
 	"github.com/authsec-ai/authsec/internal/clients/icp"
 	"github.com/authsec-ai/authsec/internal/logintickets"
@@ -202,6 +203,11 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 		WorkspaceDomain: pendingReg.WorkspaceDomain,
 		Status:          "active",
 		PasswordHash:    pendingReg.PasswordHash,
+	}
+	if err := config.CheckWorkspaceDomain(pendingReg.WorkspaceDomain); err != nil { // F4
+		tx.Rollback()
+		shared.RespondReservedWorkspaceName(c, err)
+		return
 	}
 	workspaceSlug := strings.SplitN(pendingReg.WorkspaceDomain, ".", 2)[0]
 	workspaceName := strings.TrimSpace(workspace.Name)
