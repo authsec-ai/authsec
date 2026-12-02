@@ -627,6 +627,9 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	// sweepQuiet is set by R-SECRET-SWEEP when a secrets_sync declaration
 	// covers the sweep at its normal cadence.
 	var sweepQuiet *Automation
+	// d1Quiet is set when a secrets_sync declaration covers this secret
+	// read (see the D1 call below).
+	var d1Quiet *Automation
 	add := func(id ID, sev, detail string) {
 		if !cfg.Enabled(id) || (AIOnly(id) && !x.AI) {
 			return
@@ -644,6 +647,8 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 			}
 		case id == RSecretSweep && sweepQuiet != nil:
 			f.DeclaredBy, f.Quiet = sweepQuiet.ID, true
+		case id == D1 && d1Quiet != nil:
+			f.DeclaredBy, f.Quiet = d1Quiet.ID, true
 		}
 		out = append(out, f)
 	}
@@ -666,6 +671,14 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 
 	if success {
 		if sev, ok := SecretRead(e); ok {
+			// L2 x N1-5: D1 runs for every principal, so a declared
+			// secrets_sync identity (External Secrets and the like) reading
+			// a secret or parameter it has read before is its normal job:
+			// quiet, counted on the declaration (as R-SECRET-SWEEP at its
+			// normal cadence). A secret it never read before still alerts.
+			if d := declared(x.Automations, DeclSecretsSync, e); d != nil && resourceKey(e) != "" && !r.newResource {
+				d1Quiet = d
+			}
 			add(D1, sev, api(e))
 		}
 		if CreatesCredentials(e) {
