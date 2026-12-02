@@ -112,5 +112,5 @@ func (ctl *AgentEvidenceController) ExpireIndicator(c *gin.Context) {
 		status = http.StatusAccepted
 	}
 	auditAdminMutation(c, ws.String(), "agent_indicator.expire", "agent_indicator_entry", id.String(), status, nil, r)
-	c.JSON(status, withPending(c, gin.H{"data": r}, r))
+	answerPending(c, status, gin.H{"data": r}, r)
 }
