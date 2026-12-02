@@ -28,8 +28,9 @@ const (
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
-	// SecOps C5) and the case revision (345, the close rule).
-	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 345"
+	// SecOps C5), the case revision (345, the close rule) and each alert's
+	// outcome when it joined its case (360, N3).
+	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 345, 360"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -58,10 +59,14 @@ type agentSchemaGate struct {
 	head      string
 	relations []string
 	columns   [][2]string // {table, column} a relation check cannot prove
-	ok        bool
-	reason    string
-	at        time.Time
-	logged    string // the reason last logged, so a wait logs once
+	// checks are CHECK constraints whose definition must contain a text
+	// ({table, constraint, text}): a widened constraint a column check
+	// cannot prove (355's record_version 3).
+	checks [][3]string
+	ok     bool
+	reason string
+	at     time.Time
+	logged string // the reason last logged, so a wait logs once
 }
 
 var (
@@ -72,7 +77,7 @@ var (
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
 			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},
-			{"agent_case", "revision"}}}
+			{"agent_case", "revision"}, {"agent_case_alert", "outcome_class"}}}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}
 )
@@ -95,6 +100,17 @@ func (g *agentSchemaGate) verify(db *gorm.DB) error {
 		}
 		if !ok {
 			missing = append(missing, c[0]+"."+c[1])
+		}
+	}
+	for _, c := range g.checks {
+		var def []string
+		// TENANT-EXEMPT: Postgres catalog (pg_constraint), a schema precondition check.
+		if err := db.Raw(`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+		                   WHERE c.conname = ? AND c.conrelid = to_regclass(?)`, c[1], "public."+c[0]).Scan(&def).Error; err != nil {
+			return fmt.Errorf("schema verification could not run: %w", err)
+		}
+		if len(def) != 1 || !strings.Contains(def[0], c[2]) {
+			missing = append(missing, c[0]+"."+c[1]+" admitting "+c[2])
 		}
 	}
 	if len(missing) > 0 {
@@ -195,10 +211,18 @@ func AgentCaseCorrelationCapabilities(db *gorm.DB) map[string]any {
 		"weak":              "related_link",
 		"split_rule":        AgentCaseLinkReasonSuccessAfterAttempts,
 		"one_per_attacker":  false,
-		"timeline_route":    "/api/iga/v1/agent-runtime/cases/:id/timeline",
-		"reach_route":       "/api/iga/v1/agent-runtime/cases/:id/reach",
-		"reach_claim":       "configured_path",
-		"export_format":     AgentCaseExportFormat,
+		// N3-3: a case's confidence values, weakest first (operator: an
+		// alert is in it by a person's decision alone).
+		"confidences": []string{AgentCaseConfidenceOperator, AgentCaseConfidenceMedium, AgentCaseConfidenceUnrecorded,
+			AgentCaseConfidenceStrong},
+		// N3-1/N3-2: medium also ties two credentials of one identity; the
+		// split reads each alert's outcome (evidence_result).
+		"medium_across_credentials": true,
+		"split_by":                  "evidence_result",
+		"timeline_route":            "/api/iga/v1/agent-runtime/cases/:id/timeline",
+		"reach_route":               "/api/iga/v1/agent-runtime/cases/:id/reach",
+		"reach_claim":               "configured_path",
+		"export_format":             AgentCaseExportFormat,
 	}
 }
 

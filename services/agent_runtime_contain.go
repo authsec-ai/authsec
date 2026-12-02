@@ -95,6 +95,9 @@ type AgentContainRequest struct {
 	// item 2; optional, DECISION A4-15): a stale or expired one is 409
 	// preview_stale with the new preview (preview_revision.go).
 	PreviewRevision string `json:"preview_revision"`
+	// RequireRevision: the request came from the new console, which must
+	// send PreviewRevision (DECISION N4-7). Never bound from a body.
+	RequireRevision bool `json:"-"`
 }
 
 // AgentContainReleaseRequest is POST /containments/:id/release.
@@ -117,6 +120,9 @@ type AgentContainmentView struct {
 	// provider effect, proof by the operation's rule, release approval
 	// (§5.4 item 7, agent_contain_stop_state.go). Additive.
 	StopState *StopState `json:"stop_state"`
+	// Retry is the containment's job: when it runs next and whether it will
+	// (detail only; N4-8, step_retry.go).
+	Retry *StepRetry `json:"retry,omitempty"`
 }
 
 // containView is a row as the API returns it, with its scope and its
@@ -511,6 +517,10 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 		if err := s.checkContainRevision(ctx, ws, req); err != nil {
 			return nil, err
 		}
+	} else if agentcontain.FamilyOf(level) == agentcontain.FamilyAWS && req.RequireRevision && PreviewRevisionsAvailable() {
+		// The new console sends the revision of the preview it showed
+		// (DECISION N4-7).
+		return nil, previewRevisionRequired("POST /api/iga/v1/agent-runtime/containments/preview")
 	}
 	if level != agentcontain.LevelWorkload && len(req.WorkloadIDs) > 0 {
 		// Identity and model levels act on the identity: workloads are not
@@ -758,6 +768,11 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 		if len(out.ReleaseRequests) > 0 {
 			out.StopState.Approval = stopApprovalOf(&out.ReleaseRequests[0])
 		}
+		job, err := loadContainJob(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		decorateContainRetry(out, job)
 		return nil
 	})
 	return out, err

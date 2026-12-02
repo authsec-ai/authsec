@@ -727,6 +727,13 @@ func (s *bfkSide) snapshotSetting(set ...any) bfkRow {
 
 // operation is one Idempotency-Key operation (300); the key is fresh, so the
 // seed's rows never collide.
+func (s *bfkSide) leakedKey(set ...any) bfkRow {
+	key := "AKIA" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))[:16]
+	return bfkRowOf("agent_leaked_key", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn, "access_key_id", key,
+		"identity_id", nil, "owner_arn", "arn:aws:iam::111111111111:user/bfk", "origin_kind", "key", "reason", "bfk",
+		"created_by", uuid.New()}, set)
+}
+
 func (s *bfkSide) operation(set ...any) bfkRow {
 	return bfkRowOf("iga_operation", []any{"workspace_id", s.ws, "actor", "bfk-actor", "idempotency_key", bfkFresh("op"),
 		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,

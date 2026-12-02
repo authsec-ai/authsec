@@ -204,9 +204,12 @@ func TestA2CoverageSourcesThroughIngestAndStreamOff(t *testing.T) {
 		t.Fatalf("rules before delivery: %v", st)
 	}
 
-	// A CloudTrail call and a GuardDuty finding through the stream.
+	// A CloudTrail call and a GuardDuty finding through the stream. The call
+	// is a read the stream's selection does not forward, so the stack
+	// forwards every management event (DECISION N2-2) and the rules reading
+	// calls outside the selection are available.
 	if code, out := c4Post(t, eng, a.secret, c4Envelope(c4Rec("a2-ct-"+uuid.NewString()[:8], now.Add(-2*time.Minute),
-		"s3.amazonaws.com", "ListBuckets", c4Leaked(), nil))); code != http.StatusAccepted {
+		"s3.amazonaws.com", "ListBuckets", c4Leaked(), map[string]any{"readOnly": true}))); code != http.StatusAccepted {
 		t.Fatalf("CloudTrail event: %d %s", code, out)
 	}
 	if code, out := c4Post(t, eng, a.secret, c4GuardDuty("a2-gd-"+uuid.NewString()[:8], c4Account, c4LeakedKey, now.Add(-time.Minute), 5)); code != http.StatusAccepted {

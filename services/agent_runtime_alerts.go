@@ -156,9 +156,10 @@ const (
 	// agentAlertBackfillAge: older findings are grouped per batch (DECISIONS).
 	agentAlertBackfillAge = 24 * time.Hour
 	// Evidence keeps the first agentAlertEvidenceHead references and the
-	// latest agentAlertEvidenceTail.
-	agentAlertEvidenceHead = 5
-	agentAlertEvidenceTail = 20
+	// latest agentAlertEvidenceTail (N1-3: 50 in all, so a finding's cited
+	// events, at most detect.MaxCites, fit on a new alert).
+	agentAlertEvidenceHead = 25
+	agentAlertEvidenceTail = 25
 )
 
 // AgentAlertLabels are the AI labels: a subject with one is "AI" for the
@@ -667,6 +668,10 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	for i := range targets {
 		targets[i].own = len(targets[i].events) > 0 && env.isOwn(targets[i].events[0])
 	}
+	// TENANT-EXEMPT: not a statement here: loadInstanceProfileRoles reads in its own workspace transaction.
+	if env.profileRoles, err = loadInstanceProfileRoles(ctx, s.db, workspaceID, targets); err != nil {
+		return fmt.Errorf("agent alerts: instance profiles: %w", err)
+	}
 	chainTargets := targets
 	if len(orphans) > 0 {
 		chainTargets = append(append([]agentAlertTarget(nil), targets...), agentAlertTarget{events: orphans})
@@ -921,6 +926,7 @@ func mergeAgentAlertFindings(fs []detect.Finding) []detect.Finding {
 		if f.Detail != "" {
 			out[i].Detail = strings.TrimPrefix(out[i].Detail+"; "+f.Detail, "; ")
 		}
+		out[i].Cites = append(out[i].Cites, f.Cites...)
 	}
 	return out
 }
@@ -972,17 +978,30 @@ func agentAlertTitle(subj agentruntime.Subject, d detect.ID, e agentruntime.Even
 		if kind == "" {
 			kind = "principal"
 		}
+		// DECISION N1-6 (§3): "not an agent" is a person's decision, which
+		// this path does not see; an identity without an AI label is said to
+		// be just that ("no agent label"), never "not an agent".
 		switch subj.Label {
 		case AgentAlertLabelUnresolved:
-			label = kind + " not in the inventory, not an agent"
+			label = kind + " not in the inventory, no agent label"
 		case agentruntime.LabelPossibleAIWorkload:
 			label = kind + ", possible AI workload"
 		default:
-			label = kind + ", not an agent"
+			label = kind + ", no agent label"
 		}
 	}
-	return truncate(fmt.Sprintf("%s: %s (%s)", detect.Name(d), name, label), 300)
+	rule := detect.Name(d)
+	if d == detect.RKeyNewPlace && agentEvidenceResult(e) == "attempted" {
+		// F2: the key's calls from the new place were refused (§3): the
+		// title says so until one succeeds (agentKeyNewPlaceAttempted).
+		rule += agentKeyNewPlaceAttempted
+	}
+	return truncate(fmt.Sprintf("%s: %s (%s)", rule, name, label), 300)
 }
+
+// agentKeyNewPlaceAttempted qualifies R-KEY-NEW-PLACE's title while every
+// cited call from the new place was refused; removed when one succeeds.
+const agentKeyNewPlaceAttempted = ", attempted and refused"
 
 // agentEvidenceResult is what a cited call shows: "attempted" (refused or
 // failed) or "succeeded"; a GuardDuty finding is "reported".
@@ -1121,8 +1140,15 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
 			keyID, ip = "", ""
 		}
-		ev, err := appendAgentAlertEvidence(cur.Evidence, agentAlertRef(h))
+		refs, err := agentAlertCitedRefs(tx, ws, h)
 		if err != nil {
+			return uuid.Nil, err
+		}
+		ev, err := appendAgentAlertEvidenceRefs(cur.Evidence, refs)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if err := agentAlertClaimSucceeded(tx, ws, cur.ID, h); err != nil {
 			return uuid.Nil, err
 		}
 		sev := cur.Severity
@@ -1142,10 +1168,11 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		                       source_ips = CASE WHEN ? = '' OR ? = ANY(source_ips) OR cardinality(source_ips) >= 50
 		                                         THEN source_ips ELSE array_append(source_ips, ?::text) END,
 		                       evidence_result = CASE WHEN evidence_result = 'succeeded' OR ? = 'succeeded' THEN 'succeeded'
-		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END
+		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END,
+		                       title = CASE WHEN ? = 'succeeded' THEN replace(title, ?, '') ELSE title END
 		                 WHERE workspace_id = ? AND id = ?`,
 			at, at, capInc, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
-			keyID, keyID, keyID, ip, ip, ip, result, result, ws, cur.ID).Error; err != nil {
+			keyID, keyID, keyID, ip, ip, ip, result, result, result, agentKeyNewPlaceAttempted+":", ws, cur.ID).Error; err != nil {
 			return uuid.Nil, err
 		}
 		// The alert extended is of the hit's own suppression and declaration
@@ -1156,7 +1183,11 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		// that covers exactly that hit).
 		return cur.ID, nil
 	}
-	ev, err := appendAgentAlertEvidence(nil, agentAlertRef(h))
+	refs, err := agentAlertCitedRefs(tx, ws, h)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	ev, err := appendAgentAlertEvidenceRefs(nil, refs)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -1180,7 +1211,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	                  RETURNING id`,
 		ws, subj.ConnectorID, subj.IdentityID, string(wl), label, truncate(subj.Name, 300),
-		string(h.f.Detection), h.f.Severity, agentAlertTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
+		string(h.f.Detection), h.f.Severity, agentAlertClaimTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
 		suppressedBy, AgentAlertLabels[subj.Label], truncate(h.e.PrincipalType, 64),
 		truncate(agentruntime.RedactPrincipalARN(principalARN), 2048), keyID, pq.StringArray(keys),
 		sessKey, ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),

@@ -557,7 +557,10 @@ type RemediationReadiness struct {
 // RemediationWriters describes each kind's writer per provider (also shown
 // by /capabilities).
 var RemediationWriters = map[string]string{
-	"aws":   "write with a verified remediation role; prepared change (or IaC pull request) otherwise",
+	"aws": "write with a verified remediation role, which only removes access (detach a policy, delete an inline policy whose only " +
+		"statement is the grant, deactivate a key, attach the stack's deny-all policy to a retired agent's identities, start a configured " +
+		"secret rotation; a new access key only for a user tagged authsec:key-rotation=true); a change that writes a policy document " +
+		"(rewrite a statement, restore a snapshot) is always a prepared change or an IaC pull request; prepared change (or IaC pull request) without a role",
 	"azure": "prepared change only (custom role documented in deploy/remediation/azure-remediation-role.json)",
 	"k8s":   "prepared change only (ClusterRole documented in deploy/remediation/k8s-remediation-clusterrole.yaml)",
 	"model_provider": "ask: the provider admin key is created in the provider console (no provider write API is used); " +

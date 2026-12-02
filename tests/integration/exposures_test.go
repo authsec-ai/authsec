@@ -551,14 +551,40 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	if p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "inconclusive") {
 		t.Fatalf("sign-up off without a refused SignUp must be inconclusive: %v", p)
 	}
-	// A refused SignUp on the pool after the change verifies it.
-	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash, body)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'cognito-idp.amazonaws.com', 'SignUp', 'error', ?, ?::jsonb)`,
-		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 7), `{"request_facts":{"user_pool_id":"us-east-1_open"}}`)
+	// F2: only a SignUp dated after the change plus the measured skew, and
+	// refused because sign-up is off, verifies it. A refusal dated BEFORE the
+	// change (delivered now, the late-arriving case) and a SignUp refused for
+	// another reason after the cutoff do not.
+	var applied time.Time
+	if err := db.Raw(`SELECT applied_at FROM agent_remediation_step WHERE workspace_id = ? AND remediation_id = ?`, w.ws, id).Row().Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	signUp := func(n int, at time.Time, outcome, code string) {
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
+			    event_name, outcome, error_code, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, 'cognito-idp.amazonaws.com', 'SignUp', ?, ?, ?, ?::jsonb, 2)`,
+			w.ws, uuid.NewString(), w.conn, at, w.account, outcome, code, fmt.Sprintf("%064x", n), `{"facts":{"user_pool_id":"us-east-1_open"}}`)
+	}
+	signUp(7, applied.Add(-2*time.Minute), "error", "NotAuthorizedException")
+	signUp(9, applied.Add(time.Minute), "error", "NotAuthorizedException") // inside the propagation allowance
+	signUp(10, applied.Add(10*time.Minute), "error", "InvalidPasswordException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("a SignUp refusal from before the change, inside the allowance, or for another reason verified it: %v", p)
+	}
+	// In scope and after the cutoff, but the latest SignUp before the change
+	// was already refused (failing before): not proof.
+	signUp(11, applied.Add(10*time.Minute), "error", "NotAuthorizedException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "failing before") {
+		t.Fatalf("a refusal after a SignUp already refused before the change verified it: %v", p)
+	}
+	// A SignUp that succeeded before the change, delivered only now: it does
+	// not fail the fix, and the refusal after the cutoff now proves it.
+	signUp(12, applied.Add(-time.Minute), "success", "")
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
-		t.Fatalf("a refused SignUp must verify it: %v", p)
+		t.Fatalf("a SignUp refused for sign-up being off after the cutoff must verify it: %v", p)
 	}
 
 	// S3 Block Public Access: written and proven by the event and the read.
@@ -575,6 +601,34 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	_, body = api.do("GET", "/remediations/"+sid+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
 		t.Fatalf("s3 proof %v", p)
+	}
+
+	// F3 (DECISION F3-3): changing an identity pool's roles is a prepared
+	// change on every stack (it needs iam:PassRole); turning guests off is
+	// a write.
+	ipool := x.AddIdentityPool("us-east-1", "us-east-1:2222", true, map[string]string{
+		"authenticated": x.RoleARN("Auth"), "unauthenticated": x.RoleARN("Guest")})
+	arExec(t, db, `INSERT INTO cloud_cognito_identity_pool (workspace_id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated)
+		VALUES (?, ?, ?, 'us-east-1', 'us-east-1:2222', ?, 'pool', true)`, w.ws, w.conn, w.account, ipool.ARN)
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoSetRoles,
+		"reason": "guests get a wide role", "target": map[string]any{"provider": "aws", "ref": ipool.ARN,
+			"detail": map[string]any{"roles": map[string]any{"authenticated": x.RoleARN("Auth")}}}})
+	if code != 200 || remData(body)["mode"] != "prepared" || remData(body)["mode_reason"] != services.RemReasonGrantingWrite {
+		t.Fatalf("set roles: %d %v", code, body)
+	}
+	if code, body := api.as(w.ws, w.requester, w.requesterM).do("POST", "/remediations/"+remData(body)["id"].(string)+"/apply", nil); code != 409 {
+		t.Fatalf("apply a prepared role change: %d %v", code, body)
+	}
+	if x.Count("cognito-identity:SetIdentityPoolRoles") != 0 || x.Count("iam:PassRole") != 0 || len(ipool.Roles) != 2 {
+		t.Fatal("AuthSec changed an identity pool's roles")
+	}
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth,
+		"reason": "guests", "target": map[string]any{"provider": "aws", "ref": ipool.ARN}})
+	if code != 200 || remData(body)["mode"] != "write" {
+		t.Fatalf("guests off: %d %v", code, body)
+	}
+	if got := expApply(t, api, db, w, remData(body)["id"].(string)); got["state"] != "applied" || ipool.AllowUnauthenticated {
+		t.Fatalf("guests off apply %v", got["state"])
 	}
 
 	// IAM user deletion: prepared only; a second person approves; AuthSec
@@ -600,7 +654,8 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	// A person runs the prepared change: the user is gone and DeleteUser is recorded.
 	delete(x.Users, "bot-expf")
 	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?)`,
+		    event_name, outcome, raw_hash, body, record_version) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?,
+		    '{"facts":{"user_name":"bot-expf"}}'::jsonb, 2)`,
 		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 8))
 	_, body = api.do("GET", "/remediations/"+did+"/proof", nil)
 	if p := remData(body); p["proven"] != true {

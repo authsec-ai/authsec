@@ -101,11 +101,65 @@ var current struct {
 	set *Set
 }
 
-// Install makes s the current ranges (Refresh; tests).
+// Install makes s the current ranges (Refresh; tests) and clears the
+// failure record.
 func Install(s *Set) {
 	current.Lock()
 	current.set = s
 	current.Unlock()
+	failure.Lock()
+	failure.count, failure.err, failure.at, failure.next = 0, "", time.Time{}, time.Time{}
+	failure.Unlock()
+}
+
+// failure is this server's record of failed loads since the last success
+// (DECISION N1-9: a replica whose load fails says so on coverage and retries,
+// instead of staying silent until its next daily load).
+var failure struct {
+	sync.Mutex
+	count    int
+	err      string
+	at, next time.Time
+}
+
+// RecordFailure notes a failed load at `at` and when the next try is due.
+func RecordFailure(err error, at, next time.Time) {
+	failure.Lock()
+	defer failure.Unlock()
+	failure.count++
+	failure.at, failure.next = at, next
+	failure.err = ""
+	if err != nil {
+		failure.err = err.Error()
+		if len(failure.err) > 200 {
+			failure.err = failure.err[:200]
+		}
+	}
+}
+
+// ResetFailures clears the failure record (tests).
+func ResetFailures() {
+	failure.Lock()
+	failure.count, failure.err, failure.at, failure.next = 0, "", time.Time{}, time.Time{}
+	failure.Unlock()
+}
+
+// RefreshFailing is how long a loaded copy may go without a successful
+// refresh while refreshes fail before the rule reads degraded (two missed
+// daily loads).
+const RefreshFailing = 48 * time.Hour
+
+// RetryDelay is the wait after the n-th consecutive failed load (n >= 1):
+// one minute, doubling, at most an hour.
+func RetryDelay(n int) time.Duration {
+	d := time.Minute
+	for i := 1; i < n && d < time.Hour; i++ {
+		d *= 2
+	}
+	if d > time.Hour {
+		d = time.Hour
+	}
+	return d
 }
 
 // Current is the loaded ranges, or nil when none loaded.
@@ -119,9 +173,20 @@ func Current() *Set {
 // "degraded" (older than StaleAfter) or "available", with the reason.
 func State(now time.Time) (string, string) {
 	s := Current()
+	failure.Lock()
+	n, msg, at, next := failure.count, failure.err, failure.at, failure.next
+	failure.Unlock()
+	failing := ""
+	if n > 0 {
+		failing = fmt.Sprintf(" Loading them failed %d time(s), last at %s (%s); the next try is at %s.", n,
+			at.UTC().Format(time.RFC3339), msg, next.UTC().Format(time.RFC3339))
+	}
 	switch {
 	case s == nil:
-		return "unavailable", "AWS IP ranges have not been loaded on this server."
+		return "unavailable", "AWS IP ranges have not been loaded on this server." + failing
+	case n > 0 && now.Sub(s.LoadedAt) > RefreshFailing:
+		return "degraded", fmt.Sprintf("AWS IP ranges were last loaded %s ago and refreshing them is failing.%s",
+			now.Sub(s.LoadedAt).Truncate(time.Hour), failing)
 	case now.Sub(s.LoadedAt) > StaleAfter:
 		return "degraded", fmt.Sprintf("AWS IP ranges were last loaded %s ago (older than 7 days).", now.Sub(s.LoadedAt).Truncate(time.Hour))
 	}

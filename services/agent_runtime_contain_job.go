@@ -310,7 +310,8 @@ func (j *containJob) openAWS(ctx context.Context) (*agentcontain.Engine, error) 
 		j.note(ctx, "enforcement session: "+msg)
 		return nil, PolicyJobRetryLater(2*time.Minute, "enforcement session: "+msg)
 	}
-	return &agentcontain.Engine{AWS: aws, Run: j.engineRun()}, nil
+	// Never reactivate a key, whatever a step asks (§7.1, SecOps F1).
+	return &agentcontain.Engine{AWS: agentcontain.RefuseReactivation(aws), Run: j.engineRun()}, nil
 }
 
 func (j *containJob) steps(ctx context.Context) ([]AgentContainmentStep, error) {
@@ -951,6 +952,18 @@ func (j *containJob) reapply(ctx context.Context, eng agentcontain.StepRunner, d
 		if len(done) == 0 {
 			return nil
 		}
+		if j.row.Level == agentcontain.LevelKey {
+			// F2 (§7.1 key row): the window restarts after the key was
+			// deactivated AGAIN (this re-application, read back by Apply)
+			// plus the skew, not after the read-back that found it Active.
+			skew := int64(0)
+			if j.row.ProofSkewMs != nil {
+				skew = *j.row.ProofSkewMs
+			}
+			if err := j.liveUpdateTx(tx, map[string]any{"proof_window_from": j.now().Add(agentcontain.ProofAllowance(skew)).UTC()}); err != nil {
+				return err
+			}
+		}
 		return j.event(tx, j.ws, GovEventContainmentReapplied, map[string]any{"steps": done, "reapplied_at": now,
 			"reapplied_in_window": hist.Recent + 1, "window_seconds": int(containReapplyWindow.Seconds())})
 	})
@@ -1230,12 +1243,22 @@ func (j *containJob) release(ctx context.Context) error {
 		return PolicyJobRetryLater(5*time.Minute, "release not complete")
 	}
 	rollback := rollbackVerifiedLevel(j.row.Level) && j.row.ContainedAt != nil
+	// F2: released_at is when the last restore was done (read after every
+	// restore call returned), not when this run started: the rollback's
+	// window starts there.
+	releasedAt := j.now()
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
-		set := map[string]any{"released_at": now, "state_reason": "", "pending_restore_at": next}
+		set := map[string]any{"released_at": releasedAt, "state_reason": "", "pending_restore_at": next}
 		if rollback {
 			// C7 (§7.1 identity row): the rollback is verified by a
-			// permitted call that succeeds after release.
+			// permitted call that succeeds after release -- after the
+			// release time plus the skew measured now (F2), fixed here.
 			set["rollback_state"] = RollbackPending
+			rb, err := containRollbackScopeTx(tx, j.ws, j.row, releasedAt)
+			if err != nil {
+				return err
+			}
+			set["verification"] = gorm.Expr("verification || ?::jsonb", rb)
 		}
 		if err := j.moveTx(tx, agentcontain.StateReleasing, agentcontain.StateReleased, set); err != nil {
 			return err

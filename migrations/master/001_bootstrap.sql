@@ -17837,6 +17837,82 @@ BEGIN
     END IF;
 END $$;
 
+-- secops fix-leaked-key (310-314)
+-- 310_leaked_key_workflow.sql: access-key workflows (SecOps review fix F1).
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key (
+    id                    uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id          uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id          uuid        NOT NULL,
+    access_key_id         text        NOT NULL CHECK (access_key_id ~ '^AKIA[A-Z0-9]{16}$'),
+    identity_id           uuid,
+    owner_arn             text        NOT NULL CHECK (owner_arn ~ '^arn:aws[a-z-]*:iam::[0-9]{12}:user/' AND length(owner_arn) <= 2048),
+    origin_kind           text        NOT NULL CHECK (origin_kind IN ('alert', 'case', 'key')),
+    origin_alert_id       uuid,
+    origin_case_id        uuid,
+    suspected_compromised boolean     NOT NULL DEFAULT true,
+    state                 text        NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'closed')),
+    remediation_id        uuid,
+    reason                text        NOT NULL CHECK (btrim(reason) <> '' AND length(reason) <= 2000),
+    created_by            uuid        NOT NULL,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    closed_at             timestamptz,
+    closed_reason         text        NOT NULL DEFAULT '' CHECK (length(closed_reason) <= 2000),
+    CONSTRAINT agent_leaked_key_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_leaked_key_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_leaked_key_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_identity_fkey FOREIGN KEY (workspace_id, connector_id, identity_id)
+        REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (identity_id),
+    CONSTRAINT agent_leaked_key_alert_fkey FOREIGN KEY (workspace_id, origin_alert_id)
+        REFERENCES public.agent_alert (workspace_id, id) ON DELETE SET NULL (origin_alert_id),
+    CONSTRAINT agent_leaked_key_case_fkey FOREIGN KEY (workspace_id, origin_case_id)
+        REFERENCES public.agent_case (workspace_id, id) ON DELETE SET NULL (origin_case_id),
+    CONSTRAINT agent_leaked_key_remediation_fkey FOREIGN KEY (workspace_id, remediation_id)
+        REFERENCES public.agent_remediation (workspace_id, id) ON DELETE SET NULL (remediation_id),
+    CONSTRAINT agent_leaked_key_origin_chk CHECK (origin_kind <> 'key' OR (origin_alert_id IS NULL AND origin_case_id IS NULL)),
+    CONSTRAINT agent_leaked_key_closed_chk CHECK ((state = 'closed') = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_leaked_key_open
+    ON public.agent_leaked_key (workspace_id, access_key_id) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_list
+    ON public.agent_leaked_key (workspace_id, created_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_remediation
+    ON public.agent_leaked_key (workspace_id, remediation_id) WHERE remediation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key_stop (
+    workspace_id   uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    leaked_key_id  uuid        NOT NULL,
+    containment_id uuid        NOT NULL,
+    kind           text        NOT NULL CHECK (kind IN ('key', 'sessions_before')),
+    linked_by      uuid        NOT NULL,
+    linked_at      timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT agent_leaked_key_stop_pkey PRIMARY KEY (workspace_id, leaked_key_id, containment_id),
+    CONSTRAINT agent_leaked_key_stop_key_fkey FOREIGN KEY (workspace_id, leaked_key_id)
+        REFERENCES public.agent_leaked_key (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_stop_containment_fkey FOREIGN KEY (workspace_id, containment_id)
+        REFERENCES public.agent_containment (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_stop_containment
+    ON public.agent_leaked_key_stop (workspace_id, containment_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key');
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key_stop');
+    END IF;
+END $$;
+
+COMMENT ON TABLE public.agent_leaked_key IS
+    'Compromise recovery of one long-term access key (SecOps F1): scope, stops, blast radius, rotation, close. One open per key.';
+COMMENT ON TABLE public.agent_leaked_key_stop IS
+    'The C7 stops (key, sessions_before) a leaked-key workflow started or took over.';
+
 -- ============================================================================
 -- 335: mirrored verbatim from migrations/master/335_agent_automation_identity.sql.
 -- ============================================================================
@@ -18156,6 +18232,29 @@ BEGIN
     END IF;
 END $$;
 
+-- ============================================================================
+-- 343: mirrored verbatim from migrations/master/343_remediation_step_state_union.sql.
+-- ============================================================================
+-- 343_remediation_step_state_union.sql
+--
+-- The next-PR merge of SecOps F1 (310) with L3 (341): agent_remediation_step
+-- states are the union of both. 310 admits 'held' (a rotation's old-key
+-- deactivation and deletion wait for an explicit action, DECISION F1-1) and
+-- 'in_flight'; 341 rebuilt the CHECK without 'held' (it was written beside
+-- 310, not on top of it). On a fresh install 341 runs after 310, so this
+-- re-establishes the union after 341: pending, waiting, applied, skipped,
+-- failed, asked (230), held (310), in_flight (310, 341), needs_attention
+-- (341). A database upgraded from staging (341 already applied) gets 310
+-- (which admits needs_attention too) and then this file; the end state is
+-- the same.
+--
+-- Expand only (the CHECK widened); idempotent. 001_bootstrap.sql carries the
+-- same block after 342's.
+
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
+
 -- secops l4-case-close (345-349)
 -- 345_case_revision.sql: agent_case.revision, bumped on every update of the row (PR #114 review, the case close rule).
 ALTER TABLE public.agent_case ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
@@ -18192,3 +18291,176 @@ BEGIN
     EXECUTE format('ALTER TABLE public.iga_gov_notification ADD CONSTRAINT iga_gov_notification_subject_kind_check CHECK (subject_kind IN (%s))',
         (SELECT string_agg(quote_literal(v), ', ' ORDER BY n) FROM unnest(vals) WITH ORDINALITY AS u(v, n)));
 END $$;
+
+-- ============================================================================
+-- secops next-detection (350-354)
+-- ============================================================================
+
+-- 350_agent_indicator_entry.sql
+--
+-- SecOps next-detection N1 (PR #114 review §2 "R-INDICATOR has no write
+-- route"; SPEC-authsec-iga-backend §6.5.3: "stored as data and updated without
+-- a deploy").
+--
+-- agent_indicator_feed (272) is PLATFORM data (no workspace_id, no RLS) and
+-- AuthSec has no platform realm yet (ADR-0001 §4.4: platform operations are
+-- unavailable to tenants until it exists), so no workspace token may write it.
+-- This table is each workspace's own R-INDICATOR entries, added to the
+-- platform feed when its detections run (never replacing or silencing a
+-- platform entry: quieting is a suppression's job):
+--   kind        'ip' (an address or CIDR) or 'user_agent' (a substring)
+--   source      where the indicator comes from (a report, a case), required
+--   expires_at  every entry ends (at most 365 days after it was added)
+--   retired_at  set when it was expired early, by a second person
+--               (pending_change kind 'agent_indicator.expire', tier 3)
+-- At most one live (not retired) entry per workspace, kind and value.
+--
+-- Expand only. Idempotent: safe to run again. 001_bootstrap.sql carries the
+-- same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_indicator_entry (
+    id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id uuid        NOT NULL,
+    kind         text        NOT NULL CHECK (kind IN ('user_agent', 'ip')),
+    value        text        NOT NULL CHECK (length(value) BETWEEN 1 AND 256),
+    source       text        NOT NULL CHECK (length(source) BETWEEN 1 AND 300),
+    added_by     uuid        NOT NULL,
+    added_at     timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    retired_at   timestamptz,
+    retired_by   uuid,
+    retire_reason text       NOT NULL DEFAULT '' CHECK (length(retire_reason) <= 2000),
+    CONSTRAINT agent_indicator_entry_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_indicator_entry_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_indicator_entry_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_indicator_entry_expiry_chk CHECK (expires_at > added_at AND expires_at <= added_at + interval '366 days')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_indicator_entry_live
+    ON public.agent_indicator_entry (workspace_id, kind, lower(value)) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_indicator_entry_ws_expiry
+    ON public.agent_indicator_entry (workspace_id, expires_at);
+
+COMMENT ON TABLE public.agent_indicator_entry IS
+    'A workspace''s own R-INDICATOR entries (IPs/CIDRs, user-agent substrings) with source and expiry; added to the platform feed (agent_indicator_feed) for that workspace only.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_indicator_entry');
+    END IF;
+END $$;
+
+-- secops next-coverage (355-359)
+-- 355: mirrored verbatim from migrations/master/355_evidence_canonical_hash.sql.
+-- ============================================================================
+-- 355: evidence records hashed over canonical JSON (SecOps N2, PR #114 review
+-- §2; SPEC-authsec-iga-backend §5.1, §8 "Redacted export").
+--
+-- record_version 3: body is the allowlisted evidence record in canonical JSON
+-- (agentruntime.CanonicalJSON: keys sorted, compact, defined escaping) and
+-- raw_hash is sha256 over exactly those bytes, so a body read back from jsonb
+-- (which reorders keys) or exported re-hashes to raw_hash after
+-- canonicalisation. Version 2 rows keep their hash over Go's encoding of the
+-- record and stay verifiable; version 1 rows are unchanged.
+--
+-- Expand only: the typed-columns check (270) is replaced by the same check
+-- admitting version 3. No row changes.
+-- ============================================================================
+
+ALTER TABLE public.agent_evidence_event DROP CONSTRAINT IF EXISTS agent_evidence_event_typed_len_chk;
+ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_typed_len_chk CHECK (
+    record_version IN (1, 2, 3)
+    AND length(access_key_id) <= 128 AND length(session_issuer) <= 2048 AND length(session_name) <= 512
+    AND length(source_ip) <= 512 AND length(user_agent) <= 512 AND length(error_code) <= 256);
+
+COMMENT ON COLUMN public.agent_evidence_event.record_version IS
+    '3: body is the allowlisted evidence record in canonical JSON and raw_hash is sha256 over it after redaction; 2: the same record hashed over its Go encoding; 1: written before the contract.';
+
+-- secops next-correlation (360-364)
+-- 360_case_alert_outcome_at_join.sql (N3-2): the alert's outcome when it joined its case.
+ALTER TABLE public.agent_case_alert ADD COLUMN IF NOT EXISTS outcome_class text;
+ALTER TABLE public.agent_case_alert DROP CONSTRAINT IF EXISTS agent_case_alert_outcome_class_chk;
+ALTER TABLE public.agent_case_alert ADD CONSTRAINT agent_case_alert_outcome_class_chk
+    CHECK (outcome_class IS NULL OR outcome_class IN ('success', 'attempt', 'signal'));
+
+-- ============================================================================
+-- secops next-operations (365-369)
+-- 365: mirrored verbatim from migrations/master/365_operation_reservation.sql.
+-- ============================================================================
+-- 365_operation_reservation.sql
+--
+-- PR #114 review §2 "Write recovery and console contracts", N4
+-- (SPEC-authsec-iga-backend.md §5.4 item 1): the reservation model of write
+-- recovery. POST /api/iga/v1/operations reserves an Idempotency-Key for its
+-- caller with a deadline and the intended request (method, path, body hash);
+-- the write then runs under the reservation (services/iga_operations.go,
+-- DECISIONS N4-1..N4-6).
+--
+-- iga_operation gains:
+--   reserved_at         timestamptz  when the key was reserved (NULL: a
+--                                    header-only operation, as before)
+--   deadline_at         timestamptz  the write must start before it; a
+--                                    reserved key past it is 'abandoned', an
+--                                    operation still in flight past it (and
+--                                    its stale window) 'needs_reconciliation'
+--   reconcile_outcome   text         '', applied, not_applied
+--   reconcile_error     text         the last reconcile failure
+--   reconcile_attempts  integer      reconciles tried
+--   reconciled_at       timestamptz  when the outcome was decided
+-- and the states reserved, abandoned, needs_reconciliation and
+-- reconcile_failed (every earlier state, L3's outcome_unknown included, is
+-- kept), the outcome reasons deadline_passed, in_flight_past_deadline and
+-- reconciled_not_applied (every earlier reason kept), and result_withheld
+-- 'reconciled' (the outcome was read from the record, the answer is not
+-- known; '', too_large and secret kept).
+--
+-- Expand only (nullable or defaulted columns, CHECKs widened keeping every
+-- value); idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reserved_at timestamptz;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS deadline_at timestamptz;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_outcome text NOT NULL DEFAULT '';
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_error text NOT NULL DEFAULT '';
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconciled_at timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.iga_operation'::regclass
+                      AND conname = 'iga_operation_reservation_chk') THEN
+        ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_reservation_chk
+            CHECK (reconcile_outcome IN ('', 'applied', 'not_applied')
+               AND length(reconcile_error) <= 2000
+               AND reconcile_attempts >= 0
+               AND (deadline_at IS NULL OR reserved_at IS NOT NULL));
+    END IF;
+END $$;
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_state_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_state_check
+    CHECK (state IN ('in_progress', 'completed', 'failed', 'outcome_unknown',
+                     'reserved', 'abandoned', 'needs_reconciliation', 'reconcile_failed'));
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_outcome_reason_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_outcome_reason_check
+    CHECK (outcome_reason IN ('', 'server_error', 'panic', 'timeout', 'abandoned', 'finish_failed',
+                              'refused_after_external_write',
+                              'deadline_passed', 'in_flight_past_deadline', 'reconciled_not_applied'));
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_result_withheld_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_result_withheld_check
+    CHECK (result_withheld IN ('', 'too_large', 'secret', 'reconciled'));
+
+-- ?mine=1: the caller's operations, newest first.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_actor_created
+    ON public.iga_operation (workspace_id, actor, created_at DESC, idempotency_key);
+-- The reservation worker: reserved and in-flight keys with a deadline, and
+-- those waiting for a reconcile.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_deadline
+    ON public.iga_operation (workspace_id, deadline_at)
+    WHERE deadline_at IS NOT NULL AND state IN ('reserved', 'in_progress', 'needs_reconciliation');
+-- 403 operation_not_yours: a key held by another actor of the workspace.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_ws_key
+    ON public.iga_operation (workspace_id, idempotency_key);

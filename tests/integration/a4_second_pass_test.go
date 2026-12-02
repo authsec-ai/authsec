@@ -220,8 +220,18 @@ func TestA4RemediationPreviewRevision(t *testing.T) {
 	if code != 409 || remErrCode(body) != services.GovCodePreviewStale {
 		t.Fatalf("after apply: %d %v", code, body)
 	}
-	// B's own, without a revision: as today.
-	if code, body := api.as(b.ws, b.requester, b.requesterM).do("POST", "/remediations/"+remB["id"].(string)+"/apply", nil); code != 200 {
-		t.Fatalf("B without a revision: %d %v", code, body)
+	// B's own, without a revision: the new console must send one (N4,
+	// 400 preview_revision_required); today's console is not asked for one.
+	if code, body := api.as(b.ws, b.requester, b.requesterM).do("POST", "/remediations/"+remB["id"].(string)+"/apply", nil); code != 400 ||
+		remErrCode(body) != "preview_revision_required" {
+		t.Fatalf("B without a revision (new console): %d %v", code, body)
+	}
+	api.legacy = true
+	defer func() { api.legacy = false }()
+	// (today's console is told a second person is needed, SecOps L1: 409
+	// second_person_required, never preview_revision_required).
+	if code, body := api.as(b.ws, b.requester, b.requesterM).do("POST", "/remediations/"+remB["id"].(string)+"/apply", nil); code != 409 ||
+		remErrCode(body) != "second_person_required" {
+		t.Fatalf("B without a revision (today's console): %d %v", code, body)
 	}
 }
