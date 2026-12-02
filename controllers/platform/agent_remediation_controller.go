@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -239,7 +240,7 @@ func (ctl *RemediationController) Apply(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := ctl.svc().ApplyRevision(c.Request.Context(), ws, id, actor, note, revision)
+		res, err := ctl.svc().ApplyWithRevision(c.Request.Context(), ws, id, actor, note, revision, middlewares.GetAuthSecClient(c).Product == middlewares.ClientIGAConsole)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -237,3 +237,11 @@ services/agent_event_stream_enable.go
 services/agent_remediation_old_key.go
 services/agent_leaked_key.go
 controllers/platform/agent_leaked_key_controller.go
+# SecOps N4: write recovery reservations (reserve, list, sweep, reconcilers)
+# and the retry blocks of containment and fix reads (every statement on a
+# workspace tx; the worker lists workspace ids only, TENANT-EXEMPT).
+services/iga_operations_reserve.go
+services/step_retry.go
+services/operation_reservation_worker.go
+services/operation_reconcilers.go
+services/agent_remediation_retry.go

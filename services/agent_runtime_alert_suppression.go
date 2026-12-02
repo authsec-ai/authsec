@@ -87,7 +87,6 @@ const (
 	GovEventAgentAlertSuppressionBreakGlass = "agent_alert.suppression_break_glass"
 	GovEventAgentAlertSuppressionEnded      = "agent_alert.suppression_ended"
 	GovEventAgentAlertSuppressionExpired    = "agent_alert.suppression_expired"
-	GovEventAgentAlertUnsuppressed          = "agent_alert.unsuppressed"
 )
 
 // Suppression error codes.

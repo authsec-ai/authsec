@@ -402,6 +402,10 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Write recovery reservations (N4, DECISION N4-5): expired reservations
+	// to abandoned, writes in flight past their deadline to
+	// needs_reconciliation, and their reconcile (AUTHSEC_DISABLE_OPERATION_WORKER).
+	go services.RunOperationReservationWorker(context.Background(), config.DB)
 	// Exposures (track c6): Cognito and public-S3 reads through each
 	// connector's discovery role every 6 h (or on request), and the
 	// evaluation of every exposure kind

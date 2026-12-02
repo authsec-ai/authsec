@@ -90,14 +90,16 @@ func TestA4IdempotencyKeyReplaysConflictsAndIsolates(t *testing.T) {
 	}
 
 	// The operation read: its actor sees it with the result; another person
-	// of A and workspace B get 404.
+	// of A gets 403 operation_not_yours (N4-2; 404 before N4) and workspace B
+	// 404.
 	code, op, _, _ := a4Call(t, e, http.MethodGet, "/api/iga/v1/operations/"+key, tok, "", nil)
 	if code != http.StatusOK || digs(op, "data", "state") != "completed" || dig(op, "data", "response_status") != float64(200) ||
 		dig(op, "data", "result_kept") != true || digs(op, "data", "result", "data", "id") != al.String() ||
 		digs(op, "data", "action") != "agent_alert.resolve" || digs(op, "data", "route") != "/api/iga/v1/agent-runtime/alerts/:id/resolve" {
 		t.Fatalf("operation read: %d %v", code, op)
 	}
-	if code, body, _, _ := a4Call(t, e, http.MethodGet, "/api/iga/v1/operations/"+key, tokOther, "", nil); code != http.StatusNotFound {
+	if code, body, _, _ := a4Call(t, e, http.MethodGet, "/api/iga/v1/operations/"+key, tokOther, "", nil); code != http.StatusForbidden ||
+		digs(body, "error", "code") != "operation_not_yours" {
 		t.Fatalf("another person of A reads the operation: %d %v", code, body)
 	}
 	if code, body, _, _ := a4Call(t, e, http.MethodGet, "/api/iga/v1/operations/"+key, tokB, "", nil); code != http.StatusNotFound {

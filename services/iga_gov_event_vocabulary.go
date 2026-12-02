@@ -308,7 +308,6 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentAlertAcknowledged, GovCatAgentAlert, GovObjAgentAlert, "A workspace member acknowledged an alert (actor and reason kept per transition)."},
 	{GovEventAgentAlertResolved, GovCatAgentAlert, GovObjAgentAlert, "An alert was resolved by a workspace member with an outcome code, or by retention (with the reason given)."},
 	{GovEventAgentAlertReopened, GovCatAgentAlert, GovObjAgentAlert, "A resolved alert was reopened by a workspace member, with a reason."},
-	{GovEventAgentAlertUnsuppressed, GovCatAgentAlert, GovObjAgentAlert, "A suppressed alert recorded a harmful outcome that succeeded and was delivered after all."},
 	// Versioned detection rules (agent_runtime_alert_rules.go): before and after.
 	{GovEventAgentAlertRulesApplied, GovCatAgentAlert, GovObjAgentAlertRule, "A detection rule change that only tightens was applied at once."},
 	{GovEventAgentAlertRulesProposed, GovCatAgentAlert, GovObjAgentAlertRule, "A loosening detection rule change was proposed; it waits for a second person (tier 3)."},
