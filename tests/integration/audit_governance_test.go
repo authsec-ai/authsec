@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/authsec-ai/authsec/middlewares"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,6 +95,7 @@ func (e *agEnv) call(method, path, tok string, body any) (int, map[string]any) {
 	req := httptest.NewRequest(method, path, rd)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
 	w := httptest.NewRecorder()
 	e.api.eng.ServeHTTP(w, req)
 	var out map[string]any

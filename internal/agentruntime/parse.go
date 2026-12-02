@@ -33,7 +33,7 @@ type rawIdentity struct {
 		WebIDFederationData *struct {
 			FederatedProvider string `json:"federatedProvider"`
 		} `json:"webIdFederationData"`
-		Attributes     *struct {
+		Attributes *struct {
 			CreationDate string `json:"creationDate"`
 		} `json:"attributes"`
 		SessionIssuer *struct {
@@ -62,7 +62,9 @@ type rawRecord struct {
 	RequestParameters  map[string]json.RawMessage `json:"requestParameters"`
 	ResponseElements   map[string]json.RawMessage `json:"responseElements"`
 	VPCEndpointID      string                     `json:"vpcEndpointId"`
-	Resources          []struct {
+	// AdditionalEventData is read for cognito-idp's userPoolId only.
+	AdditionalEventData map[string]json.RawMessage `json:"additionalEventData"`
+	Resources           []struct {
 		ARN string `json:"ARN"`
 	} `json:"resources"`
 }
@@ -71,9 +73,9 @@ type rawRecord struct {
 // fills. Only scalar strings (or string arrays, comma-joined) and booleans
 // ("true" / "false") are kept.
 var requestFactKeys = map[string]string{
-	"modelId":      FactModelID,
-	"model":        FactModelID,
-	"secretId":     FactSecretID,
+	"modelId":  FactModelID,
+	"model":    FactModelID,
+	"secretId": FactSecretID,
 	// "name" / "names" are ssm's and cloudtrail's only (serviceFacts):
 	// elsewhere a "name" is free text.
 	"roleArn":      FactRoleARN,
@@ -169,10 +171,34 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		}
 	}
 	serviceFacts(&e, r.RequestParameters, r.ResponseElements)
+	if e.EventSource == "cognito-idp.amazonaws.com" && e.RequestFacts[FactUserPoolID] == "" {
+		// SignUp and InitiateAuth name the app client, not the pool: the pool
+		// is read from the record's user pool resource, else from
+		// additionalEventData.userPoolId. UNVERIFIED (§5.2 confirm row).
+		pool := ""
+		for _, arn := range e.Resources {
+			if i := strings.Index(arn, ":userpool/"); i > 0 && strings.HasPrefix(arn, "arn:") {
+				pool = arn[i+len(":userpool/"):]
+				break
+			}
+		}
+		if pool == "" {
+			pool = rawString(r.AdditionalEventData["userPoolId"])
+		}
+		setFact(&e, FactUserPoolID, pool)
+	}
 	// Caller-chosen free text is redacted at the parser, so no sink sees it
 	// (SPEC-authsec-iga-backend §5.1.2; the evidence record redacts again).
+	// Every request fact and resource ARN gets the record's redaction too
+	// (DECISION L1-3): SSM parameter names and secret ids are free text.
 	e.UserAgent, e.SessionName = RedactFree(e.UserAgent), RedactFree(e.SessionName)
 	e.PrincipalARN = RedactPrincipalARN(e.PrincipalARN)
+	for k, v := range e.RequestFacts {
+		e.RequestFacts[k] = RedactFact(k, v)
+	}
+	for i, res := range e.Resources {
+		e.Resources[i] = RedactResource(res)
+	}
 	if e.PrincipalAccountID == "" && e.PrincipalType != "AWSService" {
 		e.PrincipalAccountID = AccountOfARN(e.PrincipalARN)
 	}

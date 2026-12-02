@@ -2,6 +2,8 @@ package agentruntime
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -100,7 +102,9 @@ func TestC4TypedFactsPerService(t *testing.T) {
 		"userIdentity":      map[string]any{"type": "Unknown"},
 		"requestParameters": map[string]any{"identityId": "us-east-1:0000-1111"},
 		"responseElements":  map[string]any{"credentials": map[string]any{"accessKeyId": "ASIACOGNITOEXAMPLE", "secretKey": markerSecretKey}}})
-	if e.RequestFacts[FactCognitoLogins] != "false" || e.RequestFacts[FactCognitoIdentityID] != "us-east-1:0000-1111" ||
+	// L2: a record without logins states nothing (no fact): only an empty
+	// logins map is "false" (positively unauthenticated).
+	if _, ok := e.RequestFacts[FactCognitoLogins]; ok || e.RequestFacts[FactCognitoIdentityID] != "us-east-1:0000-1111" ||
 		e.RequestFacts[FactIssuedKeyID] != "ASIACOGNITOEXAMPLE" {
 		t.Errorf("cognito facts %v", e.RequestFacts)
 	}
@@ -108,6 +112,32 @@ func TestC4TypedFactsPerService(t *testing.T) {
 		"requestParameters": map[string]any{"identityId": "x", "logins": map[string]any{"cognito-idp": "HIDDEN_DUE_TO_SECURITY_REASONS"}}})
 	if e.RequestFacts[FactCognitoLogins] != "true" {
 		t.Errorf("authenticated identity: %v", e.RequestFacts)
+	}
+	e = parse(map[string]any{"eventSource": "cognito-identity.amazonaws.com", "eventName": "GetCredentialsForIdentity",
+		"requestParameters": map[string]any{"identityId": "x", "logins": map[string]any{}}})
+	if e.RequestFacts[FactCognitoLogins] != "false" {
+		t.Errorf("an empty logins map is unauthenticated: %v", e.RequestFacts)
+	}
+	// The user pools the logins name (keys only).
+	e = parse(map[string]any{"eventSource": "cognito-identity.amazonaws.com", "eventName": "GetId",
+		"requestParameters": map[string]any{"identityPoolId": "us-east-1:pool", "logins": map[string]any{
+			"cognito-idp.us-east-1.amazonaws.com/us-east-1_open": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlc2ln"}},
+		"responseElements": map[string]any{"identityId": "us-east-1:new"}})
+	if e.RequestFacts[FactCognitoLoginPools] != "us-east-1_open" || e.RequestFacts[FactCognitoIdentityID] != "us-east-1:new" ||
+		strings.Contains(fmt.Sprint(e.RequestFacts), "eyJ") {
+		t.Errorf("login pools %v", e.RequestFacts)
+	}
+	// SignUp names the client; the pool comes from the record's resource.
+	e = parse(map[string]any{"eventSource": "cognito-idp.amazonaws.com", "eventName": "SignUp",
+		"requestParameters": map[string]any{"clientId": "abc"},
+		"resources":         []any{map[string]any{"ARN": "arn:aws:cognito-idp:us-east-1:111111111111:userpool/us-east-1_open"}}})
+	if e.RequestFacts[FactUserPoolID] != "us-east-1_open" || e.RequestFacts[FactClientID] != "abc" {
+		t.Errorf("sign-up pool %v", e.RequestFacts)
+	}
+	e = parse(map[string]any{"eventSource": "cognito-idp.amazonaws.com", "eventName": "SignUp",
+		"requestParameters": map[string]any{"clientId": "abc"}, "additionalEventData": map[string]any{"userPoolId": "us-east-1_ad"}})
+	if e.RequestFacts[FactUserPoolID] != "us-east-1_ad" {
+		t.Errorf("sign-up pool from additionalEventData %v", e.RequestFacts)
 	}
 	// Lambda: what changed, by field name; the role passed; never env values.
 	e = parse(map[string]any{"eventSource": "lambda.amazonaws.com", "eventName": "UpdateFunctionConfiguration20150331v2",
@@ -130,6 +160,28 @@ func TestC4TypedFactsPerService(t *testing.T) {
 		"requestParameters": map[string]any{"createVolumePermission": map[string]any{"add": map[string]any{"items": []any{map[string]any{"userId": "333333333333"}}}}}})
 	if e.RequestFacts[FactSharedAccounts] != "333333333333" {
 		t.Errorf("sharing facts %v", e.RequestFacts)
+	}
+	// L2: only account fields count. A CreateRole whose trust policy names
+	// a 12-digit ExternalId and a service principal shares with no one; a
+	// principal of another account is a share.
+	trust := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},` +
+		`"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"123456789012"}}}]}`
+	e = parse(map[string]any{"eventSource": "iam.amazonaws.com", "eventName": "CreateRole",
+		"requestParameters": map[string]any{"roleName": "fn-exec", "description": "build 444444444444", "assumeRolePolicyDocument": trust}})
+	if v, ok := e.RequestFacts[FactSharedAccounts]; ok && v != "" {
+		t.Errorf("a 12-digit number in a policy taken for an account: %q", v)
+	}
+	trust = `{"Statement":[{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::555555555555:root","666666666666"]},"Action":"sts:AssumeRole"},` +
+		`{"Effect":"Deny","Principal":{"AWS":"777777777777"},"Action":"*"}]}`
+	e = parse(map[string]any{"eventSource": "iam.amazonaws.com", "eventName": "UpdateAssumeRolePolicy",
+		"requestParameters": map[string]any{"roleName": "x", "policyDocument": url.QueryEscape(trust)}})
+	if e.RequestFacts[FactSharedAccounts] != "555555555555,666666666666" {
+		t.Errorf("trust principals %v", e.RequestFacts)
+	}
+	e = parse(map[string]any{"eventSource": "lambda.amazonaws.com", "eventName": "AddPermission20150331v2",
+		"requestParameters": map[string]any{"functionName": "f", "principal": "s3.amazonaws.com", "sourceAccount": "888888888888"}})
+	if v := e.RequestFacts[FactSharedAccounts]; v != "" {
+		t.Errorf("a service principal with a source account: %q", v)
 	}
 	// S3: the object key, redacted.
 	e = parse(map[string]any{"eventSource": "s3.amazonaws.com", "eventName": "PutObject",

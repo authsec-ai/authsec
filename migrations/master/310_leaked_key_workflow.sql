@@ -8,7 +8,9 @@
 --    beside it: a held step's write is recorded as in flight before AWS is
 --    called, so an unknown outcome is reconciled by a read, never written
 --    again (the write-safety fix records the same state for the other steps).
---    The CHECK is a union of 230's states and these two.
+--    The CHECK is a union of 230's states, these two and L3's
+--    'needs_attention' (341), so it applies over a database that already
+--    has 341 (343 restores the union after 341 on a fresh install).
 -- 2. agent_leaked_key: the compromise-recovery workflow of one long-term
 --    access key (AKIA...), the key flagged "suspected compromised": started
 --    from an alert, a case or the key id, with its owner, its origin, the
@@ -26,7 +28,7 @@
 
 ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
 ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
-    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight'));
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
 
 CREATE TABLE IF NOT EXISTS public.agent_leaked_key (
     id                    uuid        NOT NULL DEFAULT gen_random_uuid(),

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -32,9 +33,20 @@ import (
 //	POST /cases/:id/split           governance:enforce  {alert_ids, title?}                    tier 1
 //	POST /cases/:id/alerts          governance:enforce  {alert_ids}                            tier 1
 //	POST /cases/:id/severity        governance:enforce  {severity} (raise only)                tier 0
-//	POST /cases/:id/close           governance:enforce  {outcome, reason?, duplicate_of?}      tier 0
+//	POST /cases/:id/close           governance:enforce  {outcome, reason?, duplicate_of?, revision?}  tier 0
 //	POST /cases/:id/reopen          governance:enforce  {reason?}                              tier 1
 //	POST /cases/:id/export          governance:enforce                                         tier 0
+//
+// Case revisions (PR #114 review fix L4): GET /cases/:id returns the case's
+// revision (data.revision, and ETag: "<revision>"); every case write above
+// (not create, not export) may name the revision it was based on, as
+// If-Match: "<revision>" or "revision" in the body, and answers 409
+// case_changed {revision, expected} when the case moved on. Without one the
+// write is unconditional (today's console). Close follows the close rule
+// (services/agent_case_close.go): 409 case_has_pending {pending} while
+// approvals or fixes of the case are pending; otherwise it resolves the
+// case's alerts, withdraws its asks and answers
+// {data: case, changed: {alert_ids, alert_outcome, ask_ids}, impact}.
 //
 // The workspace is the token's; another workspace's case or alert is 404,
 // exactly like an unknown one. Writes need a verified workspace member
@@ -135,6 +147,40 @@ func (ctl *AgentRuntimeCasesController) begin(c *gin.Context, withID bool) (ws, 
 	return
 }
 
+// agentCaseRevision is the revision a case write is based on: If-Match
+// ("<n>", W/"<n>" or <n>; "*" names none) or the body's revision. A
+// malformed one, or two that disagree, is 400 and written.
+func agentCaseRevision(c *gin.Context, body *int64) (*int64, bool) {
+	bad := func(msg string) (*int64, bool) {
+		govErrorOut(c, services.GovBadParam("revision", msg))
+		return nil, false
+	}
+	if err := services.ValidAgentCaseRevision(body); err != nil {
+		govErrorOut(c, err)
+		return nil, false
+	}
+	raw := strings.TrimSpace(c.GetHeader("If-Match"))
+	if raw == "" || raw == "*" {
+		return body, true
+	}
+	raw = strings.Trim(strings.TrimPrefix(raw, "W/"), `"`)
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return bad(`If-Match must name a case revision, as "<revision>".`)
+	}
+	if body != nil && *body != n {
+		return bad("If-Match and the body's revision disagree.")
+	}
+	return &n, true
+}
+
+// agentCaseETag sets ETag to the case's revision.
+func agentCaseETag(c *gin.Context, cs *services.AgentCase) {
+	if cs != nil {
+		c.Header("ETag", `"`+strconv.FormatInt(cs.Revision, 10)+`"`)
+	}
+}
+
 // bind decodes an optional JSON body into dst.
 func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 	if c.Request.ContentLength == 0 {
@@ -206,6 +252,7 @@ func (ctl *AgentRuntimeCasesController) GetCase(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
+	agentCaseETag(c, &v.AgentCase)
 	c.JSON(http.StatusOK, gin.H{"data": v})
 }
 
@@ -308,14 +355,18 @@ func (ctl *AgentRuntimeCasesController) decideSuggestion(c *gin.Context, accept 
 	if !agentCaseBind(c, &body, `{"reason": "..."}`) {
 		return
 	}
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
 	var sg *services.AgentCaseSuggestion
 	var err error
 	action := "agent_case.suggestion.reject"
 	if accept {
 		action = "agent_case.suggestion.accept"
-		sg, err = ctl.svc().AcceptSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
+		sg, err = ctl.svc().ExpectRevision(rev).AcceptSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
 	} else {
-		sg, err = ctl.svc().RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
+		sg, err = ctl.svc().ExpectRevision(rev).RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
 	}
 	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, map[string]any{"suggestion_id": sid, "reason": body.Reason}, err)
 }
@@ -350,6 +401,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 
 type agentCaseAssignBody struct {
 	AssigneeUserID *uuid.UUID `json:"assignee_user_id"`
+	Revision       *int64     `json:"revision"`
 }
 
 // AssignCase handles POST /cases/:id/assign.
@@ -362,12 +414,17 @@ func (ctl *AgentRuntimeCasesController) AssignCase(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"assignee_user_id": "<uuid>" | null}`) {
 		return
 	}
-	cs, err := ctl.svc().Assign(c.Request.Context(), ws, id, actor, body.AssigneeUserID)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	cs, err := ctl.svc().ExpectRevision(rev).Assign(c.Request.Context(), ws, id, actor, body.AssigneeUserID)
 	ctl.done(c, ws, "agent_case.assign", id.String(), http.StatusOK, cs, map[string]any{"assignee_user_id": body.AssigneeUserID}, err)
 }
 
 type agentCaseNoteBody struct {
-	Body string `json:"body"`
+	Body     string `json:"body"`
+	Revision *int64 `json:"revision"`
 }
 
 // AddNote handles POST /cases/:id/notes.
@@ -380,7 +437,11 @@ func (ctl *AgentRuntimeCasesController) AddNote(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"body": "..."}`) {
 		return
 	}
-	n, err := ctl.svc().AddNote(c.Request.Context(), ws, id, actor, body.Body)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	n, err := ctl.svc().ExpectRevision(rev).AddNote(c.Request.Context(), ws, id, actor, body.Body)
 	audit := map[string]any{}
 	if n != nil {
 		audit["note_id"] = n.ID
@@ -391,6 +452,7 @@ func (ctl *AgentRuntimeCasesController) AddNote(c *gin.Context) {
 type agentCaseAlertsBody struct {
 	AlertIDs []uuid.UUID `json:"alert_ids"`
 	Title    string      `json:"title"`
+	Revision *int64      `json:"revision"`
 }
 
 // SplitCase handles POST /cases/:id/split; it answers the new case.
@@ -403,7 +465,11 @@ func (ctl *AgentRuntimeCasesController) SplitCase(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"alert_ids": [...], "title": "..."}`) {
 		return
 	}
-	cs, err := ctl.svc().Split(c.Request.Context(), ws, id, actor, body.AlertIDs, body.Title)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	cs, err := ctl.svc().ExpectRevision(rev).Split(c.Request.Context(), ws, id, actor, body.AlertIDs, body.Title)
 	audit := map[string]any{"alert_ids": body.AlertIDs}
 	if cs != nil {
 		audit["new_case_id"] = cs.ID
@@ -421,12 +487,17 @@ func (ctl *AgentRuntimeCasesController) MoveAlerts(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"alert_ids": [...]}`) {
 		return
 	}
-	cs, err := ctl.svc().MoveAlerts(c.Request.Context(), ws, id, actor, body.AlertIDs)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	cs, err := ctl.svc().ExpectRevision(rev).MoveAlerts(c.Request.Context(), ws, id, actor, body.AlertIDs)
 	ctl.done(c, ws, "agent_case.move_alerts", id.String(), http.StatusOK, cs, map[string]any{"alert_ids": body.AlertIDs}, err)
 }
 
 type agentCaseSeverityBody struct {
 	Severity string `json:"severity"`
+	Revision *int64 `json:"revision"`
 }
 
 // RaiseSeverity handles POST /cases/:id/severity.
@@ -439,7 +510,11 @@ func (ctl *AgentRuntimeCasesController) RaiseSeverity(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"severity": "high"}`) {
 		return
 	}
-	cs, err := ctl.svc().RaiseSeverity(c.Request.Context(), ws, id, actor, body.Severity)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	cs, err := ctl.svc().ExpectRevision(rev).RaiseSeverity(c.Request.Context(), ws, id, actor, body.Severity)
 	ctl.done(c, ws, "agent_case.raise_severity", id.String(), http.StatusOK, cs, map[string]any{"severity": body.Severity}, err)
 }
 
@@ -450,16 +525,31 @@ func (ctl *AgentRuntimeCasesController) CloseCase(c *gin.Context) {
 		return
 	}
 	var body services.AgentCaseClose
-	if !agentCaseBind(c, &body, `{"outcome": "true_positive", "reason": "..."}`) {
+	if !agentCaseBind(c, &body, `{"outcome": "true_positive", "reason": "...", "revision": 3}`) {
 		return
 	}
-	cs, err := ctl.svc().Close(c.Request.Context(), ws, id, actor, body)
-	ctl.done(c, ws, "agent_case.close", id.String(), http.StatusOK, cs,
-		map[string]any{"outcome": body.Outcome, "reason": body.Reason, "duplicate_of": body.DuplicateOf}, err)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	body.Revision = rev
+	res, err := ctl.svc().ExpectRevision(rev).Close(c.Request.Context(), ws, id, actor, body)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	// The audit row names every alert and ask the close changed.
+	auditAdminMutation(c, ws.String(), "agent_case.close", "agent_case", id.String(), http.StatusOK, nil,
+		map[string]any{"outcome": body.Outcome, "reason": body.Reason, "duplicate_of": body.DuplicateOf,
+			"revision": res.Case.Revision, "expected_revision": rev, "alert_ids": res.Changed.AlertIDs,
+			"alert_outcome": res.Changed.AlertOutcome, "ask_ids": res.Changed.AskIDs})
+	agentCaseETag(c, res.Case)
+	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact})
 }
 
 type agentCaseReasonBody struct {
-	Reason string `json:"reason"`
+	Reason   string `json:"reason"`
+	Revision *int64 `json:"revision"`
 }
 
 // ReopenCase handles POST /cases/:id/reopen.
@@ -472,7 +562,11 @@ func (ctl *AgentRuntimeCasesController) ReopenCase(c *gin.Context) {
 	if !agentCaseBind(c, &body, `{"reason": "..."}`) {
 		return
 	}
-	cs, err := ctl.svc().Reopen(c.Request.Context(), ws, id, actor, body.Reason)
+	rev, ok := agentCaseRevision(c, body.Revision)
+	if !ok {
+		return
+	}
+	cs, err := ctl.svc().ExpectRevision(rev).Reopen(c.Request.Context(), ws, id, actor, body.Reason)
 	ctl.done(c, ws, "agent_case.reopen", id.String(), http.StatusOK, cs, map[string]any{"reason": body.Reason}, err)
 }
 

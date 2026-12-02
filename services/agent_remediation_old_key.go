@@ -52,11 +52,10 @@ import (
 // steps: its key stop (a C7 containment) counts as the old key's
 // deactivation here.
 
-// Step states added by F1 (migration 310).
-const (
-	RemStepHeld     = "held"
-	RemStepInFlight = "in_flight"
-)
+// Step state added by F1 (migration 310). in_flight (also 310) and
+// needs_attention (341) are L3's (agent_remediation_inflight.go): a held
+// step goes through the same in-flight machine as every other AWS write.
+const RemStepHeld = "held"
 
 // Old-key error codes.
 const (
@@ -77,11 +76,15 @@ const (
 	oldKeyEvidenceCap             = 20
 )
 
-// KeyWorkflowSchemaHead is the migration the key workflows need.
-const KeyWorkflowSchemaHead = "310"
+// KeyWorkflowSchemaHead is the migrations the key workflows need: 310, and
+// 343, which restores 'held' in the step state CHECK after L3's 341 rebuilt
+// it (on a fresh install 341 runs after 310).
+const KeyWorkflowSchemaHead = "310, 343"
 
 var keyWorkflowGate = &agentSchemaGate{head: KeyWorkflowSchemaHead, relations: []string{
-	"agent_leaked_key", "agent_leaked_key_stop", "agent_remediation_step"}}
+	"agent_leaked_key", "agent_leaked_key_stop", "agent_remediation_step"},
+	checks: [][3]string{{"agent_remediation_step", "agent_remediation_step_state_check", "'held'"},
+		{"agent_remediation_step", "agent_remediation_step_state_check", "'needs_attention'"}}}
 
 // KeyWorkflowStatus is whether the key workflows can run (migration 310).
 func KeyWorkflowStatus(db *gorm.DB) (bool, string) { return keyWorkflowGate.status(db) }
@@ -723,11 +726,15 @@ func kickHeldStep(ws, id uuid.UUID, seq int, actor uuid.UUID) {
 }
 
 // RunHeldStep runs one held step of an applied rotation (the caller decided
-// it may: an offer, or an approved deletion). The step is recorded in_flight
-// BEFORE AWS is called; a step found in_flight (a run that stopped) is first
-// reconciled by reading AWS: written already -> applied, not written -> the
-// write is made. A failure leaves the step failed (offered again); the
-// rotation itself stays applied.
+// it may: an offer, or an approved deletion). It is the same in-flight
+// machine as the executor's (L3, agent_remediation_inflight.go): the step is
+// recorded in_flight with its intent BEFORE AWS is called; a step found
+// in_flight (a run that stopped) or needs_attention is first reconciled by
+// reading AWS (awsremediate.Engine.Reconcile): applied -> applied, not
+// applied -> the write is made, unknown -> needs_attention (nothing is
+// written; a person runs the step again to reconcile again). A failure
+// leaves the step failed (offered again); the rotation itself stays applied
+// (a held step never moves the remediation to failed or needs_attention).
 func (s *RemediationService) RunHeldStep(ctx context.Context, ws, id uuid.UUID, seq int, actor uuid.UUID, note string) error {
 	now := s.now().UTC()
 	var r *remediationRow
@@ -764,15 +771,22 @@ func (s *RemediationService) RunHeldStep(ctx context.Context, ws, id uuid.UUID, 
 		}
 		switch row.State {
 		case RemStepHeld, "failed":
-		case RemStepInFlight:
+		case RemStepInFlight, RemStepNeedsAttention:
 			reconcile = true
 		default:
 			return govConflict(RemCodeStepDone, "This step is "+row.State+".", nil)
 		}
-		// Intent first: in flight before any AWS call.
-		intent, _ := json.Marshal(map[string]any{"attempt_started_at": now.Format(time.RFC3339Nano), "attempt_by": actor.String()})
-		return tx.Exec(`UPDATE agent_remediation_step SET state = 'in_flight', error = '', after = after || ?::jsonb, updated_at = now()
-		    WHERE workspace_id = ? AND remediation_id = ? AND seq = ?`, string(intent), ws, id, seq).Error
+		// Intent first: in flight before any AWS call. A step being
+		// reconciled keeps the intent of the write whose outcome is unknown.
+		attempt, _ := json.Marshal(map[string]any{"attempt_started_at": now.Format(time.RFC3339Nano), "attempt_by": actor.String()})
+		if reconcile {
+			return tx.Exec(`UPDATE agent_remediation_step SET state = 'in_flight', after = after || ?::jsonb, updated_at = now()
+			    WHERE workspace_id = ? AND remediation_id = ? AND seq = ?`, string(attempt), ws, id, seq).Error
+		}
+		return tx.Exec(`UPDATE agent_remediation_step SET state = 'in_flight', error = '', after = after || ?::jsonb, intent = ?::jsonb,
+		        in_flight_at = ?, attempts = attempts + 1, updated_at = now()
+		    WHERE workspace_id = ? AND remediation_id = ? AND seq = ?`, string(attempt), remJSON(heldStepIntent(*row, now, actor)), now,
+			ws, id, seq).Error
 	})
 	if err != nil {
 		return err
@@ -823,16 +837,40 @@ func (s *RemediationService) RunHeldStep(ctx context.Context, ws, id uuid.UUID, 
 			return nil
 		})
 	}
+	eng := &awsremediate.Engine{A: acct}
 	if reconcile {
-		// The outcome of an earlier write is unknown: read before writing.
-		if ok, obs, rerr := awsremediate.Readback(ctx, acct, &st); rerr == nil && ok {
-			return done(map[string]any{"ok": true, "observed": obs, "reconciled": true}, true)
-		} else if rerr != nil {
+		// The outcome of an earlier write is unknown: read before writing
+		// (L3's reconcile, the same as the executor's).
+		rec, rerr := eng.Reconcile(ctx, &st, intentOf(*row))
+		if rerr != nil {
 			_ = s.updateStep(ctx, ws, id, seq, RemStepInFlight, nil, nil, "reconcile: the read failed; nothing was written", nil, nil)
 			return govErr(http.StatusBadGateway, "reconcile_failed", "AWS could not be read to settle an earlier write; nothing was written.", nil)
 		}
+		if err := s.recordReconcile(ctx, ws, id, seq, row.Op, rec); err != nil {
+			return err
+		}
+		switch rec.Result {
+		case awsremediate.ReconcileApplied:
+			ok, obs, _ := awsremediate.Readback(ctx, acct, &st)
+			return done(map[string]any{"ok": ok, "observed": obs, "reconciled": true}, true)
+		case awsremediate.ReconcileNotApplied:
+			// Nothing was written (DECISION L3-4): write it now, under a new
+			// intent.
+			if err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+				return tx.Exec(`UPDATE agent_remediation_step SET intent = ?::jsonb, in_flight_at = ?, attempts = attempts + 1, updated_at = now()
+				    WHERE workspace_id = ? AND remediation_id = ? AND seq = ? AND state = 'in_flight'`,
+					remJSON(heldStepIntent(*row, s.now().UTC(), actor)), s.now().UTC(), ws, id, seq).Error
+			}); err != nil {
+				return err
+			}
+		default:
+			// Unknown: nothing more is written until a person runs the step
+			// again (it is reconciled again first).
+			_ = s.updateStep(ctx, ws, id, seq, RemStepNeedsAttention, nil, nil, "reconcile: "+rec.Detail, nil, nil)
+			return govConflict(RemCodeNeedsAttention, "The earlier write's outcome is unknown ("+rec.Detail+"); nothing was written. "+
+				"Check the key in AWS, then run the step again to reconcile.", map[string]any{"reconcile": rec.Result})
+		}
 	}
-	eng := &awsremediate.Engine{A: acct}
 	if err := eng.Check(ctx, &st); err != nil {
 		return failStep(awsremediate.CodeOf(err), err.Error())
 	}
@@ -857,8 +895,18 @@ func (s *RemediationService) RunHeldStep(ctx context.Context, ws, id uuid.UUID, 
 	return nil
 }
 
+// heldStepIntent is a held step's write intent (L3's Intent shape; the
+// deactivate and delete ops carry no idempotency token).
+func heldStepIntent(row remediationStepRow, now time.Time, actor uuid.UUID) awsremediate.Intent {
+	st := row.step()
+	return awsremediate.Intent{"op": st.Op, "target": st.Target, "event_name": st.EventName, "expected": st.After,
+		"attempt": row.Attempts + 1, "started_at": now.Format(time.RFC3339Nano), "attempt_by": actor.String()}
+}
+
 // runApprovedHeldSteps runs the approved deletions the process did not run
-// (the worker): a held step whose after names its approved change.
+// (the worker): a held step whose after names its approved change; and it
+// reconciles a held step left in flight (L3: the run stopped after recording
+// its intent), as the executor's sweep does for every other step.
 func (s *RemediationService) runApprovedHeldSteps(ctx context.Context, ws uuid.UUID) {
 	// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
 	if ok, _ := KeyWorkflowStatus(s.db); !ok {
@@ -870,11 +918,13 @@ func (s *RemediationService) runApprovedHeldSteps(ctx context.Context, ws uuid.U
 		ApprovedBy    string
 	}
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT st.remediation_id, st.seq, st.after->>'approved_by' AS approved_by FROM agent_remediation_step st
+		return tx.Raw(`SELECT st.remediation_id, st.seq, COALESCE(st.after->>'approved_by', st.after->>'attempt_by') AS approved_by FROM agent_remediation_step st
 		    JOIN agent_remediation r ON r.workspace_id = st.workspace_id AND r.id = st.remediation_id
-		   WHERE st.workspace_id = ? AND r.kind = ? AND st.op = ? AND st.state IN ('held', 'in_flight') AND (st.after->>'approved_change_id') IS NOT NULL
-		     AND r.state IN ('applied', 'proven') AND (r.lease_until IS NULL OR r.lease_until < now())
-		   LIMIT 20`, ws, RemediationRotateIAMKey, awsremediate.OpDeleteAccessKey).Scan(&rows).Error
+		   WHERE st.workspace_id = ? AND r.kind = ? AND r.state IN ('applied', 'proven') AND (r.lease_until IS NULL OR r.lease_until < now())
+		     AND ((st.op = ? AND st.state IN ('held', 'in_flight') AND (st.after->>'approved_change_id') IS NOT NULL)
+		       OR (st.op IN (?, ?) AND st.state = 'in_flight'))
+		   LIMIT 20`, ws, RemediationRotateIAMKey, awsremediate.OpDeleteAccessKey, awsremediate.OpDeleteAccessKey,
+			awsremediate.OpDeactivateAccessKey).Scan(&rows).Error
 	}); err != nil {
 		log.Printf("[remediation] workspace %s: approved held steps: %v", ws, err)
 		return

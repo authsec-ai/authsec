@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/authsec-ai/authsec/internal/opsafety"
 )
 
 // timeoutPanicChildEnv marks the child process that actually serves the
@@ -71,4 +73,57 @@ func TestTimeoutMiddleware_PassesThrough(t *testing.T) {
 	if w.Code != http.StatusOK || w.Body.String() != "ok" {
 		t.Fatalf("got %d %q, want 200 ok", w.Code, w.Body.String())
 	}
+}
+
+// DECISION L3-2: at the deadline the request is fenced, not answered while
+// the handler keeps writing. An external write in flight is not cancelled; no
+// new one may start; the handler's own answer stands.
+func TestTimeoutMiddleware_FencesInsteadOfAnsweringOverAWrite(t *testing.T) {
+	var writes, refused int
+	var ctxErrDuringWrite error
+	r := gin.New()
+	r.Use(RecoveryMiddleware())
+	r.Use(TimeoutMiddleware(20 * time.Millisecond))
+	r.POST("/write", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		end, err := opsafety.BeginExternal(ctx)
+		if err != nil {
+			t.Errorf("first write refused: %v", err)
+			return
+		}
+		writes++
+		time.Sleep(80 * time.Millisecond) // the deadline passes mid-write
+		ctxErrDuringWrite = ctx.Err()
+		end()
+		if _, err := opsafety.BeginExternal(ctx); err != nil {
+			refused++
+		} else {
+			writes++
+		}
+		<-ctx.Done() // cancelled now that nothing is in flight
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "stopped at the deadline"})
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/write", nil))
+	if w.Code != http.StatusServiceUnavailable || writes != 1 || refused != 1 || ctxErrDuringWrite != nil {
+		t.Fatalf("status %d writes %d refused %d ctx during write %v body %s", w.Code, writes, refused, ctxErrDuringWrite, w.Body.String())
+	}
+}
+
+// A handler that ignores its context gets the 408 after the grace.
+func TestTimeoutMiddleware_GraceThen408(t *testing.T) {
+	prev := TimeoutWriteGrace
+	TimeoutWriteGrace = 30 * time.Millisecond
+	defer func() { TimeoutWriteGrace = prev }()
+	release := make(chan struct{})
+	r := gin.New()
+	r.Use(TimeoutMiddleware(10 * time.Millisecond))
+	r.GET("/stuck", func(c *gin.Context) { <-release })
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/stuck", nil))
+	close(release)
+	if w.Code != http.StatusRequestTimeout {
+		t.Fatalf("status %d, want 408", w.Code)
+	}
+	time.Sleep(20 * time.Millisecond)
 }

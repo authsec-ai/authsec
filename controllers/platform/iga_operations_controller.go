@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/internal/opsafety"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -29,7 +32,8 @@ import (
 //
 // GET /api/iga/v1/operations/:key returns the caller's own operation:
 //
-//	{"data": {"key", "state": "in_progress"|"completed"|"failed", "abandoned",
+//	{"data": {"key", "state": "in_progress"|"completed"|"failed"|"outcome_unknown",
+//	          "outcome_reason", "abandoned",
 //	          "attempts", "method", "route", "path", "action",
 //	          "response_status", "result_kept", "result": <kept JSON body|null>,
 //	          "created_at", "started_at", "completed_at", "expires_at"},
@@ -174,22 +178,51 @@ func runWithOperation(c *gin.Context, action string) {
 	// Run it, keeping the answer. A client gone mid-request must not stop the
 	// answer being kept: that is the case write recovery is for.
 	keep := context.WithoutCancel(ctx)
+	// The request's write guard (installed by the timeout middleware, else
+	// here): did the request reach its deadline, did it start an external
+	// write (DECISIONS L3-1, L3-2)?
+	gctx, guard := opsafety.Ensure(ctx)
+	c.Request = c.Request.WithContext(gctx)
 	w := &opCaptureWriter{ResponseWriter: c.Writer}
 	c.Writer = w
 	done := false
 	defer func() {
-		if !done { // a panic: the operation failed; the recovery middleware answers
-			_ = store.Finish(keep, ws, actor, key, http.StatusInternalServerError, "", nil, false, false)
+		if !done { // a panic: the outcome is unknown; the recovery middleware answers
+			finishOperation(keep, store, ws, actor, key, c, services.OperationEnd{Status: http.StatusInternalServerError, Panicked: true,
+				Expired: guard.Expired(), ExternalWrite: guard.Began()}, "", nil, false, false)
 		}
 	}()
 	c.Next()
 	c.Writer = w.ResponseWriter
 	done = true
 	secret := services.OperationSecretActions[action] || strings.Contains(strings.ToLower(w.Header().Get("Cache-Control")), "no-store")
-	if err := store.Finish(keep, ws, actor, key, w.Status(), w.Header().Get("Content-Type"), w.body.Bytes(), w.overflow, secret); err != nil {
-		// The answer went out; the operation stays in_progress until it is
-		// abandoned (OperationStaleAfter), then a repeat runs again.
-		log.Printf("[operations] keep the answer of %s %s: %v", c.Request.Method, c.FullPath(), err)
+	finishOperation(keep, store, ws, actor, key, c, services.OperationEnd{Status: w.Status(), Expired: guard.Expired(), ExternalWrite: guard.Began()},
+		w.Header().Get("Content-Type"), w.body.Bytes(), w.overflow, secret)
+}
+
+// operationFinishBackoff is how long finishOperation waits between tries.
+var operationFinishBackoff = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
+
+// finishOperation records a run operation's end. The answer already went out,
+// so a failed record must never make the operation re-runnable (review of PR
+// #114 §1.5, DECISION L3-1): the record is retried; if it still fails the
+// operation is marked outcome_unknown; if even that fails it stays
+// in_progress and reads outcome_unknown once stale.
+func finishOperation(ctx context.Context, store *services.IGAOperations, ws uuid.UUID, actor, key string, c *gin.Context,
+	end services.OperationEnd, contentType string, body []byte, tooLarge, secret bool) {
+	var err error
+	for i := 0; ; i++ {
+		if err = store.Finish(ctx, ws, actor, key, end, contentType, body, tooLarge, secret); err == nil {
+			return
+		}
+		if i >= len(operationFinishBackoff) {
+			break
+		}
+		time.Sleep(operationFinishBackoff[i])
+	}
+	log.Printf("[operations] keep the answer of %s %s: %v; marking its outcome unknown", c.Request.Method, c.FullPath(), err)
+	if merr := store.MarkUnknown(ctx, ws, actor, key, services.OutcomeReasonFinishFailed); merr != nil {
+		log.Printf("[operations] mark %s %s outcome_unknown: %v (it reads outcome_unknown once stale)", c.Request.Method, c.FullPath(), merr)
 	}
 }
 

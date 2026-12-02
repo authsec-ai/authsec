@@ -52,8 +52,11 @@ import (
 // (iga_gov_notify.go, GovChannelSlack, the workspace's approvals channel)
 // and every enabled SIEM endpoint (agent_runtime_alert_delivery.go). A new
 // alert matched by an active suppression (agent_runtime_alert_suppression.go)
-// is stored with suppressed_by set and queues no delivery; a suppression
-// never matches a harmful outcome that succeeded (detect.SucceededHarm).
+// is stored with suppressed_by set and queues no delivery. Since L2 a scoped
+// suppression may cover any detection (harmful ones with a narrow scope and
+// a second person), a hit only extends an alert of the same suppression and
+// declaration (so a hit outside a suppression's scope is never swallowed by
+// a suppressed alert), and the daily cap applies to every rule.
 //
 // Lifecycle (SecOps F8, migration 165): open -> acknowledged -> resolved,
 // resolved -> reopened -> acknowledged | resolved. Each transition records
@@ -205,6 +208,12 @@ type AgentAlert struct {
 	// SuppressedBy is the suppression that kept the alert from Slack and
 	// SIEM (migration 166).
 	SuppressedBy *uuid.UUID `json:"suppressed_by" gorm:"column:suppressed_by"`
+	// L2 (migration 336): findings past the daily cap counted on this alert
+	// ("N more"), the automation the first cited record names (context), and
+	// the automation declaration that lowered it.
+	OverCapCount int        `json:"over_cap_count" gorm:"column:over_cap_count"`
+	Automation   string     `json:"automation" gorm:"column:automation"`
+	AutomationID *uuid.UUID `json:"automation_id" gorm:"column:automation_id"`
 	// The §6.5.4 payload (migration 271): whether the subject is AI-labelled,
 	// who made the cited calls (principal, the first call's access key and
 	// every key cited, the session, source IPs, user agent), whether the cited
@@ -571,6 +580,10 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	}
 	groups := map[string]*group{}
 	var order []string
+	// Events with no principal at all (an AWS service's own events, and
+	// Cognito's unauthenticated SignUp / GetId / GetCredentialsForIdentity
+	// calls) raise nothing, but feed the chain (L2-6).
+	var orphans []agentruntime.Event
 	for _, e := range events {
 		if e.EventID == "" {
 			continue
@@ -581,6 +594,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		if a.How == "" {
 			var ok bool
 			if key, name, ok = unresolvedPrincipalKey(e); !ok {
+				orphans = append(orphans, e)
 				continue
 			}
 			gk = "unresolved|" + key
@@ -593,7 +607,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		}
 		g.events = append(g.events, e)
 	}
-	if len(order) == 0 {
+	if len(order) == 0 && len(orphans) == 0 {
 		return nil
 	}
 	var targets []agentAlertTarget
@@ -634,7 +648,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		targets = append(targets, agentAlertTarget{subj: subj, events: g.events})
 	}
 	// TENANT-EXEMPT: no statement: without a database (unit tests) there is nothing to write.
-	if len(targets) == 0 || s.db == nil {
+	if (len(targets) == 0 && len(orphans) == 0) || s.db == nil {
 		return first
 	}
 	var settings AgentAlertSettings
@@ -658,8 +672,12 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	if env.profileRoles, err = loadInstanceProfileRoles(ctx, s.db, workspaceID, targets); err != nil {
 		return fmt.Errorf("agent alerts: instance profiles: %w", err)
 	}
+	chainTargets := targets
+	if len(orphans) > 0 {
+		chainTargets = append(append([]agentAlertTarget(nil), targets...), agentAlertTarget{events: orphans})
+	}
 	// TENANT-EXEMPT: not a statement here: recordAgentChain writes in its own workspace transaction.
-	if env.chain, err = recordAgentChain(ctx, s.db, workspaceID, targets, now); err != nil {
+	if env.chain, err = recordAgentChain(ctx, s.db, workspaceID, chainTargets, now); err != nil {
 		return fmt.Errorf("agent alerts: chain: %w", err)
 	}
 	for _, t := range targets {
@@ -677,10 +695,13 @@ type agentAlertTarget struct {
 	own    bool // one of AuthSec's own roles
 }
 
-// agentAlertHit is one finding of one event.
+// agentAlertHit is one finding of one event, with the suppression in force
+// it falls under and the automation declaration that lowered it (nil: none).
 type agentAlertHit struct {
-	f detect.Finding
-	e agentruntime.Event
+	f    detect.Finding
+	e    agentruntime.Event
+	sup  *uuid.UUID
+	auto *uuid.UUID
 }
 
 func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj agentruntime.Subject, st AgentAlertSettings,
@@ -709,13 +730,59 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 		}
 		x := env.evalContext(subj, own)
 		var hits []agentAlertHit
+		// Hits kept from delivery: per suppression, and quiet per automation
+		// declaration (counted, never dropped silently).
+		type tally struct {
+			n    int
+			last time.Time
+		}
+		supHits, quietHits := map[uuid.UUID]*tally{}, map[uuid.UUID]*tally{}
+		bump := func(m map[uuid.UUID]*tally, id uuid.UUID, at time.Time) {
+			t, ok := m[id]
+			if !ok {
+				t = &tally{}
+				m[id] = t
+			}
+			t.n++
+			if at.After(t.last) {
+				t.last = at
+			}
+		}
 		for _, e := range fresh {
 			fs := st.applySeverity(mergeAgentAlertFindings(detect.EvaluateCtx(cfg, b, e, now, x)))
 			if len(fs) == 0 || now.Sub(e.EventTime) > agentAlertMaxEventAge {
 				continue
 			}
 			for _, f := range fs {
-				hits = append(hits, agentAlertHit{f: f, e: e})
+				h := agentAlertHit{f: f, e: e}
+				if f.DeclaredBy != "" {
+					if id, err := uuid.Parse(f.DeclaredBy); err == nil {
+						h.auto = &id
+					}
+				}
+				if f.Quiet {
+					if h.auto != nil {
+						bump(quietHits, *h.auto, e.EventTime.UTC())
+					}
+					continue
+				}
+				if env != nil {
+					h.sup = env.suppressions.match(subj.IdentityID, f.Detection, e)
+				}
+				if h.sup != nil {
+					bump(supHits, *h.sup, e.EventTime.UTC())
+				}
+				hits = append(hits, h)
+			}
+		}
+		for id, t := range supHits {
+			if err := countAgentSuppressionHits(tx, ws, id, t.n, t.last); err != nil {
+				return err
+			}
+		}
+		for id, t := range quietHits {
+			if err := countAgentAutomationHits(tx, ws, id, t.n, t.last); err != nil {
+				return err
 			}
 		}
 		if err := saveAgentAlertBaseline(tx, ws, subj.IdentityID, b, now); err != nil {
@@ -961,12 +1028,26 @@ type agentAlertOpenRow struct {
 // issue time.
 const agentAlertStrongSessionSQL = `(session_key LIKE 'key:_%' OR session_key ~ '^sess:.+/[^/]+@[^@]+$')`
 
+// agentAlertSameClassSQL selects alerts of the hit's own suppression and
+// automation declaration (two parameters: the hit's sup, auto; NULL = none).
+const agentAlertSameClassSQL = `(suppressed_by IS NOT DISTINCT FROM ?::uuid AND automation_id IS NOT DISTINCT FROM ?::uuid)`
+
 // agentAlertDailyCap is the rate cap per (identity, rule) (DECISION C4-12):
-// once this many alerts of one dedupe key opened in the last 24 hours, a
-// further finding extends the latest alert of the key that is not resolved,
-// whatever the gap, instead of opening another. A harmful outcome that
-// succeeded (detect.SucceededHarm) is never capped. The dedupe window still
-// applies first.
+// once this many alerts of one dedupe key (and the same suppression and
+// declaration) opened in the last 24 hours, a further finding extends the
+// latest alert of the key that is not resolved, whatever the gap, instead of
+// opening another, and counts on it as over_cap_count ("N more"). The dedupe
+// window still applies first.
+//
+// DECISION L2-2 (PR #114 review §1.3, "keep the cap for every rule"): the
+// cap applies to EVERY rule, including those that record a harmful outcome
+// that succeeded (they used to skip it, and so opened an alert per session
+// on every Terraform run or hourly secret sync). One alert per credential
+// (C5-1) below the cap is not a harmful-rule exemption and stays for every
+// rule: it is what keeps an attacker's key out of an automation's alert, so
+// case correlation by key (C5) links the right alerts. Past the cap, a hit of
+// another session is counted on the newest alert without adding its key or
+// address to it (C5-1), its evidence reference still naming the key.
 const agentAlertDailyCap = 6
 
 // agentAlertCoverage is a rule's coverage state when an alert opens.
@@ -1005,7 +1086,6 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		return uuid.Nil, err
 	}
 	label := storedSubjectLabel(subj.Label)
-	harm := detect.SucceededHarm(h.f, h.e)
 	result := agentEvidenceResult(h.e)
 	keyID, ip := truncate(h.e.AccessKeyID, 128), truncate(strings.TrimSpace(h.e.SourceIP), 512)
 	// C5-1: an alert is one credential's. An event of a complete session
@@ -1017,7 +1097,8 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 		                   WHERE workspace_id = ? AND id = ? AND dedupe_key = ? AND state <> 'resolved'
 		                     AND (NOT ? OR session_key = ? OR NOT `+agentAlertStrongSessionSQL+`)
-		                   FOR UPDATE`, ws, *into, key, evStrong, sessKey).Scan(&open).Error; err != nil {
+		                     AND `+agentAlertSameClassSQL+`
+		                   FOR UPDATE`, ws, *into, key, evStrong, sessKey, h.sup, h.auto).Scan(&open).Error; err != nil {
 			return uuid.Nil, err
 		}
 	}
@@ -1026,25 +1107,30 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved'
 		                     AND last_seen >= ? AND first_seen <= ?
 		                     AND (NOT ? OR session_key = ? OR NOT `+agentAlertStrongSessionSQL+`)
+		                     AND `+agentAlertSameClassSQL+`
 		                   ORDER BY last_seen DESC LIMIT 1 FOR UPDATE`,
-			ws, key, at.Add(-window), at.Add(window), evStrong, sessKey).Scan(&open).Error; err != nil {
+			ws, key, at.Add(-window), at.Add(window), evStrong, sessKey, h.sup, h.auto).Scan(&open).Error; err != nil {
 			return uuid.Nil, err
 		}
 	}
-	if len(open) == 0 && !harm {
-		// The rate cap.
+	overCap := false
+	if len(open) == 0 {
+		// The rate cap, for every rule (DECISION L2-2), counted within the
+		// hit's class: a suppressed or declared alert never caps a delivered one.
 		var recent int64
-		if err := tx.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND dedupe_key = ? AND created_at >= ?`,
-			ws, key, now.Add(-24*time.Hour)).Scan(&recent).Error; err != nil {
+		if err := tx.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND dedupe_key = ? AND created_at >= ?
+		                     AND `+agentAlertSameClassSQL, ws, key, now.Add(-24*time.Hour), h.sup, h.auto).Scan(&recent).Error; err != nil {
 			return uuid.Nil, err
 		}
 		if recent >= agentAlertDailyCap {
 			// The same session's alert first (C5-1).
 			if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
-			                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved'
-			                   ORDER BY (session_key = ?) DESC, last_seen DESC LIMIT 1 FOR UPDATE`, ws, key, sessKey).Scan(&open).Error; err != nil {
+			                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved' AND `+agentAlertSameClassSQL+`
+			                   ORDER BY (session_key = ?) DESC, last_seen DESC LIMIT 1 FOR UPDATE`, ws, key, h.sup, h.auto, sessKey).
+				Scan(&open).Error; err != nil {
 				return uuid.Nil, err
 			}
+			overCap = len(open) == 1
 		}
 	}
 	if len(open) == 1 {
@@ -1069,8 +1155,13 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if detect.SeverityRank(h.f.Severity) > detect.SeverityRank(sev) {
 			sev = h.f.Severity
 		}
+		capInc := 0
+		if overCap {
+			capInc = 1
+		}
 		if err := tx.Exec(`UPDATE agent_alert SET last_seen = GREATEST(last_seen, ?), first_seen = LEAST(first_seen, ?),
-		                       event_count = event_count + 1, severity = ?, evidence = ?::jsonb, workload_ids = ?::jsonb,
+		                       event_count = event_count + 1, over_cap_count = over_cap_count + ?, severity = ?, evidence = ?::jsonb,
+		                       workload_ids = ?::jsonb,
 		                       subject_label = ?, subject_name = ?, subject_ai = ?,
 		                       access_key_ids = CASE WHEN ? = '' OR ? = ANY(access_key_ids) OR cardinality(access_key_ids) >= 50
 		                                             THEN access_key_ids ELSE array_append(access_key_ids, ?::text) END,
@@ -1080,23 +1171,16 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END,
 		                       title = CASE WHEN ? = 'succeeded' THEN replace(title, ?, '') ELSE title END
 		                 WHERE workspace_id = ? AND id = ?`,
-			at, at, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
+			at, at, capInc, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
 			keyID, keyID, keyID, ip, ip, ip, result, result, result, agentKeyNewPlaceAttempted+":", ws, cur.ID).Error; err != nil {
 			return uuid.Nil, err
 		}
-		// A suppressed alert that now records a harmful outcome that
-		// succeeded is no longer suppressed: it is delivered.
-		if cur.SuppressedBy != nil && harm {
-			if err := tx.Exec(`UPDATE agent_alert SET suppressed_by = NULL WHERE workspace_id = ? AND id = ?`, ws, cur.ID).Error; err != nil {
-				return uuid.Nil, err
-			}
-			if err := appendGovEvent(tx, ws, GovEventAgentAlertUnsuppressed, models.GovActorSystem, AgentAlertSinkName, govEventRefs{},
-				map[string]any{"alert_id": cur.ID, "suppression_id": *cur.SuppressedBy, "detection": string(h.f.Detection),
-					"event_id": h.e.EventID, "reason": "succeeded_harmful_outcome"}); err != nil {
-				return uuid.Nil, err
-			}
-			return cur.ID, enqueueAgentAlertDeliveries(tx, ws, cur.ID, st)
-		}
+		// The alert extended is of the hit's own suppression and declaration
+		// (agentAlertSameClassSQL): a suppressed alert is only ever extended by
+		// hits its suppression covers, so nothing is unsuppressed here (the
+		// pre-L2 "unsuppress on a harmful success" path is gone: a harmful
+		// detection is suppressed only by a scoped, second-person suppression
+		// that covers exactly that hit).
 		return cur.ID, nil
 	}
 	refs, err := agentAlertCitedRefs(tx, ws, h)
@@ -1107,12 +1191,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	if err != nil {
 		return uuid.Nil, err
 	}
-	var suppressedBy *uuid.UUID
-	if !harm {
-		if suppressedBy, err = matchAgentAlertSuppression(tx, ws, subj.IdentityID, h.f.Detection, "", now); err != nil {
-			return uuid.Nil, err
-		}
-	}
+	suppressedBy := h.sup
 	keys, ips := []string{}, []string{}
 	if keyID != "" {
 		keys = append(keys, keyID)
@@ -1128,15 +1207,15 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	if err := tx.Raw(`INSERT INTO agent_alert (workspace_id, connector_id, identity_id, workload_ids, subject_label, subject_name,
 	                         detection, severity, title, dedupe_key, first_seen, last_seen, event_count, evidence, state, created_at,
 	                         suppressed_by, subject_ai, principal_type, principal_arn, access_key_id, access_key_ids, session_key,
-	                         source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason)
-	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	                         source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason, automation, automation_id)
+	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	                  RETURNING id`,
 		ws, subj.ConnectorID, subj.IdentityID, string(wl), label, truncate(subj.Name, 300),
 		string(h.f.Detection), h.f.Severity, agentAlertClaimTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
 		suppressedBy, AgentAlertLabels[subj.Label], truncate(h.e.PrincipalType, 64),
 		truncate(agentruntime.RedactPrincipalARN(principalARN), 2048), keyID, pq.StringArray(keys),
 		sessKey, ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),
-		result, cov.State, cov.Reason).Scan(&ids).Error; err != nil {
+		result, cov.State, cov.Reason, truncate(h.f.Automation, 64), h.auto).Scan(&ids).Error; err != nil {
 		return uuid.Nil, err
 	}
 	if len(ids) != 1 {
@@ -1149,6 +1228,12 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		"evidence_result": result, "coverage_state": cov.State}
 	if suppressedBy != nil {
 		payload["suppressed_by"] = *suppressedBy
+	}
+	if h.auto != nil {
+		payload["automation_id"] = *h.auto
+	}
+	if h.f.Automation != "" {
+		payload["automation"] = h.f.Automation
 	}
 	if err := appendGovEvent(tx, ws, GovEventAgentAlertOpened, models.GovActorSystem, AgentAlertSinkName, govEventRefs{}, payload); err != nil {
 		return uuid.Nil, err
@@ -1253,7 +1338,7 @@ const agentAlertColumns = `id, workspace_id, connector_id, identity_id, workload
 	severity, title, dedupe_key, first_seen, last_seen, event_count, evidence, state, state_changed_by, state_changed_at,
 	reason, created_at, acknowledged_by, acknowledged_at, resolved_by, resolved_at, outcome, reopened_by, reopened_at,
 	reopen_count, suppressed_by, subject_ai, principal_type, principal_arn, access_key_id, access_key_ids, session_key,
-	source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason`
+	source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason, over_cap_count, automation, automation_id`
 
 // List is GET /alerts: newest first (created_at, id), limit 1..200.
 func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlertFilter, cursor string, limit int) ([]AgentAlert, string, error) {
@@ -1423,71 +1508,82 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 	}
 	var out *AgentAlert
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		var rows []AgentAlert
-		if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? FOR UPDATE`, ws, id).Scan(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return errAgentAlertNotFound()
-		}
-		a := rows[0]
-		ok, same := agentAlertTransitionAllowed(a.State, to)
-		if same {
-			out = &a
-			return nil
-		}
-		if !ok {
-			msg := fmt.Sprintf("An alert in state %s cannot be %s.", a.State, to)
-			if a.State == AgentAlertResolved {
-				msg = "The alert is already resolved."
-			}
-			return govErr(http.StatusConflict, "invalid_state", msg, map[string]any{"state": a.State})
-		}
-		now := s.now().UTC()
-		var (
-			set   string
-			event string
-			oc    *string
-		)
-		args := []any{to, actor, now, reason, actor, now}
-		switch to {
-		case AgentAlertAcknowledged:
-			set, event = `acknowledged_by = ?, acknowledged_at = ?`, GovEventAgentAlertAcknowledged
-			a.AcknowledgedBy, a.AcknowledgedAt = &actor, &now
-		case AgentAlertResolved:
-			oc = &outcome
-			set, event = `resolved_by = ?, resolved_at = ?, outcome = ?`, GovEventAgentAlertResolved
-			args = append(args, outcome)
-			a.ResolvedBy, a.ResolvedAt, a.Outcome = &actor, &now, oc
-		case AgentAlertReopened:
-			// The previous resolution stays in agent_alert_transition.
-			set, event = `reopened_by = ?, reopened_at = ?, reopen_count = reopen_count + 1,
-			              resolved_by = NULL, resolved_at = NULL, outcome = NULL`, GovEventAgentAlertReopened
-			a.ReopenedBy, a.ReopenedAt, a.ReopenCount = &actor, &now, a.ReopenCount+1
-			a.ResolvedBy, a.ResolvedAt, a.Outcome = nil, nil, nil
-		}
-		args = append(args, ws, id)
-		if err := tx.Exec(`UPDATE agent_alert SET state = ?, state_changed_by = ?, state_changed_at = ?, reason = ?, `+set+`
-		                    WHERE workspace_id = ? AND id = ?`, args...).Error; err != nil {
-			return err
-		}
-		if err := tx.Exec(`INSERT INTO agent_alert_transition (workspace_id, alert_id, from_state, to_state, actor_id, outcome, reason, at)
-		                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, actor, oc, reason, now).Error; err != nil {
-			return err
-		}
-		payload := map[string]any{"alert_id": id, "detection": a.Detection, "identity_id": a.IdentityID, "from": a.State,
-			"reason": reason, "event_count": a.EventCount}
-		if oc != nil {
-			payload["outcome"] = *oc
-		}
-		if err := appendGovEvent(tx, ws, event, models.GovActorUser, actor.String(), govEventRefs{}, payload); err != nil {
-			return err
-		}
-		a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, &actor, &now, reason
-		out = &a
-		return nil
+		a, err := transitionAgentAlertTx(tx, ws, id, actor, to, outcome, reason, s.now().UTC(), nil)
+		out = a
+		return err
 	})
 	return out, err
+}
+
+// transitionAgentAlertTx moves alert id of ws to state to on tx (a
+// transaction under RLS for ws), locking the alert row: the transition row,
+// the alert's columns and the iga_gov_event entry. extra is merged into the
+// event's payload (the case close rule names its case). reason must already
+// be trimmed and at most 1000 bytes.
+func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
+	var rows []AgentAlert
+	if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? FOR UPDATE`, ws, id).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errAgentAlertNotFound()
+	}
+	a := rows[0]
+	ok, same := agentAlertTransitionAllowed(a.State, to)
+	if same {
+		return &a, nil
+	}
+	if !ok {
+		msg := fmt.Sprintf("An alert in state %s cannot be %s.", a.State, to)
+		if a.State == AgentAlertResolved {
+			msg = "The alert is already resolved."
+		}
+		return nil, govErr(http.StatusConflict, "invalid_state", msg, map[string]any{"state": a.State})
+	}
+	var (
+		set   string
+		event string
+		oc    *string
+	)
+	args := []any{to, actor, now, reason, actor, now}
+	switch to {
+	case AgentAlertAcknowledged:
+		set, event = `acknowledged_by = ?, acknowledged_at = ?`, GovEventAgentAlertAcknowledged
+		a.AcknowledgedBy, a.AcknowledgedAt = &actor, &now
+	case AgentAlertResolved:
+		oc = &outcome
+		set, event = `resolved_by = ?, resolved_at = ?, outcome = ?`, GovEventAgentAlertResolved
+		args = append(args, outcome)
+		a.ResolvedBy, a.ResolvedAt, a.Outcome = &actor, &now, oc
+	case AgentAlertReopened:
+		// The previous resolution stays in agent_alert_transition.
+		set, event = `reopened_by = ?, reopened_at = ?, reopen_count = reopen_count + 1,
+		              resolved_by = NULL, resolved_at = NULL, outcome = NULL`, GovEventAgentAlertReopened
+		a.ReopenedBy, a.ReopenedAt, a.ReopenCount = &actor, &now, a.ReopenCount+1
+		a.ResolvedBy, a.ResolvedAt, a.Outcome = nil, nil, nil
+	}
+	args = append(args, ws, id)
+	if err := tx.Exec(`UPDATE agent_alert SET state = ?, state_changed_by = ?, state_changed_at = ?, reason = ?, `+set+`
+	                    WHERE workspace_id = ? AND id = ?`, args...).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Exec(`INSERT INTO agent_alert_transition (workspace_id, alert_id, from_state, to_state, actor_id, outcome, reason, at)
+	                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, actor, oc, reason, now).Error; err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"alert_id": id, "detection": a.Detection, "identity_id": a.IdentityID, "from": a.State,
+		"reason": reason, "event_count": a.EventCount}
+	if oc != nil {
+		payload["outcome"] = *oc
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	if err := appendGovEvent(tx, ws, event, models.GovActorUser, actor.String(), govEventRefs{}, payload); err != nil {
+		return nil, err
+	}
+	a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, &actor, &now, reason
+	return &a, nil
 }
 
 // Settings is GET /alert-settings: the active detection rule version (or

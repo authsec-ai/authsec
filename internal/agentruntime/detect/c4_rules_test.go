@@ -426,10 +426,15 @@ func TestC4ModelThenAct(t *testing.T) {
 }
 
 func TestC4CognitoChain(t *testing.T) {
+	// L2-6: the sign-up is linked by the identity's user pool, not the
+	// account; the identity must be new (first seen after the sign-up).
+	const pool, key = "us-east-1_open", "ASIACOGNITO000000001"
 	chain := NewChain()
-	chain.SignUps["111111111111"] = []time.Time{c4Now}
+	chain.SignUps[pool] = []time.Time{c4Now}
+	chain.CognitoIDs["us-east-1:new-user"] = CognitoIdentity{FirstSeen: c4Now.Add(3 * time.Minute), UserPools: []string{pool}}
+	chain.Issued[key] = Issued{At: c4Now.Add(4 * time.Minute), Via: "cognito", CognitoIdentity: "us-east-1:new-user"}
 	call := cev("s3.amazonaws.com", "ListBuckets", c4Now.Add(10*time.Minute))
-	call.PrincipalType, call.WebIDProvider, call.AccessKeyID = "AssumedRole", "cognito-identity.amazonaws.com", "ASIACOGNITO000000001"
+	call.PrincipalType, call.WebIDProvider, call.AccessKeyID = "AssumedRole", "cognito-identity.amazonaws.com", key
 	b := settled()
 	if !chas(crun(b, EvalContext{Chain: chain}, call), RCognitoChain) {
 		t.Error("R-COGNITO-CHAIN")
@@ -446,6 +451,30 @@ func TestC4CognitoChain(t *testing.T) {
 	plain := cev("s3.amazonaws.com", "ListBuckets", c4Now.Add(5*time.Minute))
 	if chas(crun(settled(), EvalContext{Chain: chain}, plain), RCognitoChain) {
 		t.Error("not a Cognito session")
+	}
+	// The review's case: an EXISTING user's session in the same account
+	// minutes after someone else's sign-up does not fire.
+	chain.CognitoIDs["us-east-1:old-user"] = CognitoIdentity{FirstSeen: c4Now.Add(-48 * time.Hour), UserPools: []string{pool}}
+	chain.Issued["ASIACOGNITOOLDUSER01"] = Issued{At: c4Now.Add(5 * time.Minute), Via: "cognito", CognitoIdentity: "us-east-1:old-user"}
+	old := call
+	old.EventID, old.AccessKeyID = "old-user", "ASIACOGNITOOLDUSER01"
+	if chas(crun(settled(), EvalContext{Chain: chain}, old), RCognitoChain) {
+		t.Error("an existing user's session after another user's sign-up")
+	}
+	// A new identity of ANOTHER pool of the same account does not fire.
+	chain.CognitoIDs["us-east-1:other-pool"] = CognitoIdentity{FirstSeen: c4Now.Add(2 * time.Minute), UserPools: []string{"us-east-1_staff"}}
+	chain.Issued["ASIACOGNITOOTHERP001"] = Issued{At: c4Now.Add(2 * time.Minute), Via: "cognito", CognitoIdentity: "us-east-1:other-pool"}
+	other := call
+	other.EventID, other.AccessKeyID = "other-pool", "ASIACOGNITOOTHERP001"
+	if chas(crun(settled(), EvalContext{Chain: chain}, other), RCognitoChain) {
+		t.Error("a new identity of another user pool")
+	}
+	// Unlinked: a web-identity session the chain cannot tie to an identity
+	// id does not fire (L2-6: no "unlinked" alert).
+	web := call
+	web.EventID, web.AccessKeyID = "web", "ASIAWEBIDENTITY00001"
+	if chas(crun(settled(), EvalContext{Chain: chain}, web), RCognitoChain) {
+		t.Error("an unlinked web-identity session")
 	}
 }
 

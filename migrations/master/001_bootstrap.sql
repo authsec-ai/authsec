@@ -17841,7 +17841,7 @@ END $$;
 -- 310_leaked_key_workflow.sql: access-key workflows (SecOps review fix F1).
 ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
 ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
-    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight'));
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
 
 CREATE TABLE IF NOT EXISTS public.agent_leaked_key (
     id                    uuid        NOT NULL DEFAULT gen_random_uuid(),
@@ -17912,6 +17912,385 @@ COMMENT ON TABLE public.agent_leaked_key IS
     'Compromise recovery of one long-term access key (SecOps F1): scope, stops, blast radius, rotation, close. One open per key.';
 COMMENT ON TABLE public.agent_leaked_key_stop IS
     'The C7 stops (key, sessions_before) a leaked-key workflow started or took over.';
+
+-- ============================================================================
+-- 335: mirrored verbatim from migrations/master/335_agent_automation_identity.sql.
+-- ============================================================================
+-- ============================================================================
+-- 335: declared automation identities (PR #114 review §1.3, L2, AS-214).
+--
+-- A workspace declares, as data, that a principal pattern is its IaC,
+-- secrets-sync or CI (GitHub Actions OIDC) identity. Detections then treat
+-- that principal's normal automation as such (internal/agentruntime/detect/
+-- automation.go):
+--
+--   iac           D3 lowered to low (d3_effect 'low') or quiet -- no alert,
+--                 the hit counted here (d3_effect 'quiet')
+--   secrets_sync  R-SECRET-SWEEP at its normal cadence is quiet
+--   ci_oidc       R-FAST-PIVOT for its GitHub Actions OIDC sessions ignores
+--                 network changes (hosted runners)
+--
+-- Declaring loosens detection: it is requested through pending_change
+-- (kind 'agent_automation.declare') and a second person holding
+-- governance:approve applies it (tier 3, never break-glass); the row exists
+-- only once applied. Ending one tightens (tier 1). hit_count / last_hit_at
+-- count the quiet hits, so what a declaration silenced stays visible.
+--
+-- principal_pattern is a glob ("*" = any run) over the role or user ARN that
+-- must name a literal account: arn:aws:iam::<12 digits>:...
+--
+-- Also: agent_detect_state admits kind 'cognito_id' (R-COGNITO-CHAIN's
+-- identity first sightings, L2-6).
+--
+-- Expand only. Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_automation_identity (
+    id                 uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id       uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    kind               text        NOT NULL CHECK (kind IN ('iac', 'secrets_sync', 'ci_oidc')),
+    principal_pattern  text        NOT NULL CHECK (principal_pattern ~ '^arn:aws[a-z-]*:iam::[0-9]{12}:' AND length(principal_pattern) <= 512),
+    user_agent_product text        NOT NULL DEFAULT '' CHECK (length(user_agent_product) <= 64),
+    oidc_provider      text        NOT NULL DEFAULT '' CHECK (length(oidc_provider) <= 256),
+    d3_effect          text        NOT NULL DEFAULT '' CHECK (d3_effect IN ('', 'low', 'quiet')),
+    reason             text        NOT NULL CHECK (length(reason) BETWEEN 1 AND 2000),
+    state              text        NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'ended')),
+    pending_change_id  uuid,
+    requested_by       uuid        NOT NULL,
+    approved_by        uuid        NOT NULL,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    ended_by           uuid,
+    ended_at           timestamptz,
+    end_reason         text        NOT NULL DEFAULT '' CHECK (length(end_reason) <= 1000),
+    hit_count          bigint      NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    last_hit_at        timestamptz,
+    CONSTRAINT agent_automation_identity_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_automation_identity_sod_chk CHECK (approved_by <> requested_by),
+    CONSTRAINT agent_automation_identity_effect_chk CHECK ((kind = 'iac') = (d3_effect <> '')),
+    CONSTRAINT agent_automation_identity_ended_chk CHECK ((state = 'ended') = (ended_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_agent_automation_identity_ws
+    ON public.agent_automation_identity (workspace_id, created_at DESC, id DESC);
+-- One declaration in force per scope.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_automation_identity_active
+    ON public.agent_automation_identity (workspace_id, kind, principal_pattern, user_agent_product, oidc_provider)
+    WHERE state = 'active';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_automation_identity');
+    END IF;
+END $$;
+
+ALTER TABLE public.agent_detect_state DROP CONSTRAINT IF EXISTS agent_detect_state_kind_check;
+ALTER TABLE public.agent_detect_state ADD CONSTRAINT agent_detect_state_kind_check
+    CHECK (kind IN ('window', 'issued', 'signup', 'cognito_id'));
+
+-- ============================================================================
+-- 336: mirrored verbatim from migrations/master/336_alert_scoped_suppression_cap.sql.
+-- ============================================================================
+-- ============================================================================
+-- 336: scoped alert suppressions and the cap for every rule (PR #114 review
+-- §1.3, L2, AS-214).
+--
+-- agent_alert_suppression (166) named one identity. A suppression may now
+-- instead name a SCOPE (identity_id NULL): a principal pattern (glob over the
+-- role or user ARN), optionally narrowed by a session-name pattern, a
+-- user-agent product and an OIDC provider. The two forms are exclusive: an
+-- identity suppression has no scope fields, a scoped one has no identity.
+-- That keeps a previous backend (rollback window) from widening a scoped
+-- row: it matches suppressions by identity_id only, so it never matches a
+-- scoped one.
+--
+-- Every detection may be suppressed with a scope, including the ones that
+-- record a harmful outcome that succeeded (D1-D4, D7, R-SECRET-SWEEP,
+-- R-XACCOUNT, R-MODEL-THEN-ACT, R-COGNITO-CHAIN); for those the service
+-- requires a literal-account principal pattern plus one narrowing, a second
+-- person (never break-glass) and at most 30 days. hit_count / last_hit_at
+-- count the hits a suppression kept from delivery; the alerts are still
+-- stored with suppressed_by set.
+--
+-- agent_alert gains:
+--   over_cap_count  findings past the daily cap counted on this alert (the
+--                   cap now applies to every rule: "N more")
+--   automation      the automation the first cited record names (context)
+--   automation_id   the automation declaration that lowered this alert
+--
+-- Expand only (a NOT NULL dropped, columns and indexes added, CHECKs that
+-- hold for every existing row). Idempotent: safe to run again.
+-- 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.agent_alert_suppression ALTER COLUMN identity_id DROP NOT NULL;
+ALTER TABLE public.agent_alert_suppression
+    ADD COLUMN IF NOT EXISTS principal_pattern    text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS session_name_pattern text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS user_agent_product   text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS oidc_provider        text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS hit_count            bigint      NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS last_hit_at          timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_alert_suppression'::regclass
+                      AND conname = 'agent_alert_suppression_scope_chk') THEN
+        ALTER TABLE public.agent_alert_suppression ADD CONSTRAINT agent_alert_suppression_scope_chk CHECK (
+            (identity_id IS NOT NULL AND principal_pattern = '' AND session_name_pattern = ''
+                 AND user_agent_product = '' AND oidc_provider = '')
+            OR (identity_id IS NULL AND principal_pattern LIKE 'arn:%' AND instance_digest = ''));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_alert_suppression'::regclass
+                      AND conname = 'agent_alert_suppression_scope_len_chk') THEN
+        ALTER TABLE public.agent_alert_suppression ADD CONSTRAINT agent_alert_suppression_scope_len_chk CHECK (
+            length(principal_pattern) <= 512 AND length(session_name_pattern) <= 256
+            AND length(user_agent_product) <= 64 AND length(oidc_provider) <= 256 AND hit_count >= 0);
+    END IF;
+END $$;
+
+-- One request waiting and one suppression in force per scope.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_suppression_scope_proposed
+    ON public.agent_alert_suppression (workspace_id, detection, principal_pattern, session_name_pattern, user_agent_product, oidc_provider)
+    WHERE state = 'proposed' AND identity_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_alert_suppression_scope_active
+    ON public.agent_alert_suppression (workspace_id, detection, principal_pattern, session_name_pattern, user_agent_product, oidc_provider)
+    WHERE state = 'active' AND identity_id IS NULL;
+-- The sink's lookup: the workspace's suppressions in force.
+CREATE INDEX IF NOT EXISTS idx_agent_alert_suppression_active_ws
+    ON public.agent_alert_suppression (workspace_id, ends_at) WHERE state = 'active';
+
+ALTER TABLE public.agent_alert
+    ADD COLUMN IF NOT EXISTS over_cap_count integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS automation     text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS automation_id  uuid;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_alert'::regclass
+                      AND conname = 'agent_alert_noise_chk') THEN
+        ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_noise_chk
+            CHECK (over_cap_count >= 0 AND length(automation) <= 64);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_alert'::regclass
+                      AND conname = 'agent_alert_automation_id_fkey') THEN
+        ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_automation_id_fkey
+            FOREIGN KEY (workspace_id, automation_id) REFERENCES public.agent_automation_identity (workspace_id, id);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_agent_alert_automation_id
+    ON public.agent_alert (workspace_id, automation_id) WHERE automation_id IS NOT NULL;
+
+
+-- ============================================================================
+-- PR #114 review fixes, L3 (340-344): no repeat on an unknown outcome.
+-- 340: mirrored verbatim from migrations/master/340_operation_outcome_unknown.sql.
+-- ============================================================================
+-- 340_operation_outcome_unknown.sql
+--
+-- PR #114 review fixes, L3 (SPEC-authsec-iga-backend.md §5.4 item 1; review
+-- §1.5): write recovery never runs a request again when its outcome is
+-- unknown. iga_operation gains the state 'outcome_unknown' (a 5xx, a panic,
+-- 408 or the server's deadline, a refusal after an external write started, an
+-- operation found in_progress past its window, or an answer that could not be
+-- recorded) and outcome_reason, why. A repeat under the key answers 409
+-- operation_outcome_unknown (services/iga_operations.go, DECISION L3-1).
+--
+-- Expand only (the state CHECK is widened, a defaulted column is added);
+-- idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS outcome_reason text NOT NULL DEFAULT '';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'public.iga_operation'::regclass
+                      AND conname = 'iga_operation_outcome_reason_check') THEN
+        ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_outcome_reason_check
+            CHECK (outcome_reason IN ('', 'server_error', 'panic', 'timeout', 'abandoned', 'finish_failed',
+                                      'refused_after_external_write'));
+    END IF;
+END $$;
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_state_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_state_check
+    CHECK (state IN ('in_progress', 'completed', 'failed', 'outcome_unknown'));
+
+-- ============================================================================
+-- 341: mirrored verbatim from migrations/master/341_remediation_in_flight.sql.
+-- ============================================================================
+-- 341_remediation_in_flight.sql
+--
+-- PR #114 review fixes, L3 (review §1.5; SPEC-authsec-iga-backend.md §5.4.1,
+-- §7.2): a fix never repeats an AWS write whose outcome is unknown.
+--
+-- agent_remediation_step:
+--   state 'in_flight'        the write's intent is recorded and the call may
+--                            have been sent; a later run never sends it again
+--                            blindly: it reconciles by reading AWS first
+--   state 'needs_attention'  the reconcile could not decide (or found a new
+--                            access key nobody received); nothing is written
+--                            again until a person applies the fix again
+--   intent       jsonb       what the write is about to do: op, target,
+--                            expected end state, attempt, start time, the
+--                            idempotency token sent with it (rotate_secret's
+--                            ClientRequestToken, the handover's), the keys
+--                            before a rotation and the new key's id once
+--                            created (never a secret)
+--   in_flight_at timestamptz when the step went in_flight
+--   attempts     integer     how many writes were sent for the step
+--   reconcile    jsonb       the last reconcile: result, observed, at
+-- agent_remediation: state 'needs_attention' (an open remediation).
+--
+-- Expand only (CHECKs widened, defaulted columns added, the open-remediation
+-- unique index rebuilt over one more state, which no row has yet);
+-- idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.agent_remediation_step ADD COLUMN IF NOT EXISTS intent jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.agent_remediation_step ADD COLUMN IF NOT EXISTS in_flight_at timestamptz;
+ALTER TABLE public.agent_remediation_step ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE public.agent_remediation_step ADD COLUMN IF NOT EXISTS reconcile jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_remediation_step'::regclass
+                      AND conname = 'agent_remediation_step_intent_chk') THEN
+        ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_intent_chk
+            CHECK (jsonb_typeof(intent) = 'object' AND jsonb_typeof(reconcile) = 'object' AND attempts >= 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_remediation_step'::regclass
+                      AND conname = 'agent_remediation_step_in_flight_chk') THEN
+        ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_in_flight_chk
+            CHECK (state <> 'in_flight' OR in_flight_at IS NOT NULL);
+    END IF;
+END $$;
+
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'in_flight', 'needs_attention'));
+
+ALTER TABLE public.agent_remediation DROP CONSTRAINT IF EXISTS agent_remediation_state_check;
+ALTER TABLE public.agent_remediation ADD CONSTRAINT agent_remediation_state_check
+    CHECK (state IN ('draft', 'prepared', 'awaiting_approval', 'applying', 'applied', 'proven',
+                     'failed', 'pr_open', 'pr_merged', 'pr_closed', 'cancelled', 'needs_attention'));
+
+-- A remediation that needs attention is still open: no second one of its kind
+-- for the target.
+DROP INDEX IF EXISTS public.uq_agent_remediation_open;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_remediation_open
+    ON public.agent_remediation (workspace_id, kind, target_ref)
+    WHERE state IN ('draft', 'prepared', 'awaiting_approval', 'applying', 'pr_open', 'pr_closed', 'needs_attention');
+
+-- The worker's resume: a step left in_flight is reconciled by the sweep.
+CREATE INDEX IF NOT EXISTS idx_agent_remediation_step_in_flight
+    ON public.agent_remediation_step (workspace_id, remediation_id) WHERE state = 'in_flight';
+
+-- ============================================================================
+-- 342: mirrored verbatim from migrations/master/342_containment_in_flight.sql.
+-- ============================================================================
+-- 342_containment_in_flight.sql
+--
+-- PR #114 review fixes, L3 (review §1.5 and §5 "the containment job's own
+-- re-apply after a crash"): a containment step's AWS write is never sent again
+-- blindly after an unknown outcome.
+--
+-- agent_containment_step:
+--   in_flight_at timestamptz  set (with intent) BEFORE the step's write is
+--                             sent; cleared when the write's answer is
+--                             recorded. A step found with it set is
+--                             reconciled by reading AWS before anything else.
+--   intent       jsonb        kind, target, expected end state, attempt
+--   attempts     integer      how many writes were sent for the step
+--   reconcile    jsonb        the last reconcile: result, detail, at
+-- agent_containment:
+--   needs_attention_at timestamptz  a step's outcome could not be decided:
+--                                   the job writes nothing more; a person
+--                                   releases it (or contains again)
+--   attention          jsonb        which step, what was read, the ask
+--
+-- Expand only (defaulted and nullable columns); idempotent. 001_bootstrap.sql
+-- carries the same block at its end.
+
+ALTER TABLE public.agent_containment_step ADD COLUMN IF NOT EXISTS in_flight_at timestamptz;
+ALTER TABLE public.agent_containment_step ADD COLUMN IF NOT EXISTS intent jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.agent_containment_step ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE public.agent_containment_step ADD COLUMN IF NOT EXISTS reconcile jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.agent_containment ADD COLUMN IF NOT EXISTS needs_attention_at timestamptz;
+ALTER TABLE public.agent_containment ADD COLUMN IF NOT EXISTS attention jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_containment_step'::regclass
+                      AND conname = 'agent_containment_step_intent_chk') THEN
+        ALTER TABLE public.agent_containment_step ADD CONSTRAINT agent_containment_step_intent_chk
+            CHECK (jsonb_typeof(intent) = 'object' AND jsonb_typeof(reconcile) = 'object' AND attempts >= 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.agent_containment'::regclass
+                      AND conname = 'agent_containment_attention_chk') THEN
+        ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_attention_chk
+            CHECK (jsonb_typeof(attention) = 'object');
+    END IF;
+END $$;
+
+-- ============================================================================
+-- 343: mirrored verbatim from migrations/master/343_remediation_step_state_union.sql.
+-- ============================================================================
+-- 343_remediation_step_state_union.sql
+--
+-- The next-PR merge of SecOps F1 (310) with L3 (341): agent_remediation_step
+-- states are the union of both. 310 admits 'held' (a rotation's old-key
+-- deactivation and deletion wait for an explicit action, DECISION F1-1) and
+-- 'in_flight'; 341 rebuilt the CHECK without 'held' (it was written beside
+-- 310, not on top of it). On a fresh install 341 runs after 310, so this
+-- re-establishes the union after 341: pending, waiting, applied, skipped,
+-- failed, asked (230), held (310), in_flight (310, 341), needs_attention
+-- (341). A database upgraded from staging (341 already applied) gets 310
+-- (which admits needs_attention too) and then this file; the end state is
+-- the same.
+--
+-- Expand only (the CHECK widened); idempotent. 001_bootstrap.sql carries the
+-- same block after 342's.
+
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
+
+-- secops l4-case-close (345-349)
+-- 345_case_revision.sql: agent_case.revision, bumped on every update of the row (PR #114 review, the case close rule).
+ALTER TABLE public.agent_case ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_revision_chk;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_revision_chk CHECK (revision >= 1);
+
+CREATE OR REPLACE FUNCTION public.agent_case_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.revision := OLD.revision + 1;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS agent_case_revision_bump ON public.agent_case;
+CREATE TRIGGER agent_case_revision_bump BEFORE UPDATE ON public.agent_case
+  FOR EACH ROW EXECUTE FUNCTION public.agent_case_bump_revision();
+
+-- 346_ask_withdrawn_notice.sql: the outbox delivers ask withdrawal notices (subject_kind agent_ask_withdrawn).
+DO $$
+DECLARE
+    def  text;
+    vals text[];
+BEGIN
+    IF to_regclass('public.iga_gov_notification') IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT pg_get_constraintdef(c.oid) INTO def FROM pg_constraint c
+     WHERE c.conrelid = 'public.iga_gov_notification'::regclass AND c.conname = 'iga_gov_notification_subject_kind_check';
+    IF def IS NULL OR def ~ '''agent_ask_withdrawn''' THEN
+        RETURN;
+    END IF;
+    SELECT array_agg(m.v[1] ORDER BY m.n) INTO vals
+      FROM regexp_matches(def, '''([a-z_]+)''', 'g') WITH ORDINALITY AS m(v, n);
+    vals := COALESCE(vals, ARRAY[]::text[]) || ARRAY['agent_ask_withdrawn'];
+    ALTER TABLE public.iga_gov_notification DROP CONSTRAINT iga_gov_notification_subject_kind_check;
+    EXECUTE format('ALTER TABLE public.iga_gov_notification ADD CONSTRAINT iga_gov_notification_subject_kind_check CHECK (subject_kind IN (%s))',
+        (SELECT string_agg(quote_literal(v), ', ' ORDER BY n) FROM unnest(vals) WITH ORDINALITY AS u(v, n)));
+END $$;
 
 -- ============================================================================
 -- secops next-detection (350-354)

@@ -2,7 +2,6 @@ package agentruntime
 
 import (
 	"encoding/json"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -89,10 +88,9 @@ func joinCapped(vs []string, f func(string) string) string {
 	return strings.Join(out, ",")
 }
 
-var twelveDigits = regexp.MustCompile(`\b\d{12}\b`)
-
 // sharingCalls are the calls that share a resource with other accounts; their
-// request names the accounts (as ids or inside a policy document).
+// request names the accounts in account fields or as policy principals
+// (sharedAccountsOf).
 var sharingCalls = map[string]map[string]bool{
 	"ec2.amazonaws.com":            {"ModifySnapshotAttribute": true, "ModifyImageAttribute": true},
 	"rds.amazonaws.com":            {"ModifyDBSnapshotAttribute": true, "ModifyDBClusterSnapshotAttribute": true},
@@ -174,11 +172,33 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		setFact(e, FactIdentityPoolID, str("identityPoolId"))
 		setFact(e, FactCognitoIdentityID, str("identityId"))
 		if name == "GetCredentialsForIdentity" || name == "GetId" || name == "GetOpenIdToken" {
-			_, has := req["logins"]
-			if has && strings.TrimSpace(string(req["logins"])) != "null" && strings.TrimSpace(string(req["logins"])) != "{}" {
-				setFact(e, FactCognitoLogins, "true")
-			} else {
-				setFact(e, FactCognitoLogins, "false")
+			// L2 (PR #114 review §5): "false" only when the record STATES an
+			// empty logins map; a record without the key says nothing, so D2's
+			// unauthenticated-identity widening cannot fire on every app login
+			// when CloudTrail leaves logins out. UNVERIFIED (§5.2 confirm row).
+			if raw, has := req["logins"]; has {
+				var m map[string]json.RawMessage
+				switch t := strings.TrimSpace(string(raw)); {
+				case t == "null", t == "{}":
+					setFact(e, FactCognitoLogins, "false")
+				case json.Unmarshal(raw, &m) == nil && len(m) == 0:
+					setFact(e, FactCognitoLogins, "false")
+				default:
+					setFact(e, FactCognitoLogins, "true")
+				}
+				// The user pools the logins name (provider keys
+				// "cognito-idp.<region>.amazonaws.com/<pool id>"): keys only,
+				// never the token values.
+				var pools []string
+				for k := range m {
+					if i := strings.Index(k, "cognito-idp."); i == 0 {
+						if j := strings.LastIndex(k, "/"); j > 0 && j < len(k)-1 {
+							pools = append(pools, k[j+1:])
+						}
+					}
+				}
+				sort.Strings(pools)
+				setFact(e, FactCognitoLoginPools, joinCapped(pools, nil))
 			}
 		}
 		if id := nestedString(resp, "identityId"); id != "" && e.RequestFacts[FactCognitoIdentityID] == "" {
@@ -249,23 +269,10 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 			setFact(e, FactPassedRole, v)
 		}
 	}
-	// Sharing: the 12-digit accounts the request names (ids or inside a policy
-	// document), sorted; the event's own account is dropped by the rule.
+	// Sharing: the accounts the request grants to, read from account fields
+	// only (parse_sharing.go); the event's own account is dropped by the rule.
 	if sharingCalls[src][name] && len(req) > 0 {
-		raw, _ := json.Marshal(req)
-		set := map[string]bool{}
-		for _, a := range twelveDigits.FindAllString(string(raw), 50) {
-			set[a] = true
-		}
-		var accts []string
-		for a := range set {
-			accts = append(accts, a)
-		}
-		sort.Strings(accts)
-		if len(accts) > 10 {
-			accts = accts[:10]
-		}
-		setFact(e, FactSharedAccounts, strings.Join(accts, ","))
+		setFact(e, FactSharedAccounts, strings.Join(sharedAccountsOf(src, name, req), ","))
 	}
 }
 

@@ -114,6 +114,7 @@ var a4Accepted = map[string]struct {
 	why string
 }{
 	"agent_runtime_alerts_controller.go":   {2, "second"}, // alert-settings, suppressions (suppressionStatus)
+	"agent_automation_controller.go":       {2, "second"}, // automation identity declaration (audit + answer, L2)
 	"agent_gateway_controller.go":          {2, "second"}, // gateway runtime (audit + answer)
 	"audit_governance_controller.go":       {1, "second"}, // changeStatus: retention, legal-hold release, unsuspend
 	"iga_history_controller.go":            {1, "second"}, // request: hold release, redact, bulk export

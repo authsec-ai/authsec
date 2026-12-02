@@ -18,6 +18,13 @@ import (
 //	pending_kind       its approvals-inbox kind (GET /api/iga/v1/approvals
 //	                   ?kind=), or null with pending_change_id
 //
+// DECISION L1-1 (PR #114 review): those answers go only to a client that
+// names itself in X-AuthSec-Client (iga-console/<version>). Any other client
+// -- today's console treats every 2xx as saved -- gets 409
+// second_person_required with a sentence (NotApplied) and the id in
+// error.detail; the waiting request is still created
+// (controllers/platform answerPending).
+//
 // The id is the one the approvals inbox lists and the route's own decision
 // routes take. The routes keep their statuses (202 where they answered 202;
 // the 200 routes keep 200 -- today's console reads them, §5.0) and every
@@ -35,36 +42,66 @@ type SecondPersonAnswer struct {
 	PendingStatus int `json:"pending_status"`
 	// LegacyAt is where the id also is (kept for today's console).
 	LegacyAt string `json:"legacy_at"`
+	// NotApplied is the first sentence of the 409 second_person_required a
+	// client without X-AuthSec-Client gets while the change waits (DECISION
+	// L1-1, controllers/platform answerPending): what did NOT change.
+	NotApplied string `json:"-"`
 }
 
 // SecondPersonAnswers enumerates every route that can answer "waiting for a
 // second person".
 var SecondPersonAnswers = []SecondPersonAnswer{
-	{"PUT", arV1 + "/alert-settings", ApprovalKindRuleVersion, http.StatusAccepted, "pending_version.id"},
-	{"POST", arV1 + "/suppressions", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id"},
-	{"POST", arV1 + "/suppressions/:id/renew", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id"},
-	{"PUT", arV1 + "/gateways/:id/runtime", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id"},
-	{"PUT", igaV1 + "/coverage/capabilities/:id/declare", ApprovalKindCoverageDeclare, http.StatusAccepted, "data.declaration.id"},
-	{"PUT", igaV1 + "/audit/retention", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id"},
-	{"POST", igaV1 + "/audit/legal-holds/:id/release", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id"},
-	{"POST", "/authsec/admin/operators/:id/unsuspend", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id"},
-	{"POST", igaV1 + "/snapshots/holds/:id/release", ApprovalKindHistoryChange, http.StatusAccepted, "data.id"},
-	{"POST", igaV1 + "/snapshots/:id/redact", ApprovalKindHistoryChange, http.StatusAccepted, "data.id"},
-	{"POST", igaV1 + "/exports", ApprovalKindHistoryChange, http.StatusAccepted, "data.id"},
-	{"POST", arV1 + "/containments/:id/release", ApprovalKindContainmentRelease, http.StatusOK, "release_request.id"},
-	{"POST", arV1 + "/containments/:id/holds/:case/release", ApprovalKindContainmentRelease, http.StatusOK, "data.release_request.id"},
-	{"PUT", igaV1 + "/agent-identities/:id/risk-class", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id"},
-	{"PUT", igaV1 + "/resources/:id/classification", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id"},
-	{"PUT", igaV1 + "/classification/crown-jewel-tag", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id"},
-	{"PUT", arV1 + "/asks/policy", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
-	{"POST", igaV1 + "/exposures/:id/accept", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
-	{"POST", igaV1 + "/remediations/:id/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
+	{"PUT", arV1 + "/alert-settings", ApprovalKindRuleVersion, http.StatusAccepted, "pending_version.id",
+		"The alert settings were not changed: loosening them needs a second person's approval."},
+	{"POST", arV1 + "/suppressions", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id",
+		"The suppression is not in force: it needs a second person's approval."},
+	{"POST", arV1 + "/suppressions/:id/renew", ApprovalKindSuppression, http.StatusAccepted, "data.suppression.id",
+		"The suppression was not renewed: renewing it needs a second person's approval."},
+	{"POST", arV1 + "/automation-identities", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
+		"The automation identity was not declared: declaring it needs a second person's approval."},
+	{"PUT", arV1 + "/gateways/:id/runtime", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
+		"The gateway settings were not changed: loosening them needs a second person's approval."},
+	{"PUT", igaV1 + "/coverage/capabilities/:id/declare", ApprovalKindCoverageDeclare, http.StatusAccepted, "data.declaration.id",
+		"The coverage gap was not declared: declaring it needs a second person's approval."},
+	{"PUT", igaV1 + "/audit/retention", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id",
+		"The audit retention was not changed: this change needs a second person's approval."},
+	{"POST", igaV1 + "/audit/legal-holds/:id/release", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id",
+		"The legal hold is still in place: releasing it needs a second person's approval."},
+	{"POST", "/authsec/admin/operators/:id/unsuspend", ApprovalKindAuditChange, http.StatusAccepted, "data.change.id",
+		"The operator is still suspended: lifting the suspension needs a second person's approval."},
+	{"POST", igaV1 + "/snapshots/holds/:id/release", ApprovalKindHistoryChange, http.StatusAccepted, "data.id",
+		"The snapshot hold is still in place: releasing it needs a second person's approval."},
+	{"POST", igaV1 + "/snapshots/:id/redact", ApprovalKindHistoryChange, http.StatusAccepted, "data.id",
+		"The snapshot was not redacted: redacting it needs a second person's approval."},
+	{"POST", igaV1 + "/exports", ApprovalKindHistoryChange, http.StatusAccepted, "data.id",
+		"The export was not started: a bulk export needs a second person's approval."},
+	{"POST", arV1 + "/containments/:id/release", ApprovalKindContainmentRelease, http.StatusOK, "release_request.id",
+		"The stop is still in place: releasing it needs a second person's approval."},
+	{"POST", arV1 + "/containments/:id/holds/:case/release", ApprovalKindContainmentRelease, http.StatusOK, "data.release_request.id",
+		"The case's hold on this stop is still in place: releasing it needs a second person's approval."},
+	{"PUT", igaV1 + "/agent-identities/:id/risk-class", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id",
+		"The risk class was not changed: this change needs a second person's approval."},
+	{"PUT", igaV1 + "/resources/:id/classification", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id",
+		"The classification was not changed: this change needs a second person's approval."},
+	{"PUT", igaV1 + "/classification/crown-jewel-tag", ApprovalKindAgentChange, http.StatusOK, "data.pending_change.id",
+		"The crown-jewel tag was not changed: this change needs a second person's approval."},
+	{"PUT", arV1 + "/asks/policy", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The ask policy was not changed: loosening it needs a second person's approval."},
+	{"POST", igaV1 + "/exposures/:id/accept", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The exposure was not accepted: accepting it needs a second person's approval."},
+	{"POST", igaV1 + "/remediations/:id/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The fix was not applied: applying it needs a second person's approval."},
 	// SecOps F1: deleting an old key always waits for a second person; a
 	// leaked key's rotation is a remediation apply.
-	{"POST", igaV1 + "/remediations/:id/old-key/delete", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
-	{"POST", arV1 + "/leaked-keys/:id/rotate/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
-	{"POST", arV1 + "/leaked-keys/:id/delete-old-key", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id"},
-	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id"},
+	{"POST", igaV1 + "/remediations/:id/old-key/delete", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The old key was not deleted: deleting it needs a second person's approval."},
+	{"POST", arV1 + "/leaked-keys/:id/rotate/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The new key was not issued: applying the rotation needs a second person's approval."},
+	{"POST", arV1 + "/leaked-keys/:id/delete-old-key", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The old key was not deleted: deleting it needs a second person's approval."},
+	// SecOps N1: expiring a workspace indicator entry early.
+	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
+		"The indicator entry was not expired: expiring it needs a second person's approval."},
 }
 
 // SecondPersonRoute returns a route's entry (gin's full path).
@@ -104,6 +141,14 @@ func (r AgentAlertSuppressionResult) PendingRef() (string, uuid.UUID, bool) {
 // PendingRef implements PendingAnswer.
 func (r AgentGatewayRuntimeResult) PendingRef() (string, uuid.UUID, bool) {
 	if !r.Applied && r.PendingChange != nil && r.PendingChange.State == pendingState {
+		return ApprovalKindPendingChange, r.PendingChange.ID, true
+	}
+	return "", uuid.Nil, false
+}
+
+// PendingRef implements PendingAnswer.
+func (r AgentAutomationRequestResult) PendingRef() (string, uuid.UUID, bool) {
+	if r.Pending && r.PendingChange.State == pendingState {
 		return ApprovalKindPendingChange, r.PendingChange.ID, true
 	}
 	return "", uuid.Nil, false

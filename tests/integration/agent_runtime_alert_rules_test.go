@@ -362,8 +362,8 @@ func TestAgentAlertSuppressions(t *testing.T) {
 		want int
 		code string
 	}{
-		{map[string]any{"identity_id": id, "detection": "D1", "reason": "x"}, tokAuthor, http.StatusBadRequest, "suppression_not_allowed"},
-		{map[string]any{"identity_id": id, "detection": "D7", "reason": "x"}, tokAuthor, http.StatusBadRequest, "suppression_not_allowed"},
+		{map[string]any{"identity_id": id, "detection": "D1", "reason": "x"}, tokAuthor, http.StatusBadRequest, "suppression_scope_required"},
+		{map[string]any{"identity_id": id, "detection": "D7", "reason": "x"}, tokAuthor, http.StatusBadRequest, "suppression_scope_required"},
 		{map[string]any{"identity_id": id, "detection": "D5", "reason": "x", "days": 91}, tokAuthor, http.StatusBadRequest, "invalid_parameter"},
 		{map[string]any{"identity_id": id, "detection": "D5"}, tokAuthor, http.StatusBadRequest, "invalid_parameter"},
 		{map[string]any{"identity_id": id, "detection": "D5", "reason": "x"}, tokB, http.StatusNotFound, "not_found"},

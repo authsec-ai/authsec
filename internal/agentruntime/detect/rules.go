@@ -53,6 +53,13 @@ type EvalContext struct {
 	// to the role(s) it holds, from the inventory (nil, or no answer: the
 	// profile is unresolved and D3 learns the profile itself).
 	ProfileRoles func(account, profile string) []string
+	// OwnAccounts are the workspace's connected AWS accounts (its
+	// organisation, as far as AuthSec knows it): R-XACCOUNT does not treat
+	// them as external (L2).
+	OwnAccounts map[string]bool
+	// Automations are the workspace's active automation declarations
+	// (automation.go).
+	Automations []Automation
 }
 
 // Window is one key's, session's or identity's rule state (persisted as
@@ -75,7 +82,11 @@ type Window struct {
 	ModelAt int64            `json:"m,omitempty"` // last model call (R-MODEL-THEN-ACT)
 	First   int64            `json:"f,omitempty"` // first call seen of this key or session
 	Rhythm  *Rhythm          `json:"y,omitempty"`
-	Fired   map[string]int64 `json:"x,omitempty"` // rule -> when it last fired for this window
+	// NewAt: the last read of a secret or parameter the identity never read
+	// before (R-SECRET-SWEEP's "normal cadence" for a secrets_sync
+	// declaration, L2).
+	NewAt int64            `json:"n,omitempty"`
+	Fired map[string]int64 `json:"x,omitempty"` // rule -> when it last fired for this window
 	// Tried: R-KEY-NEW-PLACE's refused or failed attempts of a long-term key
 	// from a place it never succeeded from ("n:<network>", "u:<family>" ->
 	// last attempt); never a baseline (DECISION F2-4).
@@ -403,30 +414,74 @@ type Issued struct {
 	IssueUA   string // family
 	IssuerIPs map[string]bool
 	IssuerUAs map[string]bool
+	// Cognito issuance (GetCredentialsForIdentity): the identity id the
+	// credentials are for and the user pools its logins named.
+	CognitoIdentity string
+	UserPools       []string
+}
+
+// CognitoIdentity is what the workspace saw of one Cognito identity id: when
+// it was first seen (GetId or GetCredentialsForIdentity), its identity pool
+// and the user pools its logins named.
+type CognitoIdentity struct {
+	FirstSeen    time.Time
+	IdentityPool string
+	UserPools    []string
 }
 
 // Chain is the workspace-wide state that links principals: credentials
-// issued (key id -> issuance) and Cognito sign-ups per account.
+// issued (key id -> issuance), Cognito identities (identity id -> first
+// seen, pools) and Cognito sign-ups per USER POOL (L2; was per account).
 type Chain struct {
-	Issued  map[string]Issued
-	SignUps map[string][]time.Time // account -> sign-up times (successful SignUp)
+	Issued     map[string]Issued
+	CognitoIDs map[string]CognitoIdentity
+	SignUps    map[string][]time.Time // user pool id -> sign-up times (successful SignUp)
 }
 
 // NewChain is an empty chain.
-func NewChain() *Chain { return &Chain{Issued: map[string]Issued{}, SignUps: map[string][]time.Time{}} }
+func NewChain() *Chain {
+	return &Chain{Issued: map[string]Issued{}, CognitoIDs: map[string]CognitoIdentity{}, SignUps: map[string][]time.Time{}}
+}
 
-// signUpWithin is the latest sign-up in account at most window before at.
-func (c *Chain) signUpWithin(account string, at time.Time, window time.Duration) (time.Time, bool) {
-	if c == nil {
-		return time.Time{}, false
+// CognitoLink is the sign-up R-COGNITO-CHAIN ties a call to: the user pool,
+// the sign-up time and the identity's first sighting.
+type CognitoLink struct {
+	Pool             string
+	SignUp, Identity time.Time
+}
+
+// cognitoLink ties a call at `at` made with credentials issued as iss to a
+// sign-up: a successful SignUp in a user pool the identity's logins named,
+// at most window before the identity was first seen (a NEW identity: an
+// identity first seen before the sign-up is an existing user) and at most
+// window before the call. ok false: no link can be made.
+func (c *Chain) cognitoLink(iss Issued, at time.Time, window time.Duration) (CognitoLink, bool) {
+	if c == nil || iss.Via != "cognito" || iss.CognitoIdentity == "" {
+		return CognitoLink{}, false
 	}
-	var best time.Time
-	for _, t := range c.SignUps[account] {
-		if !t.After(at) && at.Sub(t) <= window && t.After(best) {
-			best = t
+	id := c.CognitoIDs[iss.CognitoIdentity]
+	first := id.FirstSeen
+	if first.IsZero() || iss.At.Before(first) {
+		first = iss.At
+	}
+	pools := map[string]bool{}
+	for _, p := range append(append([]string(nil), iss.UserPools...), id.UserPools...) {
+		if p != "" {
+			pools[p] = true
 		}
 	}
-	return best, !best.IsZero()
+	var best CognitoLink
+	for p := range pools {
+		for _, t := range c.SignUps[p] {
+			if t.After(first.Add(time.Minute)) || first.Sub(t) > window || t.After(at) || at.Sub(t) > window {
+				continue
+			}
+			if t.After(best.SignUp) {
+				best = CognitoLink{Pool: p, SignUp: t, Identity: first}
+			}
+		}
+	}
+	return best, !best.SignUp.IsZero()
 }
 
 // IsIssuance reports whether e issues a credential whose key id the record
@@ -470,8 +525,13 @@ type ruleRun struct {
 	self     bool
 	add      func(id ID, sev, detail string)
 
-	// learnPlaces' answers.
-	newAction bool
+	// learnPlaces' answers: whether this call's action, resource,
+	// user-agent family and network were new for the identity.
+	newAction, newResource, newUA, newNet bool
+
+	// sweepQuiet: set to the secrets_sync declaration that makes this
+	// event's R-SECRET-SWEEP finding quiet (EvaluateCtx's add reads it).
+	sweepQuiet **Automation
 }
 
 // learnPlaces teaches the §6.4 baselines from a successful call the
@@ -483,17 +543,17 @@ func (r *ruleRun) learnPlaces() {
 	}
 	r.newAction = b.learn(KindAction, api(e), at)
 	if res := resourceKey(e); res != "" {
-		b.learn(KindResource, res, at)
+		r.newResource = b.learn(KindResource, res, at)
 	}
 	if e.AccountID != "" {
 		b.learn(KindDest, e.AccountID+"/"+e.Region, at)
 	}
 	if n := NetworkOf(e.SourceIP); n != "" {
 		b.learn(KindIPAny, strings.TrimSpace(e.SourceIP), at)
-		b.learn(KindNet, n, at)
+		r.newNet = b.learn(KindNet, n, at)
 	}
 	if f := UAFamily(e.UserAgent); f != "" {
-		b.learn(KindUA, f, at)
+		r.newUA = b.learn(KindUA, f, at)
 	}
 }
 
@@ -726,6 +786,10 @@ func (r *ruleRun) secretSweep() {
 		for _, h := range items {
 			w.Secrets = insertEntry(w.Secrets, entryOf(e, r.at, h))
 		}
+		// L2: the latest read of a secret or parameter never read before.
+		if r.newResource && r.at.Unix() > w.NewAt {
+			w.NewAt = r.at.Unix()
+		}
 	}
 	defer func() {
 		w.Lists, w.Secrets = capEntries(w.Lists, MaxWindowEntries), capEntries(w.Secrets, MaxWindowEntries)
@@ -771,6 +835,13 @@ func (r *ruleRun) secretSweep() {
 		return
 	}
 	n := len(distinctKeys(cited[1:]))
+	// L2: a declared secrets-sync identity's sweep at its normal cadence
+	// (no secret or parameter read since the cited listing that it never
+	// read before) is quiet; one that reaches a new secret fires. By event
+	// time (N1-1): NewAt is the latest new read, the listing is cited[0].
+	if d := declared(r.x.Automations, DeclSecretsSync, e); d != nil && w.NewAt*1000 < cited[0].T && r.sweepQuiet != nil {
+		*r.sweepQuiet = d
+	}
 	r.cite(RSecretSweep, cited...)
 	r.add(RSecretSweep, SeverityHigh, fmt.Sprintf("succeeded: listed secrets or parameters, then read %d distinct ones within %d minutes (completed by %s)",
 		n, th.Minutes, api(e)))
@@ -928,11 +999,30 @@ func (r *ruleRun) fastPivot() {
 	}
 	var why []string
 	ip := strings.TrimSpace(e.SourceIP)
-	if NetworkOf(ip) != "" && ip != iss.IssueIP && !iss.IssuerIPs[ip] {
-		why = append(why, "IP "+ip)
-	}
-	if f := UAFamily(e.UserAgent); f != "" && f != iss.IssueUA && !iss.IssuerUAs[f] {
-		why = append(why, "client "+f)
+	if IsGitHubActionsOIDC(e) {
+		// DECISION L2-5: a GitHub Actions OIDC session is issued to the
+		// runner and used at once by a different client, by design: what the
+		// issuer used says nothing. It fires only when the call deviates from
+		// the ROLE's own baseline: a user-agent family the role never used,
+		// or a network it never called from (ignored when a ci_oidc
+		// declaration covers the session: hosted runners change networks
+		// every run). The role's learning period learns silently.
+		if r.learning {
+			return
+		}
+		if f := UAFamily(e.UserAgent); f != "" && r.newUA {
+			why = append(why, "client "+f+" new for the role")
+		}
+		if n := NetworkOf(ip); n != "" && r.newNet && declared(r.x.Automations, DeclCIOIDC, e) == nil {
+			why = append(why, "IP "+ip+" (network "+n+" new for the role)")
+		}
+	} else {
+		if NetworkOf(ip) != "" && ip != iss.IssueIP && !iss.IssuerIPs[ip] {
+			why = append(why, "IP "+ip)
+		}
+		if f := UAFamily(e.UserAgent); f != "" && f != iss.IssueUA && !iss.IssuerUAs[f] {
+			why = append(why, "client "+f)
+		}
 	}
 	if len(why) == 0 {
 		return
@@ -1076,23 +1166,25 @@ func (r *ruleRun) xAccount() {
 	// account fires once, then the account is known.
 	quiet := false
 	first := func(key string) bool { return r.b.learn(KindXAccount, key, r.at) && !quiet }
+	// L2: the workspace's own connected accounts are not external.
+	own := func(a string) bool { return a == r.x.ConnectorAccount || r.x.OwnAccounts[a] }
 	if e.EventSource == "sts.amazonaws.com" && strings.HasPrefix(e.EventName, "AssumeRole") {
-		if t := e.RequestFacts[agentruntime.FactTargetAccount]; t != "" && caller != "" && t != caller && first("assume:"+t) {
+		if t := e.RequestFacts[agentruntime.FactTargetAccount]; t != "" && caller != "" && t != caller && !(own(t) && own(caller)) && first("assume:"+t) {
 			r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: assumed %s in account %s from account %s",
 				e.RequestFacts[agentruntime.FactRoleARN], t, caller))
 		}
 	}
-	if caller != "" && e.AccountID != "" && caller != e.AccountID && first("from:"+caller) {
+	if caller != "" && e.AccountID != "" && caller != e.AccountID && !own(caller) && first("from:"+caller) {
 		r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: a principal of account %s acted in account %s (%s)", caller, e.AccountID, api(e)))
 	}
-	if r.x.ConnectorAccount != "" && e.AccountID != "" && e.AccountID != r.x.ConnectorAccount && first("into:"+e.AccountID) {
+	if r.x.ConnectorAccount != "" && e.AccountID != "" && e.AccountID != r.x.ConnectorAccount && !own(e.AccountID) && first("into:"+e.AccountID) {
 		r.add(RXAccount, SeverityHigh, fmt.Sprintf("succeeded: call into account %s, not the connected account %s (%s)",
 			e.AccountID, r.x.ConnectorAccount, api(e)))
 	}
 	if agentruntime.IsSharingCall(e) {
 		var ext []string
 		for _, a := range strings.Split(e.RequestFacts[agentruntime.FactSharedAccounts], ",") {
-			if a = strings.TrimSpace(a); a != "" && a != e.AccountID && a != caller && a != r.x.ConnectorAccount {
+			if a = strings.TrimSpace(a); a != "" && a != e.AccountID && a != caller && !own(a) {
 				ext = append(ext, a)
 			}
 		}
@@ -1138,26 +1230,27 @@ func (r *ruleRun) modelThenAct() {
 		api(e), class, gap))
 }
 
-// cognitoChain is R-COGNITO-CHAIN (DECISION C4-10): a call made with
-// Cognito identity-pool credentials (a web-identity session from
-// cognito-identity, or a key the workspace saw GetCredentialsForIdentity
-// issue) within the window after a successful user-pool SignUp in the same
-// account. AuthSec cannot tie the sign-up to the identity id from CloudTrail
-// alone, so the link is the account and the time. UNVERIFIED (§5.2 confirm
-// row).
+// cognitoChain is R-COGNITO-CHAIN. DECISION L2-6 (replaces C4-10, which
+// linked by account and time, so in a live app every session after any
+// sign-up fired): the call is made with credentials GetCredentialsForIdentity
+// issued for a Cognito identity id; that identity's logins name a user pool
+// (FactCognitoLoginPools); a SignUp in THAT pool happened within the window
+// before the identity was first seen (a new identity, not an existing user's)
+// and before the call (Chain.cognitoLink). When the link cannot be made -- a
+// web-identity session whose identity id the record does not carry, a
+// sign-up whose pool the record does not name, logins the record leaves out
+// -- the rule does not fire (no "unlinked" alert: that was the noise).
+// UNVERIFIED (§5.2 confirm row): which of these fields CloudTrail keeps.
 func (r *ruleRun) cognitoChain() {
 	e := r.e
-	if !r.success || r.x.Chain == nil {
+	if !r.success || r.x.Chain == nil || e.AccessKeyID == "" {
 		return
 	}
-	cognito := strings.Contains(e.WebIDProvider, "cognito-identity")
-	if iss, ok := r.x.Chain.Issued[e.AccessKeyID]; ok && e.AccessKeyID != "" && iss.Via == "cognito" {
-		cognito = true
-	}
-	if !cognito {
+	iss, ok := r.x.Chain.Issued[e.AccessKeyID]
+	if !ok {
 		return
 	}
-	signUp, ok := r.x.Chain.signUpWithin(e.AccountID, r.at, r.cfg.window(RCognitoChain))
+	link, ok := r.x.Chain.cognitoLink(iss, r.at, r.cfg.window(RCognitoChain))
 	if !ok {
 		return
 	}
@@ -1169,6 +1262,6 @@ func (r *ruleRun) cognitoChain() {
 		return
 	}
 	w.Fired[string(RCognitoChain)] = r.at.Unix()
-	r.add(RCognitoChain, SeverityHigh, fmt.Sprintf("succeeded: Cognito sign-up at %s, identity-pool credentials used %ds later (%s)",
-		signUp.Format(time.RFC3339), int(r.at.Sub(signUp).Seconds()), api(e)))
+	r.add(RCognitoChain, SeverityHigh, fmt.Sprintf("succeeded: sign-up in user pool %s at %s, then a new identity's identity-pool credentials used %ds later (%s)",
+		link.Pool, link.SignUp.Format(time.RFC3339), int(r.at.Sub(link.SignUp).Seconds()), api(e)))
 }

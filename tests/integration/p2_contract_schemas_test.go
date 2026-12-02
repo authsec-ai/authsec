@@ -1255,6 +1255,9 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 			contractReq("retention_seconds", contractInt), contractReq("abandoned_after_seconds", contractInt),
 			contractReq("concurrent_duplicate", contractEnum("idempotency_in_progress")),
 			contractReq("conflict", contractEnum("idempotency_conflict")),
+			// L3 (DECISION L3-1): an unknown outcome is never run again.
+			contractReq("outcome_unknown", contractEnum("operation_outcome_unknown")),
+			contractReq("rerun_after", contractArrMin(1, contractInt)), contractReq("never_rerun", contractNonEmpty),
 			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
 		)),
 		contractReq("pending_answers", contractAnyValue),
