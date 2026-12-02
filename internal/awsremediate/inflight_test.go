@@ -51,10 +51,11 @@ func l3Ops() []l3Op {
 		{name: "attach_policy", method: "AttachPolicy", action: "iam:AttachRolePolicy",
 			setup: func(t *testing.T) (awsremediate.Account, *remediatetest.Account, awsremediate.Step) {
 				a := l3Account(t)
-				a.AddPolicy(retire, denyAll, map[string]string{"ManagedBy": "AuthSec"})
+				// F3: the only attach the role makes is the stack's own
+				// deny-all policy.
 				a.AddRole("agent-role", nil)
 				p, _ := awsremediate.PrincipalOf(a.RoleARN("agent-role"))
-				return a.Session("s"), a, awsremediate.AttachStep(p, retire)
+				return a.Session("s"), a, awsremediate.AttachStep(p, a.RetireDenyARN())
 			}},
 		{name: "put_inline_policy", method: "PutInlinePolicy", action: "iam:PutRolePolicy",
 			setup: func(t *testing.T) (awsremediate.Account, *remediatetest.Account, awsremediate.Step) {
@@ -104,9 +105,6 @@ func l3Ops() []l3Op {
 			setup: func(t *testing.T) (awsremediate.Account, *remediatetest.Account, awsremediate.Step) {
 				a := l3Account(t)
 				a.AddPolicy(pol, s3Doc, nil)
-				if _, err := a.Session("setup").CreatePolicyVersion(context.Background(), pol, l3Doc2, true); err != nil {
-					t.Fatal(err)
-				}
 				st, err := awsremediate.DeletePolicyVersionStep(pol, "v1", s3Doc)
 				if err != nil {
 					t.Fatal(err)
@@ -131,7 +129,7 @@ func l3Ops() []l3Op {
 				a := l3Account(t)
 				a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 				p, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
-				return a.Session("s"), a, awsremediate.DeactivateKeyStep(p, "AKIAOLD0000000000001", nil)
+				return a.Session("s"), a, awsremediate.DeactivateKeyStep(p, "AKIAOLD0000000000001", true)
 			}},
 		{name: "rotate_secret", method: "RotateSecret", action: "secretsmanager:RotateSecret",
 			setup: func(t *testing.T) (awsremediate.Account, *remediatetest.Account, awsremediate.Step) {
@@ -222,6 +220,22 @@ func TestL3EveryOpReconcilesInsteadOfWritingTwice(t *testing.T) {
 	for _, op := range l3Ops() {
 		op := op
 		t.Run(op.name, func(t *testing.T) {
+			// F3: an op the least-privilege role may not make is refused by
+			// the engine before AWS is called, with or without an intent:
+			// there is never an outcome to reconcile.
+			if acct, a, st := op.setup(t); awsremediate.PreparedOnlyReason(st) != "" {
+				e := &awsremediate.Engine{A: acct}
+				if err := e.Check(ctx, &st); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+					t.Fatalf("prepared-only op checked: %v", err)
+				}
+				if _, err := e.ApplyIntent(ctx, &st, awsremediate.Intent{"op": st.Op}, nil); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+					t.Fatalf("prepared-only op applied: %v", err)
+				}
+				if n := a.Writes(op.action); n != 0 {
+					t.Fatalf("%d writes of %s", n, op.action)
+				}
+				return
+			}
 			// 1. The answer is lost after AWS applied it; 2. the process
 			// crashes after the call returned. Both reconcile to applied: no
 			// second write.
@@ -336,7 +350,7 @@ func TestL3RotateSecretCrashAfterRotateSecretRotatesOnce(t *testing.T) {
 func TestL3RotateKeyCrashBeforeHandoverIsUndelivered(t *testing.T) {
 	ctx := context.Background()
 	a := fake(t)
-	u := a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	u := a.AddUser("bot", map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	sec := a.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	p, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
 	keys, _ := a.ListAccessKeys(ctx, "bot")
@@ -385,7 +399,7 @@ func TestL3RotateKeyCrashBeforeHandoverIsUndelivered(t *testing.T) {
 func TestL3RotateKeyCrashAfterHandoverIsApplied(t *testing.T) {
 	ctx := context.Background()
 	a := fake(t)
-	a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	a.AddUser("bot", map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	sec := a.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	p, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
 	keys, _ := a.ListAccessKeys(ctx, "bot")
@@ -406,7 +420,7 @@ func TestL3RotateKeyCrashAfterHandoverIsApplied(t *testing.T) {
 	}
 	// A lost handover answer is retried with the same token: one version.
 	b := fake(t)
-	b.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	b.AddUser("bot", map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	bsec := b.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	bkeys, _ := b.ListAccessKeys(ctx, "bot")
 	st2 := awsremediate.RotateKeyStep(p, "AKIAOLD0000000000001", bsec.ARN, bkeys)
@@ -420,7 +434,7 @@ func TestL3RotateKeyCrashAfterHandoverIsApplied(t *testing.T) {
 	// A handover that never gets an answer: unknown; the reconcile finds no
 	// version of the token, so the key is undelivered.
 	c := fake(t)
-	c.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	c.AddUser("bot", map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	csec := c.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	ckeys, _ := c.ListAccessKeys(ctx, "bot")
 	st3 := awsremediate.RotateKeyStep(p, "AKIAOLD0000000000001", csec.ARN, ckeys)

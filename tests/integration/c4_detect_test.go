@@ -246,7 +246,7 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 		if al.EvidenceResult != result {
 			t.Errorf("%s: evidence_result %q, want %q", det, al.EvidenceResult, result)
 		}
-		if al.SubjectLabel != "unresolved" || al.SubjectAI || !strings.Contains(al.Title, "not an agent") {
+		if al.SubjectLabel != "unresolved" || al.SubjectAI || !strings.Contains(al.Title, "no agent label") {
 			t.Errorf("%s: subject %q ai %v title %q", det, al.SubjectLabel, al.SubjectAI, al.Title)
 		}
 		if al.CoverageState == "" {
@@ -305,7 +305,7 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 				t.Errorf("stored evidence keeps %q: %s", m, r.Body)
 			}
 		}
-		if r.RecordVersion != 2 || !agentruntime.VerifyRecordHash([]byte(r.Body), r.RawHash) {
+		if r.RecordVersion != agentruntime.EvidenceRecordVersion || !agentruntime.VerifyRecordHash([]byte(r.Body), r.RawHash) {
 			t.Errorf("record v%d does not verify against its hash", r.RecordVersion)
 		}
 	}
@@ -469,8 +469,20 @@ func TestC4NormalDayRaisesNoNewHighAlert(t *testing.T) {
 	var newHigh []c4AlertRow
 	db.Raw(`SELECT detection, title, severity FROM agent_alert WHERE workspace_id = ? AND severity = 'high' AND created_at >= ?`,
 		w.g.ws, now.Add(-time.Minute)).Scan(&newHigh)
-	if len(newHigh) != 0 {
-		t.Errorf("a normal day opened %d new high alert(s): %+v (before: %d)", len(newHigh), newHigh, before)
+	// N1-5 (review §2, §6.5.1): D1 runs for every principal, so the CI
+	// role's daily GetSecretValue opens a D1 alert every day by design
+	// (no declaration quiets D1). Nothing else may be new and high.
+	var other []c4AlertRow
+	d1 := 0
+	for _, a := range newHigh {
+		if a.Detection == "D1" && strings.Contains(a.Title, "ci-deploy") {
+			d1++
+			continue
+		}
+		other = append(other, a)
+	}
+	if len(other) != 0 || d1 != 1 {
+		t.Errorf("a normal day opened %d new high alert(s) besides the CI role's D1 (%d D1): %+v (before: %d)", len(other), d1, other, before)
 	}
 }
 

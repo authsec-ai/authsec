@@ -315,6 +315,22 @@ func (e *Engine) Reconcile(ctx context.Context, st *Step, in Intent) (*Reconcile
 		rec.Observed["found"], rec.Observed["active"] = found, active
 		// A key deleted meanwhile is not usable either.
 		return decide(!found || !active, found && active, "the key's status")
+	case OpDeleteAccessKey:
+		// F1's held delete of a rotation's old key: applied when the key is
+		// gone; not applied only while it is still there and Inactive (an
+		// Active key means someone else changed it: unknown).
+		keys, err := e.A.ListAccessKeys(ctx, p.Name)
+		if err != nil {
+			return nil, err
+		}
+		found, active := false, false
+		for _, k := range keys {
+			if k.ID == str(a, "key_id") {
+				found, active = true, k.Active
+			}
+		}
+		rec.Observed["found"], rec.Observed["active"] = found, active
+		return decide(!found, found && !active, "the key's existence")
 	case OpRotateSecret:
 		return e.reconcileRotateSecret(ctx, st, in, rec)
 	case OpRotateAccessKey:

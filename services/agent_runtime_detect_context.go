@@ -14,6 +14,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/agentruntime/awsranges"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 )
 
 // What the alert sink knows around one batch (SecOps C4,
@@ -100,6 +101,9 @@ type agentDetectEnv struct {
 	indicators       *detect.Indicators
 	chain            *detect.Chain
 	coverage         map[detect.ID]RuleCoverage
+	// profileRoles: EC2 instance profile -> role ARNs, from the inventory
+	// (instanceProfileKey); only the profiles the batch attaches.
+	profileRoles map[string][]string
 	// L2: the workspace's connected AWS accounts, its automation
 	// declarations and its suppressions in force.
 	ownAccounts  map[string]bool
@@ -128,6 +132,10 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own bool) dete
 		return x
 	}
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
+	if len(env.profileRoles) > 0 {
+		m := env.profileRoles
+		x.ProfileRoles = func(account, profile string) []string { return m[instanceProfileKey(account, profile)] }
+	}
 	x.OwnAccounts, x.Automations = env.ownAccounts, env.automations
 	if set := awsranges.Current(); set != nil {
 		x.Outside = func(ip string) (bool, bool) {
@@ -196,8 +204,101 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	for _, f := range feed {
 		list = append(list, detect.Indicator{Kind: f.Kind, Value: f.Value, Source: f.Source})
 	}
+	// N1-8: the workspace's own live entries (agent_indicator_entries.go).
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		own, err := readWorkspaceIndicators(tx, ws, now)
+		list = append(list, own...)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	env.indicators = detect.NewIndicators(list)
 	return env, nil
+}
+
+// instanceProfileKey keys an instance profile reference: a profile ARN by
+// itself (lower case), a bare name with the account it was attached in.
+func instanceProfileKey(account, profile string) string {
+	profile = strings.TrimSpace(profile)
+	if strings.HasPrefix(profile, "arn:") {
+		return "arn:" + strings.ToLower(profile)
+	}
+	return "name:" + account + "|" + profile
+}
+
+// loadInstanceProfileRoles resolves the EC2 instance profiles the batch's
+// events attach (agentruntime.FactInstanceProfile, with no role named) to the
+// role(s) they hold, from the IAM scan's inventory: each iam_role identity
+// keeps the instance profiles it is in (attrs.instance_profiles, D-52). A
+// name resolves only to roles of the account the call was made in. Nil when
+// no event attaches a profile; one statement under RLS for ws otherwise.
+func loadInstanceProfileRoles(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []agentAlertTarget) (map[string][]string, error) {
+	want := map[string]bool{}
+	var arns, names []string
+	for _, t := range targets {
+		for _, e := range t.events {
+			p := strings.TrimSpace(e.RequestFacts[agentruntime.FactInstanceProfile])
+			if p == "" || e.RequestFacts[agentruntime.FactPassedRole] != "" {
+				continue
+			}
+			k := instanceProfileKey(e.AccountID, p)
+			if want[k] {
+				continue
+			}
+			want[k] = true
+			if strings.HasPrefix(k, "arn:") {
+				arns = append(arns, strings.ToLower(p))
+			} else {
+				names = append(names, p)
+			}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	if arns == nil {
+		arns = []string{""}
+	}
+	if names == nil {
+		names = []string{""}
+	}
+	var rows []struct {
+		RoleARN    string
+		ProfileARN string
+		Name       string
+	}
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		return tx.Raw(`SELECT ci.native_id AS role_arn, COALESCE(p->>'arn', '') AS profile_arn, COALESCE(p->>'name', '') AS name
+		                 FROM cloud_identity ci
+		                 CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(ci.attrs->'instance_profiles') = 'array'
+		                                                              THEN ci.attrs->'instance_profiles' ELSE '[]'::jsonb END) p
+		                WHERE ci.workspace_id = ? AND ci.kind = ?
+		                  AND (lower(p->>'arn') IN ? OR p->>'name' IN ?)
+		                ORDER BY ci.native_id`, ws, models.CloudIdentityIAMRole, arns, names).Scan(&rows).Error
+	}); err != nil {
+		return nil, err
+	}
+	out := map[string][]string{}
+	add := func(k, role string) {
+		if !want[k] {
+			return
+		}
+		for _, r := range out[k] {
+			if r == role {
+				return
+			}
+		}
+		out[k] = append(out[k], role)
+	}
+	for _, r := range rows {
+		if r.ProfileARN != "" {
+			add(instanceProfileKey("", r.ProfileARN), r.RoleARN)
+		}
+		if r.Name != "" {
+			add(instanceProfileKey(agentruntime.AccountOfARN(r.RoleARN), r.Name), r.RoleARN)
+		}
+	}
+	return out, nil
 }
 
 /* ------------------------------------------------------------------------- */
@@ -251,6 +352,7 @@ func ListAgentIndicators(ctx context.Context, db *gorm.DB) ([]AgentIndicator, er
 /* ------------------------------------------------------------------------- */
 
 type chainIssued struct {
+	EventID   string    `json:"event_id,omitempty"` // N1-3: the issuing call, cited by R-FAST-PIVOT
 	At        time.Time `json:"at"`
 	Issuer    string    `json:"issuer"`
 	Via       string    `json:"via"`
@@ -375,6 +477,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for ua := range places.uas {
 					c.IssuerUAs = append(c.IssuerUAs, ua)
 				}
+				c.EventID = e.EventID
 				st, _ := json.Marshal(c)
 				if err := upsertDetectState(tx, ws, uuid.Nil, "issued", e.RequestFacts[agentruntime.FactIssuedKeyID], st, now, true); err != nil {
 					return err
@@ -455,6 +558,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for _, ua := range c.IssuerUAs {
 					is.IssuerUAs[ua] = true
 				}
+				is.EventID = c.EventID
 				chain.Issued[r.Key] = is
 			case "signup":
 				// Rows written before L2 are keyed by account and name no
@@ -529,17 +633,13 @@ func loadAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Basel
 func saveAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Baseline, now time.Time) error {
 	for key, w := range b.DirtyWindows() {
 		w.Prune(now, 24*time.Hour)
+		// DECISION N1-2: a window past the row's bound drops its oldest
+		// entries, never the whole window (review §2: windows over 15 KB were
+		// wiped, so a long sweep lost what it had counted).
+		w.Bound(detect.WindowBudget)
 		st, err := json.Marshal(w)
 		if err != nil {
 			return err
-		}
-		if len(st) > 15000 {
-			// A window that grew past the row's bound keeps its scalar state
-			// and restarts its sets (never fails the batch).
-			*w = detect.Window{ListAt: w.ListAt, ModelAt: w.ModelAt, First: w.First, Rhythm: w.Rhythm, Fired: w.Fired}
-			if st, err = json.Marshal(w); err != nil {
-				return err
-			}
 		}
 		if err := upsertDetectState(tx, ws, identity, "window", key, st, now, false); err != nil {
 			return err

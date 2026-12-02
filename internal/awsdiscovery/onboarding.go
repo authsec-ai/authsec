@@ -97,7 +97,17 @@ var CloudFormationTemplate string
 // an older version keep working: the exposure scan records Cognito and
 // public S3 not_collected ("discovery template update needed") and calls
 // nothing.
-const TemplateVersion = "2026-11-27"
+//
+// Bumped again (2026-12-01, SecOps review fix F4, StackStatusTemplateVersion):
+// StackStatusRead grants cloudformation:DescribeStacks, so the event stream
+// setup reads whether its stack exists. SecurityAudit already grants it, so
+// PermissionsVersion does not move: a stack on 2026-11-27 is not outdated,
+// and a denied read reads "unknown" with the update as its remedy.
+const TemplateVersion = "2026-12-01"
+
+// StackStatusTemplateVersion is the oldest template version that names
+// cloudformation:DescribeStacks explicitly (StackStatusRead).
+const StackStatusTemplateVersion = "2026-12-01"
 
 // PermissionsVersion is the oldest template version that grants every
 // permission this build reads with: the last bump that changed the role's

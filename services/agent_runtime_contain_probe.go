@@ -46,6 +46,12 @@ import (
 // ContainProbeAction is the probe's call.
 const ContainProbeAction = "s3:ListAllMyBuckets"
 
+// The probe's call as CloudTrail records it (the earlier-success lookup).
+const (
+	ContainProbeEventSource = "s3.amazonaws.com"
+	ContainProbeEventName   = "ListBuckets"
+)
+
 // ContainProbeCaller makes the probe's call with brokered credentials.
 type ContainProbeCaller func(ctx context.Context, creds *awsbroker.Credentials, region string) error
 
@@ -133,6 +139,15 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	case !brokered:
 		return nil, probeNotPossible("the role is not bound for AuthSec's broker (bind it for brokered sessions so AuthSec may assume it)")
 	}
+	// DECISION F2-1 (§7.1 "Rules for every stop"): a probe counts only after the
+	// cutoff (the applied time plus the measured skew, at least IAM's
+	// propagation): before it, an allowed call may only mean the deny has not
+	// propagated yet, and must not mark the stop not in effect.
+	c := containedOf(*row)
+	if cut := c.CutOff(); !s.now().UTC().After(cut) {
+		return nil, govConflict(GovCodeProbeNotPossible, "AuthSec cannot probe this containment yet: a probe counts only after the cutoff (the applied time plus the measured skew), "+
+			cut.UTC().Format(time.RFC3339)+".", map[string]any{"reason": "before_cutoff", "not_before": cut.UTC()})
+	}
 	deps := CurrentRuntimeBrokerDeps()
 	if deps == nil || deps.Inputs == nil || deps.Broker == nil {
 		return nil, probeNotPossible("the broker is not configured on this server")
@@ -159,16 +174,35 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	callErr := currentContainProbeCaller()(ctx, creds, in.Region)
 	now := s.now().UTC()
 	res := &ContainProbeResult{Action: ContainProbeAction, Session: req.SessionName, At: now}
-	c := containedOf(*row)
+	var prior agentcontain.Prior
 	switch {
 	case callErr == nil:
-		res.Result, res.Detail = "not_effective", "AWS allowed "+ContainProbeAction+" to a session of the contained role: the containment is not in effect."
+		res.Result, res.Detail = "not_effective", "AWS allowed "+ContainProbeAction+" to a session of the contained role after the cutoff: the containment is not in effect."
 	case awsenforce.IsAccessDenied(callErr):
 		res.ErrorCode = awsenforce.ErrorCode(callErr)
-		if p := agentcontain.ProbeProves(c, callErr.Error()); p != "" {
+		p := agentcontain.ProbeProves(c, callErr.Error())
+		// DECISION F2-1, §7.1: a refusal proves the stop only for an action the identity
+		// performed successfully before it (DECISION C7-4), here
+		// s3:ListAllMyBuckets (CloudTrail's ListBuckets).
+		ok := false
+		if p != "" {
+			if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+				var err error
+				prior, ok, err = containPriorLookup(tx, ws)(agentcontain.PriorQuery{Subject: agentcontain.ProofSubject{IdentityARN: row.IdentityARN},
+					EventSource: ContainProbeEventSource, EventName: ContainProbeEventName, Before: c.IssuedBeforeT()})
+				return err
+			}); err != nil {
+				return nil, err
+			}
+		}
+		switch {
+		case p != "" && ok && prior.Outcome == "success":
 			res.Result, res.Policy = "proven", p
-			res.Detail = "AWS refused " + ContainProbeAction + " naming the containment's policy " + p + "."
-		} else {
+			res.Detail = "AWS refused " + ContainProbeAction + " naming the containment's policy " + p + "; the identity performed it successfully before the stop (" + prior.EventID + ")."
+		case p != "":
+			res.Result, res.Policy = "inconclusive", p
+			res.Detail = "AWS refused " + ContainProbeAction + " naming the containment's policy, but the identity did not perform it successfully before the stop (no earlier success, or it was already failing): not proof for this scope."
+		default:
 			res.Result, res.Detail = "inconclusive", "AWS refused the call, but the refusal does not name the containment's policy."
 		}
 	default:
@@ -176,7 +210,10 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 	}
 	err = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		pl := map[string]any{"containment_id": id, "result": res.Result, "action": res.Action, "session_name": res.Session,
-			"policy": res.Policy, "error_code": res.ErrorCode, "detail": res.Detail}
+			"policy": res.Policy, "error_code": res.ErrorCode, "detail": res.Detail, "cutoff_at": c.CutOff().UTC()}
+		if prior.EventID != "" {
+			pl["prior_event_id"], pl["prior_at"] = prior.EventID, prior.At
+		}
 		raw, _ := json.Marshal(map[string]any{"probe": pl, "probed_at": now})
 		set := map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}
 		q := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ?", ws, id)
@@ -184,12 +221,13 @@ func (s *AgentContain) Probe(ctx context.Context, ws, actor, id uuid.UUID) (*Con
 		case "proven":
 			set["verified_at"], set["effective"], set["proven_by_event_id"], set["skew_ms"] = now, true, "probe:"+req.SessionName, int64(0)
 			// C7: the proof cites the probe (AuthSec's own call; no CloudTrail id yet).
-			set["proof_basis"], set["proof_evidence_ids"] = agentcontain.BasisProbe, pq.StringArray{"probe:" + req.SessionName}
+			set["proof_basis"], set["proof_evidence_ids"] = agentcontain.BasisProbe, pq.StringArray{"probe:" + req.SessionName, prior.EventID}
 			pr, _ := json.Marshal(map[string]any{"evidence": "probe", "proof": pl})
 			set["verification"] = gorm.Expr("(verification - 'unverifiable') || ?::jsonb", string(pr))
 			q = q.Where("effective IS NULL AND verified_at IS NULL")
 		case "not_effective":
 			set["effective"] = false
+			q = q.Where("effective IS NULL OR effective")
 		}
 		if err := q.Updates(set).Error; err != nil {
 			return err

@@ -821,6 +821,10 @@ func (auc *AdminUserController) CreateTenant(c *gin.Context) {
 		return
 	}
 
+	if shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) { // F4
+		return
+	}
+
 	// Check if tenant already exists
 	exists, err := auc.workspaceRepo.TenantExists(input.Email)
 	if err != nil {
@@ -914,6 +918,12 @@ func (auc *AdminUserController) UpdateTenant(c *gin.Context) {
 		existingTenant.Name = input.Name
 	}
 	if input.WorkspaceDomain != "" {
+		// A rename to a system address is refused (F4). The workspace's own
+		// current name is not: an existing workspace keeps working (AS-211).
+		if !strings.EqualFold(strings.TrimSpace(input.WorkspaceDomain), existingTenant.WorkspaceDomain) &&
+			shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) {
+			return
+		}
 		existingTenant.WorkspaceDomain = input.WorkspaceDomain
 	}
 	if input.Status != "" {

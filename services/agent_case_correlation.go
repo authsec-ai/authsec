@@ -3,11 +3,13 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
@@ -22,8 +24,9 @@ import (
 //     access_key_ids), or the same session (issuer, session name and issue
 //     time, the C4 "sess:" session key);
 //   - medium: the same identity with the same source IP or the same
-//     user-agent family, when the two alerts do not name DIFFERENT
-//     credentials (DECISION C5-2);
+//     user-agent family (DECISION N3-1: also when the two alerts name
+//     different credentials, e.g. the same role re-assumed from the same
+//     address; such a tie says so, "other_credential");
 //   - weak: the same identity (role or user) or the same workload only.
 //
 // Joining: only strong joins automatically. Medium never joins by itself
@@ -50,11 +53,20 @@ import (
 //     access_key_ids, a case. Over the rate cap (C4-12) an event of another
 //     session is still counted on the newest alert, but its key and address
 //     are not added to that alert's credentials.
-//   - C5-2: two alerts that each name a credential (an access key or a
-//     complete session) and share none are different sessions: they never
-//     join on identity, address or user agent. Medium therefore applies when
-//     at least one of them names no credential (a console sign-in, a finding
-//     without a key, an alert raised before C4).
+//   - C5-2 (revised by N3-1): two alerts that each name a credential (an
+//     access key or a complete session) and share none are different
+//     sessions: they never JOIN on identity, address or user agent. They are
+//     still tied medium -- a suggested link an operator decides, never a
+//     join -- when they share the identity and a source IP or user-agent
+//     family within the window (the same role re-assumed from the same
+//     address is the attacker's next session as often as not); the matched
+//     indicators then carry "other_credential" so the reason says the
+//     credentials differ. An AWS service address (a host name such as
+//     lambda.amazonaws.com, not an IP) and the "aws internal" user-agent
+//     family are what every service-invoked session of a role shares, so
+//     between different credentials they tie nothing (weak). A CI session
+//     and an attacker's session of one role from different addresses and
+//     tools stay weak, as before.
 //   - C5-3: a session key is strong only when complete: "key:<id>", or
 //     "sess:<issuer>/<name>@<issue time>" with a name and an issue time. A
 //     principal ARN alone ("principal:", "unknown") is the identity: weak.
@@ -62,11 +74,15 @@ import (
 //     one, the alert opens a case that is suggested to at most
 //     agentCaseWeakLinks medium candidates and linked "related" to at most
 //     agentCaseWeakLinks weak ones (the most recently active).
-//   - C5-5: the case's confidence is the weakest join among its alerts:
-//     medium if any alert joined through an accepted medium suggestion,
-//     unrecorded if any alert was placed before 285 (none medium), else
-//     strong. A person's plain move is the person's decision and does not
-//     lower it.
+//   - C5-5 (revised by N3-3): the case's confidence is the weakest basis
+//     among its alerts: "operator" if any alert is in it by a person's
+//     plain decision (a move, a case opened from alerts, a split:
+//     join_strength 'manual'), medium if any joined through an accepted
+//     medium suggestion, unrecorded if any was placed before 285, else
+//     strong. The PR #114 review found the plain move ignored: a case an
+//     operator assembled read "strong". Each such alert's why names the
+//     operator's decision, who made it and what the alert shares with the
+//     case (matched, computed when it is moved in).
 //   - C5-9: a suggestion is per (case, alert) pair and decided once; a
 //     rejected pair is never suggested again (UNIQUE in 286). Accepting moves
 //     the alert from the case it opened; a case the move leaves empty is
@@ -93,6 +109,9 @@ const (
 	AgentCaseConfidenceStrong     = "strong"
 	AgentCaseConfidenceMedium     = "medium"
 	AgentCaseConfidenceUnrecorded = "unrecorded"
+	// AgentCaseConfidenceOperator: an alert is in the case by a person's
+	// decision alone (DECISION N3-3).
+	AgentCaseConfidenceOperator = "operator"
 
 	agentCaseWeakLinks = 5
 )
@@ -105,7 +124,16 @@ const (
 	agentCaseIndSession   = "session:"
 	agentCaseIndIP        = "ip:"
 	agentCaseIndUA        = "ua:"
+	// agentCaseIndOtherCredential marks a medium tie between two alerts that
+	// name different credentials (DECISION N3-1).
+	agentCaseIndOtherCredential = "other_credential"
 )
+
+// agentCaseBridgesCredentials reports whether a shared source address may
+// tie two different credentials (DECISION N3-1): a literal IP address
+// only; an AWS service's host name is what every service-invoked session
+// shares.
+func agentCaseBridgesCredentials(ip string) bool { return net.ParseIP(strings.TrimSpace(ip)) != nil }
 
 // AgentCaseStrongSession reports whether a C4 session key names one
 // credential (DECISION C5-3): "key:<id>", or "sess:<issuer>/<name>@<time>"
@@ -232,18 +260,27 @@ func matchAgentCaseSignals(a, m agentCaseSignals) AgentCaseMatch {
 		return AgentCaseMatch{Strength: AgentCaseStrengthStrong, Matched: strong}
 	}
 	sameIdentity := a.identity != uuid.Nil && a.identity == m.identity
-	// DECISION C5-2: two named, different credentials never join on medium.
-	if sameIdentity && !(a.credentialed() && m.credentialed()) {
+	if sameIdentity {
+		// DECISION N3-1 (C5-2 revised): two named, different credentials
+		// are still tied medium -- suggested, never joined -- by a shared
+		// IP address or user-agent family, but not by what every
+		// service-invoked session shares.
+		other := a.credentialed() && m.credentialed()
 		var medium []string
 		for _, ip := range agentCaseShared(a.ips, m.ips) {
-			medium = append(medium, agentCaseIndIP+ip)
+			if !other || agentCaseBridgesCredentials(ip) {
+				medium = append(medium, agentCaseIndIP+ip)
+			}
 		}
-		if a.uaFamily != "" && a.uaFamily == m.uaFamily {
+		if a.uaFamily != "" && a.uaFamily == m.uaFamily && !(other && a.uaFamily == "aws internal") {
 			medium = append(medium, agentCaseIndUA+a.uaFamily)
 		}
 		if len(medium) > 0 {
-			return AgentCaseMatch{Strength: AgentCaseStrengthMedium,
-				Matched: append([]string{agentCaseIndIdentity + a.identity.String()}, medium...)}
+			matched := append([]string{agentCaseIndIdentity + a.identity.String()}, medium...)
+			if other {
+				matched = append(matched, agentCaseIndOtherCredential)
+			}
+			return AgentCaseMatch{Strength: AgentCaseStrengthMedium, Matched: matched}
 		}
 	}
 	var weak []string
@@ -286,10 +323,37 @@ func AgentCaseWhy(joinStrength string, matched []string) string {
 	case AgentCaseJoinOpened:
 		return "This alert opened the case."
 	case AgentCaseJoinManual:
-		return "A person put this alert in the case."
+		// DECISION N3-3: a person's move is an operator decision; matched
+		// holds what the alert shared with the case when it was moved in.
+		if what := agentCaseMatchedWords(matched); what != "" {
+			return "An operator put this alert in the case (it shares " + what + " with the case's other alerts)."
+		}
+		return "An operator put this alert in the case; correlation found no indicator tying it to the case's other alerts."
 	case "", AgentCaseJoinUnrecorded:
 		return "Placed before correlation strength was recorded (shared identity or workload)."
 	}
+	what := agentCaseMatchedWords(matched)
+	if what == "" {
+		what = "a shared indicator"
+	}
+	if joinStrength == AgentCaseJoinMedium {
+		return fmt.Sprintf("Joined with medium confidence, a suggested link an operator accepted: %s.", what)
+	}
+	return fmt.Sprintf("Joined on a strong indicator: %s.", what)
+}
+
+// AgentCaseMemberWhy is AgentCaseWhy naming the person who decided (an
+// operator's move or accepted suggestion; addedBy is agent_case_alert.added_by).
+func AgentCaseMemberWhy(joinStrength string, matched []string, addedBy string) string {
+	why := AgentCaseWhy(joinStrength, matched)
+	if (joinStrength == AgentCaseJoinManual || joinStrength == AgentCaseJoinMedium) && addedBy != "" && addedBy != agentCaseSystem {
+		why = strings.TrimSuffix(why, ".") + " (decided by " + addedBy + ")."
+	}
+	return why
+}
+
+// agentCaseMatchedWords puts matched indicators in words.
+func agentCaseMatchedWords(matched []string) string {
 	var parts []string
 	for _, m := range matched {
 		switch {
@@ -303,16 +367,32 @@ func AgentCaseWhy(joinStrength string, matched []string) string {
 			parts = append(parts, "the same source IP "+strings.TrimPrefix(m, agentCaseIndIP))
 		case strings.HasPrefix(m, agentCaseIndUA):
 			parts = append(parts, "the same user-agent family "+strings.TrimPrefix(m, agentCaseIndUA))
+		case strings.HasPrefix(m, agentCaseIndWorkload):
+			parts = append(parts, "the same workload")
+		case m == agentCaseIndOtherCredential:
+			parts = append(parts, "though from a different credential")
 		}
 	}
-	what := strings.Join(parts, ", ")
-	if what == "" {
-		what = "a shared indicator"
+	return strings.Join(parts, ", ")
+}
+
+// agentCaseManualTies is what an alert a person moves into caseID shares
+// with the case's other alerts (its strongest tie's indicators; none:
+// empty), so the membership records why it may belong (DECISION N3-3).
+func agentCaseManualTies(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseSignals, alertID uuid.UUID) ([]string, error) {
+	var members []agentCaseMemberSignals
+	if err := tx.Raw(`SELECT ca.case_id, a.id AS alert_id, a.identity_id, a.workload_ids, a.access_key_id, a.access_key_ids,
+	                         a.session_key, a.source_ip, a.source_ips, a.user_agent
+	                    FROM agent_case_alert ca
+	                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+	                   WHERE ca.workspace_id = ? AND ca.case_id = ? AND ca.alert_id <> ?`, ws, caseID, alertID).Scan(&members).Error; err != nil {
+		return nil, err
 	}
-	if joinStrength == AgentCaseJoinMedium {
-		return fmt.Sprintf("Joined with medium confidence, a suggested link an operator accepted: %s.", what)
+	ms := bestAgentCaseMatches(a, []agentCaseCandidate{{ID: caseID}}, members)
+	if len(ms) == 0 {
+		return []string{}, nil
 	}
-	return fmt.Sprintf("Joined on a strong indicator: %s.", what)
+	return ms[0].Matched, nil
 }
 
 // agentCaseMemberSignals is one member alert of a candidate case.

@@ -8,7 +8,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-27'
+    TemplateVersion: '2026-12-01'
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
@@ -453,6 +453,15 @@ Resources:
                 Action:
                   - tag:GetResources
                 Resource: '*'
+              # Event stream setup (template 2026-12-01, SPEC-authsec-iga-backend
+              # §5.4 item 5): whether the event stream's stack exists in each
+              # region and its status. Stack names, status and parameters
+              # only. SecurityAudit grants it too (DescribeStack*).
+              - Sid: StackStatusRead
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                Resource: '*'
 
         # ------------------------------------------------------------------
         # Explicit denies. SecurityAudit does not grant any of these, so this
@@ -533,7 +542,7 @@ Resources:
       RoleArn: !GetAtt AuthSecDiscoveryRole.Arn
       ExternalId: !Ref ExternalId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-11-27'
+      TemplateVersion: '2026-12-01'
 
 Outputs:
 
@@ -552,4 +561,4 @@ Outputs:
     Description: >-
       Report this to AuthSec support if a scan says a permission is missing. It
       identifies which set of read permissions this stack granted.
-    Value: '2026-11-27'
+    Value: '2026-12-01'

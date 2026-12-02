@@ -28,6 +28,17 @@ import (
 // existing one stays effective, so they do not close the door.
 // A bucket whose Block Public Access or policy status cannot be read is
 // recorded with its read errors and never reported public on a guess.
+//
+// DECISION N3-4 (PR #114 review §2): a refused or failed Block Public Access
+// read is UNKNOWN, never "off". Before, a refused account-level read left
+// every flag false, so a bucket the account setting protects was reported
+// public. Each door is now open, closed or unknown: closed when a setting
+// that was READ closes it (either level: AWS applies the most restrictive),
+// open only when both levels were read and neither closes it, unknown
+// otherwise (a level could not be read, or the policy status / ACL could not
+// be read). The verdict is "public" when a door is open, "unknown" when none
+// is open and one is unknown (with the reasons: the failed calls), else
+// "not_public". Only "public" sets EffectivePublic.
 
 // S3PublicReadActions are the discovery template's public-S3 reads beyond
 // s3:ListAllMyBuckets and s3:GetBucketPolicy (granted since 2026-10-07).
@@ -74,6 +85,9 @@ func NewS3PublicClients(cfg aws.Config) S3PublicClients {
 type PublicAccessBlock struct {
 	// Known: the setting was read (or AWS said there is none).
 	Known bool `json:"known"`
+	// ReadError is the failed call when the setting could not be read
+	// ("s3:GetAccountPublicAccessBlock AccessDenied"; N3-4).
+	ReadError string `json:"read_error,omitempty"`
 	// Configured: a setting exists (absent = every flag off).
 	Configured            bool `json:"configured"`
 	BlockPublicAcls       bool `json:"block_public_acls"`
@@ -108,7 +122,18 @@ type BucketPublicPosture struct {
 	// "read" otherwise ("" when not public).
 	Access     string   `json:"access"`
 	ReadErrors []string `json:"read_errors"`
+	// Verdict is public, not_public or unknown (DECISION N3-4);
+	// UnknownReasons say what could not be read when it is unknown.
+	Verdict        string   `json:"verdict"`
+	UnknownReasons []string `json:"unknown_reasons"`
 }
+
+// Bucket public verdicts (DECISION N3-4).
+const (
+	BucketPublic    = "public"
+	BucketNotPublic = "not_public"
+	BucketUnknown   = "unknown"
+)
 
 // S3PublicInventory is one account's buckets.
 type S3PublicInventory struct {
@@ -223,7 +248,8 @@ func callCode(call string, err error) string {
 
 func readAccountBlock(ctx context.Context, account string, api S3ControlPublicAPI, cov *SurfaceCoverage) PublicAccessBlock {
 	if api == nil {
-		return PublicAccessBlock{}
+		// Never read: unknown, not off (N3-4).
+		return PublicAccessBlock{ReadError: "s3:GetAccountPublicAccessBlock not called (no client)"}
 	}
 	out, err := api.GetPublicAccessBlock(ctx, &s3control.GetPublicAccessBlockInput{AccountId: aws.String(account)})
 	if err != nil {
@@ -236,7 +262,8 @@ func readAccountBlock(ctx context.Context, account string, api S3ControlPublicAP
 			// work. Partial, with the call named.
 			cov.State = CoveragePartial
 		}
-		return PublicAccessBlock{}
+		// Unknown, never "off" (N3-4): the failed call is the reason.
+		return PublicAccessBlock{ReadError: callCode("s3:GetAccountPublicAccessBlock", err)}
 	}
 	pb := PublicAccessBlock{Known: true}
 	if c := out.PublicAccessBlockConfiguration; c != nil {
@@ -269,7 +296,9 @@ func readBucketPosture(ctx context.Context, api S3PublicAPI, p *BucketPublicPost
 		if apiCode(err) == "NoSuchPublicAccessBlockConfiguration" {
 			p.Bucket = PublicAccessBlock{Known: true}
 		} else {
-			p.ReadErrors = append(p.ReadErrors, callCode("s3:GetBucketPublicAccessBlock", err))
+			code := callCode("s3:GetBucketPublicAccessBlock", err)
+			p.Bucket = PublicAccessBlock{ReadError: code}
+			p.ReadErrors = append(p.ReadErrors, code)
 		}
 	} else {
 		p.Bucket = BucketBlockFrom(out.PublicAccessBlockConfiguration)
@@ -388,11 +417,68 @@ func principalIsEveryone(v any) bool {
 // publicWriteVerbs mark an action that changes or removes bucket content.
 var publicWriteVerbs = []string{"Put", "Delete", "Restore", "Abort", "Create", "Replicate"}
 
-// EvaluateBucketPublic sets the effective verdict (DECISION C6-4).
+// blockUnread names the Block Public Access levels that could not be read.
+func blockUnread(p *BucketPublicPosture) []string {
+	var out []string
+	for _, b := range []struct {
+		level string
+		pb    PublicAccessBlock
+	}{{"account", p.Account}, {"bucket", p.Bucket}} {
+		if b.pb.Known {
+			continue
+		}
+		why := b.pb.ReadError
+		if why == "" {
+			why = "not read"
+		}
+		out = append(out, "the "+b.level+" Block Public Access setting could not be read ("+why+")")
+	}
+	return out
+}
+
+// EvaluateBucketPublic sets the effective verdict (DECISIONS C6-4, N3-4).
 func EvaluateBucketPublic(p *BucketPublicPosture) {
-	p.EffectivePublic, p.PublicVia, p.Access = false, []string{}, ""
-	restrict := p.Account.RestrictPublicBuckets || p.Bucket.RestrictPublicBuckets
-	ignoreACL := p.Account.IgnorePublicAcls || p.Bucket.IgnorePublicAcls
+	p.EffectivePublic, p.PublicVia, p.Access, p.Verdict, p.UnknownReasons = false, []string{}, "", BucketNotPublic, []string{}
+	// A flag of a level that was not read is false here; only a READ flag
+	// closes a door (the most restrictive of the two levels applies).
+	restrict := (p.Account.Known && p.Account.RestrictPublicBuckets) || (p.Bucket.Known && p.Bucket.RestrictPublicBuckets)
+	ignoreACL := (p.Account.Known && p.Account.IgnorePublicAcls) || (p.Bucket.Known && p.Bucket.IgnorePublicAcls)
+	unread := blockUnread(p)
+	unknown := map[string]bool{}
+	// The policy door.
+	switch {
+	case restrict:
+	case p.PolicyPublic == nil:
+		unknown["the bucket policy status could not be read"] = true
+	case *p.PolicyPublic && len(unread) > 0:
+		for _, u := range unread {
+			unknown[u] = true
+		}
+	}
+	// The ACL door.
+	switch {
+	case ignoreACL:
+	case !p.ACLKnown:
+		unknown["the bucket ACL could not be read"] = true
+	case (p.ACLPublicRead || p.ACLPublicWrite) && len(unread) > 0:
+		for _, u := range unread {
+			unknown[u] = true
+		}
+	}
+	defer func() {
+		if !p.EffectivePublic && len(unknown) > 0 {
+			p.Verdict = BucketUnknown
+			for r := range unknown {
+				p.UnknownReasons = append(p.UnknownReasons, r)
+			}
+			sort.Strings(p.UnknownReasons)
+		}
+	}()
+	if len(unread) > 0 {
+		// A level was not read: no door is open on a guess (it is closed
+		// by a read flag, or unknown above).
+		restrict, ignoreACL = true, true
+	}
 	write := false
 	if p.PolicyPublic != nil && *p.PolicyPublic && !restrict {
 		p.PublicVia = append(p.PublicVia, "policy")
@@ -418,6 +504,7 @@ func EvaluateBucketPublic(p *BucketPublicPosture) {
 	}
 	if len(p.PublicVia) > 0 {
 		p.EffectivePublic = true
+		p.Verdict = BucketPublic
 		p.Access = "read"
 		if write {
 			p.Access = "write"

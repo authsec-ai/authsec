@@ -141,7 +141,9 @@ func (s *AgentRuntimeIngestService) Setup(ctx context.Context, ws, connectorID u
 	if err != nil {
 		return EventStreamSetup{}, err
 	}
-	return buildEventStreamSetup(conn, scan, graph, graphSchema, view, delivery), nil
+	setup := buildEventStreamSetup(conn, scan, graph, graphSchema, view, delivery)
+	// Stack launched from CloudFormation (DECISION F4-12).
+	return withStackReads(setup, view, delivery, readEventStreamStacks(ctx, ws, connectorID, view, delivery)), nil
 }
 
 func setupStr(s string) *string {
