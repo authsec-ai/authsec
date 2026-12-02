@@ -12,17 +12,20 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/authsec-ai/authsec/clients"
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/handlers"
+	"github.com/authsec-ai/authsec/internal/azure"
 	"github.com/authsec-ai/authsec/internal/clients/icp"
 	"github.com/authsec-ai/authsec/internal/migration"
 	session "github.com/authsec-ai/authsec/internal/session"
@@ -54,6 +57,18 @@ import (
 func main() {
 	// Load .env file if present (optional, for development)
 	godotenv.Load()
+	// Local-only overlay, git-ignored (.git/info/exclude): secrets and
+	// Docker-vs-host overrides that must never land in the tracked .env. It
+	// overrides the environment, so it is never read in production, where a
+	// stray copy in the working directory would replace the deployment's own
+	// settings and secrets.
+	if _, err := os.Stat(".env.azure.local"); err == nil {
+		if strings.EqualFold(os.Getenv("ENVIRONMENT"), "production") {
+			log.Printf("[config] ignoring .env.azure.local: ENVIRONMENT is production")
+		} else {
+			godotenv.Overload(".env.azure.local")
+		}
+	}
 
 	// ─────────────────────────────────────────────────────────
 	// Phase 1: user-flow initialisation
@@ -101,9 +116,17 @@ func main() {
 
 	}
 
+	// MFA secrets were encrypted with a hardcoded key until the key's env var
+	// name was fixed (AS-020); move them to the configured key. Decryption
+	// still falls back to the legacy key, so a failure here locks no one out.
+	if _, err := services.RotateLegacyMFACiphertexts(config.Database.DB); err != nil {
+		log.Printf("WARN: MFA key rotation incomplete: %v", err)
+	}
+
 	// Phase 6: tenants table dropped — workspace is the only identity table.
 	{
 		var workspaces int64
+		// TENANT-EXEMPT: startup log line counting the tenant registry
 		_ = config.Database.DB.QueryRow("SELECT count(*) FROM workspaces").Scan(&workspaces)
 		log.Printf("[migration:phase6] workspaces=%d", workspaces)
 	}
@@ -154,7 +177,7 @@ func main() {
 	// ExternalId stored there. Without it the worker would claim runs it cannot
 	// execute and fail them, which is worse than not starting: say so once and
 	// leave the runs queued for a replica that is configured.
-	// IGA_GRAPH_PROJECTION (SPEC-iga-phase2-graph.md §2.8): ONE switch, read
+	// the graph pipeline (SPEC-iga-phase2-graph.md §2.8): ONE switch, read
 	// ONCE, default off. Off is Phase 1 exactly -- no barrier, no projection
 	// job, no Phase 2 SQL -- and supported at any schema, which is what makes
 	// rolling back to 0e75ad7 and turning the graph on later safe.
@@ -166,36 +189,45 @@ func main() {
 	// projector, which also runs RecoverStalled on its ticker -- without it the
 	// first scan in every workspace queued a job nobody would claim, and no
 	// scan could run there again.
-	graphGate := services.GraphProjectionGateFromEnv()
+	graphGate := services.DefaultGraphProjectionGate()
 	services.SetGraphProjection(graphGate)
-	if graphGate.Enabled() {
-		go graphGate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second, func() {
-			go services.NewDefaultProjectionService(config.DB).Run(context.Background(), 10*time.Second)
-		})
-	} else {
-		log.Printf("[graph] %s is off: Phase 1 scanning, no projection", services.GraphProjectionEnv)
-	}
+	services.InstallAgentRuntimeResolver(config.DB) // agentruntime.SubjectResolver for detections and containment
+	services.InstallAgentRuntimeGraph()             // agent_runtime on the graph's AWS identity and workload nodes
+	go graphGate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second, func() {
+		go services.NewDefaultProjectionService(config.DB).Run(context.Background(), 10*time.Second)
+	})
 
-	// IGA_POLICY (SPEC-iga-phase3-policy.md §4.3, T3.02): the Phase 3 policy
-	// product. ONE switch, read ONCE, default off. On requires
-	// IGA_GRAPH_PROJECTION=on (read live from the graph gate) and the Phase 3
-	// schema (047-056) verified by relation, retried on error and never cached
-	// as an answer. FAIL CLOSED: until all of that holds, every
-	// /api/iga/v1/policy route answers 503 policy_unavailable and
-	// /capabilities says why. Legacy agent-policy routes and workers are not
-	// gated by it.
-	policyGate := services.PolicyGateFromEnv(services.GraphProjection)
+	// Phase 3 policy (SPEC-iga-phase3-policy.md §4.3, T3.02) and its R1b, R2
+	// and R3 parts are always on. Each serves once the graph gate is verified
+	// (read live) and its own schema verifies -- 047-059 for policy, 060 for
+	// R1b, 061 for R2, 062 for R3 -- retried on error and never cached as an
+	// answer. FAIL CLOSED: until then its routes answer 503 and /capabilities
+	// says why, and a database missing a later migration never takes an
+	// earlier part down. The R3 sweeper (hold expiry, reservation release and
+	// settlement, argument retention) starts once 062 verifies.
+	policyGate := services.DefaultPolicyGate(services.GraphProjection)
 	services.SetPolicyGate(policyGate)
-	// The policy job worker (§8.1, T3.08) starts only when IGA_POLICY=on AND
-	// the Phase 3 schema has verified: it is started from VerifyUntilReady's
-	// ready hook, never before. It also claims nothing while the gate reads
-	// unavailable (graph gate off, read live). Stopped gracefully on shutdown.
+	r1bGate := services.DefaultPolicyR1BGate()
+	services.SetPolicyR1BGate(r1bGate)
+	go r1bGate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second)
+	r2Gate := services.DefaultPolicyR2Gate()
+	services.SetPolicyR2Gate(r2Gate)
+	go r2Gate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second)
+	r3Gate := services.DefaultPolicyR3Gate()
+	services.SetPolicyR3Gate(r3Gate)
+	go r3Gate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second, func() {
+		go services.RunR3Sweeper(context.Background(), config.DB, time.Minute)
+	})
+	// The policy job worker (§8.1, T3.08) starts once the Phase 3 schema has
+	// verified: it is started from VerifyUntilReady's ready hook, never
+	// before. It also claims nothing while the gate reads unavailable (graph
+	// gate not verified, read live). Stopped gracefully on shutdown.
 	policyWorkerCtx, stopPolicyWorker := context.WithCancel(context.Background())
 	defer stopPolicyWorker()
 	policyWorkerDone := make(chan (<-chan struct{}), 1)
-	if policyGate.Enabled() {
+	{
 		if state, reason, _ := policyGate.Status(); state != services.PolicyOn {
-			log.Printf("[policy] %s=on, not yet available: %s", services.PolicyEnv, reason)
+			log.Printf("[policy] not yet available: %s", reason)
 		}
 		go policyGate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second, func() {
 			// Owner review hooks, notification channels (055 + Vault) and the
@@ -227,7 +259,18 @@ func main() {
 					log.Printf("[slack] Slack app not enabled: %s", reason)
 				}
 			}
+			// Ownership (decision 2026-10-13): the workspace admin owns
+			// everything -- no owner reviews, owner notices or missing_owner findings.
+			services.SetGovOwnershipMode(services.GovOwnershipAdmin)
 			services.InstallGovPolicyStartup(config.DB, policyVault, os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN"), slackApp)
+			// R3 brokered sessions (DECISION R3-12): the connector ExternalId
+			// comes from Vault and STS is called with AuthSec's ambient AWS
+			// identity. Installed when Vault is configured; otherwise
+			// policy.brokered_sessions is false and the route answers 503
+			// broker_unavailable. UNVERIFIED against AWS.
+			if policyVault != nil {
+				services.SetRuntimeBrokerDeps(services.LiveRuntimeBrokerDeps(services.NewAWSOnboardingService(config.DB, policyVault)))
+			}
 			// T3.17: IaC (PR) and export delivery adapters, when Vault holds
 			// the GitHub App key and connector credentials. Installed in EVERY
 			// process that serves the policy routes, before the worker check:
@@ -247,7 +290,7 @@ func main() {
 				log.Printf("[policy] policy job worker not started: AUTHSEC_DISABLE_POLICY_WORKER=true")
 				return
 			}
-			log.Printf("[policy] %s=on and the Phase 3 schema verified: starting the policy job worker", services.PolicyEnv)
+			log.Printf("[policy] Phase 3 schema verified: starting the policy job worker")
 			// T3.16: deployments need AWS access (discovery + enforcement
 			// roles) and the binding gate; without Vault the deploy jobs wait.
 			if va, vt := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN"); va != "" && vt != "" {
@@ -261,23 +304,11 @@ func main() {
 			}
 			policyWorkerDone <- services.StartDefaultPolicyJobWorker(policyWorkerCtx, config.DB)
 		})
-	} else {
-		log.Printf("[policy] %s is off: /api/iga/v1/policy answers 503 policy_unavailable; legacy agent policies unaffected", services.PolicyEnv)
-		log.Printf("[policy] policy job worker not started: %s is off", services.PolicyEnv)
 	}
 
-	// IGA_LEGACY_AGENT_POLICY (disposition plan §3.2): read ONCE, default on.
-	// Off stops this process starting the two legacy agent-policy workers
-	// (started below, with the other governance workers) and nothing else.
-	// Installed before the routes are mounted: the legacy compatibility routes
-	// consult it.
-	legacyAgentPolicyGate := services.LegacyAgentPolicyGateFromEnv()
-	services.SetLegacyAgentPolicyGate(legacyAgentPolicyGate)
-	if w := legacyAgentPolicyGate.Warning(); w != "" {
-		log.Printf("WARNING: [legacy-agent-policy] %s", w)
-	}
-	log.Print(legacyAgentPolicyGate.Decision())
-
+	services.RegisterAgentEvidenceSink(config.DB)      // SecOps W1: every event of a connected account, first
+	services.RegisterAgentLiveSink(config.DB)          // agent runtime: live AI-workload evidence; before the alert and verify sinks
+	services.RegisterAgentContainVerifySink(config.DB) // agent runtime P3: behavioural verification of containments
 	if os.Getenv("AUTHSEC_DISABLE_AWS_SCAN_WORKER") != "true" {
 		vaultAddr, vaultToken := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN")
 		if vaultAddr == "" || vaultToken == "" {
@@ -288,8 +319,95 @@ func main() {
 			awsSvc := services.NewAWSOnboardingService(config.DB, vc)
 			go services.NewAWSScanWorker(config.DB, awsSvc).WithGraphProjection(graphGate).
 				Run(context.Background())
+
+			// Automatic rescans: queues scheduled scans for connectors whose
+			// administrator turned Auto-scan on (stored in the database; every
+			// connection starts off). It only queues work, the worker above runs
+			// it, and it needs no environment switch.
+			go services.NewAWSScanScheduler(config.DB).Run(context.Background())
+
+			// SecOps W1: trail-bucket backfills (asked for, and the windows a
+			// silent event stream missed), read with the connector's role.
+			go services.RunAgentTrailBackfillWorker(context.Background(), config.DB, services.AWSTrailLocator(awsSvc))
 		}
 	}
+
+	// Agent runtime alerts (SPEC-agent-runtime-visibility.md §5.7): the
+	// "agent_alerts" event sink (detections D1-D8 and SecOps C4's R-* rules,
+	// for every principal, on events the poller and the stream dispatch), and
+	// the SIEM delivery / retention worker.
+	services.InstallAgentRuntimeAlerts(config.DB)
+	services.InstallAgentRuntimeActivity(config.DB) // agent runtime P4: the "agent_activity" sink and activity retention
+	go services.RunAgentRuntimeAlertWorker(context.Background(), config.DB)
+	// SecOps C4: AWS's published IP ranges for R-OFF-AWS-ROLE-CREDS, loaded
+	// daily (AUTHSEC_DISABLE_AWS_RANGES_REFRESH=true turns it off).
+	go services.RunAWSRangesWorker(context.Background())
+	// SecOps W1: source heartbeats and COV-01, capability states, evidence
+	// retention (AUTHSEC_DISABLE_AGENT_COVERAGE_WORKER=true turns it off).
+	go services.RunAgentCoverageWorker(context.Background(), config.DB)
+	// Agent runtime cases (W3): places alerts the sink left out of a case and
+	// backfills alerts raised before migration 186.
+	go services.RunAgentCaseClusterWorker(context.Background(), config.DB)
+	// Asks (W4): escalation of due asks every minute
+	// (AUTHSEC_DISABLE_ASK_ESCALATION=true turns it off) and the ticketing /
+	// paging sync (AUTHSEC_DISABLE_ASK_EXTERNAL_SYNC=true), leader-locked;
+	// integration secrets in Vault.
+	services.InstallAgentAsks()
+	go services.RunAgentAskEscalationWorker(context.Background(), config.DB)
+	go services.RunAgentAskExternalWorker(context.Background(), config.DB)
+	// History snapshots (SPEC-secops-backend-upgrade.md W9): daily snapshots
+	// and snapshot retention, leader-locked (AUTHSEC_DISABLE_SNAPSHOTS=true
+	// turns it off on a replica).
+	go services.RunHistorySnapshotWorker(context.Background(), config.DB)
+
+	// Model provider usage (SPEC-agent-runtime-provider-usage.md): opt-in per
+	// workspace; the Vault client for admin keys, and the hourly sync worker
+	// (AUTHSEC_DISABLE_MODEL_PROVIDER_SYNC=true turns it off).
+	services.InstallModelProviders()
+	go services.RunModelProviderSyncWorker(context.Background(), config.DB)
+	// W6: per-minute provider usage and the usage reconciliation every 5
+	// minutes (USAGE-02 outside use, USAGE-03 bypass;
+	// AUTHSEC_DISABLE_USAGE_RECONCILE=true turns it off), and the expiry of
+	// held gateway calls (AUTHSEC_DISABLE_GATEWAY_HOLD_SWEEP=true).
+	go services.RunUsageReconcileWorker(context.Background(), config.DB)
+	go services.RunGatewayHoldSweeper(context.Background(), config.DB)
+	// One agent id (W7): link sweep, deleted-at-source, stale agents and
+	// overdue keys, every 15 minutes per workspace
+	// (AUTHSEC_DISABLE_AGENT_IDENTITY_SWEEP=true turns it off).
+	go services.RunAgentIdentityWorker(context.Background(), config.DB)
+	// Remediation (W8): the Vault client for remediation ExternalIds, the
+	// live AWS access, and the worker (deferred key deactivations, pull
+	// request sync, proof refresh; AUTHSEC_DISABLE_REMEDIATION_WORKER=true
+	// turns it off).
+	services.InstallRemediation(config.DB)
+	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Exposures (track c6): Cognito and public-S3 reads through each
+	// connector's discovery role every 6 h (or on request), and the
+	// evaluation of every exposure kind
+	// (AUTHSEC_DISABLE_EXPOSURE_WORKER=true stops the worker on a replica).
+	services.InstallExposures(config.DB)
+	go services.RunExposureWorker(context.Background(), config.DB)
+	// SecOps cross-workstream hooks (secops_wiring.go): remediation and gateway
+	// hold asks (W4), gateway rule removal on retire (W6), case evidence pins (W1).
+	services.InstallSecOpsWiring(config.DB)
+	// Second-person rule (W5): every 15 minutes, one governance.review_overdue
+	// event and operator alert per break-glass change whose review is overdue
+	// (AUTHSEC_DISABLE_BREAKGLASS_REVIEW_WORKER=true turns it off).
+	go services.RunBreakGlassReviewWorker(context.Background(), config.DB)
+
+	// Azure scheduled discovery: re-verifies and rediscovers every connected
+	// Entra tenant whose last pass is older than AZURE_DISCOVERY_INTERVAL
+	// (default 12h; "0" turns it off). Safe on every replica: each pass is a
+	// cloud_scan_run, and the live-run index admits one per connector.
+	var azureVault vault.VaultClient
+	if va, vt := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN"); va != "" && vt != "" {
+		azureVault, _ = vault.NewClient(va, vt)
+	}
+	azureSvc := services.NewAzureOnboardingService(config.DB, config.GetRedisClient(), azure.AppConfigFromEnv(), azureVault)
+	// Access policies on Azure resources write role assignments with the same
+	// app (144).
+	services.SetAzureAccessDeps(azureSvc.AccessDeps())
+	go azureSvc.RunScheduler(context.Background(), services.AzureDiscoveryIntervalFromEnv())
 
 	// AWS Quick Create callback worker: drains the SQS queue that every
 	// regional callback topic delivers to, and connects the account a stack
@@ -416,6 +534,11 @@ func main() {
 	// ─────────────────────────────────────────────────────────
 
 	r := gin.New()
+	// Client addresses come from forwarding headers only via TRUSTED_PROXIES
+	// (AS-034); by default the TCP peer is the client.
+	if err := middlewares.ConfigureTrustedProxies(r); err != nil {
+		log.Fatalf("invalid TRUSTED_PROXIES: %v", err)
+	}
 	// CIMD-registered OAuth clients carry their metadata URL as the public
 	// client_id (services/oauth_as_service.go:850). URL-encoded slashes in
 	// path params must survive routing, otherwise DELETE
@@ -439,8 +562,11 @@ func main() {
 	// exclude /authsec/metrics from compression so Prometheus can scrape it
 	r.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{"/authsec/metrics"})))
 
-	// Prometheus metrics endpoint
-	r.GET("/authsec/metrics", gin.WrapH(promhttp.Handler()))
+	// Prometheus metrics (AS-075): never public. METRICS_ADDR serves them on a
+	// separate listener (e.g. 127.0.0.1:9100, or a cluster-internal port);
+	// METRICS_TOKEN mounts /authsec/metrics on the main port behind a bearer
+	// token. With neither, the metrics are not exposed.
+	metricsSrv := mountMetrics(r)
 
 	// favicon.ico — browsers automatically request this for every HTML page,
 	// including backend-served pages like /authsec/hmgr/consent. Return 204
@@ -482,6 +608,10 @@ func main() {
 		tokens.InitNativeKeys(nil)
 		log.Printf("[NATIVE_KEYS] Vault not configured — using ephemeral native signing keyset")
 	}
+	// Production never runs on keys that die with the process (AS-036).
+	if err := tokens.NativeKeys().CheckDurable(os.Getenv("ENVIRONMENT")); err != nil {
+		log.Fatalf("[NATIVE_KEYS] refusing to start: %v", err)
+	}
 
 	// All routes (user-flow + webauthn + spire identity)
 	routes.SetupRoutes(r, webAuthnHandler, adminWebAuthnHandler, endUserWebAuthnHandler, spireDeps)
@@ -490,16 +620,11 @@ func main() {
 	// Phase 4: background workers
 	// ─────────────────────────────────────────────────────────
 
-	// Audit log cleanup (runs daily, removes events older than 90 days)
-	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := auditLogger.CleanupOldEvents(90 * 24 * time.Hour); err != nil {
-				monitoring.GetLogger().WithError(err).Error("Failed to cleanup old audit events")
-			}
-		}
-	}()
+	// Audit governance (F7 / P18, AS-177): daily chain anchors and the
+	// retention purge per workspace and record class (sparing legal holds),
+	// the hourly operator baseline, and the replay of audit write failures.
+	// Replaces the daily DELETE of every workspace's events older than 90 days.
+	services.InstallAuditGovernance(config.DB)
 
 	// Auth request context + PKCE verifier cleanup (expired entries, runs every 10 minutes)
 	go func() {
@@ -588,32 +713,6 @@ func main() {
 		jmlWorker.Start()
 		log.Printf("governance JML reconcile worker started (interval=5m)")
 
-		// Agent policy, on a timer. Until this existed, everything the policy
-		// reconciler does — narrowing a role, lapsing a grant at its expiry,
-		// planning a containment — happened only when somebody POSTed to the
-		// reconcile endpoint. A policy is a standing instruction, and a standing
-		// instruction that needs a button pressed is a reminder.
-		//
-		// Five minutes: the same cadence as JML, and the actions are the same
-		// shape. It only ever narrows or removes (PG-5), so a failure fails toward
-		// less access.
-		//
-		// Pre-deadline warnings, scheduled on a lead of days and delivered here.
-		// Runs at five minutes rather than hourly because the DELIVERY half also
-		// retries: an SMTP blip should cost minutes, not a whole warning.
-		//
-		// A failed warning NEVER blocks the action it warns about — blocking would
-		// let an SMTP outage quietly turn every destructive policy into a no-op,
-		// which is the failure this exists to prevent. It is recorded instead, and
-		// the action executes as a governance exception.
-		//
-		// Both are the legacy agent-policy stack, so both start only while
-		// IGA_LEGACY_AGENT_POLICY is on (read above). ExpiryWorker and the lease
-		// reaper are shared runtime infrastructure and start regardless.
-		for _, name := range services.StartLegacyAgentPolicyWorkers(legacyAgentPolicyGate,
-			services.NewLegacyAgentPolicyWorkers(config.DB)) {
-			log.Printf("legacy agent policy worker started: %s (interval=5m)", name)
-		}
 	}
 
 	// ─────────────────────────────────────────────────────────
@@ -664,10 +763,45 @@ func main() {
 	default:
 	}
 
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(ctx)
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced shutdown: %v", err)
 	}
 	log.Println("Server exited cleanly")
+}
+
+// mountMetrics exposes the Prometheus handler without making it public: on
+// its own listener when METRICS_ADDR is set (returned for shutdown), and/or
+// on the main router behind "Authorization: Bearer $METRICS_TOKEN".
+func mountMetrics(r *gin.Engine) *http.Server {
+	if token := os.Getenv("METRICS_TOKEN"); token != "" {
+		want := []byte("Bearer " + token)
+		h := promhttp.Handler()
+		r.GET("/authsec/metrics", func(c *gin.Context) {
+			if subtle.ConstantTimeCompare([]byte(c.GetHeader("Authorization")), want) != 1 {
+				c.AbortWithStatus(http.StatusUnauthorized)
+				return
+			}
+			h.ServeHTTP(c.Writer, c.Request)
+		})
+	}
+	addr := os.Getenv("METRICS_ADDR")
+	if addr == "" {
+		return nil
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/authsec/metrics", promhttp.Handler())
+	ms := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		if err := ms.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("metrics listener on %s stopped: %v", addr, err)
+		}
+	}()
+	log.Printf("Prometheus metrics served on %s/metrics", addr)
+	return ms
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

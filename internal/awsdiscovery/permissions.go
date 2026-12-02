@@ -92,9 +92,22 @@ func AdditionalPermissions() []Permission {
 		},
 		{
 			Surface: "bedrock-agents",
-			Actions: []string{"bedrock:ListAgents", "bedrock:GetAgent"},
-			Why: "Discovers AWS-native managed agents and the execution role each " +
-				"one runs as. Agent instructions and prompt text are never read.",
+			Actions: []string{
+				"bedrock:ListAgents",
+				"bedrock:GetAgent",
+				"bedrock:ListAgentActionGroups",
+				"bedrock:GetAgentActionGroup",
+				"bedrock:ListAgentKnowledgeBases",
+				"bedrock:GetKnowledgeBase",
+				"bedrock:ListDataSources",
+				"bedrock:GetDataSource",
+			},
+			Why: "Discovers AWS-native managed agents, the execution role each " +
+				"one runs as, the tools it can call (action groups: the Lambda " +
+				"each runs, the schema's source kind and function names) and the " +
+				"knowledge bases it reads (name, storage type, data source " +
+				"kinds). Agent instructions, prompt text and API schema bodies " +
+				"are never read.",
 			Redundant: true,
 		},
 		{
@@ -175,6 +188,56 @@ func AdditionalPermissions() []Permission {
 				"evidence that the move happened. Never stored as inventory; " +
 				"nothing is changed (template 2026-10-07).",
 		},
+		{
+			Surface: "dns-query-logs",
+			Actions: DNSQueryLogActions(),
+			Why: "Detects workloads that call a model provider (OpenAI, Anthropic, " +
+				"Google, Mistral...) directly, from Route 53 Resolver query logs " +
+				"(template 2026-11-05): which VPCs log their DNS queries and where, " +
+				"and for a CloudWatch Logs destination one Logs Insights query per " +
+				"log group that returns only lookups of model providers' API hosts, " +
+				"filtered inside the query -- no other DNS data is read. Logs " +
+				"Insights is charged per GB scanned: 24 hours on the first read, at " +
+				"most 7 days per log group per scan; a query no longer waited for " +
+				"is stopped. ec2:DescribeNetworkInterfaces maps a source address to " +
+				"the Lambda, ECS task or instance network interface holding it. " +
+				"StartQuery is scoped to this account's log groups.",
+		},
+		{
+			Surface: "resource-tags",
+			Actions: []string{"tag:GetResources"},
+			Why: "Finds the resources the customer marked as crown jewels with a " +
+				"tag (default authsec:crown-jewel=true; template 2026-11-27): one " +
+				"Resource Groups Tagging API listing per selected region, " +
+				"filtered by that tag. Tags only -- no resource content is read " +
+				"and nothing is tagged. SecurityAudit may already grant it.",
+			Redundant: true,
+		},
+		{
+			Surface: "exposures",
+			Actions: append(CognitoReadActions(), S3PublicReadActions()...),
+			Why: "Finds open doors before any attack (template 2026-11-27): Cognito " +
+				"user pools anyone may sign up to, identity pools that hand AWS " +
+				"credentials to guests and the IAM roles they hand out, and S3 " +
+				"buckets whose Block Public Access leaves a public policy or ACL " +
+				"effective. Settings only: no Cognito app client, user or S3 object " +
+				"is read.",
+		},
+	}
+}
+
+// DNSQueryLogActions are the DNS query-log reads (SPEC-agent-runtime-
+// visibility.md §11). The ECS task reads that resolve a task's network
+// interface (ecs:ListClusters, ListTasks, DescribeTasks) are granted under
+// MigrationEvidenceActions.
+func DNSQueryLogActions() []string {
+	return []string{
+		"route53resolver:ListResolverQueryLogConfigs",
+		"route53resolver:ListResolverQueryLogConfigAssociations",
+		"ec2:DescribeNetworkInterfaces",
+		"logs:StartQuery",
+		"logs:GetQueryResults",
+		"logs:StopQuery",
 	}
 }
 
@@ -242,6 +305,7 @@ func HardDenies() []Permission {
 				"secretsmanager:BatchGetSecretValue",
 				"ssm:GetParameter", "ssm:GetParameters",
 				"ssm:GetParametersByPath", "ssm:GetParameterHistory",
+				"cognito-idp:DescribeUserPoolClient",
 			},
 			Why: "AuthSec records the existence, age and last use of a secret. It " +
 				"never reads one.",

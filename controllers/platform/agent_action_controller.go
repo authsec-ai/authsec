@@ -1,11 +1,13 @@
 package platform
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/authsec-ai/authsec/services"
@@ -64,7 +66,7 @@ func (ctrl *AgentActionController) EvaluateAction(c *gin.Context) {
 		userEmail = email.(string)
 	}
 	workspaceIDStr := ""
-	if tid, exists := c.Get("workspace_id"); exists {
+	if tid, exists := middlewares.WorkspaceValue(c); exists {
 		workspaceIDStr = tid.(string)
 	}
 
@@ -115,7 +117,14 @@ func (ctrl *AgentActionController) PollActionStatus(c *gin.Context) {
 		return
 	}
 
-	resp, err := ctrl.actionService.PollActionStatus(actionReqID)
+	// Only a request of the caller's workspace is found (token's workspace).
+	workspaceID, err := tenancy.Workspace(c)
+	if err != nil {
+		c.JSON(tenancy.HTTPStatus(err), gin.H{"error": "workspace not resolved"})
+		return
+	}
+
+	resp, err := ctrl.actionService.PollActionStatus(workspaceID, actionReqID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to poll action status", "details": err.Error()})
 		return
@@ -138,12 +147,29 @@ func (ctrl *AgentActionController) PollActionStatus(c *gin.Context) {
 // @Success 200 {object} models.AgentActionRespondResponse "Response result"
 // @Failure 400 {object} map[string]string "Bad request"
 // @Failure 401 {object} map[string]string "Unauthorized"
+// @Failure 403 {object} map[string]string "Agent (SDK) token, or caller is neither the principal nor a governance:approve holder"
+// @Failure 404 {object} map[string]string "No such request in the caller's workspace"
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /uflow/agent/actions/respond [post]
 func (ctrl *AgentActionController) RespondToAction(c *gin.Context) {
+	// Only a person decides an agent's action: the agent's own (SDK) token,
+	// or a legacy token whose class cannot be known, is refused.
+	if !middlewares.IsInteractiveUserSession(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden",
+			"error_description": "An agent action is decided by a signed-in user, not with an agent (SDK) token."})
+		return
+	}
+
 	var req models.AgentActionRespondRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body", "details": err.Error()})
+		return
+	}
+
+	// The workspace comes from the verified token only.
+	workspaceID, err := tenancy.Workspace(c)
+	if err != nil {
+		c.JSON(tenancy.HTTPStatus(err), gin.H{"error": "workspace not resolved"})
 		return
 	}
 
@@ -152,26 +178,37 @@ func (ctrl *AgentActionController) RespondToAction(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
 		return
 	}
-	userID, _ := uuid.Parse(userIDStr)
-
-	workspaceIDStr, _ := c.Get("workspace_id")
-	workspaceID, _ := uuid.Parse(fmt.Sprintf("%v", workspaceIDStr))
+	userID, err := uuid.Parse(userIDStr)
+	if err != nil || userID == uuid.Nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
 
 	approverEmail := ""
 	if email, exists := c.Get("email"); exists {
-		approverEmail = email.(string)
+		approverEmail, _ = email.(string)
 	}
 
+	// req.BiometricVerified is accepted for compatibility and ignored: it is
+	// the client's assertion, never proof (the decision records false).
 	resp, err := ctrl.actionService.RespondToAction(
 		req.ActionReqID,
 		userID,
 		approverEmail,
 		req.Approved,
 		req.Reason,
-		req.BiometricVerified,
 		workspaceID,
 	)
-	if err != nil {
+	switch {
+	case errors.Is(err, services.ErrAgentActionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "not_found", "error_description": "Action request not found"})
+		return
+	case errors.Is(err, services.ErrAgentActionForbidden):
+		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden",
+			"error_description":    "Only the user the action is on behalf of, or a member holding governance:approve, may decide it.",
+			"required_permissions": []string{"governance:approve"}})
+		return
+	case err != nil:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to respond to action", "details": err.Error()})
 		return
 	}
@@ -185,7 +222,7 @@ func (ctrl *AgentActionController) RespondToAction(c *gin.Context) {
 		After: map[string]interface{}{
 			"decision":  decision,
 			"reason":    req.Reason,
-			"biometric": req.BiometricVerified,
+			"biometric": false, // client assertion not trusted
 		},
 	})
 
@@ -479,7 +516,7 @@ func (ctrl *AgentActionController) GetAuditLog(c *gin.Context) {
 // ========================================
 
 func (ctrl *AgentActionController) getWorkspaceID(c *gin.Context) uuid.UUID {
-	workspaceIDStr, exists := c.Get("workspace_id")
+	workspaceIDStr, exists := middlewares.WorkspaceValue(c)
 	if !exists {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "workspace_id not found"})
 		return uuid.Nil

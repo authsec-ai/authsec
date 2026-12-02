@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
+
+	"github.com/authsec-ai/authsec/internal/opsafety"
 )
 
 // SecurityHeadersMiddleware adds comprehensive security headers to all responses
@@ -97,10 +100,9 @@ func RequestIDMiddleware() gin.HandlerFunc {
 			}
 
 			logFields := logrus.Fields{
-				"url":         c.Request.URL.String(),
+				// Query strings carry codes, states and tokens; log the path only.
 				"method":      c.Request.Method,
 				"path":        path,
-				"query":       c.Request.URL.RawQuery,
 				"status_code": statusCode,
 				"workspace_id": c.GetHeader("X-Workspace-ID"),
 			}
@@ -179,46 +181,108 @@ func loopbackFormActionSources() []string {
 	}
 }
 
-// TimeoutMiddleware adds request timeout handling
+// TimeoutWriteGrace is how long the timeout middleware waits, after a
+// request's deadline, for the fenced handler to return before it answers 408
+// itself (DECISION L3-2).
+var TimeoutWriteGrace = 60 * time.Second
+
+// TimeoutMiddleware bounds a request's time without answering while its
+// handler keeps writing (review of PR #114 §1.5; DECISION L3-2 in
+// internal/opsafety). At the deadline the request is fenced: no new external
+// write may start, and its context is cancelled once no external write is in
+// flight. The handler's own answer then stands (typically an error from the
+// cancelled context). Only a handler that has not returned after
+// TimeoutWriteGrace gets the 408, and a handler that returned without
+// answering gets it too. Write recovery records a request that reached its
+// deadline as outcome_unknown.
 func TimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
 	return gin.HandlerFunc(func(c *gin.Context) {
-		// Create a channel to signal timeout
-		timeoutChan := make(chan struct{}, 1)
+		ctx, guard := opsafety.WithGuard(c.Request.Context())
+		c.Request = c.Request.WithContext(ctx)
 
-		// Start timeout timer
-		timer := time.AfterFunc(timeout, func() {
-			close(timeoutChan)
-		})
+		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 
 		// Create a done channel for the request
 		doneChan := make(chan struct{})
+		// panicChan carries a handler panic back to this goroutine. The chain
+		// runs on its own goroutine, where gin's Recovery cannot see a panic;
+		// left unrecovered it would take down the whole process.
+		panicChan := make(chan interface{}, 1)
 
 		go func() {
 			defer close(doneChan)
+			defer func() {
+				if p := recover(); p != nil {
+					// Log here: the stack is lost once the panic is re-raised,
+					// and nobody re-raises it if the request already timed out.
+					logrus.WithFields(logrus.Fields{
+						"panic": fmt.Sprint(p),
+						"stack": string(debug.Stack()),
+					}).Error("Handler panic")
+					panicChan <- p
+				}
+			}()
 			c.Next()
 		}()
 
+		finished := func() {
+			guard.Release()
+			// Re-raise a handler panic on the request goroutine so the
+			// Recovery middleware turns it into a 500.
+			select {
+			case p := <-panicChan:
+				panic(p)
+			default:
+			}
+		}
 		select {
 		case <-doneChan:
-			// Request completed normally
+			finished()
 			return
-		case <-timeoutChan:
-			// Request timed out
-			c.Abort()
-			c.JSON(http.StatusRequestTimeout, gin.H{
-				"error":      "Request timeout",
-				"message":    "The request took too long to process",
-				"request_id": c.GetString("request_id"),
-			})
-
-			logrus.WithFields(logrus.Fields{
-				"request_id": c.GetString("request_id"),
-				"method":     c.Request.Method,
-				"path":       c.Request.URL.Path,
-				"timeout":    timeout.String(),
-			}).Warn("Request timeout")
+		case <-timer.C:
 		}
+
+		// Deadline: fence the request, then wait for the handler.
+		guard.Expire()
+		logrus.WithFields(logrus.Fields{
+			"request_id": c.GetString("request_id"),
+			"method":     c.Request.Method,
+			"path":       c.Request.URL.Path,
+			"timeout":    timeout.String(),
+		}).Warn("Request timeout: fenced, waiting for the handler")
+		grace := time.NewTimer(TimeoutWriteGrace)
+		defer grace.Stop()
+		select {
+		case <-doneChan:
+			finished()
+			if !c.Writer.Written() {
+				c.AbortWithStatusJSON(http.StatusRequestTimeout, gin.H{
+					"error":      "Request timeout",
+					"message":    "The request took too long to process",
+					"request_id": c.GetString("request_id"),
+				})
+			}
+			return
+		case <-grace.C:
+		}
+		// The handler ignores its context: answer 408 (it can start no new
+		// external write; write recovery records the outcome as unknown),
+		// unless it already answered (it is still finishing after that).
+		if c.Writer.Written() {
+			return
+		}
+		c.Abort()
+		c.JSON(http.StatusRequestTimeout, gin.H{
+			"error":      "Request timeout",
+			"message":    "The request took too long to process",
+			"request_id": c.GetString("request_id"),
+		})
+		logrus.WithFields(logrus.Fields{
+			"request_id": c.GetString("request_id"),
+			"method":     c.Request.Method,
+			"path":       c.Request.URL.Path,
+		}).Warn("Request timeout: the handler did not return within the grace")
 	})
 }
 

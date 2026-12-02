@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -92,11 +93,28 @@ type Workload struct {
 	// rather than as variables (lambdaEnvVarsUnread): no names were read, so
 	// an empty EnvVarNames is unknown, not "none".
 	EnvVarsUnread bool
+	// VPCSubnetIDs and VPCSecurityGroupIDs are a Lambda's VPC settings
+	// (sorted). Lambda shares one network interface across the functions with
+	// the same subnet and security-group combination, so DNS attribution needs
+	// them to know which functions an interface can stand for.
+	VPCSubnetIDs        []string
+	VPCSecurityGroupIDs []string
 	// FoundationModel is Bedrock only: the model the agent invokes. Part of the
 	// workload's identity in a way a Lambda's runtime version is not -- it is
 	// what the agent thinks with.
 	FoundationModel string
 	Status          string
+
+	// The running version, for agent instances (SPEC-secops W7, P12):
+	// ArtifactDigest is what was deployed (a Lambda's CodeSha256, a container
+	// image digest or reference), ArtifactVersion the provider's version label
+	// (a Lambda version, a task definition revision, an AgentCore runtime
+	// version, a Bedrock agent version) and Deployer the principal the
+	// provider says registered it (ECS registeredBy). Empty when the provider
+	// does not say.
+	ArtifactDigest  string
+	ArtifactVersion string
+	Deployer        string
 
 	// SourceAPI is the call that actually produced this row's data, so its
 	// evidence never names a call that did not return it: bedrock:GetAgent
@@ -117,6 +135,12 @@ type Workload struct {
 	// failed, so an empty list is unknown rather than "no targets".
 	Targets           []GatewayTarget
 	TargetsIncomplete bool
+
+	// AgentConfig is a Bedrock agent's configuration and RuntimeConfig an
+	// AgentCore runtime's (SecOps C2, bedrock_config.go); nil for every other
+	// kind and when the detail call failed.
+	AgentConfig   *AgentConfig
+	RuntimeConfig *RuntimeConfig
 }
 
 // WorkloadARN returns nativeID when it is already an ARN, and otherwise the
@@ -200,14 +224,18 @@ func (r *WorkloadReader) LambdaFunctions(ctx context.Context) ([]Workload, error
 		}
 		for _, fn := range resp.Functions {
 			out = append(out, Workload{
-				RuntimeKind:   "lambda_function",
-				NativeID:      aws.ToString(fn.FunctionArn),
-				Name:          aws.ToString(fn.FunctionName),
-				RoleARN:       aws.ToString(fn.Role),
-				EnvVarNames:   lambdaEnvVarNames(fn.Environment),
-				EnvVarsUnread: lambdaEnvVarsUnread(fn.Environment),
-				Status:        string(fn.State),
-				SourceAPI:     "lambda:ListFunctions",
+				RuntimeKind:         "lambda_function",
+				NativeID:            aws.ToString(fn.FunctionArn),
+				Name:                aws.ToString(fn.FunctionName),
+				RoleARN:             aws.ToString(fn.Role),
+				EnvVarNames:         lambdaEnvVarNames(fn.Environment),
+				EnvVarsUnread:       lambdaEnvVarsUnread(fn.Environment),
+				Status:              string(fn.State),
+				VPCSubnetIDs:        lambdaVPCSubnets(fn.VpcConfig),
+				VPCSecurityGroupIDs: lambdaVPCSecurityGroups(fn.VpcConfig),
+				ArtifactDigest:      lambdaCodeDigest(fn.CodeSha256),
+				ArtifactVersion:     aws.ToString(fn.Version),
+				SourceAPI:           "lambda:ListFunctions",
 			})
 		}
 		if resp.NextMarker == nil || *resp.NextMarker == "" {
@@ -324,8 +352,39 @@ func (r *WorkloadReader) taskDefinitionDetail(ctx context.Context, arn string, d
 		RoleARN:          aws.ToString(td.TaskRoleArn),
 		ExecutionRoleARN: aws.ToString(td.ExecutionRoleArn),
 		Status:           string(td.Status),
+		ArtifactDigest:   ecsImageDigest(td.ContainerDefinitions),
+		ArtifactVersion:  fmt.Sprintf("%d", td.Revision),
+		Deployer:         aws.ToString(td.RegisteredBy),
 		SourceAPI:        "ecs:DescribeTaskDefinition",
 	}
+}
+
+// lambdaCodeDigest is a function's deployment package hash as Lambda reports
+// it (base64 SHA-256), prefixed so it never reads as a container digest.
+func lambdaCodeDigest(sha *string) string {
+	if v := aws.ToString(sha); v != "" {
+		return "lambda-sha256:" + v
+	}
+	return ""
+}
+
+// ecsImageDigest is the task definition's container images: each image's
+// digest when it was pinned by one (repo@sha256:...), else its reference,
+// sorted and joined, so the same images always give the same value.
+func ecsImageDigest(defs []ecstypes.ContainerDefinition) string {
+	var out []string
+	for _, d := range defs {
+		img := aws.ToString(d.Image)
+		if img == "" {
+			continue
+		}
+		if i := strings.Index(img, "@sha256:"); i >= 0 {
+			img = img[i+1:]
+		}
+		out = append(out, img)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
 }
 
 // taskDefinitionFamily reads the family out of a task definition ARN
@@ -455,4 +514,25 @@ func afterLastSlash(s string) string {
 		}
 	}
 	return s
+}
+
+// lambdaVPCSubnets is a function's VPC subnets, sorted; nil when it is not
+// attached to a VPC.
+func lambdaVPCSubnets(v *lambdatypes.VpcConfigResponse) []string {
+	if v == nil || len(v.SubnetIds) == 0 {
+		return nil
+	}
+	out := append([]string(nil), v.SubnetIds...)
+	sort.Strings(out)
+	return out
+}
+
+// lambdaVPCSecurityGroups is a function's VPC security groups, sorted.
+func lambdaVPCSecurityGroups(v *lambdatypes.VpcConfigResponse) []string {
+	if v == nil || len(v.SecurityGroupIds) == 0 {
+		return nil
+	}
+	out := append([]string(nil), v.SecurityGroupIds...)
+	sort.Strings(out)
+	return out
 }

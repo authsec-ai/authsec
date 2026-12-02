@@ -1,6 +1,8 @@
 package migration
 
 import (
+	"time"
+	"net"
 	"database/sql"
 	"fmt"
 	"os"
@@ -15,23 +17,32 @@ import (
 
 // ----- Test Configuration -----
 
-const (
-	testDBHost     = "localhost"
-	testDBPort     = "5432"
-	testDBUser     = "kloudone"
-	testDBPassword = "kloudone"
-	testDBSSLMode  = "disable"
-)
+// The server comes from the same DB_* variables the backend reads (Go CI sets
+// them for its postgres service). The role must be able to CREATE DATABASE:
+// the flow test makes and drops its own database. Without DB_USER the tests
+// that need a server skip, like every other DB-gated suite, instead of
+// guessing a role: a hard-coded one ("kloudone") failed every CI run.
+func testDBEnv(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
 
 func testDSN(dbName string) string {
 	return fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		testDBHost, testDBPort, testDBUser, testDBPassword, dbName, testDBSSLMode,
+		testDBEnv("DB_HOST", "localhost"), testDBEnv("DB_PORT", "5432"), os.Getenv("DB_USER"),
+		os.Getenv("DB_PASSWORD"), dbName, testDBEnv("DB_SSL_MODE", "disable"),
 	)
 }
 
 func connectTestDB(t *testing.T, dbName string) *sql.DB {
 	t.Helper()
+	if os.Getenv("DB_USER") == "" {
+		t.Skip("DB_USER not set: no Postgres role to run the migration flow with")
+	}
+	skipWithoutPostgres(t, testDBEnv("DB_HOST", "localhost"), testDBEnv("DB_PORT", "5432"))
 	db, err := sql.Open("postgres", testDSN(dbName))
 	require.NoError(t, err, "failed to open connection to %s", dbName)
 	require.NoError(t, db.Ping(), "failed to ping %s", dbName)
@@ -307,16 +318,15 @@ func TestMasterMigrations_Flow(t *testing.T) {
 
 	runner := NewMasterMigrationRunner(masterDir, db, nil)
 
-	err := runner.RunMigrations()
-	// Master permissions migrations may have known conflicts with base schema.
-	// We verify the schema is correct regardless.
-	if err != nil {
-		t.Logf("Master migrations had partial failures (expected for permissions migrations): %v", err)
-	}
+	// Every migration must apply on an empty database: the backend refuses to
+	// start when one fails (cmd/main.go), so a partial failure is a failure.
+	require.NoError(t, runner.RunMigrations(), "master migrations must apply cleanly on an empty database")
 
-	// Single master DB, workspace-only model: no `tenants` table.
+	// Single master DB, workspace-only model: no `tenants` table. (No
+	// `clients` either: OAuth clients are mcp_oauth_clients; production has
+	// no clients table. The check only ran once CI could reach Postgres.)
 	coreTables := []string{
-		"workspaces", "users", "roles", "permissions", "clients",
+		"workspaces", "users", "roles", "permissions", "mcp_oauth_clients",
 		"migration_logs", "role_bindings", "oauth_scopes",
 		"delegation_policies", "delegation_tokens",
 	}
@@ -336,4 +346,16 @@ func TestMasterMigrations_Flow(t *testing.T) {
 	require.NotNil(t, status)
 	assert.Equal(t, "master", status.DBType)
 	assert.Greater(t, status.LastMigration, 0)
+}
+
+
+// skipWithoutPostgres skips a DB-backed test when no Postgres is listening,
+// instead of failing the package (CI provides one on :5432).
+func skipWithoutPostgres(t *testing.T, host, port string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 500*time.Millisecond)
+	if err != nil {
+		t.Skipf("no Postgres at %s:%s: %v", host, port, err)
+	}
+	conn.Close()
 }

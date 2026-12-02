@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/authsec-ai/authsec/internal/safehttp"
 )
 
 // DefaultUserAgent is the webhook User-Agent (the legacy sender's).
@@ -19,6 +21,23 @@ const DefaultUserAgent = "authsec-governance"
 // same scheme the IGA webhook ingress verifies, so a customer who has
 // integrated one has integrated both.
 const SignatureHeader = "X-AuthSec-Signature"
+
+// TimestampHeader and DeliveryHeader are sent with a timestamped signature
+// (Message.Timestamp), as on the agent runtime SIEM webhook.
+const (
+	TimestampHeader = "X-AuthSec-Timestamp"
+	DeliveryHeader  = "X-AuthSec-Delivery"
+)
+
+// SignTimestamped is the SignatureHeader value of a timestamped delivery:
+// "sha256=" + hex(HMAC-SHA256(secret, timestamp + "." + body)).
+func SignTimestamped(secret, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
 
 // DefaultWebhookTimeout bounds one POST: a customer endpoint that hangs must
 // not hold the delivery worker.
@@ -34,7 +53,8 @@ func Sign(secret string, body []byte) string {
 // Webhook POSTs a JSON body to a customer endpoint, signed when a secret is
 // configured. Any non-2xx answer is a failure.
 type Webhook struct {
-	// Client is optional; nil means a client with DefaultWebhookTimeout.
+	// Client is optional; nil means an SSRF-safe client (internal/safehttp)
+	// with DefaultWebhookTimeout: the URL is customer-supplied (AS-042).
 	Client *http.Client
 }
 
@@ -51,7 +71,7 @@ func (w *Webhook) Send(ctx context.Context, m Message) error {
 		client = w.Client
 	}
 	if client == nil {
-		client = &http.Client{Timeout: DefaultWebhookTimeout}
+		client = safehttp.New(DefaultWebhookTimeout)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -66,7 +86,14 @@ func (w *Webhook) Send(ctx context.Context, m Message) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", ua)
-	if m.Secret != "" {
+	if m.DeliveryID != "" {
+		req.Header.Set(DeliveryHeader, m.DeliveryID)
+	}
+	switch {
+	case m.Secret != "" && m.Timestamp != "":
+		req.Header.Set(TimestampHeader, m.Timestamp)
+		req.Header.Set(SignatureHeader, SignTimestamped(m.Secret, m.Timestamp, m.Body))
+	case m.Secret != "":
 		req.Header.Set(SignatureHeader, Sign(m.Secret, m.Body))
 	}
 	resp, err := client.Do(req)

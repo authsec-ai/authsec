@@ -113,7 +113,7 @@ func newP3aLab(t *testing.T, name string) *p3aLab {
 	// Runs first (LIFO): the Phase 3 rows reference the members.
 	t.Cleanup(func() {
 		p3ePurge(t, l.db, l.ws)
-		l.db.Exec(`DELETE FROM audit_events WHERE workspace_id = ?`, l.ws.String())
+		auditEventsCleanup(l.db, l.ws)
 		for _, u := range l.users {
 			l.db.Exec(`DELETE FROM workspace_memberships WHERE user_id = ?`, u)
 			l.db.Exec(`DELETE FROM users WHERE id = ?`, u)
@@ -357,6 +357,20 @@ func (l *p3aLab) events(name string) int64 {
 
 func (l *p3aLab) audits(action string) int64 {
 	return l.count(`SELECT count(*) FROM audit_events WHERE workspace_id = ? AND action = ?`, l.ws.String(), action)
+}
+
+// awaitAudits is audits once at least n rows of action exist, or after 10
+// seconds: monitoring.AuditLogger writes audit_events in a goroutine after
+// the response, so a count read right after the call races that insert.
+func (l *p3aLab) awaitAudits(action string, n int64) int64 {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got := l.audits(action)
+		if got >= n || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func p3aStrings(v any) []string {

@@ -348,7 +348,7 @@ func TestP2S3bEverySurfaceWritesEvidence(t *testing.T) {
 		models.SurfaceIAMAccessKeys, models.SurfaceIAMPolicies, models.SurfacePolicyDocuments,
 		models.SurfaceOIDCProviders, models.SurfaceEKSPodIdentity, models.SurfacePermissionScan,
 		models.SurfaceWorkloadScan, models.SurfaceActivity, models.SurfaceIAMCredentialReport,
-		models.SurfaceResourcePolicies, models.SurfaceOrganizations} {
+		models.SurfaceResourcePolicies, models.SurfaceOrganizations, models.SurfaceResourceTags} {
 		global[s] = true
 	}
 	regional := map[string]bool{"compute": true}

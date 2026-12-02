@@ -62,15 +62,88 @@ var CloudFormationTemplate string
 // never assumed covered by SecurityAudit. Stacks on an older version keep
 // working: their resource-policy coverage is recorded not_collected
 // ("discovery template update needed") and nothing else changes.
-const TemplateVersion = "2026-10-07"
+//
+// Bumped for DNS-based detection of direct model-provider calls
+// (2026-11-05, SPEC-agent-runtime-visibility.md §11): Route 53 Resolver query
+// logging configurations and associations, Logs Insights over their
+// CloudWatch Logs destinations, and ec2:DescribeNetworkInterfaces. Stacks on
+// an older version keep working: the dns-query-logs surface is reported
+// denied with the call and AWS's code, and the scan goes on.
+//
+// Bumped again (2026-11-06): logs:StartQuery is granted only on the log
+// groups named in the DnsQueryLogGroupArns parameter, never on every log
+// group of the account. Role permissions otherwise unchanged.
+//
+// Bumped again (2026-11-07): AgentActivitySpans grants logs:StartQuery and
+// StopQuery on the aws/spans log group only, for the activity timeline's
+// AgentCore span reader (2026-11-06 had left it without, once StartQuery
+// stopped covering every log group).
+//
+// Bumped again (2026-11-27, ResourceTagsTemplateVersion): ResourceTags grants
+// tag:GetResources, so a scan reads which resources carry the workspace's
+// crown-jewel tag (SPEC-authsec-iga-backend.md §6.3). Stacks on an older
+// version keep working: the resource_tags surface is reported denied with
+// the call and AWS's code, and nothing is classified from tags.
+//
+// Also 2026-11-27 (SecOps C2, AgentConfigTemplateVersion): BedrockAgents
+// grants the action group, knowledge base and data source reads. Stacks on
+// an older version keep working: each agent records the denied call in
+// agent_config_errors and the surface is unaffected (DECISION C2-2).
+//
+// Also 2026-11-27 (SecOps C6, ExposureReadsTemplateVersion): ExposureReads
+// grants the five Cognito reads (CognitoReadActions) and the public-S3 reads
+// (S3PublicReadActions), and NeverReadSecretValues also denies
+// cognito-idp:DescribeUserPoolClient (it returns a client secret). Stacks on
+// an older version keep working: the exposure scan records Cognito and
+// public S3 not_collected ("discovery template update needed") and calls
+// nothing.
+const TemplateVersion = "2026-11-27"
 
 // PermissionsVersion is the oldest template version that grants every
 // permission this build reads with: the last bump that changed the role's
 // permissions. A bump that changes only the template's plumbing (2026-09-24,
 // the Quick Create callback) leaves it where it is, so existing stacks are not
 // reported outdated for permissions they already hold. 2026-10-07 changed the
-// role's permissions (ResourcePolicyTemplateVersion), so it moves with it.
-const PermissionsVersion = ResourcePolicyTemplateVersion
+// role's permissions (ResourcePolicyTemplateVersion), and so did 2026-11-05
+// (DNSQueryLogTemplateVersion), 2026-11-07 (ActivitySpansTemplateVersion)
+// and 2026-11-27 (ResourceTagsTemplateVersion, AgentConfigTemplateVersion,
+// ExposureReadsTemplateVersion; one template version carries every batch 3
+// statement), so it moves with them.
+const PermissionsVersion = ResourceTagsTemplateVersion
+
+// ResourceTagsTemplateVersion is the oldest template version that grants
+// tag:GetResources (crown jewels from AWS tags, C3).
+const ResourceTagsTemplateVersion = "2026-11-27"
+
+// AgentConfigTemplateVersion is the oldest template version that grants a
+// Bedrock agent's configuration reads: action groups, knowledge bases and
+// their data sources (SecOps C2).
+const AgentConfigTemplateVersion = "2026-11-27"
+
+// ExposureReadsTemplateVersion is the oldest template version that grants
+// the exposure reads (Cognito and public S3, statement ExposureReads).
+const ExposureReadsTemplateVersion = "2026-11-27"
+
+// GrantsExposureReads reports whether a connector's recorded template grants
+// the exposure reads ("" -- unknown vintage -- is older, as every gate reads it).
+func GrantsExposureReads(recorded string) bool {
+	return recorded != "" && recorded >= ExposureReadsTemplateVersion
+}
+
+// ActivitySpansTemplateVersion is the oldest template version that grants the
+// activity timeline's AgentCore span reads (logs:StartQuery on aws/spans).
+const ActivitySpansTemplateVersion = "2026-11-07"
+
+// DNSQueryLogTemplateVersion is the oldest template version that grants the
+// DNS query-log reads (DNSQueryLogActions). A denied DNS read on a connector
+// whose stack reports an older version says so, as a fact beside AWS's code.
+const DNSQueryLogTemplateVersion = "2026-11-05"
+
+// DNSScopedQueryTemplateVersion is the first template version that grants
+// logs:StartQuery only on the log groups its DnsQueryLogGroupArns parameter
+// names. A query refused on a stack of this version or later most likely
+// names a log group the customer did not list.
+const DNSScopedQueryTemplateVersion = "2026-11-06"
 
 // ResourcePolicyTemplateVersion is the oldest template version that grants
 // resource-policy collection (§3.9) and the migration-evidence reads (§11). A

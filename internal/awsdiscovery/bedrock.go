@@ -92,6 +92,10 @@ type BedrockReader struct {
 	// whose detail call failed keeps its bare id, and the graph constructs the
 	// ARN from the connector instead.
 	partition, region, account string
+
+	// kbCache holds the knowledge bases this reader has read, so one shared
+	// by several agents costs one GetKnowledgeBase (bedrock_config.go).
+	kbCache map[string]AgentKnowledgeBase
 }
 
 // NewBedrockReader constructs a reader over the given clients.
@@ -193,11 +197,16 @@ func (r *BedrockReader) agentDetail(
 	}
 	built.RoleARN = aws.ToString(a.AgentResourceRoleArn)
 	built.FoundationModel = aws.ToString(a.FoundationModel)
+	built.ArtifactVersion = aws.ToString(a.AgentVersion)
 	if s := string(a.AgentStatus); s != "" {
 		built.Status = s
 	}
 	built.SourceAPI = "bedrock:GetAgent"
 	// a.Instruction is deliberately not read -- see this file's header.
+	// Action groups, knowledge bases, guardrail and session settings (C2):
+	// a failure there is recorded on the agent, never counted against the
+	// surface (DECISION C2-2, bedrock_config.go).
+	built.AgentConfig = r.agentConfig(ctx, agentID, a)
 	return built, true
 }
 
@@ -241,6 +250,10 @@ func (r *BedrockReader) AgentRuntimes(ctx context.Context) ([]Workload, error) {
 				Name:        aws.ToString(rt.AgentRuntimeName),
 				Status:      string(rt.Status),
 				SourceAPI:   "bedrock-agentcore:ListAgentRuntimes",
+				// The runtime's version is its artifact: a new version is a
+				// new instance (P12).
+				ArtifactDigest:  agentCoreRuntimeVersion(rt.AgentRuntimeVersion),
+				ArtifactVersion: aws.ToString(rt.AgentRuntimeVersion),
 			}
 			r.runtimeDetail(ctx, id, &w, details)
 			out = append(out, w)
@@ -276,6 +289,9 @@ func (r *BedrockReader) runtimeDetail(ctx context.Context, runtimeID string, w *
 		w.Status = s
 	}
 	w.SourceAPI = "bedrock-agentcore:GetAgentRuntime"
+	// Network mode, protocol, inbound authorizer and the gateways its
+	// environment names (C2, bedrock_config.go); never a variable's value.
+	w.RuntimeConfig = runtimeConfig(detail)
 }
 
 // GatewayTarget is one backend a Gateway exposes as an MCP tool. An ATTRIBUTE
@@ -520,4 +536,12 @@ func (r *BedrockReader) CredentialProviders(ctx context.Context) ([]CredentialPr
 	}
 
 	return out, firstErr
+}
+
+// agentCoreRuntimeVersion names an AgentCore runtime version as an artifact.
+func agentCoreRuntimeVersion(v *string) string {
+	if s := aws.ToString(v); s != "" {
+		return "agentcore-runtime-version:" + s
+	}
+	return ""
 }

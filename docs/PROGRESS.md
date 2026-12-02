@@ -1,0 +1,1319 @@
+# AuthSec — Progress Log
+
+Newest first. Each session records what was done, what was learned, and what's next.
+
+---
+
+## 2026-12-01 — PR #114 review fixes, land-first branch (L1, L2, L4, L3)
+
+Branch `secops/land-pr114-fixes` from `origin/authsec-staging` @ e85212bc (#114, plus #115 merged then reverted by #116; same tree as 6419e12e). Local commits only, nothing pushed. Migrations 335-336 (L2), 340-342 (L3), 345-346 (L4); `001_bootstrap.sql` = the 6419e12e bootstrap + L2's, L3's, L4's appended blocks, each byte-identical to its branch, in migration order.
+
+- **Merges** (one `--no-ff` commit each, conflicts and resolutions in the messages): `secops/land-case-close` (L4, 36e3b100; no conflict), `secops/land-console-compat-redaction` (L1, f2efc1db; PROGRESS), `secops/land-alert-noise` (L2, 308c7141; bootstrap, `second_person_answers.go`, CLAUDE.md, ISSUES, PROGRESS), `secops/land-write-safety` (L3, 4e9201ae; bootstrap, CLAUDE.md, ISSUES, PROGRESS).
+- **Joins between the tracks.** L2's `POST /agent-runtime/automation-identities` is a 20th second-person route: it gets an L1 `NotApplied` sentence and answers through `answerPending` (today's console gets 409 `second_person_required`); L1's unit test now expects 20 routes and 13 `answerPending` call sites. No CHECK is replaced by two tracks; each replaced CHECK (L2 `agent_detect_state_kind_check`, L3 `iga_operation_state_check`, `agent_remediation_step_state_check`, `agent_remediation_state_check`, L4 `iga_gov_notification_subject_kind_check`) keeps every earlier value. L2's, L3's and L4's new tests reach second-person routes only through helpers that send `X-AuthSec-Client` (`arCall`, `remAPI.do`).
+- **Fixed on the merged tree.** `services/agent_automation_identity.go` (L2) is an RLS file (every statement in `tenancy.InWorkspace`/`InWorkspaceRead` or a caller's RLS transaction) but was not listed in `scripts/tenant-rls-files.txt`, so the ratchet counted 75 (baseline 72); listed, 70. L3 added `outcome_unknown`, `rerun_after`, `never_rerun` to `/capabilities` `console.write_recovery` without the contract: `TestA2CapabilitiesBatch3Blocks`, `TestP2ContractErrorEnvelopes`, `TestP2ContractEveryRouteFieldByField` and `TestP3T302CapabilitiesPolicyBlock` failed on "unexpected field"; the contract (`p2_contract_schemas_test.go`) now requires the three fields.
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_land*` only, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`; reduced set as the lead asked, the full ~960-test package and the unit sweep were not run): `go build ./...`, `go vet ./...` clean. Integration on a fresh `secops_land` from `001_bootstrap.sql`, `-run 'TestL1|TestL2|TestL3|TestL4|Alert|Case|Contain|Remediation|TestA1|TestA2|TestA4|Contract|Capabilit|TestC4|TestB3|TestAgentAsk|TestPendingChange|TestApproval|TestAuditGovernance|TestW2|TestW5|TestAgentGateway|TestAgentIdentit'`: 110 top-level tests pass, 0 fail, 0 skipped (87 s); before the contract fix 4 failed as above. `tests/integration/flows`, `onboarding`, `flagsoff` (`-tags integration`, `TESTSUPPORT_PG_HOST=127.0.0.1`, prefix `secops_land_flows`): ok. `tests/igagraph -run TestB9` (`secops_land_b9`): both pass. `tests/igaisolation` ok; `scripts/ci-iga-isolation-check.sh` passes. Unit `controllers/platform`, `middlewares` ok. Ratchet 70 (baseline 72). Schema parity (`scripts/schema-parity.sh` logic on `secops_land_parity_*`): a database from staging's bootstrap @ e85212bc with staging's migration log (through 301) upgraded by this branch's runner (7 applied, 0 failed) == a fresh runner install (169 applied): 0 differences; the bootstrap alone == the fresh runner install: 0 differences. Forced RLS: every public table with `workspace_id` has RLS enabled and forced (332 tables), including `agent_automation_identity`.
+
+## 2026-12-01 — PR #114 review fixes, L4 (case close rule)
+
+Branch `secops/land-case-close` from `origin/authsec-staging` @ 6419e12e (PR #114 merged). The reviewer's §1.6 / land-first item 6: close was a single `UPDATE agent_case`. Migrations 345-346 (block 345-349; staging's highest was 301), appended to `001_bootstrap.sql` under `-- secops l4-case-close (345-349)`. Local commits only, nothing pushed.
+
+- **The close rule** (`services/agent_case_close.go`). `POST /cases/:id/close` is one transaction under the workspace's case lock: 409 `case_changed` {revision, expected} when the caller's revision is stale; 409 `case_has_pending` {pending: [{kind release_request | pending_change | fix, id, subkind, state, target, containment_id, remediation_id, requested_at}]} while a release request of a stop the case holds or started (or names) is pending, a pending change targets one of its fixes (`agent_remediation:<id>`), or a fix is unfinished; otherwise it resolves every alert of the case still open/acknowledged/reopened with the case's outcome (through the alert transition, now `transitionAgentAlertTx` on the caller's transaction; the event payload names `case_id` and `via: case_close`), withdraws every live ask of the case (its own, about the case, or about one of its alerts), pins the evidence, closes the row and logs `case.closed` with `alert_ids`, `alert_outcome`, `ask_ids`. Answer: `data` = the case (as before) with sibling `changed` {alert_ids, alert_outcome, ask_ids} and `impact`; ETag = revision. The audit row carries the changed ids and the expected revision. Idempotency-Key is TierGuard's (tier map entry `agent_case.close` unchanged).
+- **Case revision** (345). `agent_case.revision` (bigint, existing rows 1) is bumped by a BEFORE UPDATE trigger on every update of the row, so the rollback backend keeps it moving. Links (both cases) and suggestions (recorded, decided) now touch their cases. GET /cases/:id returns `revision` and `ETag`. Every case write (assign, notes, split, alerts, severity, close, reopen, suggestion accept/reject) takes If-Match (`"n"`, `W/"n"`, `n`; `*` = none) or body `revision`; malformed or disagreeing: 400. The case gate now needs 345 (`AgentCasesSchemaHead`).
+- **Ask withdrawal notices** (346). A withdrawal (the close rule or `POST /asks/:id/withdraw`) queues an `agent_ask_withdrawn` notice to every channel/recipient the ask's notice was sent to (`SentGovNotificationsTx`); unsent notices still die at render. Plain notice (no buttons), webhook type `authsec.agent_runtime.ask_withdrawn`.
+- **Impact** (`services/agent_case_impact.go`, the reviewer's "reach, controls, activity"): on the case detail and the close answer. reach: C3 reach per case identity/long-term key, summarised (state, reason, graph identity, `ReachSummary`, active stops; full walk stays at `/cases/:id/reach`); controls: active stops, every fix with `unfinished`, the pending list; activity: calls by the case's keys and complete sessions after its last alert's last event (counts succeeded/refused/failed, capped at 1000, newest 20 §5.1 records). Each part fails on its own (`available:false`, reason); the read never fails over it; the export bundle is unchanged.
+- **Emptied cases** (`closeEmptiedAgentCase`, C5-9) close through the same rule as a duplicate; with something pending they stay open (the accept succeeds; logged).
+- **DECISIONS** (in `agent_case_close.go`): L4-1 the revision rises on every update of the case row; alert, ask, stop and fix state are not case changes (the rule checks them itself); a write without a revision is unconditional (today's console, §5.0). L4-2 close still needs an outcome (400 since W3; today's console has no case screens, verified in Authsec-ui `origin/authsec-staging` `igaAgentRuntimeApi.ts`), so a close never writes `not_recorded`; case outcome -> the alert outcome of the same name. L4-3 active stops/holds do not block (a stop outlives its case; listed in impact); a pending release request does. L4-4 unfinished fixes = awaiting_approval, applying, pr_open (draft, prepared, pr_closed do not block). L4-5 reopen leaves alerts resolved and asks withdrawn. L4-6 an emptied case with something pending stays open. L4-7 withdrawal notices go where the ask was sent.
+- **Tests.** Integration `tests/integration/l4_case_close_test.go`: resolve + withdraw + changed ids + notice + case.closed + audit + Idempotency-Key replay + case_closed on repeat + reopen + no-outcome 400 + stale If-Match/body 409 + malformed 400 + workspace B 404 (with and without If-Match) and untouched; case_has_pending for a release request, a pending change on a draft fix, an applying fix (each changing nothing), the active stop not blocking and shown in impact; 4 concurrent closes (one wins, one resolution per alert); an emptied case with a pending release stays open, stale accept 409. Unit: `services` TestL4* (outcome map, revision check, unfinished states, reason clipping), `controllers/platform` TestL4CaseRevisionFromIfMatchOrBody.
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_l4*`, `GOFLAGS=-p=1`): `go build ./...` and `go vet ./services/ ./controllers/platform/ ./tests/integration/` clean; unit `routes`, `middlewares`, `controllers/platform` pass, `services -run 'TestA1|TestA4|TestL4|Case|Ask|Alert|Tier|Vocabulary|Console|SecondPerson'` pass; integration (`secops_l4` from the new bootstrap) `-run 'TestL4|TestAgentCases|TestC5|TestC7|TestAgentRuntimeAlert|TestAgentAsk|TestA1|TestA2|TestA4|TestP2Contract|TestP3T302|TestAgentContain|TestRemediation|TestApproval|TestPendingChange|TestW5|TestW2|TestAuditGovernance|TestExposure'`: 79 tests pass, none skipped or failed (284 s); `tests/igaisolation` and `scripts/ci-iga-isolation-check.sh` pass; B9 (`tests/igagraph -run TestB9`, `secops_l4_b9`) passes; ratchet 70 (baseline 72). Parity: the 6419e12e bootstrap + 345 + 346 (each applied twice) == the new bootstrap (`pg_dump -s`, 0 differences). Not run: the full integration package, `tests/integration/flows`.
+
+## 2026-12-01 — PR #114 review fixes, L1 (console compat, CORS, redaction)
+
+Branch `secops/land-console-compat-redaction` from `origin/authsec-staging` @ 6419e12e (includes merged PR #114). Aditya's review of #114 (items 1, 2, 4 of "fix before it deploys"; SPEC-authsec-iga-backend.md §5.0, §5.1, §5.4 item 3). Local commits only, nothing pushed. No migration (highest on staging is 301; block 330-334 unused).
+
+- **Item 1, today's console is never told a waiting change succeeded** (`ea16c772`, `9178d4d2`, `b8458fb9`; AS-212). `middlewares.GetAuthSecClient(c)` parses `X-AuthSec-Client` once per request and keeps it on the gin context. DECISION L1-2: accepted values are `iga-console/<version>` (product case-insensitive, version 1-32 of `[0-9A-Za-z._+-]`); anything else (no header, unknown product, malformed, repeated) is no client; the header changes an answer's shape, never what the caller may do. `answerPending` (`controllers/platform/console_contracts.go`) is now the only writer of the 19 second-person routes' answers (12 call sites; a source test pins that no handler calls `withPending` directly). DECISION L1-1 (overrides A1-2/A1-3 for clients without the header): a change that waits answers `409 second_person_required`, message = a per-route sentence (`SecondPersonAnswer.NotApplied`: what did not change) + "Your request is recorded and waits for another person to approve it in the approvals inbox.", `error.detail` = `pending_change_id`, `pending_kind`, `inbox`. The waiting request IS still created (it is real, listed in the inbox, approvable or withdrawable; not creating it would need a dry run in 19 services and leave today's console no way to ask); a repeat is bounded by each service's own rule (release: `409 release_request_pending`). `iga-console/<version>` keeps A4's 202/200 + `pending_change_id`/`pending_kind`; applied and break-glass answers are the same for both. The audit row keeps the domain status (202/200: the request was created). `/capabilities` `console.pending_answers` gains `client_header`, `client_values`, `without_header`. All 19 routes today answer 2xx without applying when they wait, so the rule applies to all 19. The integration helpers that assert A4's shapes (`arCall`, `pcCall`, `agwAdmin`, `agEnv.call`, `a4Call`, `histCall`, `askAPI.do`, `remAPI.do`, `aiAPI.do`) now send `iga-console/test`.
+- **Item 2, CORS** (`ea16c772`): `X-AuthSec-Client` is in `CORSAllowedHeaders`; `TestL1CORSPreflightAllowsAuthSecClient` preflights GET, PUT and POST.
+- **Item 4, redaction** (`98dd26f2`; AS-213). `agentruntime.RedactFact`, `RedactResource`, `RedactEvent` are the evidence record's redactor, shared: `NewEvidenceRecord` uses them, `agentactivity.FromCloudTrail` runs `RedactEvent` before copying anything (copies facts/resources, never changes the caller's event), `ParseCloudTrailRecord` redacts every fact and resource ARN it extracts. DECISION L1-3: SSM parameter names and secret ids/names are free text (`RedactFree`): the path, prefix and separators stay, credential markers, `key=value` pairs and 40-character secret-key shapes become `[redacted]` (`/app/token=ghp_...` -> `/app/token=[redacted]`); no hash of a redacted part is kept (a hash of a credential verifies it); in a Secrets Manager secret or SSM parameter ARN the name is redacted the same way, the rest of any ARN by `RedactMarkers` only, so ordinary ARNs are unchanged and still join to the inventory; names that differ only inside a redacted part count as one (resource baseline, R-SECRET-SWEEP). The planted-marker test also found evidence keeping a 40-character key inside a secret ARN (resources got `RedactMarkers` only); fixed by `RedactResource`.
+- **Tests.** Unit: `middlewares` TestL1* (parse, context helper, CORS), `controllers/platform` TestL1EverySecondPersonRouteAnswersBothClients (19 routes x 4 header values x waiting/applied), TestL1SecondPersonAnswersGoThroughAnswerPending, TestL1ReleaseAnswerPerClient; `internal/agentruntime` TestL1* (parser, record agreement, ordinary names unchanged, copies); `internal/agentactivity` TestL1FromCloudTrailRedactsLikeTheEvidenceRecord. Integration (`tests/integration/l1_console_compat_test.go`, `l1_redaction_test.go`): alert settings, release (repeat, break-glass), suppression and audit retention through the real handlers for both clients, each with a workspace B (404, empty inbox); `TestL1PlantedMarkerNeverStored` sends markers in an SSM parameter name, secret ids, a role name and resource ARNs through the stream endpoint and the poll parser and checks `agent_activity_event`, `agent_evidence_event`, `agent_alert`, GET /evidence, /activity, /alerts and a case export (it fails on the old code: activity, evidence and both reads kept markers).
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_l1` and `secops_l1_full` from `001_bootstrap.sql`, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`): `go build ./...`, `go vet ./...` clean; unit `middlewares`, `routes`, `controllers/platform`, `internal/agentruntime/...`, `internal/agentactivity`, `internal/agentcontain`, `internal/awsdiscovery` pass; ratchet 70 (baseline 72); `scripts/ci-iga-isolation-check.sh` passes. Unit `services` (TestA4|TestA1|TestA2|TestB3|TestC4|console links|tiers|redaction|evidence) passes. Integration on a fresh `secops_l1_nb`: TestL1* plus the neighbouring suites (A1, A2, A4, alerts and alert rules, containment, audit governance, history, gateway, asks, agent identity, activity, exposures, remediation, C3, C4, C5, C7, W2, W5, tiers, approvals, pending changes, P2 contract, P3 capabilities, B3, coverage, evidence): 114 top-level tests pass, 0 fail. The first neighbour run (before the asks/identity/remediation helpers sent the header) failed 6 tests, all on the expected 409; fixed in `b8458fb9`. `TestL1PlantedMarkerNeverStored` was run against the pre-fix code and fails there. Not run: the full `tests/integration` package (stopped for the usage limit), `tests/integration/flows`; no migration, so no schema parity run.
+- **Next.** The review's items 3 (alert noise), 5 (write safety) and 6 (case close) are L2-L4. UI: the new console must send `X-AuthSec-Client: iga-console/<version>` on every call; today's console shows the 409's message as is.
+
+## 2026-12-01 — PR #114 review fixes, L2 (alert noise)
+
+Branch `secops/land-alert-noise` (from `origin/authsec-staging` @ 6419e12e), migrations 335-336, local commits only. Scope: Aditya's review of PR #114, item 3 / full review §1.3 ("allow suppression with a scope; keep the cap for every rule") and §5 (D2 on Cognito logins). AS-214 (fixed), AS-215 (open).
+
+- **Scoped suppressions for every rule** (`services/agent_runtime_alert_suppression.go`, 336). A suppression names an identity (as before) or a scope: `principal_pattern` (glob over the role/user ARN) narrowed by `session_name_pattern`, `user_agent_product`, `oidc_provider` (`detect.Scope`). The forms are exclusive (CHECK), so a previous backend, matching by identity only, never widens a scoped row. DECISION L2-1: HarmfulOnSuccess rules may be suppressed only with a scope whose pattern names a literal account plus one narrowing, for at most 30 days, always by a second person (break-glass refused even for the only approver); an identity suppression of them is `400 suppression_scope_required`. Suppressed hits are stored, extended and counted (`hit_count`, `last_hit_at`); a hit only extends an alert of its own suppression and declaration (`agentAlertSameClassSQL`), so the role used from another client is never swallowed by a suppressed alert. The old "unsuppress on a harmful success" path is gone (it cannot happen). GuardDuty findings match suppressions too.
+- **The cap for every rule** (DECISION L2-2, `agent_runtime_alerts.go` `agentAlertDailyCap`). Harmful rules no longer skip it; past the cap a hit is counted on the newest alert (`over_cap_count`, "N more"), within its class. One alert per credential below the cap (C5-1) stays for every rule: it is not a harmful-rule exemption but what keeps an attacker's key out of an automation's alert for case correlation.
+- **Known automation** (`detect/automation.go`). Recognised as context (`agent_alert.automation`): Terraform/OpenTofu, CDK, CloudFormation (service role, `invokedBy`), GitHub Actions OIDC (`webIdFederationData`), External Secrets. DECISION L2-3: recognition never lowers a severity (a user agent is caller-chosen). Declarations (`agent_automation_identity`, 335; `services/agent_automation_identity.go`; `GET/POST /agent-runtime/automation-identities`, `POST .../:id/end`): `iac` lowers D3 to low or makes it quiet; `secrets_sync` makes R-SECRET-SWEEP quiet at its normal cadence (only secrets the identity read before); `ci_oidc` ignores hosted-runner network changes for R-FAST-PIVOT. DECISION L2-4: declaring is tier 3 through `pending_change` (kind `agent_automation.declare`, approved at `/pending-changes/:id/approve`), no break-glass; ending is tier 1. Quiet hits are counted on the declaration. DECISION L2-5: R-FAST-PIVOT for a GitHub Actions OIDC session fires only on a user-agent family new for the role, or a network new for it (unless declared), after the role's learning period.
+- **R-COGNITO-CHAIN** (DECISION L2-6, replaces C4-10). The chain keys sign-ups by user pool (`resources[]` userpool ARN or `additionalEventData.userPoolId`), records each Cognito identity's first sighting with the pools its logins name (`agent_detect_state` kind `cognito_id`, 30 days), and fires only for credentials GetCredentialsForIdentity issued to a NEW identity of the signed-up pool. Unlinked: no alert. Principal-less Cognito calls now feed the chain.
+- **R-XACCOUNT** (`internal/agentruntime/parse_sharing.go`). Shared accounts come from account fields only (EC2/RDS permission lists, SNS/SQS/RAM account lists, Lambda/KMS principals, AWS principals of Allow statements in resource and trust policies), never any 12-digit number; the workspace's connected AWS accounts are its own.
+- **D2 Cognito** (review §5): `cognito_logins` is "false" only when the record states an empty logins map; a record without it states nothing, so D2 cannot fire on every app login. Every rule, D2 included, is suppressible with a scope.
+- **Found**: `TestC4NormalDayRaisesNoNewHighAlert` passed vacuously: `agentruntime.ResetSinks` also clears the resolver, and the test re-registered sinks without it. Fixed (it now evaluates and still passes).
+- **Tests**: detect `TestL2*` (recognition, scopes, D3 declared low/quiet, sweep cadence, GitHub OIDC pivot, own accounts), `TestC4CognitoChain` (new link), contract `TestC4TypedFactsPerService` (sharing fields, logins, pools); services `TestHarmfulDetectionSuppressionNeedsScope`, `TestAgentSuppressionSetMatch`; integration through the real stream endpoint `TestL2NormalAutomationDayRaisesNoNewHighAlert`, `TestL2HarmfulSuppressionScopedSecondPersonCapCountsHits`, `TestL2CognitoChainLinksByPoolAndNewIdentity`; `TestB3SuppressionAdmitsEveryDetection` and `TestAgentAlertSuppressions` updated to `suppression_scope_required`.
+- **Not verified**: the CloudTrail fields L2 reads (AS-215); nothing against real AWS.
+
+## 2026-12-01 — PR #114 review fixes, L3 (no repeat on unknown outcome) (branch `secops/land-write-safety`)
+
+From `origin/authsec-staging` 6419e12e (PR #114 merged). Review of PR #114 §1.5 (plan §5.4.1, §7.1, §7.2) and §5 "the containment job's own re-apply after a crash". Local commits only, nothing pushed. Migrations 340-342 (appended to `001_bootstrap.sql`). ISSUES AS-216 (fixed), AS-217 (residuals, open).
+
+- **Write recovery** (`2915f224`, 340). `iga_operation` gains `outcome_unknown` and `outcome_reason`. DECISION L3-1: only a 401/403/425/429 written before any external write is re-runnable ("failed"); a 5xx, a panic, 408, the server's deadline, a refusal after an external write, an operation in_progress past 5 min, and an answer whose record failed (retried, then marked) are `outcome_unknown`, never run again: a repeat is `409 operation_outcome_unknown` with the operation id, the reason and a reconcile hint. DECISION L3-2 (`internal/opsafety`, `middlewares.TimeoutMiddleware`): at the 120 s deadline the request is fenced (no new external write may start; its context is cancelled once no external write is in flight, never under one) and the handler's own answer stands; 408 only after a 60 s grace and never over an answer already written.
+- **Fix runner** (`1177b578`, `d8240952`, 341). Every AWS step is recorded `in_flight` with its intent (op, target, expected end state, attempt, start; `rotate_secret`'s ClientRequestToken and versions before; `rotate_access_key`'s keys before, handover token, the new key id checkpointed before delivery) BEFORE the call. A step found in flight is reconciled by reading AWS (`awsremediate.Reconcile`, every op): applied -> readback, go on; not_applied -> written again (L3-4); unknown -> `needs_attention` + an ask (W4); undelivered key -> `needs_attention` with the proposed removal (deactivate + delete the new key, old key kept), run only when a person applies the fix again (tier 4, second person or break-glass); never a third key. DECISION L3-3: only a client-fault AWS answer is a definitive "not applied". DECISION L3-5: the executor's lease is renewed while it runs; its lapse means "reconcile", not "run again". `rotate_secret` reconciles by the version its token created and by rotation since the intent, never "rotation is enabled". RotateSecret and PutSecretValue send ClientRequestToken (a lost handover answer is retried with the same token).
+- **Containment job** (`7e087f42`, 342). Each AWS/Entra step write is preceded by `in_flight_at` + intent; a step found in flight is reconciled first (`agentcontain.Reconcile`: Lambda concurrency, ECS desired and scaling, deny-all / model / source-identity / sessions_before / chain policies, access key; Entra by readback). DECISION L3-6: unknown sets `needs_attention_at` + an ask and the job writes nothing more; release (restore to the recorded before-state) or a new containment is the way out. Kubernetes steps are agent instructions taken once (not marked). The drift re-apply reads back right before writing; restores are set-to-recorded-value.
+- **Tests** (fault injection: `remediatetest.Faults` Drop/Lose/Crash; a faulty containment fake): `internal/awsremediate` every op under lost answer / crash / dropped call / changed outside, and the reviewer's two examples verbatim (`TestL3RotateSecretCrashAfterRotateSecretRotatesOnce`, `TestL3RotateKeyCrashBeforeHandoverIsUndelivered`); `internal/agentcontain` every step kind; integration `TestL3WriteRecoveryNeverRerunsAnUnknownOutcome` (500, panic, deadline, refusal after a write, finish failure; workspace B 404), `TestA4IdempotencyInProgressAbandonedAndFailed` (abandoned is now 409, attempts 1), `TestL3Fix*` (crash with the lease held then lapsed; "a crash ends in key_limit" verbatim; lost, dropped, unknown; workspace B 404), `TestL3Contain*` (crash/lose: one write; unknown: needs attention, no write, release restores; workspace B 404).
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_l3*`, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`): build and vet clean; parity base bootstrap + 340-342 (twice) == fresh bootstrap (pg_dump -s, CR-normalised, 0 differences); ratchet 70 (baseline 72); IGA isolation passed; unit and integration results are in the final report.
+- **Next.** AS-217: verify ClientRequestToken semantics in the sandbox account; a person-resolved state for needs_attention; the review §2 reservation model.
+
+## 2026-11-30 — SecOps batch 3, integration (branch `secops/b3-integration`; started 2026-11-27)
+
+From `secops/c5-attacker-cases-b3` (PR #110 head 84bb1774 + C4 + C3 + C5). Local commits only, nothing pushed.
+
+- **Merged** (one `--no-ff` commit each, conflicts and resolutions in the messages): `secops/c1-connect` (250-251), `secops/c2-agents`, `secops/c6-cognito-exposures` (265-267), `secops/a1-compat-inbox` (280). `001_bootstrap.sql` is rebuilt at every merge as the 84bb1774 bootstrap plus each track's block, byte-identical and in migration order (250, 260, 265, 270, 280, 285).
+- **GuardDuty (C1 + C4).** Both tracks built a GuardDuty ingest path; C1's is kept (connect-gated, per-region heartbeats, `SetGuardDutyFindingSink`) and classifies with C4's parser; the seen mark is C4's finding key `guardduty:<id>:<updatedAt>`; C4's own consumer field is gone; `NewGuardDutyFindingSink` (C4's `ProcessGuardDutyFindings`) is the only consumer, installed by `InstallSecOpsWiring`.
+- **Templates.** One discovery role 2026-11-27 with C3's ResourceTags, C2's Bedrock configuration reads and C6's ExposureReads (+ the DescribeUserPoolClient deny); `TemplateVersion` 2026-11-27 and `PermissionsVersion` = the shared 2026-11-27 (`ResourceTagsTemplateVersion`, `AgentConfigTemplateVersion`, `ExposureReadsTemplateVersion` all kept). Event stream 2026-11-27 carries C4's forwarded calls and C1's GuardDuty rule and StackSet launcher; the template test now lists C4's Cognito sources (it failed on the base). Remediation template is C6's alone.
+- **Renames.** C6's fallback `ClassifyAction` -> `classifyActionFallback` (collided with C3's). C6's AS-185 -> AS-190.
+- **Wiring** (`services/secops_b3_wiring.go`, `secops_b3_logsearch.go`): C3's classifier in C4's detections (DECISION B3-1: C3 wins where it knows the action, else C4's minimal class); C3's reach as C6's exposure reach (B3-2: only configured rows count; 404 = unknown; no graph row or graph unavailable = C6's fallback); C4's R-LOG-SECRET-SEARCH alerts as C6's log-search source, reading the log group from the cited evidence records (C4's alert evidence names none, so C6's default found nothing); C1's GuardDuty sink. Tests `services` TestB3*, integration TestB3ExposureReachUsesC3DeniesAndBoundaries and TestB3LogSearchExposureFromC4Alerts.
+- **CHECK unions.** 271 now keeps `possible_ai_workload` in `agent_alert.subject_label` (152 admitted it; A3's 244 repairs 170/243). Every other CHECK replaced whole in 163-289 verified as a union (list in the commit).
+- **Checks so far.** `go build ./...`, `go vet ./...` clean; `internal/awsdiscovery`, `internal/awsremediate`, `internal/agentruntime/...`, `controllers/platform`, `routes`, services TestB3*/C2/C6/A1/GuardDuty pass; integration (scratch Postgres 16 :55250, `secops_int` from `001_bootstrap.sql`) TestB3*, TestAWSConnect*, TestC4GuardDutyThroughStream, TestC4ARTEX*, TestC3IdentityReach, TestExposure* pass. Ratchet 69 (baseline 72): C1's `aws_connect.go` and the wiring files are RLS files. IGA isolation check fails on the base already (74 FAIL lines at 6cb9a5ac); the merged tree has 82 (+7 C2 `agent_inventory_aws.go`, +1 A1 `governance_approvals.go` naming `agent_containment_release_request`); A3 restructures the check.
+- **Found, then fixed (295).** `agent_alert_suppression.detection` (166) admitted D1-D8 only while `detect.Valid` accepts C4's R-* rules: suppressing an R-* rule passed validation and failed the INSERT (500).
+- **More merges** (2026-11-27/29): `secops/c7-stops-proof` (290); `secops/a3-ci-session` (staging merge: staging owns 163, the gateway `pending_change` is 171; AS-198 170/243 keep `possible_ai_workload`, 244; AS-199 245 + B9 cases + shrink-only `tests/igagraph/b9_staging_exemptions.txt`; Go CI workflow; `TESTSUPPORT_PG_HOST` harness; isolation restructuring via `services/workspace_registry.go`); `secops/c5-attacker-cases-b3` (medium indicators become suggested links, 286). Bootstrap: every track's appended block is byte-identical, in migration order (245, 250, 260, 265, 270, 280, 285, 286, 290, 295-296); A3's own edits (native_tokens `auth_code`, 171 comment, 170/243 labels, 244 note, 245) applied. Conflicts were CLAUDE.md, PROGRESS, `tenant-rls-files.txt`, `governance_approvals.go` (A3's `historyApprovalKind` + A1's `containment_release`) and the bootstrap; resolutions are in the merge messages.
+- **IGA isolation on the merged tree.** C2's `agent_inventory_aws.go` and C5's `agent_case_investigate.go` named `iga_workload` / `iga_identity_accounts` in SQL; the three statements now go through `models.IGAWorkload` / `models.IGAIdentityAccount` (as A3 did), same filters and transaction (`fc02a3a9`).
+- **B9 on the merged tree.** C6's four `cloud_*` tables were unclassified, eleven keys had no case and `cloud_cognito_identity_pool_role.identity_id` was a bare uuid. 296 keys it `(workspace_id, connector_id, identity_id) -> cloud_identity` ON DELETE SET NULL (identity_id) (the scan links only its own connector's identity; readers re-resolve by ARN); the tables are classified and every key has a case with builders. Nothing added to the staging exemption list.
+- **295** replaces the suppression CHECK with exactly `detect.All`; `TestB3SuppressionAdmitsEveryDetection` suppresses every detection through the route (R-* rules 202, harmful-on-success 400, workspace B 404) and fails (500 per R-* rule) against 166's CHECK.
+- **Full verification at `3d07876f`** (scratch Postgres 16 127.0.0.1:55250, `secops_int2*` databases, `GOFLAGS=-p=1`):
+  - `go build ./...`, `go vet ./...`: clean.
+  - `go test ./internal/... ./routes/ ./controllers/... ./services/`: 37 packages ok, 6 fail with 18 tests, all environment: sqlite needs cgo on this Windows build (`internal/tenancy`, `internal/tokens`, `controllers/enduser`, the 7 resource-server tests in `services`) or a `localhost:5432` database with a password (`controllers/admin`, `controllers/shared` AD sync). Base `84bb1774` fails the same 18 tests in the same 6 packages.
+  - `tests/integration` (fresh `secops_int2` from `001_bootstrap.sql`): 950 pass, 2 skip, 1 fail: `TestP2EgatesE11HardBudgetsThroughTheRoutes` (the graph's time budget binds before the 500-node budget on this machine; fails on the base, as in batch 2). A first run was spoiled by a second copy of the script loading the same database at the same time (leftover-row errors); the rerun on a fresh database is the result.
+  - `tests/integration/flows`, `onboarding`, `flagsoff` (`-tags integration`, `TESTSUPPORT_PG_HOST`): ok (195 pass, 1 skip). Found on 2026-11-30: with no password set the harness connected to the server's `postgres` database, not its own (AS-203); this run was in a fresh `postgres` database, so the result stands, but it was not where it claimed.
+  - `tests/igagraph` (B9 guard and every B9/B20 case included): ok; 3 skips are the staged-schema gate tests that need `S0_DSN`/`S1_DSN`.
+  - Schema parity (`scripts/schema-parity.sh` with `secops_int2_*` databases): source `secops_a3_prod`, the staging-built production-shaped database (115 migrations to 163, seeded). Fresh boot 160 applied / 0 failed; upgrade 45 applied / 0 failed; fresh == upgraded (12601 lines, 0 differences).
+  - `scripts/check-tenant-exempt.sh`: 69 (baseline 72), quarantine 0. `scripts/ci-iga-isolation-check.sh`: passed.
+  - Forced RLS: 330/330 workspace tables in the fresh database, 331/331 in the upgraded one.
+- **A2 and A4 merged (2026-11-30).** `105709ef` A2 (`secops/a2-coverage-overview`, no migration): conflicts `tenant-rls-files.txt` (union), `agent_runtime_cases.go` (A2's `agentCaseConfidenceSelect` + C5's `pending_suggestions`), PROGRESS. `fec0c074`: the overview's inconclusive stops now leave out failed stops (`effective IS NOT FALSE`), which is C7's scope result and A4's `stop_state.proof` (DECISION A2-6 updated; `TestA2OverviewPartsAndIsolation` seeds a failed stop; `2715cf00` `TestB3OverviewInconclusiveAgreesWithStopProof` checks every level x proof state x effective). `e7ec76a1` A4 (`secops/a4-console-contracts`, migration 300, which had already merged this branch at `3d07876f`): unions in `/capabilities` (A2 `coverage`/`overview`/`approvals` + A4 `console`), the contract test, `tenant-rls-files.txt`, ISSUES (AS-191..195, AS-200..202 by id) and PROGRESS; the bootstrap auto-merged as this branch's file plus A4's 300 block (identical to A4's). `27efa510` A4's last docs commit.
+- **Harness fix** (`bd17bad9`): `internal/testsupport` quoted no DSN value, so with `TESTSUPPORT_PG_PASSWORD` unset lib/pq read `password= dbname=x` as the password and every connection went to `postgres`; the 2026-11-30 flows run failed on the 2026-11-29 run's rows there. `pgDSN` quotes every value (`TestPgDSNReachesTheNamedDatabase`). The backend's own DSNs in `config/` have the same pattern (AS-203, open), so the suites still need a non-empty `TESTSUPPORT_PG_PASSWORD` (any value under trust auth). The scratch server's `postgres` database still holds those runs' schema and rows; it was left as is.
+- **Final verification at `e7ec76a1`** (A2 + A4 in; scratch Postgres 16 127.0.0.1:55250, `secops_int2*` databases, `GOFLAGS=-p=1`):
+  - `go build ./...`, `go vet ./...`: clean.
+  - Unit (`./internal/... ./routes/ ./controllers/... ./services/`): 37 packages ok; the same 6 packages and 18 tests fail as on base `84bb1774` (sqlite without cgo; `localhost:5432` with a password).
+  - `tests/integration` (fresh `secops_int2` from `001_bootstrap.sql`): 961 pass, 2 skip, 2 fail: `TestP2EgatesE11HardBudgetsThroughTheRoutes` (fails on the base too) and `TestP2IdetailPermissionsStatementCap` (504 `query_timeout` on the shared database after the full run; passes alone on a fresh `secops_int2_idetail`, as A1 found).
+  - `tests/integration/flows`, `onboarding`, `flagsoff` (`-tags integration`, `TESTSUPPORT_PG_HOST`, `TESTSUPPORT_PG_PASSWORD=unused`, prefix `secops_int2_flowse`, at `bd17bad9`): ok, 195 pass, 1 skip.
+  - `tests/igagraph`: ok (`TestB9ForeignKeyCatalogGuard` and `TestB9B20ForeignKeysRejectForeignRows` pass, A4's `iga_operation` key included); 3 skips are the staged-schema gate tests (`S0_DSN`/`S1_DSN`).
+  - Schema parity vs `secops_a3_prod` (staging-built, production-shaped): fresh boot 161 applied / 0 failed, upgrade 46 applied / 0 failed, fresh == upgraded (12644 lines, 0 differences).
+  - `scripts/check-tenant-exempt.sh`: 70 (baseline 72), quarantine 0. `scripts/ci-iga-isolation-check.sh`: passed.
+  - Forced RLS: 331/331 workspace tables fresh, 332/332 upgraded.
+- **Next.** Review of the integrated branch; AS-203; the staging FK follow-up (AS-199 list).
+
+## 2026-11-27 — SecOps batch 3, a4-console (branch `secops/a4-console-contracts`; first pass)
+
+From `secops/b3-integration` @ fa4c2484 (PR #110 head + C1-C6 + A1). SPEC-authsec-iga-backend.md §5.4, the contracts the new IGA console relies on. Local commits only, nothing pushed. Migration 300 (block 300-304; bootstrap tail `-- secops a4-console (300-304)`).
+
+- **Item 1, write recovery** (`d3fea8e2`; CORS `8ea4f4dd`): `iga_operation` (300, RLS, PK workspace + actor + key). `TierGuard` runs every tiered write that carries `Idempotency-Key` once; the same key and request (method, path with query, canonical-JSON body hash) replays the kept answer (`Idempotency-Replayed: true`); another request under the key is `409 idempotency_conflict`; `GET /api/iga/v1/operations/:key` returns the caller's own operation (another workspace's or person's: 404). DECISIONS: A4-1 scope is (workspace, actor); A4-2 taken after auth, workspace and tier, before the route's permission; A4-3 a concurrent duplicate is `409 idempotency_in_progress` with `Retry-After`, an operation still running after 5 min is abandoned and re-run; A4-4 401/403/408/425/429/5xx are not kept (failed, re-runnable), every other answer is; A4-5 retention 24 h from the last change, purged lazily by the workspace's next operation; A4-7 an answer carrying a credential shown once (no-store, or a listed action) is never stored (`result_withheld 'secret'`, replay 409 `idempotency_result_not_kept`); A4-12 coverage is the tier map: the Policy product, GitHub integrations and review-queue decisions are declared not covered (AS-200). Fails closed (503 `idempotency_unavailable`) until 300 verifies.
+- **Item 3, explicit second-person answers** (`918d903b`): DECISION A4-9: the 19 routes that can leave a change waiting (`services.SecondPersonAnswers`; 11 answer 202, 8 answer 200 as today's console expects) add top-level `pending_change_id` and `pending_kind` (the approvals-inbox id and kind; both null when nothing waits). Statuses and the legacy places of the id are unchanged. Contract tests: the enumeration against the tier map, and every `http.StatusAccepted` in controllers/platform classified (second person or async) with its count.
+- **Item 4, links carry their workspace** (`8bfb9a90`): `services.ConsoleLink(ws, path)` builds every absolute console link (Slack, e-mail and webhook notices, tickets and paging, the SIEM payload, the Slack account link and install redirect) as origin + path + `ws=<workspace_id>`. DECISION A4-8: origin = `IGA_UI_ORIGIN` (an absolute http(s) URL), else `BASE_URL` as before; neither: no link. Exposures gain `fix_href` (`/iga/exposures/<id>?ws=`).
+- **Item 5, stream setup never rotates by accident** (`7da4c087`): `POST .../event-stream/enable` (idempotent: a secret only when this call turned the stream on; one upsert, so concurrent or retried enables never rotate) and `POST .../event-stream/rotate` (active stream only, else 409 `event_stream_not_enabled`), both tier 1 and under write recovery. DECISION A4-6: the old `POST .../event-stream` keeps today's enable-or-rotate behaviour and shape and adds `Deprecation: true`, a successor `Link` and `meta.deprecated` (AS-202). `GET` gains `setup`: role_verified, first_scan, graph_published (account scope), stack_launched (seen by first delivery; AS-201) and events_received (per region), and `next`.
+- **Item 6, attributed alert detail** (`2656d883`): `GET /alerts/:id` gains `attribution`: subject (C4 session key: access_key, session or principal), correlation (C5 case, join strength, matched indicators, reason, the case's links with their reason), window, the window's coverage (rule coverage at open, overlapping COV-01 silences, refilling gap backfills; available, degraded or unavailable) and calls succeeded / refused / failed plus `after_window`. DECISION A4-10: distinct event ids of exactly the subject on the alert's connector; falls back to the cited references (`complete: false`).
+- **Item 8, partial fix results** (`9a5ad410`): remediation steps gain `status` (applied_confirmed, applied_not_confirmed, failed, or the stored state), `readback_error` and `recovery` {rollback, rotate, recreate or none; by; description}; the remediation gains `progress` (outcome and counts). DECISION A4-11: recovery is static per operation; a deactivated key is recovered by rotation, never reactivated.
+- **/capabilities** `console` block: write_recovery, pending_answers, links, event_stream_setup, alert_attribution, fix_progress, pending_contracts (shape pinned in `p2_contract_schemas_test.go`).
+- **Second pass (2026-11-29).** Merged `secops/b3-integration` @ 3d07876f (C7 stops and proof, A3 CI/staging merge, C5 suggested links, 295/296; `50db667b`): bootstrap = the tip's bootstrap byte for byte + the a4 block; B9 gains `iga_operation_workspace_id_fkey` (workspace anchor; the actor is text); the event stream's enable/rotate moved to `services/agent_event_stream_enable.go` so the file that reads `iga_publication` writes no shared table (IGA isolation check passes). Issue ids renumbered: a4's AS-192/193/194 are AS-200/201/202 (A2 owns 192-195, A3 198/199).
+- **Item 2, previews carry a revision** (`12e1dd4a`): `POST /containments/preview` and `GET`/`POST /remediations` (write-mode drafts) answer `preview_revision` + `preview_expires_at`; `POST /containments {preview_revision}` and `POST /remediations/:id/apply {preview_revision}` answer `409 preview_stale` (detail.reason changed | expired, detail.preview = the new preview and its revision). DECISIONS A4-13 (stateless `pr1.<exp>.<HMAC>`, key derived from JWT_DEF_SECRET for this purpose, TTL 15 min; another workspace's, subject's or kind's revision never verifies), A4-14 (a stop's impact digest: subject, selection, target, workloads, capability, per level offered/refusals/stops/side-effect codes/step kinds, checked against a preview of the request as sent; a fix's impact: its stored plan while a write-mode draft), A4-15 (optional: today's console sends none; malformed: 400 `preview_revision_invalid`).
+- **Item 7, stop state in three parts** (`12e1dd4a`): every containment (list, detail, create, release answers) gains `stop_state` {effect, proof, approval}, each with its own status; proof from C7's scope block for key / sessions_before / identity (operation, §7.1 rule, evidence ids, window, basis), the level's own proof state otherwise (`scoped: false`); approval from the newest release request. DECISION A4-16: no part is derived from another.
+- **Second-pass checks** (secops_a4 rebuilt from the merged bootstrap; secops_a4_b9 for B9): `go build ./...` and vet clean; unit `routes`, `controllers/platform`, `services` (TestA4*, A1, console links, tiers, CORS, containment; only the known cgo sqlite test fails) pass; `tests/igaisolation` and `scripts/ci-iga-isolation-check.sh` pass; B9 (`tests/igagraph -run TestB9`) passes; integration: 65 tests (TestA4* incl. the 3 second-pass ones, A1, P2 contract, P3 capabilities, AgentContain, Remediation, C7, Exposure, AuditGovernance, History, Approval, PendingChange, AgentRuntimeAlert, AWSConnect, AgentIdentity, C5) pass; ratchet 70 (baseline 72). Parity: the tip's bootstrap + 300 (twice) == the merged bootstrap (pg_dump -s, 0 differences).
+- **Checks** (scratch Postgres 16 at 127.0.0.1:55250, `secops_a4` from `001_bootstrap.sql`): unit `routes`, `controllers/platform`, `services` (TestA4*, TestA1*, TestConsoleLinks*, TestEveryTieredWriteRouteHasATier, CORS, event stream) pass; integration TestA4* (6 tests, a cross-workspace case in each), TestA1*, TestP2ContractEveryRouteFieldByField, TestP2ContractErrorEnvelopes, TestP3T302CapabilitiesPolicyBlock pass, and 56 neighbouring tests (remediation, exposures, audit governance, history, approvals, pending changes, alerts, tiers, gateway stop, Slack, asks, coverage, AWS connect, agent identity, containment, cases, C3-C5) pass. Schema: base bootstrap (fa4c2484) + 300 (applied twice) == fresh bootstrap (pg_dump -s, 0 differences). Ratchet 69 (baseline 72); the new SQL files are RLS files. Not run: `tests/integration/flows` (AS-182), the full integration package.
+
+---
+
+## 2026-11-27 — SecOps batch 3, a2-overview (branch `secops/a2-coverage-overview`)
+
+From `secops/b3-integration` @ fa4c2484 (PR #110 head + C1-C6, A1; C7 and A3 not in this base). SPEC-authsec-iga-backend.md §7.4, §5.2, §8 "Source coverage", §9. No migration (block 305-309 unused). Local commits only, nothing pushed.
+
+- **Coverage (`GET /api/iga/v1/coverage/sources`, `services/secops_coverage.go`).** DECISION A2-1: the unified read extends W1's route: `data` stays the heartbeat list unchanged; `aws` adds, per AWS connection, its stream setup and connect step, what feeds its CloudTrail rules (`trail`: stream | poll | none), each source (event stream, the scan's CloudTrail read, GuardDuty) with state receiving / silent / never_seen and measured skew p50/p95 (7 days), and the same per region; `rules` is every detection rule's state with its reason (null when available). The graph's `/coverage` (frozen §5 scan surfaces) and C4's `/coverage/rules` are unchanged. A state, never a percentage.
+  - DECISION A2-2: a connection's CloudTrail reaches the rules through its stream while active and receiving within `silent_after`, else through a scan read within 8 days; all connections fed = available, some = degraded (naming the accounts), none = unavailable. A revoked stream is silent from its revocation (W1's own list keeps its rule). A quiet region never degrades a rule.
+  - DECISION A2-3: GuardDuty is its own source, silent after 7 days without a finding; R-GUARDDUTY reads that (C4 used 30 days). AS-193: "off" and "nothing found" read the same.
+  - DECISION A2-8: findings arrive only through the stream, so a stream that is off makes GuardDuty silent too (connection and region), and R-GUARDDUTY counts only connections whose stream is on.
+- **Overview (`GET /api/iga/v1/overview`, `services/secops_overview.go`, `controllers/platform/secops_overview_controller.go`).** governance:read or discovery:read; read-only, no tier entry; no parameters (400); one `tenancy.InWorkspaceRead` transaction for the token's workspace. Parts: `cases` (open by severity, by C5 confidence and the matrix; the case list's own confidence expression, shared; capped at 10 000), `stops`, `approvals` (per inbox kind incl. `containment_release`, oldest, overdue break-glass reviews), `exposures`, `sources`, `rules`; lists capped at 20.
+  - DECISION A2-4: each part fails closed on its own: exactly `{available:false, reason, code}`, no counts. Schema per part: cases = cases gate (150, 186, 285 columns); stops = 151 + 193 (`proof_state`, `target`); approvals = every inbox table (163-280); exposures = 265-267; sources = 170; rules = 170 + the alert schema. 503 `overview_unavailable` (every part's reason) only when no part is available.
+  - DECISION A2-5: "new" exposures are open ones first seen in the last 7 days; open ones by severity beside them.
+  - DECISION A2-6: an inconclusive stop is one not released with `proof_state` unproven or cannot_verify; only `proof_state` is read, so C7's richer stop state keeps working.
+  - DECISION A2-7: silent sources are connection-level (a quiet region is not one); never_seen is counted apart.
+- **/capabilities.** New blocks `coverage`, `overview` (each part's state), `approvals` (the inbox and its kinds). `reach` follows the graph gate its route serves behind (was always available). `detection_rules` reads unavailable with the evidence schema's reason, or when the rule read fails (was available with no rules). The contract (`p2_contract_schemas_test.go`) has shapes for every block; a rule's reason is null exactly when available. Existing keys unchanged.
+- **Audit (167-168).** The chain covers every `audit_events` row; every batch-3 route a person calls writes one (exposure scan/accept/reopen, crown-jewel tag, event stream enable/rotate/revoke, containments, cases, approvals reviews, pending-change approve/reject). Fixed: the crown-jewel route's row is `crown_jewel_tag_change_requested` (it only requests; no row when unchanged); `exposure.accept` carries the pending change id. Gaps: system transitions are not chained (AS-192); the tag route answers 200 for a pending change (AS-195).
+- **Tests.** Unit: `services` TestA2* (6), `controllers/platform` TestA2OverviewRouteGuards. Integration (`tests/integration/a2_overview_test.go`): coverage through the real stream endpoint, then the stream off (stream and GuardDuty silent, rules unavailable, same on /coverage/rules and /capabilities, counted on the overview), the overview's parts with workspace B reading nothing of A's, /capabilities' batch-3 blocks in the contract. On scratch Postgres 16 (127.0.0.1:55250, `secops_a2` from `001_bootstrap.sql`): TestA2* 3/3 pass; with `-run "TestA2|TestC4|TestAWSConnect|TestA1|TestExposure|TestP2ContractErrorEnvelopes|TestP3T302CapabilitiesPolicyBlock|TestW5|TestC5|TestC3IdentityReach"` ok; unit `services` (TestA2|TestB3|TestC6|TestA1), `controllers/platform`, `routes` ok. The run found `/coverage/sources` times in the session's zone (+05:30); all are UTC now. Ratchet 69 (baseline 72): `secops_coverage.go` and `secops_overview.go` are RLS files (`scripts/tenant-rls-files.txt`). Full integration package, flows and schema parity not run (no migration).
+- Open: AS-192 (system transitions outside the chain), AS-193, AS-194 (skew measured on fixtures only), AS-195.
+
+## 2026-11-27 — SecOps batch 3, a1-compat-inbox (branch `secops/a1-compat-inbox`)
+
+Scope as narrowed by SPEC-authsec-iga-backend.md §5.0 and §7.3 (AWS only; the agent gateway out of scope). Migration 280 (block 280-284). Local commits only, nothing pushed.
+
+- **Release compatibility (§5.0).** Checked against today's console, `Authsec-ui` `origin/authsec-staging` `src/app/api/igaAgentRuntimeApi.ts:603` (`transitionAgentAlert` sends `{reason}`), `:612` (`putAgentAlertSettings`, any 2xx is saved), `:646` (`releaseContainment` reads `data` as a `Containment`); `useArAction` unwraps and shows the backend's error message.
+  - DECISION A1-1: `POST /alerts/:id/resolve` without an outcome resolves with `outcome = 'not_recorded'` (migration 280 widens `agent_alert_outcome_check` and `agent_alert_transition_outcome_check`; expand only). Never inferred; a client cannot name it (400); the outcome mix leaves it out (`socOutcomeMix`'s alert path). The fallback goes in a later contract release.
+  - DECISION A1-2: `PUT /alert-settings` that loosens: 202, `data` = the still-active settings, `pending_version` (the proposed version) beside it; `change` kept.
+  - DECISION A1-3: `POST /containments/:id/release` answers `{data: <containment>, release_request, applied, meta}`. Still never released without a second person (or the sole approver's break-glass). Only this route changed shape; hold release and the decision routes keep `{data: {release_request, containment, applied}}`.
+- **Approvals inbox (§5.0 merge-gate).** Traced: producer `AgentContain.RequestRelease` (`services/agent_runtime_contain_holds.go`, called by `Release` and `ReleaseHold`, inserts `agent_containment_release_request`), authorization `requireApproverTx`, inbox query. The trace found gaps, fixed first:
+  - DECISION A1-4: release requests follow the shared rule (`second_person.go`). Before, a release applied alone whenever no OTHER user held `governance:approve`, so a requester without it (or an automation identity, `/release` being tier 1) released alone; approvers were not checked for case subjects or automation. Now break-glass only for the workspace's only approver (`BreakGlassAllowed`, never automation; otherwise the request waits); approve and review use `CheckApprover` (`ConcerningIdentities` of the contained identity, `ConcerningCases` of the held case); reject uses `CheckRejecter`. Error codes are the shared ones (`self_approval` replaces `second_person_required`).
+  - DECISION A1-5: the inbox lists kind `containment_release` (subkind `containment_release` | `hold_release`, `containment_id`, `case_id`, links under the containment); break-glass releases are listed for review, raised by the overdue worker, and reviewed through `POST /approvals/reviews/containment_release/:id` (delegates to W2's review). Gateway holds are not a kind (out of scope). Case holds are not a kind: adding one is a one-person tier-1 action; releasing one is a release request.
+  - DECISION A1-6: no new `/capabilities` key: the compat behaviour is a contract, the closed capabilities schema is A2's, and `GET /approvals` already answers `meta.kinds`.
+- **Responder routing of alerts, cases and containments: not built** (§7.3: owners off; only asks go to responder groups, which exists). Nothing to revert.
+- Tests (private Postgres 16 cluster on 127.0.0.1:56741, database `secops_a1`, loaded from `001_bootstrap.sql` + 280; Docker hung, the shared :5432 server's credentials not found): unit `services` TestA1* (inbox kind and links, outcome mix excludes `not_recorded` on a shadow temp table), `controllers/platform` TestA1ReleaseAnswerKeepsDataAsTheContainment; integration TestA1* (5, each with a workspace B: 404 and empty inbox), W5 inbox/review/automation/case-subject tests, the W2 and containment suites (the lab's author is now the sole approver so break-glass still applies), alert rules tests. Full `tests/integration` package: 809 pass, 3 fail: `TestP2EgatesE11HardBudgetsThroughTheRoutes` (graph time budget binds first on this machine; fails on the base too, as in batch 2), `TestP2IdetailPermissionsStatementCap` and `TestP2RDetailOptionalWork` (a connection timeout under load; both pass alone on a clean database). Schema parity: fresh bootstrap == old bootstrap + 280 (pg_dump, 0 differences). Ratchet 69 (baseline 72). `tests/igaisolation` fails on the base already (69 lines); this branch adds one (`governance_approvals.go` names `agent_containment_release_request`); A3's script (`secops/a3-ci-session`) passes on this tree.
+- Open: the §5.0 rehearsals (console against the new backend, rollbacks) need a scratch stack; the old console still toasts "Release started" on a pending request (UI text, backend cannot change it).
+## 2026-11-27 — SecOps batch 3, c6-cognito-exposures (branch `secops/c6-cognito-exposures`)
+
+Scope per `SPEC-authsec-iga-backend.md` §6.3 (exposures), §7.1 (Cognito row), §7.2 (fixes). The CloudWatch log-content scanner of the first brief was dropped by the spec change: no AuthSec role reads log content.
+
+- Migrations 265 (Cognito inventory: user pools, identity pools, pool -> role links with audience `anonymous_internet` / `self_signup_users` / `authenticated_users` and the role's `cloud_identity`), 266 (`cloud_s3_public_access`, `exposure_scan_state`, `exposure`), 267 (remediation kinds for the fixes). All under RLS; mirrored at the end of `001_bootstrap.sql`.
+- Discovery template 2026-11-27 (`ExposureReads`): exactly `cognito-idp:ListUserPools`, `DescribeUserPool`, `cognito-identity:ListIdentityPools`, `DescribeIdentityPool`, `GetIdentityPoolRoles`, plus `s3:GetAccountPublicAccessBlock`, `GetBucketPublicAccessBlock`, `GetBucketPolicyStatus`, `GetBucketAcl`, `GetBucketLocation`; `cognito-idp:DescribeUserPoolClient` hard-denied (it returns a client secret). Older stacks: exposure surfaces `not_collected`, nothing called.
+- Remediation template 2026-11-27 gains only `cognito-idp:UpdateUserPool`, `cognito-identity:UpdateIdentityPool`, `SetIdentityPoolRoles`, `iam:PassRole` to `cognito-identity.amazonaws.com` only, `s3:PutBucketPublicAccessBlock`; all of them denied on `authsec:protected=true`.
+- Exposure scan worker (own lease, every 6 h or `POST /exposures/scan`), evaluation of five kinds with what each reaches and the fix: `cognito_unauthenticated_role`, `cognito_self_signup`, `public_s3_bucket`, `old_access_key` (W7 overdue_key or 90 days unused, only on identities reaching a crown jewel), `log_group_searched_for_secrets` (from `R-LOG-SECRET-SEARCH` alerts, labelled observed attacker interest).
+- Routes `/api/iga/v1/exposures` (list with kind/account/severity/status, `/:id`, `/cognito`, `/scans`), `POST /exposures/scan` (tier 1), `/:id/accept` (tier 3, pending change `exposure.accept`), `/:id/reopen` (tier 1). `/capabilities` block `exposures`.
+- W8 kinds `cognito_disable_self_signup`, `cognito_disable_unauthenticated`, `cognito_set_identity_pool_roles`, `s3_block_public_access`, `iam_delete_user` (prepared only; its apply asks a second person, pending change `remediation.approve_prepared`). Each step keeps before-state, readback and a prepared rollback. Sign-up off is proven only by a refused `SignUp` after the change; otherwise applied and inconclusive.
+- Decisions C6-1..C6-10 are in code comments: separate worker (1); partial reads never remove rows (2); per-scan caps, partial beyond (3); BPA semantics (4); UpdateUserPool sends every setting back (5); never delete a user (6); reach fallback over-approximates (7); accepting is tier 3 (8); guests-off is the default identity-pool fix (9); creation evidence shown, not required (10).
+- Checks: `go build` of all non-script packages, `go vet` on touched packages, unit tests (`internal/awsdiscovery`, `internal/awsremediate`, `services -run TestC6`, `routes`) pass; ratchet 69 (baseline 72). On a scratch Postgres 16 (127.0.0.1:55250, database `secops_c6` loaded from `001_bootstrap.sql`): `go test -p 1 ./tests/integration/ -run TestExposure` passes (3 tests, cross-workspace cases included), as do `-run "TestRemediation|Tier|Capabilit|PendingChange|Approval"`, `TestP2ContractErrorEnvelopes` and `TestP3T302CapabilitiesPolicyBlock`. The run found three bugs, fixed in `1a9f806e` (an id scanned into a `uuid.UUID`; `target_kind` and step `op` values with a digit, which 230's `[a-z_]` CHECKs refuse). Schema parity (a copy of `scripts/schema-parity.sh` with `secops_c6_*` databases; source = the `84bb1774` bootstrap with its migration log): the upgrade applies 265-267 only, and fresh == upgraded. Nothing tried on real AWS (AS-190).
+- Depends on: C3 (reach service, `SetExposureReachSource`), C4 (`R-LOG-SECRET-SEARCH` alerts, `SetLogSecretSearchSource`), §5.1 typed Cognito request facts (the SignUp match).
+## 2026-11-27 — SecOps batch 3, c2-agents (branch `secops/c2-agents`)
+
+- C2 "See" (SPEC-authsec-iga-backend.md §6.2, AWS only), local commits only, nothing pushed. No migration (block 255-259 unused): collection lands in `cloud_workload.attrs`.
+- Trace (spec §10 item 1): Bedrock agents and AgentCore runtimes are aliased to a W7 agent with no activity needed. `internal/igagraph/project.go:552-559` classifies both `provider_native_agent` on insert; `agent_identity_link` rule 1 (`migrations/master/177_agent_identity.sql:217-232`) gives every such `iga_workload` an agent; it is called after every projection (`services/iga_projection_service.go:400` -> `mirrorAWSAgents` -> `services/agent_instances.go:174`) and by the 15-minute sweep (`services/agent_hygiene.go:65`). Gaps: no alias while the graph is off or for an agent whose first GetAgent failed (not projected); the list below still shows those rows, keyed by their cloud_workload id.
+- Collection (`internal/awsdiscovery/bedrock_config.go`): Bedrock action groups (executor Lambda ARN, schema source kind, function names; never schema bodies or instructions), knowledge bases with storage type and data source kinds, guardrail, idle session TTL, orchestration; AgentCore runtime network mode, protocol, inbound authorizer, workload identity and the gateway ids its environment names. Discovery template 2026-11-27 grants ListAgentActionGroups, GetAgentActionGroup, ListAgentKnowledgeBases, GetKnowledgeBase, ListDataSources, GetDataSource (`PermissionsVersion` follows, so older stacks read outdated).
+- One AWS agent list from W7: `GET /api/iga/v1/agent-identities?provider=aws` (filters label, kind, account, region, connector_id, identity_id, has_activity; cursor/limit) and `GET /agent-identities/:id?provider=aws` (full configuration, by agent, cloud_workload, iga_workload or identity id; another workspace's id 404). The plain W7 detail gains an additive `aws` block; the plain list is unchanged. Rows: kind, label, account, region, execution role and its access keys (with last used), configured and observed models, providers contacted, tools (action groups, built-ins, gateway targets), knowledge bases, guardrail, DNS/flow destinations, last activity, open alerts and cases. Gated on 147-149/160/161/177 (503 `agent_inventory_unavailable`), declared as `/capabilities` `agent_inventory`.
+- Decisions: C2-1 the view lives on `/agent-identities` (spec), not a new route; C2-2 a failed configuration read is the agent's (`agent_config_errors`, list flagged incomplete, previous list kept by `workloadAttrsMerge`), never the surface's; C2-3 runtime environment values are scanned in memory for an AgentCore gateway endpoint or ARN and only gateway ids are kept; C2-4 configuration is read for the version GetAgent returns (DRAFT), not per alias; C2-5 rows are de-duplicated by W7 agent id, led by a Bedrock agent, then a runtime, then a classified workload.
+- Checks: `go build ./...`, `go vet` on touched packages; unit tests `internal/awsdiscovery`, `controllers/platform`, `routes`, services `TestC2*` pass (services package: only the known sqlite/cgo `TestCreateResourceServer_*`/`TestValidateResourceServer*` fail, unrelated). Integration `TestC2*` (list, filters, paging, detail, W7 aws block, merge, attrs merge, two-workspace isolation) pass; full `tests/integration` run: only the known `TestP2EgatesE11HardBudgetsThroughTheRoutes` and `TestP2IdetailPermissionsStatementCap` failed besides a merge-lead ordering flake in `TestC2AWSAgentRowsMergeByAgentID`, fixed after. Ratchet 69 (baseline 72). IGA isolation check: only the pre-existing `services/agent_coverage.go` failures.
+- Not verified: anything against real AWS (all clients are fakes); gateway linking assumes the runtime names its gateway by endpoint or ARN in its environment; per-alias agent versions are not read; identity rows themselves (every role, user and key with last used) are the existing `/authsec/discovery/aws/identities` and `/aws/secrets`, linked from agents by `execution_role.id` and the `identity_id` filter, not changed here.
+## 2026-11-27 — SecOps batch 3, c1-connect
+
+Branch `secops/c1-connect` (from `secops/batch1` @ 84bb1774), migrations 250-251, SPEC-authsec-iga-backend.md §6.1. Local commits only.
+
+- Event stream across every region: per-region template 2026-11-27 (optional separate GuardDuty Finding rule, `ForwardGuardDutyFindings`; no delivery-time promise; "CreateTrail in EXACTLY ONE region") and a new launcher `authsec-agent-event-stream-stackset.yaml` (self-managed StackSet in the same account: scoped admin/exec roles, a Lambda planning the enabled regions with `ec2:DescribeRegions`, the one trail created in the launch region, every instance CreateTrail=false, failure tolerance 100%). The existing per-region template keeps working (new parameter defaults off).
+- Existing stream API extended: `GET/POST .../event-stream` return `deploy` (Quick Create links, `?launch_region=`, secret never in a link), `GET` returns `delivery` per region (receiving / silent / never_seen, p50/p95 skew of stream and poll from `agent_evidence_event.skew_ms`, step pending/partial/complete); `.../template?variant=region|stackset`.
+- Ingest: per-region `source_heartbeat` rows (kinds `aws_stream`, `aws_guardduty`), GuardDuty findings accepted for the connector's account only, deduped with the stream's ids, handed to `SetGuardDutyFindingSink` (C4 installs the parser; without it findings are recorded as delivered and go no further).
+- Scheduled scans: `Onboard` enables a daily schedule for a NEW connector only; `POST /aws/connectors` and the connected onboarding session return `meta.connect_steps` (schedule, `scans_scheduled`, how to turn on, stream step).
+- Backfill progress (251): units per (region, day), percent, `GET /agent-runtime/backfill?connector_id=` with `meta.by_connector`.
+- `/capabilities` `aws_connect` (gate 170/250/251, Quick Create availability, GuardDuty availability); contract updated.
+- Decisions C1-1..C1-7 (in `services/aws_connect.go`): the launcher plans regions itself; the trail only in the launcher; per-region heartbeats carry no silence threshold (no COV-01 per region; the connector-level heartbeat keeps it); delivery region = EventBridge envelope region; expected regions = scan regions + us-east-1; GuardDuty silent after 7 days and never required for "complete"; existing connectors' schedules are never changed (turn on with `PUT .../schedule {"enabled":true,"interval_minutes":1440}`).
+- Checks (private Postgres 16 cluster in the session scratchpad, port 55250; Docker hung, native 5432 credentials not found): `go build ./...`, `go vet` (services, controllers/platform, internal/awsdiscovery, tests/integration) clean; unit tests pass (`internal/awsdiscovery`, `routes`, `controllers/platform`; `services` only the 7 known cgo/sqlite failures); `TestAWSConnect*` (3, cross-workspace cases) plus evidence, coverage, backfill, onboarding, agent runtime and `TestP2Contract*` integration tests pass; ratchet 69 (baseline 72); `scripts/schema-parity.sh`: fresh == upgraded, the upgrade applies 250 and 251 only.
+- Not verified: anything against real AWS (StackSet roles and policy, the planner Lambda, IAM propagation, NoEcho through StackSet parameters, GuardDuty event shape in production); templates 2026-11-27 must be published to the template bucket before the links work; `tests/integration/flows` not run (AS-182); cfn-lint not available (structural Go tests instead).
+## 2026-11-27 — SecOps batch 3, c5-cases
+
+Branch `secops/c5-attacker-cases-b3` (from `secops/b3-base`: PR #110 head + C4 + C3), migrations 285-286, local commits only. Spec: SPEC-authsec-iga-backend.md §6.6, §8 (Case correlation, Redacted export), AWS only.
+
+- **Indicator strength (§6.6.1, `services/agent_case_correlation.go`).** Strong: the same access key id (any key either alert cites, C4 `access_key_ids`) or the same complete session (`sess:<issuer>/<name>@<issue time>`). Medium: the same identity with the same source IP or user-agent family (`detect.UAFamily`). Weak: the same identity or workload only. Route: sink `upsertAgentAlert` -> `clusterNewAgentAlert` -> `clusterAgentAlert` (and the cluster worker `ClusterPending`) -> candidates by indicator GIN / `access_key_ids` / `session_key` / identity -> `bestAgentCaseMatches` -> `chooseAgentCaseMatch`.
+- **Joining (§6.6.2-3).** Only strong auto-joins. Medium never joins by itself (spec §6.6 revised by the reviewer, follow-up below); weak opens a new case linked `related` (`agent_case_link.reason = 'weak_indicator'`, `indicators`). Every membership records `join_strength` (opened/strong/medium/manual; NULL before 285 reads `unrecorded`) and `matched`; case detail and list show `confidence` (C5-5) and each alert's `why`. The success-after-attempts split stays (link reason `success_after_attempts`). Migration 285 is expand-only (two nullable/defaulted columns per table, CHECKs admit NULL); bootstrap carries it at its end. Cases schema gate now `186, 193, 271, 285, 286`.
+- **Suggested links (follow-up, §6.6 revised; migration 286, `services/agent_case_suggestions.go`).** A medium tie opens the alert's own case and records `agent_case_suggestion` (case, alert, matched indicators, reason in words, state pending/accepted/rejected, decided_by/decided_at/decision_reason; UNIQUE (workspace, case, alert); composite FKs; forced RLS). `GET /cases/:id/suggestions?state=` (into this case or from its alerts), `POST /cases/:id/suggestions/:sid/accept|reject` {reason?} (tier 1 in `governance_tiers.go`, `governance:enforce`, verified member; decided through the suggested case only; 409 once decided). Accept moves the alert in with `join_strength 'medium'`, `added_by` the operator, `matched` the suggestion's indicators; a case the move leaves empty is closed `duplicate` of the accepting case (C5-9); the case's `confidence` becomes medium and the alert's `why` says an operator accepted it. Reject leaves the alert out; the pair is never suggested again (the unique key; re-placing the alert finds the tie and adds nothing). Case list/detail carry `pending_suggestions`; detail and export carry `suggestions`; events `case.link_suggested`, `case.suggestion_decided`. `/capabilities` `case_correlation` declares `suggested_link`, `suggestion_states`, `suggestions_route` (contract updated). No backfill: the earlier auto-medium memberships (285 code) only ever ran on scratch databases. Found while testing: the case view read `matched`/`indicators` back empty (untagged `pq.StringArray` scan); fixed with column tags and asserted.
+- **One alert per credential (C5-1).** `upsertAgentAlert` extends an open (identity, rule) alert only with events of the same strong session; another session of the same role opens its own alert. Without this a role's two sessions firing the same rule shared one alert, and through its `access_key_ids`, a case. Backfill batches key by detection and session. Over the rate cap another session's event is counted on the newest alert without adding its key/address (AS-188 for the evidence reference).
+- **Timeline (§6.6.4).** `GET /api/iga/v1/agent-runtime/cases/:id/timeline?cursor=&limit=` (read rights; GET so no tier entry): the `agent_evidence_event` records (redacted §5.1 record + `raw_hash`) whose `access_key_id` is a case key or whose session (issuer, name, `session_created_at`) is a case session, over the case window ±1 h (C5-6), oldest first, keyset-paginated; each with `result` succeeded/refused/failed and the `rules`/`alert_ids` of the case's alerts citing it (alert evidence + pins). `meta.scope` names the keys, sessions, window, or why it is empty.
+- **Still reachable (§6.6.5).** `GET .../cases/:id/reach`: C3 `AccessKeyReach` for each long-term key and `IdentityReach` for each identity (IAM user ARN or the session issuer role ARN from the case's evidence, matched to `iga_identity_accounts.source_key`; C5-7); session keys (ASIA) say they are their role's; unknown ones are `not_in_inventory`; claim `configured_path`; the active stops (not released) with `proof_state`, per subject. Case stops now carry `proof_state` and `target`, and include key stops naming a case key.
+- **Who did it (§6.6 item 5).** Case detail `attribution`: access keys, sessions, identities (principal type/ARN, label), source IPs, user agents (C4-redacted).
+- **Export (§6.6.6).** `POST /cases/:id/export` format `authsec.agent_case.v2`: adds `attribution`, `records` (the timeline, up to 5000, `records_truncated`), `records_scope`, `fixes` (W8 `agent_remediation.case_id`: ids and states only), stops with proof state; hash unchanged (canonical JSON sha256).
+- **/capabilities** `case_correlation` (strengths, auto/recorded join, weak = related_link, split rule, `one_per_attacker: false`, routes, export format) and its contract row.
+- **Decisions** (in code): C5-1 one alert per credential; C5-2 two different credentials never join on medium; C5-3 only complete sessions are strong; C5-4 strong joins, else at most 5 medium suggestions and 5 weak links; C5-5 case confidence = weakest join (accepted medium lowers it); C5-9 a suggestion is decided once per pair, accept closes an emptied case as duplicate; C5-6 timeline window ±1 h, empty without credentials; C5-7 reach identities from evidence/alerts by ARN; C5-8 export v2 carries records, bounded.
+- **Tests.** Unit `services/agent_case_correlation_test.go` (strengths incl. same role/another session = weak, choice, best match, why, attribution, scope SQL, results). Integration `tests/integration/c5_cases_test.go`: `TestC5CaseCorrelationTimelineExportThroughTheStream` (fixtures through the stream endpoint with the connector secret: same-key sweep + log search = one case, strong joins; secret reads after refusals = linked case `success_after_attempts`; the same role's CI session firing the same R-WRITE-DELETE gets its own alert and its own case, linked weak, never in the attacker's cases; timeline 15 records in order, 8 refused, cited by R-REFUSED-SWEEP, paginated, no CI record, no marker; reach with the live stop only; export verifies its hash, every record verifies against `raw_hash`, no planted credential/pattern/raw body; workspace B 404 on detail, timeline, reach, export and the Go API NotFound) and `TestC5CaseReachConfiguredPath` (real scan + projection: the leaked key's case reaches by configured path through `AccessKeyReach`, walked once; another workspace NotFound). W3 tests updated: `acAlert` rows carry their identity's key; a shared workload alone no longer joins (weak link asserted).
+- **Checks** (scratch Postgres 16 at 127.0.0.1:55250, DBs `secops_c5*`): full `tests/integration` package (770 s) passes except `TestP2IdetailPermissionsStatementCap` (504 `query_timeout` in the graph permissions read, also when run alone on this machine after the full run; C5 changes nothing in `internal/igaread`; same known graph-budget behaviour as batch 1/2); unit `services` (case tests), `routes`, `controllers/platform`, `internal/agentruntime/...` pass; fresh bootstrap == base bootstrap + 285 (pg_dump, 0 differences, `PGCLIENTENCODING=UTF8`); no new tables; ratchet 69 (baseline 72). Not run: `tests/integration/flows` (AS-182). Nothing tried against real AWS.
+## 2026-11-27 — SecOps batch 3, c7-stops
+
+Branch `secops/c7-stops-proof` (from `secops/b3-base`: PR #110 head + C4 + C3), migration 290, local commits only. Scope: SPEC-authsec-iga-backend.md §7.1 (stops: scope and proof per operation), §7.3 (stops from an alert or a case), §8 "Scoped containment", AWS only.
+
+- **What proved a stop before (traced at 1e16a287).** `agentcontain.Proof` (`internal/agentcontain/verify.go` l.346-386): any refused call (AuthorizationDenied) attributed to the identity after `contained_at + VerifyGrace` (5 min, l.55) whose errorMessage names one of the stop's own policies (`ProofPolicyNames` l.276, `namesPolicy` l.313). Neither the action nor the session mattered: a refusal of an action that was already failing, or never done, proved it. The verify sink (`services/agent_runtime_contain_verify.go` l.113-160) took the earliest such refusal; `ProofStateOf` (`levels.go` l.192) maps verified+effective to `proven`. The key level was final `cannot_verify` (`Unverifiable`, verify.go l.65). `Late` judged sessions_before against `contained_at`, not the policy's T (the request time, `engineRun` Cutoff), so a session issued between T and contained_at counted against the stop.
+- **Scoped proof (§7.1, `internal/agentcontain/scope.go`).** key: applied when ListAccessKeys reads Inactive; proven at a holding read-back past the cutoff that CloudTrail is received up to (`containEvidenceCovers`), with no success signed by the key in the window (`KeyReadbackProof`; `services/agent_runtime_contain_scope.go` `containKeyReadbackTx`, called by the job's 15-minute read-back); a refused call by the key is cited, never required; a failed read-back or the key found Active again = inconclusive (the window restarts after the re-apply); a success signed by the key after the cutoff = failed (`effective=false`); release never reactivates. sessions_before: proven only by a refusal of a session issued before T (session context) for an action THAT session (its ASIA key, else issuer + name + issue time) last did successfully before the stop; inconclusive at `token_expiry_at`; release removes the policy at once and records who and why. identity: proven only by a refusal of an action the identity last did successfully before the stop, whose message names the stop's own policy; inconclusive after a day; release (second person per W2-1), then a permitted call that succeeds = `rollback_state=verified` (a refusal naming the deny-all after release = failed; none within a day = inconclusive). The same rule holds at the model, chain and source_identity levels within their scope (a refusal of the role WITHOUT the agent's SourceIdentity is outside a source_identity stop's scope). Every refusal-proven level needs all four: in scope, after the cutoff, an action that succeeded before, and the stop's own policy named in the message; a refusal from the scope that reports an unnamed explicit deny or no reason is recorded (`verification.refused_policy_not_named`, cited in `proof_evidence_ids`) and leaves the stop inconclusive. Every proof cites evidence ids (`proof_evidence_ids`: CloudTrail event ids, `readback:` / `coverage:` / `probe:` references) and its basis (`proof_basis`); refusals seen and set aside are listed with why (`verification.set_aside`). Prior outcomes come from the evidence store's typed columns (270). Views carry `scope` (operation, covers, not covered, verified-when, result applied / verified_for_scope / inconclusive / failed / kept, cutoff, skew, window, evidence, rollback).
+- **Stops from an alert or a case (§7.3).** `GET|POST /api/iga/v1/agent-runtime/{alerts,cases}/:id/{stop-scopes,stops}`: `scope` (key, sessions_before, identity; alias role) is required (400 `scope_required`), prefilled from and limited to the identities and AKIA keys the alert or the case's alerts cite (422 `access_key_not_cited`, `identity_not_cited`, `identity_required`, `access_key_required`); an unresolved principal offers none (409 `stop_subject_unresolved`). The stop is an ordinary containment with `origin_alert_id` / `origin_case_id`, held by the case (or the alert's open case). Tier map: both POSTs are `agent_containment.create`; the identity scope is tier 2 plus governance:emergency in the handler. `/capabilities` `agent_containment.scoped_proof` (contract updated).
+- **Migration 290** (expand only): `agent_containment` proof cutoff, skew, window, basis, evidence ids, rollback state, evidence and time, origin alert and case (same-workspace FKs, `ON DELETE SET NULL (col)`); no new table. Containment schema verification now needs 290 (`AgentContainSchemaHead`).
+- **Decisions:** C7-1 cutoff = contained_at + p95 of the connector's evidence skew over the prior day, at least VerifyGrace, at most 1 h, fixed at containment; C7-3 REVERTED on review: it let an unnamed explicit deny or a refusal with no reason prove a stop together with the action's earlier success; the reviewer kept the PR head's rule (AS-175) that only a refusal naming the stop's own policy proves it, because an unnamed deny may come from another policy added at the same time and nothing ties it to the stop (fix eedf22f5; such refusals are now evidence that leaves the stop inconclusive; 290's `proof_basis` CHECK lost the two unnamed bases); C7-4 "failing before" = the subject's latest attempt of that action before the stop was not a success, or there was none; C7-5 T of sessions_before stays the request time (R2-12), not caller-chosen; C7-6 unresolved principals offer no stop. (No C7-2.)
+- **Checks** (scratch Postgres 16 at 127.0.0.1:55250, DBs `secops_c7*` bootstrapped from `001_bootstrap.sql`): unit `internal/agentcontain`, `internal/agentruntime/...`, `routes`, `controllers/platform` pass; `services` unit tests pass except the 7 pre-existing cgo/sqlite resource-server tests; integration `TestC7*` (11, after the C7-3 revert: unnamed and no-reason refusals leave a stop inconclusive with the event recorded; a refusal without the agent's SourceIdentity never proves a source_identity stop), `TestAgentContain*`, `TestContainW2*`, `TestP2Contract*`, `TestGovernanceTier*`, `TestP3T320*` pass; the full `tests/integration` package (820 s) passes except `TestP2EgatesE11HardBudgetsThroughTheRoutes` (graph time budget on this machine; fails on the base too). Fresh bootstrap == old bootstrap + 290 (pg_dump schema, 0 differences with PGCLIENTENCODING=UTF8); `agent_containment` keeps forced RLS; ratchet 69 (baseline 72). Two W0/W2 tests now seed the action's earlier success through the evidence sink (the new rule). Nothing was tried against real AWS (AS-189). Not run: `tests/integration/flows` (AS-182).
+- **Not done.** The Cognito sign-up-off proof is C6's. The proof does not match resources (a refused GetObject on another bucket counts if GetObject succeeded before). AWS error-message formats per service are unverified (AS-189).
+
+## 2026-11-27 — SecOps batch 3, c4-detect
+
+Branch `secops/c4-detect` (from `secops/batch1` @ `84bb1774`), migrations 270-272, local commits only. Scope: SPEC-authsec-iga-backend.md §5.1 (evidence contract), §5.2 (telemetry contract), §6.4 (watch), §6.5 (detect), AWS only.
+
+- **Evidence contract (§5.1).** One allowlisted record (`internal/agentruntime/record.go`, `EvidenceRecord` v2) for every producer; the evidence sink (`services/agent_evidence.go` `evidenceRowOf`) builds it, redacts, then hashes: `raw_hash` = sha256 over the redacted record (was: sha256 of the raw record, `parse.go` `RawHash(raw)` -> `agent_evidence.go` `hash := e.RawHash`). Producers traced: stream `agent_runtime_ingest.go` Ingest -> `classifyAgentEvent` -> `agentruntime.ParseEventBridge` -> `Dispatch`; poll `awsdiscovery/cloudtrail_window.go` `normaliseTrailEvent` -> `ParseCloudTrailRecord`; backfill `agent_trail_backfill.go` -> `ParseCloudTrailRecord`; Azure/K8s collectors -> `collectors.go`. All reach `AgentEvidenceSink.Process` through `agentruntime.Dispatch`, so all write the same record. Typed facts per service (`parse_facts.go`): logs `query_class`/`limit`/log group (never the pattern), S3 bucket/key (redacted), Cognito pool/identity ids and logins, STS role/target account/session name, passed roles (Lambda, CloudFormation, ECS, EC2 instance profile), issued key ids (responseElements: ids only), shared accounts. Caller-chosen free text (user agent, session name, object key) is redacted at the parser (`redact.go`). Migration 270: typed indexed columns `access_key_id, session_issuer, session_name, source_ip, user_agent, error_code`, `record_version`.
+- **Telemetry contract (§5.2).** `detect.TelemetryContract` (producer, detail type, selectors, fields, missing state) per rule; workspace state computed from what arrived (`services/agent_rule_coverage.go`): `GET /api/iga/v1/coverage/rules`, `/capabilities` `detection_rules`, and `agent_alert.coverage_state` when an alert opens. Confirm rows (log searches, Cognito) carry `confirm: true`, `verification: unverified`.
+- **Detect (§6.5).** The AI-only gate is gone: every principal is evaluated, labels are context (`subject_label` adds `identity`, `unresolved`; `subject_ai`). Unresolved principals (unknown key, other account, root, anonymous) get a stable derived id keyed by ARN or access key. D1/D6/D8 stay AI-only. D3 widened (IAM user/group calls; Lambda create/code/role-or-layer change and PassRole use on first use after learning); D2 widened (unauthenticated Cognito credentials). New rules R-REFUSED-SWEEP, R-LOG-SECRET-SEARCH, R-SECRET-SWEEP, R-COGNITO-CHAIN, R-ANON-S3, R-WRITE-DELETE, R-RHYTHM, R-FAST-PIVOT, R-KEY-NEW-PLACE, R-OFF-AWS-ROLE-CREDS, R-XACCOUNT, R-MODEL-THEN-ACT, R-INDICATOR, R-GUARDDUTY, all in the versioned rule settings (thresholds n/minutes, loosening = tier 3). Alert payload (§6.5.4): key and every key cited (`access_key_ids`, GIN), session key, source IP(s), user agent, principal, label, cited event ids, `evidence_result` succeeded/attempted/reported, coverage state. Titles follow §3 claim boundaries. Rate cap 6 alerts per identity and rule per 24 h (harmful successes never capped).
+- **Watch (§6.4).** Baselines per identity (so per agent) and per long-term key: first-seen action, resource, destination, IP, network (/24 or /48 as the ASN stand-in), user-agent family; D6-D8 and the 24 h learning kept. Rule windows and the workspace chain (credentials issued, Cognito sign-ups) in `agent_detect_state` (271, RLS). Evidence by key or session: `GET /agent-runtime/evidence/calls`; keys: `GET /agent-runtime/access-keys[/:key]`.
+- **GuardDuty.** Findings arrive on the stream ingest from a separate `aws.guardduty` rule (track C1 adds the rule), share the `agent_event_seen` marks (`guardduty:<id>:<updatedAt>`), never reach the CloudTrail sinks, are stored typed (`agent_guardduty_finding`, 272) and raise R-GUARDDUTY on the identity found by key (evidence), principal id (inventory) or as unresolved. `GET /agent-runtime/guardduty-findings`.
+- **Indicators.** `agent_indicator_feed` (272) is platform data (no workspace, no RLS), seeded with the address the spec cites; operators add rows without a deploy. `GET /agent-runtime/indicators`.
+- **Decisions** (in code): C4-1 40-character rule not on ARNs; C4-2 responseElements ids only; C4-3 AuthSec's own roles raise nothing; C4-4 network as ASN stand-in; C4-5 minimal action classifier until C3's; C4-6 widened D3 Lambda/PassRole on first use; C4-7 R-RHYTHM bursts need 2+ calls; C4-8 R-FAST-PIVOT needs the issuing call; C4-9 R-XACCOUNT first-seen per account (unresolved: no learning), sharing always; C4-10 R-COGNITO-CHAIN links by account and time; C4-11 unresolved principal keys; C4-12 rate cap; C4-13 "not seen" stands for "not logged"; C4-14 GuardDuty pushed, not pulled.
+- **Checks.** See the final report; ratchet 69 (baseline 72); fresh bootstrap == old bootstrap + 270-272 (pg_dump, 0 differences); new workspace tables forced RLS. Not run: `tests/integration/flows` (AS-182). Nothing was tried against real AWS (AS-185).
+- **Not done.** Hour-of-day and generic first-seen-sensitive-action rules (the governing spec does not list them; the baselines exist). Case correlation by indicator strength (§6.6) is not this track's.
+## 2026-11-27 — SecOps batch 3, c3-exposure
+
+Branch `secops/c3-exposure` (from `secops/batch1` @ 84bb1774), migration 260; local only, nothing pushed. Spec: SPEC-authsec-iga-backend.md §5.3, §6.3, §9 (AWS only).
+
+- **Crown-jewel posture metric (§5.3, C3-1).** `posture.crown_jewel_reach` probed `iga_resources.crown_jewel`, which no migration creates, so it was always `source_missing`. It now probes `cloud_resource.crown_jewel` and joins the grant's `iga_resources` target to `cloud_resource` by workspace, provider `aws` and key: the AWS projection writes `source_key = ResourceRefKey(text)` (`internal/igagraph/permissions.go` `resourceRef`, `sourcekey.go:175`; `immutable_key` stays empty, recognition only) and the collector stores the same ARN text as `cloud_resource.native_id` (`services/cloud_aws_permission_scan.go` `getOrCreateResource`). Exact ARNs only; selectors are reach's job. Definition version 2. A schema-backed unit test checks every history probe against `001_bootstrap.sql` (it fails on the old probe) and found two more missing columns (AS-187). The integration test moves the metric through a real scan, projection and `PUT /resources/:id/classification`.
+- **Action classifier (§6.3, `internal/awsactions`).** One class per IAM action or pattern: read, write, delete, permissions, credentials, unknown; never read by default. Sources: the AWS service reference's access-level flags, vendored for 32 services in `servicereference.tsv` by `gen/main.go` (no runtime fetch; header names source and date), plus curated lists (igagov's access-policy lists via `igagov.AccessActionLists`, and credentials/permissions/delete lists for IAM, STS, S3, Logs, EC2, Cognito). The highest-risk class wins (C3-3); a pattern takes the highest class it matches; a wildcard over an unvendored service is unknown.
+- **Crown jewels from AWS tags (§6.3, migration 260).** The AWS permission scan reads each selected region's resources carrying the workspace's tag (`tag:GetResources`, discovery template 2026-11-27, `PermissionsVersion` bumped) and marks them `crown_jewel`, sensitivity high, `sensitivity_source = 'aws_tag'` (C3-7), creating the row when no statement names the resource. A person's classification always wins; a removed tag is followed only after a complete read (surface `resource_tags`, bonus evidence). The tag is per workspace (`crown_jewel_tag_setting`, RLS; default `authsec:crown-jewel=true`), `GET/PUT /api/iga/v1/classification/crown-jewel-tag`; a change is tier 3 and waits in `agent_pending_change` (kind `crown_jewel_tag_change`) for a second person (C3-6).
+- **Reach (§6.3).** `GET /api/iga/v1/identities/:id/reach` (`:id` = identity ref/id or an AKIA access key id) and the Go API `services.IdentityReach(ctx, db, ws, identityID, opts)` / `services.AccessKeyReach(ctx, db, ws, keyID, opts)` (both return `*igaread.ReachView`; `igaread.(*Reader).ReachFor` underneath). The walk: the identity and its live groups, then roles it may assume up to `assume_hops` (default 2, max 4): a trust naming the principal is followed (caller's own permission not evaluated); an account-root trust only when the principal's own Allow covers `sts:AssumeRole` on the role (C3-10). Each Allow grant's targets: an exact ARN is one row; a selector is its own row plus every classified resource AuthSec knows that it matches. Each row: actions classified for the resource's service, highest class, highlight, crown-jewel/sensitivity, every path (principal chain, group, grant, policy, statement with its verbatim Condition), explicit Denies of the acting principal kept per path (all/some, conditional), the boundary verdict (inside/partly/outside); a path fully denied or outside the boundary is listed with that state, never dropped. The claim is `configured_path`, never proven access; limitations name what is not evaluated (conditions, resource policies, SCPs, session policies, caller permission). Budgets: 500 principals, 1000 rows, 5 paths a row, the graph's time reserve; a bound budget is `truncated.bound_by`. Another workspace's identity or key is 404 (route) / NotFound (Go API); a context carrying another workspace is refused. `/capabilities` gains `reach` (classes, classifier source, hop ceiling, crown-jewel tag availability).
+- Decisions: C3-1 metric join by exact key; C3-2 reading a secret is read, not credentials; C3-3 highest-risk class wins, delete = destructive-verb write or curated; C3-4 vendored service reference, offline; C3-5 the 32 vendored services; C3-6 tag change is tier 3; C3-7 a tagged crown jewel is high sensitivity; C3-8 a scan never drops a person's classification (the tag pass re-stamps this connector's customer-classified rows, so reconciliation keeps them); C3-9 reach claims a configured path only; C3-10 the trust-following rules above.
+- Checks (scratch Postgres 16 at 127.0.0.1:55250, DB `secops_c3` bootstrapped from `001_bootstrap.sql`; Docker not used): `go test ./tests/integration/ -run 'TestC3|TestHistory|TestP2ContractEveryRouteFieldByField|TestP2ListsRoutesPermissionsAndCrossWorkspace|TestP2S3b|TestAgentIdentity|TestGovernanceTiers'` passes (39 tests, incl. the three C3 tests); unit packages `internal/awsactions`, `internal/igaread`, `internal/awsdiscovery`, `internal/igagov`, `routes` pass; `services` unit tests pass except the resource-server tests that need cgo sqlite (environmental, unrelated). Fresh bootstrap == old bootstrap + 260 (pg_dump schema diff, 0 lines); `crown_jewel_tag_setting` has forced RLS; ratchet 69 (baseline 72); IGA isolation check unchanged from base (69 pre-existing failures, none new). `go build ./...` links only with `-p=2` on this machine (linker OOM otherwise). Not run: the full `tests/integration` package, `tests/integration/flows` (AS-182). Unverified against AWS: `tag:GetResources` filtering, the claim that SecurityAudit may already grant it.
+- `TestHistoryMetricsSeededAndUnavailable` now expects crown-jewel reach available (value 0), no longer unavailable.
+## 2026-11-27 — SecOps batch 3, a3-ci-session
+
+Branch `secops/a3-ci-session` (from `secops/batch1` @ `84bb1774`, PR #110). Local only, nothing pushed.
+
+- **Merged `origin/authsec-staging`** (PR #111, #113). Staging owns migration 163 (`163_native_tokens_auth_code_family.sql`); the gateway `pending_change` migration moved 163 -> 171 (the first free number before 211, the first migration that alters `pending_change`; nothing in 164-170 uses it). The runner keys `migration_logs` on `(version, name)`: a lab database that applied it as 163 applies it again as 171, which changes nothing (idempotent).
+- **Go CI** (run 45764283607): the TOTP test key was not hex (every config-loading package exited at init, also on staging); the migration flow test hard-coded role `kloudone`. Fixed, then the tests this unmasked: the flow test expected a `clients` table production lacks and tolerated failed migrations; the AD sync tests inserted users into a missing workspace; the groups controller test overwrote `DB_*` with localhost:5432. The workflow now applies all master migrations before `go test`.
+- **IGA isolation** (`tests/igaisolation`, 69 findings in 12 files): restructured the real couplings (four `SELECT id FROM workspaces` and one `roles` join -> `services/workspace_registry.go`; coverage, remediation proof and the approvals inbox stop naming `iga_*` tables, via IGA's GORM models, identity helpers and a history-side approval kind; `pg_catalog` qualified). Declared the SecOps estate that moves with IGA (W7 identity tables rw; agent-runtime tables W9 reads, r; `cloud_policy` r), each with its reason in the script.
+- **Rehearsals** on a private scratch Postgres 16 (`secops_a3*` only):
+  - Production-shaped DB: `origin/authsec-staging` binary boots an empty DB (115 applied, 0 failed), seeded with 2 workspaces, users, connectors, identities, alerts, containments, alert settings, a gateway and audit events.
+  - Upgrade with this branch: found **AS-198** (170 and 243 dropped production's `possible_ai_workload` from `agent_alert.subject_label`; with such a row: 26 applied, 2 failed, backend refuses to start). Fixed (170, 243, bootstrap; 244 repairs lab DBs). After: fresh bootstrap == upgraded production copy (`schema-parity.sh`, 12126 lines, 0 differences); every seeded row byte-identical on the production columns.
+  - Expand-only review of every statement in 164-244 touching a production table: all CHECK changes on production tables are supersets except AS-198 (fixed); the rest add columns with defaults, backfill only new columns (165, 193), widen or rebuild indexes under the same name (`uq_agent_containment_live` gains `target`; old inserts carry `target = ''`, so the old backend's unique-violation check still fires), or add triggers the old backend already satisfies (the audit delete guard admits staging's workspace purge, which sets `authsec.workspace_purge`). `iga_agent_instances.agent_id` loses NOT NULL; the old backend never reads that table's rows.
+  - Backend rollback (rehearsal 4): new backend upgrades, rows written in the new shapes (reopened alert, `low`/`COV-01`/`USAGE-02`, `provider_key` label, `key`-level containment with `proof_state`, gateway `fail_mode`, `ask` decision, W7 agent, `pending_change`, chained audit row); the production binary then starts (0 applied) and serves healthz, readyz, capabilities, agents, alerts list/detail (old and new rows), alert settings, gateways list/detail, cross-workspace 404. Containments answer 503 (no enforcement role on the scratch stack, same as before the upgrade).
+- **AS-182**: the integration harness runs without Docker (`TESTSUPPORT_PG_HOST`). `tests/integration/flows`: 188 passed, 1 skipped, 0 failed; onboarding and flags-off pass.
+- **Split plan** for PR #110: 14 stacked local branches `secops/split-01..14`, each builds, passes migration hygiene and the ratchet (69); the IGA isolation check passes at every step that has IGA files; the tip equals this branch. See `docs/secops-pr110-split.md`.
+- **AS-199** (`TestB9ForeignKeyCatalogGuard`), reviewer decision applied (`bbd96c04`, `671f1690`): migration 245 keys PR #110's two bare references; every PR #110 key has a B9 case; actor ids and one polymorphic subject are permanent exemptions; the 19 production findings are a shrink-only list (`tests/igagraph/b9_staging_exemptions.txt`) with a follow-up plan (`docs/as199-staging-fk-plan.md`). B9 passes; schema parity still 0 differences; seeded rows unchanged.
+- Open: the AS-199 production references; sqlite-backed unit tests fail on this Windows build (cgo off), not on Linux CI.
+
+---
+
+## 2026-11-26 — SecOps backend upgrade, batch 2 and wiring (branch `secops/batch1`)
+
+- Built from `secops/batch1` in parallel worktrees, then merged into it (local only, nothing pushed):
+  - W5 (`secops/w5-tiers`, 210-212): one action -> tier map (`services/governance_tiers.go`) with `TierGuard` on every tiered route group (an unmapped write route answers 403 `tier_unmapped`); one second-person helper (`services/second_person.go`) used by all seven approval mechanisms (rule drift fixed: break-glass only for the sole approver, reviews everywhere, one set of error codes); approvals inbox `GET /api/iga/v1/approvals` and overdue break-glass reviews; `governance:remediate`; automation identities limited to tier 0/1 and never deciders; case subjects cannot approve requests about their case.
+  - W4 (`secops/w4-asks`, 220): asks with responder-group deciders, due times from policy only, escalation, Slack buttons with step-up, e-mail, webhook, Jira, ServiceNow, PagerDuty, Opsgenie (Vault secrets, safehttp); `agent.ask_needed` writers raise real asks; case detail shows asks.
+  - W8 (`secops/w8-remediation`, 230): remediation role template, prepared / IaC PR / write modes, writers remove_grant, rotate_secret, rotate_iam_key, rotate_provider_key (ask), retire_agent, revert_snapshot; proven only with the change event and an end-state read; apply is tier 4 plus a second person.
+  - W6 (`secops/w6-gateway-joins`, 240-243): provider keys in Vault, AuthSec-issued `agk_` agent keys bound to a workload identity (key and identity both), run id, model version, argument bounds and holds, DNS lookup rows, VPC flow summaries, per-minute provider usage, reconciliation (observed / bypass / outside_use) with USAGE-02/03 alerts.
+- Wiring after the merge: the tier map gained the 22 write routes merged after W5 branched and the W4/W6/W8 groups run `TierGuard`; `services/secops_wiring.go` installs remediation and gateway-hold asks (W4), gateway rule removal on retire (W6) and case evidence pins (W1); a platform stop raises an ask; migration 195 makes `agent_containment_hold.case_id` a same-workspace FK to `agent_case`.
+- Checks on the final branch (local Postgres 16, Docker hung): fresh bootstrap == old bootstrap + 163..243 (0 differences); every workspace table has forced RLS; ratchet 69 (baseline 72); tier-map route test passes; wiring tests pass. Full `tests/integration` package (758 s): everything passes except `TestP2EgatesE11HardBudgetsThroughTheRoutes` (the graph read hits its time budget before the 500-node budget on this machine; fails the same on the base commit) and `TestP2IdetailPermissionsStatementCap` (passes alone; load). W2 tests now open real cases (195 FK); W9 seeds `proof_state`. Not run: `tests/integration/flows` (AS-182).
+
+---
+
+## 2026-11-25 — SecOps backend upgrade, batch 1 (branch `secops/batch1`)
+
+- Built in parallel worktrees from `fix/w0-combined`, each with its own migration block, then combined on `secops/batch1` (local only, nothing pushed):
+  - F5 / AS-174 (`secops/f5-gateway-stop`, 163): stopped agents refused by the gateway before cache and PDP; per-gateway fail mode and cache cap; generic `pending_change`.
+  - F6+F8 / AS-179, AS-180 (`secops/f68-alert-rules-lifecycle`, 164-166): versioned detection rules, alert reopen and outcome codes, suppressions.
+  - F7 / AS-177 (`secops/f7-audit-retention`, 167-169): audit retention per class, hash chain by trigger, durable writes, operator baseline and suspension.
+  - W1 (`secops/w1-evidence-coverage`, 170): evidence store, source heartbeats and COV-01, capabilities C1..C13 per scope, Azure and Kubernetes ingest, trail backfill.
+  - W7 (`secops/w7-agent-identity`, 177-181): one agent id with aliases, endings, instances and deployers, risk class, classification setter, directory, responder groups, hygiene. Routes are `/api/iga/v1/agent-identities` (`/agents` already exists).
+  - W3 (`secops/w3-cases`, 186): cases, clustering by shared identity/workload within 24 h, notes, split, move, close/reopen, export hash.
+  - W2 (`secops/w2-stops-proof`, 193-194): proof states, stop levels key/sessions_before/chain/source_identity/entra/kubernetes/gateway/platform, holds with second-person release, probe, narrow.
+  - W9 (`secops/w9-history-metrics`, 200-201): daily snapshots with chain, as-of reads, SOC/posture metrics, CISO and population reports, bulk exports.
+- Merge fixes: `001_bootstrap.sql` rebuilt as the base plus each branch's appended block (every branch only appends); duplicate constants and helpers removed; suppressed alerts are not clustered into cases; F5's gateway stop list now maps each W2 level (narrow cloud-side levels never refuse a whole identity at the gateway); W9's metrics test follows the merged schema; the API contract declares the new `/capabilities` blocks.
+- Checks on the combined branch (local Postgres 16, Docker hung): fresh bootstrap == old bootstrap + 163..201 (pg_dump, 0 differences); every workspace table has forced RLS; ratchet 69 (baseline 72); full `tests/integration` package passes except `TestP2EgatesE11HardBudgetsThroughTheRoutes` and `TestP2IdetailPermissionsStatementCap` (graph time budgets on this machine; E11 fails on the base too). Not run: `tests/integration/flows` (AS-182).
+- Batch 2 (W5 tiers, W4 asks, W8 remediation, W6 gateway keys and joins, migrations 210-249) runs on `secops/batch1`.
+
+---
+
+## 2026-11-24 — W0: fixes the SecOps-flows review says contradict the flows (branch `fix/w0-combined`)
+
+- The review "Backend upgrade for the SecOps flows" (written against `161b0745`, which is not in this repo; `9840e246` is the migration-161 commit) was re-verified at `48ee78f5`. Its §3 citations hold apart from moved lines and a few wrong paths (gateway is `internal/agentgateway/gateway/`; provider-usage retention is `services/model_provider.go:54`, not migration 154; IaC closed-PR handling is `services/iga_gov_iac_delivery.go:1019-1027`). Corrections: F6 is audited (new value only); F8's acknowledge does record the actor; "no rotation writer" holds only for cloud keys. PR #109 (Agent Kit) closes none of the gaps (AS-181).
+- Fixed, one branch each, merged here: AS-172 release never reactivates a key (`0d0e073c`); AS-175 verification only by a refusal naming the containment's policy (`99e0d734`); AS-173 Agent Action Guard decisions by the principal or a `governance:approve` holder, user sessions only (`b38cc695`); AS-176 containment drift re-applied with a 3-per-hour loop breaker (`16242aa0`).
+- Tests: unit tests per fix; `TestAgentContain*` (8) and `TestP3T320EventVocabularyMatchesWriters` pass on the merged branch against a scratch pg16 loaded from `001_bootstrap.sql`; `Test_AgentAction_*` integration (TwoTenants). Ratchet 69 (baseline 72). `go test ./services/` has the 7 pre-existing cgo/sqlite failures (`TestCreateResourceServer_*`, `TestValidateResourceServer*`) on this Windows build.
+- Open from the review: AS-174 (gateway fail-open, P0), AS-177 (audit purge/chain), AS-178, AS-179, AS-180, AS-181. Lab check needed for AS-175: whether CloudTrail errorMessage names the policy ARN for every service.
+
+---
+
+## 2026-11-18 — Machines are connections (branch `feat/agent-kit-control-plane`)
+
+- `GET /authsec/discovery/connections` lists each machine (discovery source `vm_sensor`, an authsec-cli daemon) as provider `machine`: connected while it reports (the cluster agent's heartbeat rule), its last report as the scan, its agent count as the scope, no graph, remove only. Unit test of the mapping; the cross-workspace connections test now seeds a machine per workspace (A sees its own, never B's).
+- UI (`feat/agent-kit-console`): no separate Machines page. Machines are added from Connections (picker and Connect more sources), listed there, and open at `/iga/connections/:id` with their own tabs; `/iga/machines[/:id]` redirect.
+- Found by testing on a real machine (authsec-cli `4ab95cd`): `daemon install` wrote a unit whose ReadWritePaths named a missing /var/lib/authsec, so systemd never started the service (226/NAMESPACE), and /etc/authsec was read-only under ProtectSystem=full (the actuation credential). Fixed: install creates the folders, the unit tolerates a missing one and makes /etc/authsec writable.
+
+---
+
+## 2026-11-13 (cont.) — Agent Kit console and release
+
+- UI (branch `feat/agent-kit-console` in Authsec-ui): IGA › Machines — add a machine (mint token, three commands, wait for registration), agents with quarantine/release, per-agent access with right-click block, policy editor with history and stale-save refusal, logs with OWASP tag filters, enforcement on/off and SIEM commands. Checked in a browser against a scratch backend.
+- authsec-cli: `make release` (binaries, install.sh, SHA256SUMS) and docs/DEMO.md.
+- CLAUDE.md listed `CORS_ALLOWED_ORIGINS`; the backend reads `CORS_ALLOW_ORIGIN` (config/config.go). Corrected.
+
+---
+
+## 2026-11-13 — AuthSec Agent Kit control plane (branch `feat/agent-kit-control-plane`)
+
+- authsec-cli machines connect as discovery sources of kind `vm_sensor`: they register and heartbeat on `/agent-registration`, report agents as sightings (`source: vm_sensor`, metadata `machine.agent_id`), and hand over an actuation credential as Kubernetes agents do.
+- Migration 162: `agentkit_events` (decisions, detections, agent start/stop, sensor, access summaries; source pinned to the workspace by a composite FK) and `agentkit_policies` (authsec.ai/v1 AgentPolicy YAML, one row per version). Both under RLS; bootstrap carries them; parity rehearsed (fresh == upgraded, the upgrade applies 162 only).
+- Machine routes `/authsec/discovery/agentkit/machine/{events,policies}` always need a credential, whatever `IGA_DISCOVERY_INGEST_AUTH` says: the machine's actuation token, or a live ingest token of the workspace naming a vm_sensor source of it. A machine holding an actuation token speaks only with it. Policies come with an ETag.
+- Console routes `/authsec/discovery/agentkit/{events,access,policies,policies/:agent/versions}` (discovery:read), `PUT policies/:agent` and `POST policies/:agent/block` (discovery:admin). A save names the version it started from (409 when stale). Block adds one deny rule (host, cidr, path, command, mcp) as a new version, keeping the YAML's comments; an agent without its own policy starts from a copy of `*`.
+- Quarantine of a machine agent queues a `quarantine` instruction with payload `target: machine` to its vm_sensor source (no eviction); without actuation the decision stands and nothing is queued, as for clusters.
+- Tests: `tests/integration/agentkit_test.go` (auth matrix, cross-workspace reads/writes/cursors/pulls, versions, block, quarantine), `services/agentkit_block_test.go`. Ratchet unchanged (72).
+- Note: `scripts/schema-parity.sh` with pg_dump 18 reports `pg_attver` lines as differences; filtered, the schemas match.
+## 2026-11-11 — Agent runtime review 3: ingest durability, shared Lambda interfaces, late log lines (branch `fix/agent-runtime-review-3`)
+
+An external design review; every factual claim was checked against the code and AWS's documentation (spec §12).
+
+### Done
+- Event stream: migration 161 adds `agent_event_seen.dispatched_at`. An event is recorded undispatched, marked once every consumer returns, and dispatched again on EventBridge's retry if it never was. Before, a crash between the insert and the dispatch lost it for the live consumers.
+- DNS attribution: the inventory records Lambda VPC subnets and security groups; a Lambda interface shared by several functions gives an unresolved `workload_set` (a role only when all share it), not the function its description names.
+- Late log lines: DNS and AgentCore span reads cut windows by `@ingestionTime` and search event time 2 h back (`DNSLateArrival`, `SpanLateArrival`). The ingestion filter was run against the lab's Resolver log group.
+- Specs corrected: Resolver logs only unique queries (counts are resolution activity); EventBridge delivery is best effort. Spec §12 records the review's PROPOSED product direction (governed runs, separate classification / visibility / attribution / control, intervention contracts, scoped detection, behaviour envelopes) for decision.
+- Checks: build, vet, unit tests, tenancy ratchet 69 (baseline 72); schema parity (upgrade from 160 applies 161 only, equal to a fresh install); integration suite.
+
+### Open
+- Product decisions in spec §12.3. Detections still run only for labelled identities; "contained" still means applied, not observed.
+
+---
+
+## 2026-11-06 — Legacy agent-policy retirement and Phase 3 recovery, merged onto staging (branch `merge/legacy-policy-retire`)
+
+Uncommitted work from 2026-10-13/14 (saved as-is on `wip/legacy-policy-retire-2026-10-14`) merged onto `authsec-staging` (after PR #106 and the round-3 security fixes).
+
+### Done
+- Phase 3: a role-only recovery plan gets its own approval (scope `recovery`), "Accept drift" and "Re-apply" on a drifted deployment, author notices (`review_response`), isolation proposals, `GET /findings?category`.
+- Retired the pre-Phase-3 agent-policy feature (decision 2026-10-13, disposition plan): workers, `/authsec/governance/agent-policies`, warnings, notification settings, `/api/iga/v1/legacy/*`, the notification-channel copy.
+- Migrations renumbered from 138/139 (taken upstream), then again past PR #106's 152-156, to `157_iga_gov_recovery_approval` (keeps 150's `agent_alert` notice kind) and `158_retire_legacy_agent_policy`; both mirrored at the end of bootstrap; policy schema head `158`.
+- Kept, unlike the original work: `enforcement_plans` and the cluster agent's `GET /authsec/provisioning/enforcement-plan` poll (plus the console history route). Kubernetes access policies (146) read the agent's `bindings=` report from it. Plan entries no longer carry `policy_id`.
+
+### Open
+- `158` drops `agent_policies`, `agent_policy_actions`, `agent_policy_confirmations`, `agent_policy_warnings` and `governance_notification_settings` with their rows. Their production row counts have not been checked; check before release.
+
+---
+
+## 2026-11-05 — Agent runtime review fixes (branch `fix/agent-runtime-review`)
+
+Fixes the code review of PR #105 (`reviews/agent-runtime-aws-code-review-2026-11-05.md` in the workspace). Migrations 159 (one live containment per target) and 160 (`cloud_trail_seen_event`). Committed locally; nothing pushed.
+
+### Done
+- Containment: ECS services matched by exact task-definition revision; one live holder per target (159); "verified" needs CloudTrail evidence past the cutoff in every read region or the stream, otherwise "unverifiable" (re-checked, not final); deny-immune and AWS-service calls ignored; every assumer in the blast radius; Lambda `authsec:protected` read live (`lambda:ListTags`, covered by SecurityAudit); failed policy steps cleaned up before a containment may end failed; release pulled forward; probe covers release actions.
+- Alerts: D1 counts only direct `kms:Decrypt` with a secret encryption context and SSM reads with decryption; `agent_alerts` / `agent_runtime` capabilities and 503s until their schema verifies (sink and worker skip, ingest no longer fails); SIEM URLs redacted in views, audit and errors; SIEM delivery outcomes and retention closes in Logs; DB-clock lease; endpoint-limit lock; alert link to `/iga/agent-runtime/alerts/:id`.
+- Evidence: inference runs when the projection completes; reads overlap the previous mark by 1 h and dedupe by eventID (160), with the pre-upgrade window counted once; per-day buckets and a 30-day window for the rule and findings (legacy documents read safely); root-user model calls raise a `human_credentials` finding; AWS mirror rows retired; usage endpoints show Access Advisor rows only and `last_used_at` is the last successful call; revoked connectors not listed; mirror refreshed after a confirm.
+- Templates: resource control policy form (`form=rcp`); AgentCore runtime, batch inference and `bedrock-mantle:CreateInference` denied; empty tag denied; gate policy under `/authsec-gate/`; event stream gets a dead-letter queue, alarm, narrower pattern and `aws:SourceArn`; `RegisterScalableTarget` limited to ECS desired count.
+- Checks: unit, `tests/integration` (all), flows/onboarding/flagsoff (only the two SPIRE 429 failures, which fail identically on `authsec-staging`), ratchet 72/0, schema parity (fresh == upgraded from the 151 schema).
+
+### Open
+- The lab items above; Q5 (AWS agents in the Agents list) now also changes phase-2 acceptance E16, updated to allow only mirrored AWS agents; production ingress body limit.
+
+---
+
+## 2026-11-05 — Agent runtime on the access graph (branch `feat/agent-runtime-graph`)
+
+- `/graph`, `/graph/expand`, `/graph/path` and the identity and workload details: an AWS role, user or workload carries an additive `agent_runtime` object (label, model calls, open alerts, open findings, suggestion, containment) only when there is something to say; a contained role's grant edges carry `contained: {id, level}` while the containment is in force (identity level: every grant; model level: grants whose statement allows a model action). Nodes and edges without agent-runtime data are unchanged byte for byte.
+- Labels come from the inference service's own rules through an `igaread.AgentRuntimeSource` installed at startup (`services/agent_runtime_graph.go`); one statement per table per graph level, inside the level's RLS transaction.
+- `/capabilities` `features` is not extended: the frozen contract fixes it at eight keys.
+## 2026-11-05 (cont.) — DNS-based detection of direct model-provider calls (branch `feat/agent-runtime-dns`)
+
+Spec `SPEC-agent-runtime-visibility.md` §11. Committed locally; nothing pushed.
+
+### Done
+- Route 53 Resolver query logs (CloudWatch Logs destinations) read per region with one Logs Insights query per log group that returns only lookups of the model-endpoint list; findings `ai_network_traffic` attributed to the EC2 instance, Lambda or ECS task (or the VPC), resolved after 30 gap-free quiet days. Migration 153 (kind CHECK incl. `ai_config_hint`, `cloud_dns_cursor`). Discovery template 2026-11-05 (route53resolver List, logs StartQuery/GetQueryResults/StopQuery, ec2:DescribeNetworkInterfaces).
+- Tests: unit (domain list and in-query filter, configs, windows, truncation, attribution, coverage, permission missing, S3 unsupported), integration (attribution, no other domain stored, cumulative windows, resolve and gap, two-workspace isolation under RLS); tenancy ratchet 72/72.
+
+### Open
+- Publish template 2026-11-05 to the template bucket before release; verify the Logs Insights query (field names, `coalesce`, `(?i)`) and the Lambda/ECS interface descriptions against the lab account; UI for the new finding kind and surfaces.
+
+---
+## 2026-11-05 — Model provider usage, OpenAI and Anthropic (branch `feat/agent-runtime-provider-usage`)
+
+Spec `SPEC-agent-runtime-provider-usage.md`. Built opt-in despite review 2's concern (Ritam, pending Aditya). Committed locally; nothing pushed.
+
+### Done
+- Migration 154: `model_provider_connection` (admin key in Vault per workspace, fingerprint only in the row), `model_provider_key`, `model_provider_usage` (hourly); `agent_finding` admits `ai_config_hint`, `ai_network_traffic`, `unaccounted_model_usage`, `connector_id` nullable, `provider_connection_id` added.
+- `internal/modelprovider`: GET-only clients for the OpenAI and Anthropic Admin APIs (fixed hosts, no redirects, 429 backoff, 401/403 as a refused key).
+- Hourly sync worker, weak attribution by name (Secrets Manager secret names with readers, Lambda env-var names), finding `unaccounted_model_usage`.
+- Routes `/api/iga/v1/agent-runtime/model-providers` (connect, list, get, rotate, revoke, sync, keys, usage), audited.
+
+### Open
+- Aditya's sign-off; UI (connect dialog, keys and usage views); Anthropic's Usage and Cost Analytics API (the messages report is legacy); verify both providers against a real organisation.
+## 2026-11-05 — Agent runtime gateway: live control of MCP tool calls and model calls (branch `feat/agent-runtime-gateway`)
+
+Spec `SPEC-agent-runtime-gateway.md` (revision 1, not reviewed): visibility spec rev 1 §5.7, with the gateway in the customer's environment (provider keys and MCP credentials never reach AuthSec). AuthSec is the PDP (OpenID AuthZEN Authorization API 1.0) and the decision-log sink.
+
+### Done
+- Migration 156 (`agent_gateway`, `agent_gateway_setting`, `agent_tool_policy`, `agent_gateway_decision` append-only with a 30-day default retention), RLS, bootstrap mirror; schema of the four tables identical on upgrade and fresh bootstrap.
+- PDP `/authsec/pdp/access/v1/evaluation(s)`, `/authsec/pdp/v1/decisions`, `/authsec/pdp/v1/policy-hints` (gateway credential `agw_…` only; per-gateway limit; own per-IP ceiling). Admin `/api/iga/v1/agent-runtime/{gateways,gateway-settings,tool-policies,tool-policies/evaluate,gateway-decisions}`.
+- Gateway binary `cmd/agent-gateway` (MCP Streamable HTTP proxy with header/body validation and tool pinning; OpenAI-compatible and Anthropic proxy with usage; cache; fail mode auto/closed/open; batched upload), `deploy/agent-gateway/` (Dockerfile, Helm values, README, example config).
+- Tests: unit (`internal/agentgateway/...`), integration `TestAgentGateway*` (isolation, append-only, retention, rates), ratchet 72/72, IGA isolation check.
+
+### Open
+- Review of the spec; UI; pin approval from the console (Q1); mirroring decisions into `agent_activity_event` (155) once it lands; AuthZEN `/.well-known/authzen-configuration` at the host root.
+
+---
+
+## 2026-11-05 — Agent runtime visibility on AWS (branch `feat/agent-runtime-aws`)
+
+Spec `SPEC-agent-runtime-visibility.md` revision 2, review 2 decisions in §10. Built by five parallel branches (`ar/p1a-evidence`, `ar/p1b-inference`, `ar/p2a-ingest`, `ar/p2b-alerts`, `ar/p3-contain`) on shared contracts (`internal/agentruntime`), merged. Committed locally; nothing pushed.
+
+### Done
+- P1a model-call evidence (147), P1b AI workloads / suggestions / findings / Agents-list mirror (148), P2a event-stream ingest and model-access templates (149), P2b detections D1-D8 and alerts (150), P3 containment (151).
+- Fixes found in testing: alert links named a console page that does not exist (now the connection page, AS-124); the agent runtime and alert routes used `config.DB` instead of the graph controller's handle; the event ingest has its own per-IP rate budget.
+- Tests: unit (all packages), integration for each part including isolation, regression suites (access policies, capabilities contract, Logs vocabulary, R1b, R2, AWS scans), tenancy ratchet 72/72.
+
+### To verify in the lab (220171243705)
+- `bedrock-mantle` event source and IAM namespace; Bedrock token field names; Lambda/ECS session-name format; Lambda/ECS `aws:ResourceTag` on the containment actions; `kms:Decrypt` invokedBy for Secrets Manager; suggestion precision (Q1 condition).
+
+### Open
+- UI: built on `Authsec-ui` branch `feat/agent-runtime-ui` (alert link switched).
+- Production ingress: 1 MB body limit on `/authsec/ingest/aws/events`.
+
+---
+
+## 2026-11-04 — Azure blocks in tenants without PIM (AS-171)
+
+- A colleague found every Azure access block stuck on "Applying" in a tenant without Entra ID P2: the PIM schedule read (added after 22 Oct, so AI Search had worked then) answers 400 `AadPremiumLicenseRequired`, and the block retried it every minute forever. That answer now means the tenant has no PIM, so nothing is time-bound and the block proceeds; any other PIM error still waits. Stuck blocks proceed on their next retry once deployed.
+
+---
+
+## 2026-10-30 — Enforcement with nothing to list (UI-062)
+
+- Owner's call: the agent watches the whole cluster and agents can land in any namespace, so the namespace entry is unnecessary. Quarantine now reaches every namespace by default (iga-agent 0.6.1: one ClusterRole for networkpolicies and reading pods; the agent itself refuses kube-system, kube-public, kube-node-lease and its own namespace). Destruction stays in Roles per `enforcement.deleteNamespaces`.
+- Access policies keep named roles (owner chose "named roles, offered when needed"): `bind` on every role would let a compromised agent or control plane make itself cluster-admin. RoleBindings are changed in every namespace; the agent reports `binding_roles` on its heartbeat; a policy for a role not allowed is refused naming it (`detail.role`, `detail.allowed_roles` on the preview blocker) and the form shows the command that adds it.
+- UI: the setup dialog has "Let AuthSec enforce" instead of namespaces; the Enforcement tab has no namespace fields and says why access policies are off.
+- AS-169: on omniman, support-bot showed "0 rules" after k3s-master's connection was removed and re-created (a read-only query on the replica showed its new grants ended `subject_retired` each sweep). The sweep's assignment-id lookup returned the removed connection's ended row for the same binding key; it now reads live rows only.
+- UI-063 (owner's call after testing research-bot: per-role allowing does not scale): access policies act on every role (`enforcement.bindings.roles="*"`, iga-agent 0.6.2), installed by the console's setup command. The agent restores only subjects it recorded removing and never touches system: roles or the cluster's own namespaces.
+- AS-170: upgrading k3s-master's agent to every role stranded support-bot (removed by 0.6.1, no receipt; restore refused). Restored by hand; 0.6.3 adds `enforcement.bindings.legacyRoles`, filled in by the console, so older removals stay restorable across the upgrade.
+- To do: release iga-agent 0.6.1 (`make release` in iga-agent; the session's push was refused as a new public surface). The UI's commands name chart 0.6.1, so release it before deploying this UI.
+
+---
+
+## 2026-10-29 (cont.) — Kubernetes onboarding without cloning anything (UI-061)
+
+- The iga-agent chart is published as an OCI artifact beside the image: `oci://docker-repo-public.authnull.com/charts/authsec-iga-agent` (pulls are anonymous, checked). `make chart-push` publishes it, `make release` pushes the image under its appVersion and then the chart. `image.tag` defaults to the appVersion, not the mutable `production` tag (which points at an old build reporting "dev").
+- Add connection > Kubernetes is one dialog: a cluster name, optional namespaces to enforce in, and the command with everything filled in (chart and version, `VITE_API_URL`, workspace, a new ingest token). It waits for the agent to register and links to it. The old five-step wizard is gone: its chart path needed a clone, its control plane URL was the console's, it set no ingest token, and its hand-made row's name collided with the agent's registration.
+- Enforcement and Scope commands name the same published chart.
+- To do: push chart 0.6.0 (`make chart-push` in iga-agent; the automated push was refused by the session's permission check as a new public surface).
+
+---
+
+## 2026-10-29 — Enforcement turns on from the console alone (UI-060)
+
+- Why: turning enforcement on still meant copying a token into a Secret and a Helm upgrade that swapped the agent's discovery credential, and discovery was refused until that ran. On k3s-master the upgrade failed (no `actuation.namespaces`) and discovery was 401 again.
+- Backend: `POST /governance/connectors/:id/actuation` with `{"delivery":"agent"}` turns the connector **pending** (`actuation_enabled_at` set, no hash). Discovery stays on the ingest token. The registration response carries `actuation` (off/pending/on) to a verified caller; a pending connector takes the credential the agent offers (`actuation_token` in the body) once, only from a call a valid ingest token authenticated (never warn/off-mode unauthenticated), then refuses the ingest token as before. Re-posting rotates; DELETE turns off. Work can queue while pending. No migration: pending is "enabled, no hash". The old token-shown-once path (empty body) is unchanged.
+- iga-agent 0.6.0 (`internal/credential`): with the actuation role and no token given by hand, the agent generates its credential, stores it in `<release>-actuation` (chart renders it with no data and grants get/update on that name only) with a conditional update so replicas converge on one, and offers it when the heartbeat says pending. A refused credential is dropped for good and discovery falls back to the ingest token (a hand-given token too). The heartbeat reports `actuation_credential` none/fixed/managed.
+- UI: Turn on / Rotate / Turn off are one click; the tab says when the agent cannot take it up (no role, a hand-given token, older than 0.6.0) and gives the one Helm command (namespaces and binding roles, `--reset-then-reuse-values`, copy disabled while incomplete). No token panel, no Secret command, no switch-back step.
+- Still a cluster-admin step by design: which namespaces the agent may write in (Kubernetes RBAC cannot be widened from the console).
+- iga-agent 0.6.0 (`f854ec2`, image `iga-agent:0.6.0`, amd64+arm64) deployed to k3s-master as Helm revision 12, keeping the release's values: it still uses the hand-minted token (`actuation.existingSecret=authsec-iga-actuation`, controlPlane on the same Secret), so it behaves as 0.5.0 did until the backend with the hand-over is live. Then: run the Enforcement tab's command (it points controlPlane back at `authsec-iga-ingest` and clears the hand-given token), press Rotate, and delete the `authsec-iga-actuation` Secret.
+- Backend and UI are committed on `authsec-staging`; the owner builds and deploys them.
+
+---
+
+## 2026-10-28 (cont.) — Enforcement on k3s-master; turning it off (UI-058, UI-059)
+
+- Enforcement turned on for k3s-master from the console. Minting the token cut the cluster's discovery for 7 minutes (UI-058): the server then accepts its reports only under that token. The agent (Helm revision 7-9) now sends it for discovery and actuation; quarantine and access policies act only in `agent-live-demo` (role `llm-key-reader`).
+- Live demo: `support-bot` in `agent-live-demo` (iga-agent `examples/live-demo`) logs WORKING / ACCESS BLOCKED / NETWORK BLOCKED every 5 s. An access policy on `rag-agent` / `rag-reader` was proven end to end (binding emptied, `can-i` no, then restored on end).
+- `agent-demo`, `iga-demo` and `iga-test` deleted with their bots, and the demo ClusterRoles and the stale cluster-viewer binding of `agent-demo/ops-agent`.
+- UI-059: enforcement can be turned off (refused while something is in force).
+- Open: quarantine selects pods by one label (could match more than the workload); a token rotation needs the agent's pods restarted.
+
+---
+
+## 2026-10-28 (cont.) — Kubernetes enforcement from the console (UI-057)
+
+- A Kubernetes connection has an **Enforcement** tab: "Turn on enforcement" mints the cluster's actuation token (governance:admin; "Rotate token" after a confirmation), shown once with the two commands to run in the cluster (a Secret, then a Helm upgrade with the quarantine namespaces and, for access policies, the binding roles and namespaces). It shows what the agent reports: quarantine and access policies "Can act" / "Waiting for the agent" / "Off", the mode, the plan.
+- A sighting's page has **Quarantine** (reason required) and **Release**, and says whether the quarantine is blocked in the cluster, waiting, or not blocked (with the server's reason).
+- Both need this UI deployed; the backend endpoints were already on authsec-staging. The cluster steps stay manual by design: the console never reaches into a cluster.
+
+---
+
+## 2026-10-28 — authsec-staging merged again; iga-agent 0.5.0 on k3s-master
+
+- UI: 12 staging commits merged (Azure vocabulary, Azure agent Access Graph, tabs). `azureGraphSummary.ts` stays deleted (nothing imports it); 396 tests, lint 0 errors, build OK. Backend: nothing new on staging.
+- **iga-agent 0.5.0 deployed** to `authsec-system` on k3s-master, the production cluster (Helm revision 6, image `iga-agent:0.5.0`, commit `3dc0e408b1ef`, amd64+arm64, pushed as its own tag; the registry's `production` tag was not touched). Behaviour unchanged: roles `discovery`, enforcement `observe`, no actuation token, `enforcement.bindings` off. It re-registered as the same discovery source and swept as before.
+- Drift found and folded in: the release's values said `workspace.id` f25343ed…, but the ConfigMap had been changed with `kubectl apply` to 884d366f… (what the agent reports to). The upgrade sets 884d366f… in Helm, so a later upgrade no longer moves the agent to another workspace.
+- The registry holds only `production` and `0.5.0` of iga-agent; 0.4.2 ran from the node's local image (`IfNotPresent`).
+- Not yet possible here: Kubernetes access policies need the backend from this branch (prod runs `authsec-staging`), an actuation token, and `enforcement.bindings` on for chosen roles.
+
+---
+
+## 2026-10-27 — Manual test report: fixes on `feat/iga-enforcement`
+
+The tester's report (9 bugs, aditya.app.authsec.ai) was checked against the code. None came from the access-policy work. Fixed, each with a test:
+- **UI-050:** an Azure connection's Graph card read the Kubernetes sentence; the sentence now follows the provider.
+- **AS-166:** the Slack message showed operator settings and Vault; users now read "Slack is not set up on this server", and the detail stays in the startup log.
+- **AS-167:** the cluster counters read agent fields no agent sends (0.5.0 included); the panel now counts what Discovery holds for the cluster.
+- **UI-051:** the Policy list's "Used by" line shows its full value on hover.
+- **UI-052:** resource pages have Create policy. The form now fills a resource of every AWS type; before, the graph card's "New access policy" on Lambda, KMS, SQS, SNS or a Bedrock model opened with no resource.
+- **AS-168:** an Azure tenant is named by its organization name (read on its next scan) instead of its GUID.
+- **UI-053:** an unknown connection's breadcrumb reads "Not found", not "Bad Id".
+- **UI-055:** S3 rows say "No account in the ARN" instead of "Unknown account".
+- **UI-054 (found during the review, ours):** Kubernetes pages said policy is not supported although Kubernetes access policies are; they now offer one.
+
+Then the rest, on the recommended options:
+- **UI-056:** Azure Resources leaves Entra permissions out of its list and count (new inventory parameter `exclude_kind`), says how many, and shows them on request. Deploy the backend before the UI.
+- **UI-055:** pattern rows (`*`, `/apis/*`) stay listed (a pattern can reach many resources); the list counts them and offers exact references only.
+- **UI-051:** Kubernetes workloads lead with their own name instead of the agent's "container (Kind/name) in ns/namespace".
+
+The report did not exercise any access-policy enforcement; those checks, and agent 0.5.0 on the cluster, are still to run.
+
+---
+
+## 2026-10-24 (cont.) — authsec-staging merged into `feat/iga-enforcement`
+
+- Staging's PR #98 added an Azure data-plane table for AI Search, Key Vault, Service Bus and Event Hubs. This branch already maps those types, and more, in `services/iga_gov_access_azure_planes.go`. The merge keeps that table and drops staging's duplicate in `iga_gov_access_azure.go`.
+- **Adopted from #98:** an allow of read and write on Service Bus or Event Hubs assigns Data Owner. A preview warning says it also manages the namespace. This branch had refused that combination.
+- **#98's unit tests adapted to this branch's behaviour:**
+  - a storage account block also covers queues, tables, files and the SAS paths;
+  - a mapped type's read is its data and key actions, not the management read.
+- Every removal and restore case those tests check still holds. #98's integration test (TestAccessPolicyAzureSearchIndex) runs unchanged.
+
+---
+
+## 2026-10-24 (cont.) — Open items closed
+
+- **AS-138:** all 21 R2/R3 mutation routes now assert their audit row over HTTP (TestP3R2R3RoutesAudited, with a fake AgentCore for the push).
+- **AS-135:** an Azure block never removes a PIM-activated or time-bound assignment, so the restore at the end can no longer make it permanent.
+  - The check reads `roleAssignmentScheduleInstances` (api 2020-10-01).
+  - In the preview, a time-bound assignment is a blocker.
+  - If PIM activates one while a block is on, the job leaves it in place and records it as drift.
+  - If PIM cannot be read, the preview warns and the job waits rather than removing.
+- **AS-155** (recommended defaults; the owner may revisit):
+  - The deploy's rollout waits 20 minutes, and it rolls back only after a crash or a failed verification, never on a timeout alone.
+  - The pre-migration dump refuses to run unless the database volume has at least the database's size free.
+- **UI-049:** reviewed in code. Only checkbox cells could clip their own focus ring, and they are now overflow-visible.
+- **AS-154:** reviewed and accepted as a risk, with the reasons in ISSUES.
+- **Final check, all green:**
+  - backend: vet, unit tests, ratchet 72, full governance suite (449 s), RLS flows;
+  - UI: type-check, 354 tests, lint with 0 errors;
+  - agent: every test except the two chart NOTES tests, which need a reachable cluster and were already failing before these changes.
+
+---
+
+## 2026-10-24 (cont.) — Verification pass, and Kubernetes access policies (backend, UI, iga-agent)
+
+### Checked against primary sources
+- **Bedrock.** Global inference profiles check the model as `arn:aws:bedrock:::foundation-model/<model>`, with no Region. That ARN is now denied explicitly. Whether application profiles and prompt routers also check the model is not settled by AWS's docs; the preview says so (`app_profiles_unverified`).
+- **Secrets Manager.** ListSecrets leaves out secrets scheduled for deletion by default, which is the documented `IncludePlannedDeletion` behaviour.
+- **KMS.** Grants only allow, so an identity Deny still wins.
+- **Lambda.** A function URL with auth type NONE skips IAM.
+- **Azure.**
+  - Every role GUID in the code matches Microsoft's built-in role pages: Key Vault, Search, Storage, Cognitive Services, Service Bus, Event Hubs, Reader, Contributor.
+  - The Key Vault plane missed ARM's `Microsoft.KeyVault/vaults/secrets/write`, which sets a value through management. A write block now takes it, and a broader holder is reported as inherited.
+- **Not checkable without an account:** the ARN a listing of SSM's root path is authorized on, DynamoDB's conditions, and the AS-135 PIM case.
+- **The one unexplained full-suite failure** did not recur in four further runs.
+
+### Kubernetes access policies (AS-165)
+- **Backend.**
+  - Migration 146: `iga_gov_k8s_access`, job `k8s_access`, instructions `remove_binding_subject`/`restore_binding_subject`, and `discovery_sources.enforcement_bindings`.
+  - A policy names a Role or ClusterRole (graph id) and ServiceAccounts. Only block and all access are allowed.
+  - One row per (ServiceAccount, binding), placed by the binding's `discovery_source_id`.
+  - The job queues the instruction in its own workspace transaction, waits for the agent, removes again on drift (a sweep at least 15 minutes after the removal still lists the subject), and restores into the recorded binding uid.
+  - Refusals: an agent without the switch (`k8s_agent_cannot_act`), no binding of the role (`k8s_no_binding`), and a second live block on the same subject and binding (`k8s_policy_conflict`).
+  - Capabilities report `access_policies.k8s`. A ServiceAccount's access names each role's `role_id`.
+  - Schema parity holds: fresh bootstrap equals an upgraded database.
+- **iga-agent** (branch `feat/iga-enforcement`, chart and app 0.5.0).
+  - Gated by `enforcement.bindings.enabled`, `namespaces`, `roles` and `clusterWide`.
+  - The agent reads and writes the whole binding object, conditional on `resourceVersion`, and retries on conflict.
+  - It reports the binding's uid only when it removed something. A restore into a replaced or deleted binding is reported, not done.
+  - The chart grants get/update on bindings and `bind` with `resourceNames` limited to the listed roles. It never grants `escalate`, `create` or `delete`. Unset value blocks fall back to chart defaults.
+  - The agent reports `bindings=` on its plan poll.
+- **UI.** Kubernetes is a provider when the server serves it. The picker chooses a ServiceAccount, then a role it holds. The rule is fixed to block all access.
+- **Not done:** allow (creating RoleBindings, which needs `bind` on every role customers want to grant), User/Group subjects, and a test against a live cluster. The NOTES chart tests need a reachable cluster in this environment and were already failing before this change.
+
+---
+
+## 2026-10-24 (cont.) — Kubernetes enforcement: prerequisites
+
+### Done
+- Mapped what Kubernetes access policies need (spec R1k, "blocked" until K-1 to K-3):
+  - The instruction kind CHECK (last set in 026) needs a migration for new kinds.
+  - The agent refuses payloads without `namespace` and `workload_name`, and has no RBAC client methods or RBAC write verbs.
+  - A binding is stored only as per-subject `iga_policy_assignment` rows; its UID and resourceVersion are dropped.
+  - Snapshots carry no ordering.
+- K-1, ordering half (AS-164): a snapshot whose sweep started no later than the last accepted sweep of its source and cluster is refused with 409 `sweep_stale`. The authentication half was already done (AS-014).
+
+### Next (needs the owner's go-ahead: it changes what the in-cluster agent may do in customer clusters)
+- **K-2:** keep the binding's UID and resourceVersion (agent and wire model), and read bindings by identity.
+- **K-3:** a separate actuation permission set in the Helm chart, per opted-in namespace:
+  - `get`/`list`/`patch` on rolebindings;
+  - `bind` limited by `resourceNames`;
+  - `create` on subjectaccessreviews;
+  - no `escalate`.
+- **Instruction kinds:**
+  - `remove_binding_subject` / `restore_binding_subject`, with a resourceVersion precondition and the before-state recorded;
+  - `apply_rolebinding` / `delete_rolebinding` for an allow;
+  - migration 146 for the kind CHECK;
+  - an `iga_gov_k8s_access` deployment table mirroring `iga_gov_azure_access`.
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, steps 7 and 8 (both repos)
+
+### Step 7: Azure storage services, Service Bus, Event Hubs
+- A storage account block now covers blobs, queue messages, table entities and files, plus every key and SAS path (listKeys, listAccountSas, listServiceSas). A container stays blobs only. An allow on an account still assigns a blob role and says so (`azure_allow_blobs_only`).
+- New planes:
+  - queues (Storage Queue Data Reader/Contributor);
+  - tables (Table Data Reader/Contributor);
+  - file shares (SMB Share Reader/Contributor, which keep file ACLs);
+  - Service Bus and Event Hubs: receive is read, send is write, delete is refused. An allow names one level, because no built-in role does both without managing the namespace. SAS keys being on is warned (`azure_sas_keys_also`).
+- All role GUIDs and data actions were checked against Microsoft's built-in-roles and permissions pages.
+- Fixes:
+  - Each plane has its own data prefix (`dataNS`), so a blob role on the account neither reaches a queue nor counts as inherited.
+  - Wildcard data actions (`Microsoft.Storage/*`) count.
+  - The auth mode is read on the top-level resource. Before, an OpenAI deployment, search index or Service Bus queue read its own properties and was refused.
+
+### Resource-type descriptor (AS-163)
+- Capabilities' `access_policies.types` (`igagov.AccessKindViews`) list each AWS type: service, noun, prefix, block only, the levels a block may name and the levels an allow may name. The form takes its rules from it (`typeRules`) and falls back to its registry for an older server.
+
+### Step 8: Lambda, KMS, SQS, SNS
+- **Lambda.**
+  - Block: the function with every version and alias. A read block also refuses AddPermission, PutResourcePolicy and Create/UpdateFunctionUrlConfig.
+  - Allow: invoking only.
+  - The preview reads the function's resource policy from the last complete scan and warns `function_url_public` when a URL takes auth type NONE. No IAM block reaches such callers.
+- **KMS.** Block only. Read is decrypt and CreateGrant; write is encrypt, data keys, sign and administration; delete is deletion, disable and imported material. Multi-Region keys are denied in every Region.
+- **SQS.** Block every level and its hand-offs; allow the plain message actions.
+- **SNS.** Block subscribe, publish, delete and hand-offs; allow publishing only.
+- **UI.** One generic reader for these single-ARN types. The form shows only the levels an allow may name.
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, step 6: Bedrock and AgentCore, block only (both repos)
+
+### Done
+- Action tables are now read from AWS's machine-readable service reference (`https://servicereference.us-east-1.amazonaws.com/v1/<service>/<service>.json`). The Secrets Manager and SSM tables were re-checked against it, and SSM gained the parameter resource policy (sharing) in its read block.
+- `BedrockModelTarget`: picked through a foundation-model ARN or a system inference profile (`us.`, `eu.`, `global.`...) of it. Denied in every region, together with the profiles that route to it. Also denied: InvokeModel/InvokeModelWithResponseStream on `*` with `StringLike bedrock:ModelArn`, which covers application profiles and prompt routers when AWS sets the key. Read means calling the model (Converse authorizes as InvokeModel) and batch jobs. Write means building on it (customization, provisioned throughput, profiles, routers, evaluations). Delete is refused.
+- `BedrockAgentTarget` (every alias and version) and `AgentCoreRuntimeTarget` (every endpoint), with read = invoke.
+- New discovery source for picking: the resolver accepts a discovered Bedrock agent or AgentCore runtime by its `iga_workload` id. Its ARN comes from the recognition key, and its placement from the workload's support rows. This works in preview, create, edit and every view. No collector change was needed: the workload scan already lists them.
+- UI: three new types (Allow off; Delete off for a model). Agents and runtimes are picked from the workloads list, models from records. The graph marks covered nodes.
+
+### Not covered / to check
+- OAuth (JWT authorizer) callers of a runtime do not use IAM.
+- Whether `bedrock:ModelArn` is present for application profiles and prompt routers.
+- Foundation models that no IAM policy names cannot be picked yet. A model list from the agents' `FoundationModel` attribute or from ListFoundationModels would add them.
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, step 5: AWS SSM parameters, block only (both repos)
+
+### Done
+- `SSMParameterTarget` (`internal/igagov/access_ssm.go`), block only. Read: GetParameter(s), GetParameterHistory (it returns the current value), tags, and `AuthSecAccessPath`: GetParametersByPath on `parameter/` and every path above the parameter. The GetParametersByPath API reference says a role denied `/a/b` can still read it by listing `/a` recursively, so the block refuses listing those paths for its whole window (warned as `path_listing_blocked`). Write: PutParameter, labels, tags. Delete: DeleteParameter(s).
+- Discovery already types these ARNs as `ssm_parameter` (generic fallback); no existence check: the ARN is exact.
+- The block-only refusal now names the type's noun.
+- UI: the SSM parameter type (Allow off), `parameterOf`/`groupParameters`, graph coverage of the exact parameter.
+
+### To check against AWS
+- Which ARN a listing of the root path "/" is authorized on.
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, step 4: Azure OpenAI / AI Services (both repos)
+
+### Done
+- A data-plane entry for `microsoft.cognitiveservices/accounts` (and `/deployments`). Read: every inference action (chat, completions, embeddings, audio, realtime, images, search) and reading files, stored completions, thread messages and responses. Write: files, fine-tunes, assistants, responses, batches, stored completions, deployments. Delete: the same objects. Every level includes `listKeys`/`regenerateKey` (a key reaches all data). The management read is not included, so Reader is never removed.
+- Allow: Cognitive Services OpenAI User (read; warned that it also creates assistants, responses and generations) or Contributor (write/delete).
+- ARM properties: no `customSubDomainName` → blocker `azure_ai_keys_only` (Entra tokens need it); local auth on → warning `azure_ai_keys_also`.
+- Role GUIDs and every action name were checked against Microsoft's built-in roles page and the provider operations page (2026-10-24); the Search role GUIDs from step 2 match as well.
+- UI: OpenAI access-level wording.
+
+### Not covered
+- Other data planes of an AI Services account (Speech, Language, Content Safety, MaaS): a role reaching only those is refused for read/write/delete (unclassified) and removed by "all".
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, step 3: AWS Secrets Manager, block only (both repos)
+
+### Done
+- `SecretTarget` (`internal/igagov/access_secretsmanager.go`), registered with `BlockOnly`. A block denies every secret named N in the account in every region (`arn:p:secretsmanager:*:A:secret:N-??????`): replicas, a secret re-created under the name and a pick through a selector row write the same document.
+- Read denies GetSecretValue (BatchGetSecretValue checks it per secret) and the paths that hand the value on: replicate, rotate, resource policy, tags. Write and delete add `AuthSecAccessOverwrite` (CreateSecret on `*` with `ForceOverwriteReplicaSecret` and `secretsmanager:Name`). Never denied: actions without a resource type (ListSecrets, BatchGetSecretValue, GetRandomPassword), which a scoped Deny cannot reach.
+- Service: an allow on a block-only type is refused (preview, create, edit); capabilities list `block_only`. The name is checked against ListSecrets of the latest published scan of the secret's own account: a complete scan that does not list it refuses (`resource_not_current`; this also catches a partial ARN such as `prod/db-backup` read as `prod/db`, and a secret scheduled for deletion), otherwise the warning `existence_not_verified`.
+- UI: the Secret type in the form (Allow off), `secretOf`/`groupSecrets`, graph coverage by account and name in any region.
+
+### To check against AWS
+- Which ARN CreateSecret is authorized against when it overwrites a replica (the statement uses `*` and the name condition until then). Whether ListSecrets leaves out secrets scheduled for deletion by default.
+- Step 3b (allow): the exact suffix and the UpdateSecret/DeleteSecret conditions on a live account.
+
+### Known gap
+- A secret reachable only through `Resource: "*"` has no Discovery row to pick. Projecting ListSecrets observations into `iga_resources` is a separate change.
+
+---
+
+## 2026-10-24 (cont.) — IGA enforcement, step 2: Azure Key Vault and AI Search (both repos)
+
+### Done
+- A per-type table of Azure data planes (`services/iga_gov_access_azure_planes.go`), built on Aman's `fix/azure-access-data-actions` review (its Key Vault and Search entries and role GUIDs kept; Service Bus and Event Hubs left for step 7 with their correct roles).
+- Key Vault secrets: read getSecret/readMetadata/backup, write setSecret/update/restore/recover, delete delete/purge; allow Key Vault Secrets User / Officer. AI Search documents: read/write/delete; query keys for read, admin keys for read, write and delete; allow Search Index Data Reader / Contributor.
+- Read on a mapped type no longer means the management read (a Reader role grants no secret): no false inherited-access blocker from a subscription Reader.
+- AS-121 narrowed: a data role is unclassified only if it has data outside the mapped plane (Key Vault keys and certificates are still refused; "all" removes them).
+- A live ARM read of the resource: vault on access policies and keys-only search service are blockers; a search service that also takes keys is a warning; an unreadable one a warning.
+- UI: access-level wording for vaults and search services.
+
+### To check against Azure
+- The four data role GUIDs and the data action names were checked against the reviewer's notes and memory, not against a live tenant; verify with `az role definition list` before release.
+
+---
+
+## 2026-10-24 (cont.) — Staging review findings, round 1 (both repos, `feat/iga-enforcement`)
+
+### Done
+- Plan items 9 and 11 finished: Azure gaps on Discovery as a closeable notice (UI-042); an own-app subscription read that timed out or was throttled is `not_checked`, not "Reader denied" (AS-126).
+- Access policies: failed AWS rows removed (AS-129), `$` in S3 folders (AS-130), End during a running check (AS-131), Azure inherited access after apply is drift (AS-132), Azure removals without R2 (AS-133), restore keeps condition version and description (AS-134), Azure scheduled status (AS-136), allow role warning (AS-139), 144 job-kind check (AS-140), quota warn at 10 / refuse at 20 (AS-141), list truncation (AS-142), Resume after a kept policy (AS-143), S3 tag/ACL/lifecycle/access points (AS-144), cross-workspace Edit/Pause/Resume/Delete tests, audit rows for the six access-policy routes (AS-138, part).
+- Azure onboarding: fail-closed credential lookups and recorded unconfigured app (AS-145), env overlay never in production (AS-146), internal errors hidden and session mismatch 404 (AS-147).
+- Links: every console path the backend writes is a page the console serves (AS-148, TestConsoleLinksNameServedPages).
+- Auto-scan scheduler: change after claim wins (AS-149), time zone without time (AS-150), cross-workspace test, CI runs the scheduler and governance schema suites (AS-151), scheduler_active deployment-wide (AS-152).
+- UI: UI-043 to UI-048.
+- Checkpoint: full governance suite (529 s), all unit tests, ratchet 72.
+
+### Open
+- AS-135 (PIM activations restored as permanent): needs a live tenant with PIM.
+- AS-138: the 21 R2/R3 mutation routes still have no audit_events assertion.
+- UI-049 (shared TableCell clipping): needs a visual pass.
+- AS-155 (deploy.yml rollback and backups): owner decision.
+
+---
+
+## 2026-10-24 — IGA enforcement, step 1: DynamoDB tables (branch `feat/iga-enforcement`, both repos)
+
+### Done
+- Backend: S3 documents pinned byte for byte (`71a413a`); a resource type is now an `AWSAccessTarget` registered in `igagov.AccessKinds()`, with one statement builder for every type (`ef6e8b6`); the service plans, previews and builds views through the target and the view gains `resource_type` and `region` (`fa9e531`); the DynamoDB table target (`31dd58b`); DynamoDB in the service (`4eaa3d3`) and its integration tests (`fd6fc4d`).
+- DynamoDB semantics (checked against the AWS Service Authorization Reference, copies in the session scratchpad): a block denies the item actions on the table and everything under it, plus for read the stream, export, restores, AWS Backup jobs, Kinesis streaming, cross-account replicas, every PartiQL write and writes that ask for the item back; for delete DeleteTable and TTL; creating a replica of the table in any region (checked on the replica's ARN). An allow is item access on the table and its indexes only (DescribeTable with read; without read no PartiQL and ReturnValues NONE). Not closable in IAM, so a preview note: a write whose condition fails returns the item.
+- Owner decisions applied: a block may name a table in another account, an allow may not (`resource_other_account`); a row no current scan supports is `resource_not_current`; patterns and global-table ARNs are refused.
+- UI: resource-type registry (`18d634b`), API types (`50cd45a`), S3 pins (`c972595`), bucket/table switch and table picker (`e923bfe`), graph marks and card (`e5f606c`).
+
+### To check against a live AWS account
+- `aws iam simulate-principal-policy` for the generated documents (action names, the replica-region ARN). Condition keys DynamoDB actually sets (PartiQL `RETURNING`, `ReturnValuesOnConditionCheckFailure`) need real calls on a test table.
+
+---
+
+## 2026-10-23 — IGA enforcement, step 0: Azure access fixes (branch `feat/iga-enforcement`)
+
+On top of `authsec-staging` (pulled 2026-10-23). Plan: fix the serious Azure access bugs first, then extend enforcement one service at a time (DynamoDB, Key Vault/AI Search, Secrets Manager, ...), then Kubernetes. Committed locally; nothing pushed.
+
+### Done
+- AS-118: Azure onboarding returns only to origins AuthSec serves (`3dc402d`).
+- AS-119: a block that ends hands the assignments it removed to another live block on the same principal that still needs them gone (an edited policy's new version, another policy) instead of restoring them; an approved row holding handed assignments ends through `expiring`, so they are restored. `revoked` is appended atomically.
+- AS-120: preview blocker `azure_policy_conflict` (block and allow on the same principal, overlapping scopes; the policy's own rows excluded on edit/resume); blocks never record AuthSec's allow assignments.
+- AS-121: on non-storage resources "all" also removes roles with data actions in the provider namespace; read/write/delete with such a role is a preview blocker `azure_data_access_unclassified`.
+- Tests: `TestAccessPolicyAzureOverlappingBlocks`, `TestAccessPolicyAzureBlockAndAllow`, `TestAccessPolicyAzureNonStorageData` (all three fail on the old code); the Azure test setup is shared (`azLab`).
+- AS-122: a restore Azure can never accept (principal, role or resource gone) is skipped and recorded, and the row ends, so the policy can be deleted; transient errors keep retrying. AS-123: a block that fails to deploy after removing assignments restores them first, then ends `failed`. `TestAccessPolicyAzureRestoreFailures`, `TestAccessPolicyAzureFailedDeployRestores` (both fail on the old code).
+- AS-124 (both repos): `/iga/policy/setup[/section]` forwards to a connection's tab with the query kept, so Slack messages already sent work; Notifications appear on Azure connections; readiness remedies name the identity page or the connection's IaC tab.
+- AS-125: the schema guard counts 137/144's tables, and its key checks (hidden behind the count) list 144's connector/identity ids and both tables' `created_by` with reasons; `tests/igagovschema` passes.
+- Azure gap notices on Discovery: not a bug. Akash removed the strip on purpose (1d1d9d9, abaa356); gaps stay on the connection's Overview and Coverage tabs. Only the stale comment was fixed (UI `da15334`).
+- AS-126: `ConnectCustom` reads subscriptions 4 at a time (`customSubscriptionReads`), so large tenants no longer time out.
+- AS-127: new enforcement bindings get template v2 only while R2 is available (schema verified), else v1.
+- The full governance suite (`IGA_TEST_DSN` only; with `TEST_DATABASE_URL` also set, one test resets the database under the others) and all unit tests pass.
+
+### Next
+- Step 0 is done. Allow re-apply stays as it is (owner's decision, 2026-10-23): an allow removed outside AuthSec is re-applied at the next check on AWS and Azure, and ending the policy is how access is revoked.
+- Next: step 1, AWS DynamoDB access policies.
+
+---
+
+## 2026-10-22 — Azure access policies reach data planes (branch `fix/azure-access-data-actions`)
+
+### Done
+- Found in production: a block on a Foundry project's identity left its agent answering, because the agent reads an Azure AI Search index with Search Index Data Reader, a role with data actions only, and a block outside storage accounts looked at management actions only.
+- `azureActions` now adds data actions (and key listings) for AI Search, Key Vault secrets, Service Bus and Event Hubs (`azureDataPlanes` in `services/iga_gov_access_azure.go`); an allow assigns Search Index Data Reader/Contributor and Key Vault Secrets User/Officer there. Storage accounts and every other type are unchanged. The preview notes AI Search API keys and Key Vault access policies, which role assignments do not cover.
+- Tests: `TestAzureActions*`, `TestAzureBlockReachesSearchIndexData`, `TestAzureAllowAssignsDataRoles`, `TestAzureDataPlaneChildTypes` (unit); `TestAccessPolicyAzureSearchIndex` (integration). The existing `TestAccessPolicyAzure` and the AWS access-policy tests still pass.
+
+### Known limits
+- Cognitive Services / Azure OpenAI and Cosmos DB are not in the table: Cosmos DB's data RBAC is not ARM role assignments, and OpenAI's data actions need a decision on what "read" means for a model.
+
+---
+
+## 2026-10-20 — Azure discovery made multi-tenant; access policies on Azure (branch `fix/azure-tenancy`)
+
+### Done
+- PR #92 (Azure onboarding): migrations renumbered 141–143; 18 files run under RLS (`scripts/tenant-rls-files.txt`); workspace-qualified joins; `Test_Isolation_AzureDiscovery`, `Test_AzureProjectionUnderRLS`.
+- Access policies on Azure resources (migration 144, table `iga_gov_azure_access`, job `azure_access`), same routes and statuses as AWS. Allow: AuthSec creates a role assignment (Storage Blob Data Reader/Contributor on storage accounts, Reader/Contributor elsewhere) and deletes it at the end. Block: AuthSec records and removes the principal's own assignments on the resource that grant the access, and restores them on End, Pause or expiry. `TestAccessPolicyAzure` (fake RBAC client).
+
+### Known limits
+- Azure RBAC has no customer deny: access from a broader scope (resource group, subscription) is a preview blocker (`azure_inherited_access`); access through Entra groups is not examined.
+- Assignments have no expiry of their own; the end depends on AuthSec's job.
+- AuthSec's Azure app needs `Microsoft.Authorization/roleAssignments/write` and `/delete` on the subscription (blocker `azure_write_access_missing`).
+- Committed locally; nothing pushed.
+
+---
+
+## 2026-10-22 — Azure access policies match AWS in the console (branch `feat/policy-azure-backend`)
+
+On top of 2784c81 (switch removal) and 1ad9b4d (SPEC-access-policies.md, D-114). Committed locally; nothing pushed.
+
+### Done
+- D-114: Azure on `/graph`, `/graph/expand`, `/graph/path` (`internal/igaread/traverse_azure.go`): identity -> role assignment -> resource or leaf scope; reverse from a resource lists the assignments and their holders. AWS and k8s responses unchanged (contract test).
+- Policy views say the cloud (`resource.provider/name/kind`, `roles[].kind`, `deployments[].target_ref`, `?provider=`); readiness `azure_subscriptions`; provider wording; new status `ending` until every deployment has left the cloud; migration 144 checked on its own (Azure 503 without it, AWS unaffected).
+- Tests: `TestP2AzureGraph*` (reverse, forward, isolation), `TestP2AzureGraph*` unit tests, `TestAccessPolicyAzure` extended, `TestAccessPolicyAzureWithout144`.
+
+### To check after deploy
+- `GET /api/iga/v1/graph?root=resource:9cbb0fd8-5c8f-4c70-a972-672c93d10873&direction=reverse`: storage account <- Storage Blob Data Reader <- authsec-agent-iga-project-test-01.
+- `root=identity:302bd535-ef0c-4196-af09-c975eb3c5b82`: its storage and Search assignments.
+- `GET /api/iga/v1/policy/access-policies/readiness`: Authnull (6811c717…) ready.
+
+---
+
+## 2026-10-13 — Ritam's IGA work made multi-tenant (branch `fix/governance-tenancy`)
+
+Review of all 102 non-merge commits by ritam77 / ritamAN77 / Ritam Kundu since 2026-10-05 (7 parallel reviews), then the fixes. Kept every feature and its logic; changed how each transaction is scoped. Committed locally; nothing pushed.
+
+### Done
+- AS-110 webhook SSRF (`bba54ca`); AS-111 cross-workspace user deletes and purges refused (`7005360`); migration 131 (RLS on every workspace table; a workspace reads the users it has memberships for).
+- AS-108: `tenancy.InWorkspace` / `InWorkspaceRead`; policy jobs' `InTx` runs under RLS for the job's workspace; 56 governance/IGA files converted (six implementer groups: findings and evidence; authoring, owners, reviews, settings, events, notify; deployments and the AWS executor; rollout and the enforcement binding; IaC, Slack, job queue, legacy compat; Ritam's older discovery/k8s/actuation code). Cross-workspace statements carry TENANT-EXEMPT reasons. The quarantine is empty.
+- Ratchet: multi-line raw SQL is counted (AS-112); RLS-files guard (`scripts/tenant-rls-files.txt`): a base handle there only opens a workspace transaction. Main baseline 82 → 72.
+- Migrations 132 (iga_gov_notification unique per workspace) and 133 (iga_gov_job kind CHECK re-created; 052 had been edited in place).
+- Discovery ingress: `enforce` by default when `ENVIRONMENT=production` (set `IGA_DISCOVERY_INGEST_AUTH=warn` explicitly to keep the old behaviour); no workspace-existence oracle.
+- AS-113 found during the conversion: an actuation report could change another workspace's agent (id-only update).
+- id-only updates in deployments, IaC, actuation, discovery and k8s now also match workspace_id; IGAGovAttemptLog refuses a workspace other than the job's.
+- The long-failing TestP3T311TrustLiveWithdrawArchiveIsolation was a test race (asynchronous audit write); fixed.
+- CI: the IGA isolation check runs on pull requests.
+
+### Verified
+- build, vet (incl. integration tags), ratchet, unit tests, flows/onboarding/flagsoff, the full Phase 3 suite on a fresh database (all pass), IGA isolation check, schema parity: a database built by current staging upgrades with 131-133 to the fresh schema.
+
+### Later the same day (PR #89 conflicts)
+- authsec-staging gained Phase 3 R1b, R2 and R3 (Ritam, 060-062); merged into the branch and converted to RLS like the rest (AS-114), with cross-workspace tests for R2 grants/revocations, the R2 expiry job and R3 runtime controls.
+- Found and fixed: the RLS-files guard matched nothing on gawk (AS-114); 133 had dropped R2's job kinds (AS-115, migration 134); 061's plan check accepted any direct split through a NULL comparison (AS-116, migration 135); R3 holds/budgets could name another workspace's rows (AS-117, migration 136).
+- tests/igagovschema (failing on staging as well) brought up to date with R1b/R2/R3 and the tenancy migrations.
+
+### Next
+- AS-112: burn down the 72 older unscoped statements.
+- Before deploying: mint discovery ingest tokens for every collector (production now enforces), see DEPLOYMENT_CHECKLIST.
+
+## 2026-10-12 (cont.) — authsec-staging merged again (PR conflicts)
+
+The PR from fix/p0-containment to authsec-staging had conflicts; staging was merged into the branch locally (120 commits: IGA governance phase 3, migrations 047-059). Nothing pushed.
+
+### Conflicts and how they were resolved
+- `go.mod`: our direct requirements kept; `go mod tidy` (same versions as staging).
+- `cmd/main.go`: both shutdown steps (policy job worker, metrics server).
+- `services/policy_warning_senders.go`: staging's `notify.Webhook`; `internal/notify` now defaults to the SSRF-safe client (AS-042 would otherwise have regressed).
+- User deletes (`admin_invite`, `admin_user`, `enduser`, `scim_admin`): our scoped transactions kept, staging's 409 `user_has_audit_history` added on top.
+- `database/workspace_repository.go` DeleteTenant: our RLS transaction with staging's purge order and `authsec.workspace_purge` flag; users are counted before the cascading workspace delete.
+- `001_bootstrap.sql`: staging's 047-059 block, then ours (101-130), so 111's RLS loop covers the new tables.
+- Semantic: `policyID` declared twice (ours renamed `spirePolicyID`).
+- Four staging tests assumed lenient behaviour: a foreign body workspace is now 404 (AuthMiddleware), users need a home workspace (105), the purge runs as the workspace owner (no super admin), and the tenancy context is set in harnesses.
+- Staging's purge test found AS-109 (workspace delete always 500 on our branch); fixed.
+
+### Verified
+- Upgrade path: a DB migrated by the staging binary (58 migrations) upgrades with this build (21 applied) to the same schema as a fresh install (`scripts/schema-parity.sh`).
+- Ratchet: main 0; staging's 295 statements quarantined (AS-108).
+- TestP3T311ProposeCompileApprove and TestP3T311TrustLiveWithdrawArchiveIsolation fail on staging itself as well (audit rows); not caused by the merge.
+
+## 2026-10-12 — Manual test reports (two interns): verified and fixed
+
+Two manual test reports (Identity Providers, Directory Sync, Custom Domains, Groups/Team; Apps, Clients, Roles, Logs) were checked against the code; every reported failure was reproduced or traced before it was changed. Committed locally; nothing pushed.
+
+### Done
+- **UI-035/UI-036** (UI `4f49ee9`): IdP Edit used the table row key as the id and always opened the SAML page; OIDC had no edit page and its activate/delete used a name slug. All actions now use `identity_providers.id`; new OIDC edit page; breadcrumb and back fixed; Microsoft/GitHub field names and help.
+- **UI-037** (UI `d7ecfac`): the pre-registration mutation dropped `client_kind`, so "AI Agent" clients were stored as `human_app`. "Approved" right after pre-registration is intended (admin pre-registration is the approval).
+- **AS-104** (`8434ffe`, UI `2d616a4`): role delete 500 reproduced (composite FK SET NULL on an application's default role; RESTRICT from memberships for admin/held roles). Now deletes, or 409 with a reason.
+- **AS-105** (`cc29ba4`, `45d556f`, UI `b954a42`): directory sync secure defaults; AD `use_ssl=false` was stored as true (GORM default tag); AD skip-verify refused in production unless `DIRECTORY_SYNC_ALLOW_SKIP_VERIFY=true`; Entra always verifies TLS; editing Entra kept failing (secret required) and loaded the AuthSec workspace/client ids as the Entra tenant/app; duplicate name 409.
+- **UI-038** (UI `b954a42`): the "akashnr" pre-fill was the browser filling the operator's own login (`autoComplete="username"/"current-password"`), not stored data; secrets are masked by the API and never reached the form.
+- **AS-106** (`3700865`, UI `4d999d5`): domain names validated on both sides; DNS verification says why it failed; another workspace's domain is 404.
+- **UI-039** (UI `aad18eb`): Team page Invite member action.
+- Tests: Test_RoleDelete, Test_SyncConfig_TLSSettings, Test_SyncConfig_EntraUpdateKeepsSecret, Test_CustomDomains_ValidateAndExplain (each fails on the old code), TestValidateDomainName, TestMatchTXT, TestCheckADSkipVerify; UI identityProviders, resourceServersApi, syncConfigForm, domainValidation tests.
+- Verified: backend build, vet, unit tests, flows/onboarding/flagsoff integration suites, ratchet 0; UI type-check 0, 181 tests, lint 0 errors, build.
+
+### Not changed (decisions or not reproducible)
+- **UI-040 Groups**: no Groups page exists in this build by design (routes removed; UsersPage says so). Owner decision: build it or leave it out. Found **AS-107** on the way (`/authz/groups/:id` parses UUIDs as integers).
+- **Entra "an error is displayed"** (Directory Sync 9): no error text was captured. Causes fixed: the edit-mode tenant/app id, the secret requirement, autofilled credentials. Remaining causes are configuration (Graph `User.Read.All` application permission with admin consent, now stated in the form). Test Connection still performs a full dry-run fetch, which can hit the 30 s UI timeout on large directories.
+- **Plain LDAP** is still allowed (warned in the UI and logged); refusing it needs StartTLS support or an owner decision.
+
+## 2026-10-08 (cont.) — AS-081 multi-tenant SPIRE; Phase 6 complete
+
+Owner decision: make the embedded SPIRE control plane multi-tenant. Committed locally; nothing pushed.
+
+### Done
+- **AS-081** (agent, merged):
+  - Migration 120 adds `spire_*` control-plane tables, one per workspace under RLS. They replace the per-workspace-database tables the code still queried.
+  - Repositories run on the scoped layer.
+  - PKI provisioning and the JWT routes are behind `AuthMiddleware` and need owner or admin.
+  - Node attestation uses single-use workspace join tokens (new `/v1/join-tokens` admin endpoints).
+  - Agent and mTLS routes take the workspace from the verified client certificate, which must chain to that workspace's CA.
+  - The `/spire` headless routes are behind `AuthMiddleware` and scoped. `oidc/exchange/spiffe` returns 410.
+  - The production startup refusal is removed.
+  - Rate limits now key on the trusted client address (`90e3c03`).
+- **Phase 6:**
+  - Legacy gin keys retired (`ad67c6c`).
+  - RLS fails closed for `authsec_tenant` (130, `a9b63f1`).
+  - The `authsec_platform` BYPASSRLS role remains a superuser deploy step.
+- **Deploy:** `docs/DEPLOYMENT_CHECKLIST.md` written for the manual deploy.
+- **Bootstrap fix:** the 120/130 blocks were rebuilt after the merge left a conflict marker (`7916dda`).
+
+### Verification
+- Build, vet and unit tests pass.
+- The flows, onboarding and flagsoff suites pass, including 7 new SPIRE tenancy tests and 6 certificate-auth unit tests.
+- Ratchet 0; schema parity holds over 66 migrations.
+
+### Left for later (from the AS-081 review)
+- Vault mount `pki/` prefix handling is inconsistent across services.
+- `/v1/jwt/renew` renews any valid token the caller holds.
+- Within one workspace, any SVID can renew any attested workload.
+- The headless OIDC signing key is in process memory only.
+- `spire_audit_logs.workspace_id` is nullable text.
+
+---
+
+## 2026-10-08 — Owner decisions applied; staging merged
+
+The owner accepted the recommendations. Committed locally; nothing pushed.
+
+### Done
+- **AS-060**, two parts:
+  - Resource URIs are unique per workspace; a URI that another workspace holds can be registered only by the owner of its host (a verified workspace domain), and lookups resolve to that owner (`7ef036a`).
+  - Workload-identity issuers are unique per workspace. The token endpoint tries each provider for the issuer, needs exactly one to accept the token, and binds the result to the requested client (`6d7b64b`).
+- **AS-098:** `.env` is untracked in both repos.
+- **OPS-001:** the deploy jobs already run in a `production` GitHub Environment; required reviewers must be added in the repo settings.
+- **AS-015:** already sends Deprecation and Sunset headers; retirement waits for the SDK.
+- **Two stale IGA integration tests** fixed (`757b337`); the whole `tests/integration` package passes.
+- **CLAUDE.md:** stale facts updated.
+- **`authsec-staging` merged into both branches.** It had moved by 26 backend and 7 UI commits.
+  - **Migration renumbering:** staging's 043–046 have already run in production, so this branch's migrations moved, in the same order, to 101–119.
+  - **Discovery ingress:** staging's ingest tokens replace this branch's collector tokens. The actuation-token binding is kept.
+  - **Kubernetes reads:** staging's new features run under this branch's RLS reads.
+
+### Migration renumbering
+| Former | Now |
+|---|---|
+| `043_login_tickets` | `101_login_tickets` |
+| `044_trusted_issuer_workspace` | `102_trusted_issuer_workspace` |
+| `045_tenancy_expand` | `103_tenancy_expand` |
+| `046_tenancy_backfill` | `104_tenancy_backfill` |
+| `047_tenancy_contract` | `105_tenancy_contract` |
+| `048_tenancy_indexes_uniques` | `106_tenancy_indexes_uniques` |
+| `050_session_token_revocations` | `107_session_token_revocations` |
+| `051_audit_events_append_only` | `108_audit_events_append_only` |
+| `052_users_delete_permission` | `109_users_delete_permission` |
+| `053_voice_active_sessions` | `110_voice_active_sessions` |
+| `054_row_level_security` | `111_row_level_security` |
+| `055_platform_rows_null` | `112_platform_rows_null` |
+| `065_auth_lockouts` | `113_auth_lockouts` |
+| `066_ciba_request_resource_binding` | `114_ciba_request_resource_binding` |
+| `068_otp_entries_scope` | `115_otp_entries_scope` |
+| `069_tenancy_ws_index_backfill` | `116_tenancy_ws_index_backfill` |
+| `070_entra_tenant_id_expand` | `117_entra_tenant_id_expand` |
+| `071_resource_uri_per_workspace` | `118_resource_uri_per_workspace` |
+| `072_wip_issuer_per_workspace` | `119_wip_issuer_per_workspace` |
+
+`067_discovery_collector_tokens` was removed: staging's ingest tokens replace it.
+
+### Release notes (deploy)
+- **Migrations:** staging's 043–046 have already run in production. On deploy, 101–119 apply in order; on a database that never had them, all of them apply.
+- **Discovery ingress:**
+  - `DISCOVERY_ALLOW_UNAUTHENTICATED_INGRESS` and `/discovery/collector-tokens` are gone. Use `/discovery/ingest-tokens` and `IGA_DISCOVERY_INGEST_AUTH`.
+  - The default `warn` mode accepts unauthenticated reports. Set `enforce` once every collector has a token.
+- **Resource servers:** registering a URL that another workspace already uses now needs a verified domain covering its host.
+- **Workload federation:** the `client_id` a token request names must be the client of the workload the token maps to.
+
+### Waiting on the owner
+- **AS-081:** the embedded SPIRE control plane. The UI's SPIRE wizard points customers at `/spiresvc`, so this needs a product call before removal. Also check that production does not set `ENABLE_EMBEDDED_SPIRE`: since `deb5645` the server refuses to start with it in production.
+- **OPS-001:** add the required reviewers.
+- **AS-097:** run the contract migration after the next deploy.
+- **AS-098:** rotate the secrets if they were ever used outside dev.
+- **ENV-001.**
+
+---
+
+## 2026-10-07 (cont. 3) — "complete what's left"
+
+Branches `fix/p0-containment` (backend) and `feat/ui-voice-perf` (UI); nothing pushed.
+
+### Done
+- **Ratchet 151 → 0.** Every raw SQL statement outside `internal/tenancy` is either handed to the scoped layer or carries a specific TENANT-EXEMPT reason.
+  - **New scoped helpers:** `tenancy.GormExec` and `tenancy.GormRaw` for GORM code, and `tenancy.InsertContext` for `INSERT ... VALUES` under RLS.
+  - **Ratchet rules:** a scoped or exempt statement covers its whole multi-line SQL string, and every raw string's open/closed state is tracked. This was checked with probe files.
+  - **Quarantined code:** embedded SPIRE (AS-081) is not counted.
+  - **IGA/graph cluster** (agent):
+    - the GitHub and Kubernetes projections now run under RLS;
+    - the claim and recovery loops carry exemption notes;
+    - AS-103 fixed.
+- **Bugs fixed, each with a test that fails on the old code:**
+  - AS-077: a successful PKI retry never marked the workspace active.
+  - AS-103: governance revocation crossed workspaces for a subject with memberships in two workspaces.
+- **Workspace predicates added to lookups that matched by id alone:**
+  - SPIRE cleanup on service-account delete;
+  - the connector broker's last-seen updates;
+  - trusted-issuer revocation;
+  - resource-server tool counts;
+  - the provisioning resource-server name;
+  - the scope resolver's group subquery;
+  - the applications connections joins;
+  - SoD `user_groups`;
+  - birthright lookups.
+  - Policy role ceilings read only the workspace's own roles or platform roles.
+- **Test fixture:** the provisioning fixture failed after AS-061 (`11ca70d`); it now uses an application role.
+- **UI-033:**
+  - per-person UI state (wizard progress, tours, dismissed notices) is keyed by workspace and user;
+  - the `Tenant*` cache tags are renamed.
+
+### Verification
+- Build, vet and unit tests pass.
+- The flows, onboarding and flagsoff suites pass.
+- The igagraph and ownership (governance, provisioning, agent policy) suites pass on throwaway DBs.
+- UI: 27 files / 167 tests, tsc, lint with 0 errors, and the build all pass.
+
+### Still open (owner decisions or a deploy)
+- AS-060: per-workspace resource URIs need ownership verification first.
+- AS-015, AS-081, AS-097 (contract), AS-098, OPS-001, ENV-001.
+- AS-092: deferred, cosmetic.
+- UI-022: browser end-to-end tests.
+
+---
+
+## 2026-10-07 (cont. 2) — P2/P3 burn-down, schema parity, ratchet
+
+Branch `fix/p0-containment` (backend) and `feat/ui-voice-perf` (UI); nothing pushed.
+
+### Done
+- **AS-065:** SPIFFE SVIDs are verified by kid against the workspace bundle, and the tenancy context is set (`0b0ec03`).
+- **AS-076:** PSAT verification is never switched off by `ENVIRONMENT`; skipping it needs an explicit flag (`e65fff6`).
+- **AS-078:** admin WebAuthn and MFA status act in the signed-in workspace (`4fb6ccd`, `9291044`; UI `b1faa55`). Before this fix, an admin could get passkey-registration options for another workspace's account with the same email.
+- **AS-079:** platform rows are `workspace_id IS NULL`, with a CHECK against new system-workspace rows (055, `456ffd4`).
+- **AS-080:** `scripts/schema-parity.sh` shows that a fresh bootstrap and an upgraded DB end with the same schema. 069 adds the two indexes the upgrade path had missed (`456ffd4`).
+- **AS-081:** embedded SPIRE is refused at startup in production and staging (`deb5645`).
+- **AS-094:** dead config and code deleted, about 930 lines (`04eeb37`).
+- **AS-097:** expand step for `entra_tenant_id` (070, `a44fa5a`).
+- **AS-060:** the ADR records why four uniques stay global for now, and the steps to finish (`87aec78`).
+- **Ratchet:**
+  - It now skips RLS-only packages and statements handed to the scoped layer (`538b92d`, `ef6c39a`).
+  - SCIM writes moved onto the scoped layer (`24ef0e7`).
+  - 445 → 303.
+- **IGA FK catalog test** updated for 047 (`2bd9077`).
+
+- **Ratchet 303 → 175.** The admin controllers, the platform and end-user controllers, and the OAuth AS follow-up statements moved onto the scoped layer, plus most repositories. Statements that run before a workspace is known carry specific TENANT-EXEMPT reasons. The parallel agents found and fixed three cross-tenant or broken-flow bugs:
+  - AS-099: admin sign-up could take over another workspace's pending domain (`946237b`).
+  - AS-100: AD/Entra sync never created memberships (`64ccc89`).
+  - AS-101: end-user sign-up deleted other workspaces' pending registrations (`30d546a`).
+  Eight unrouted legacy `UserController` handlers were also deleted (`3dabc45`).
+- **After the agents:** the agent action guard is scoped (AS-102, `70ad2fe`). The voice repository rewrite an agent left uncommitted was verified and merged (`c992db2`). Platform and pre-session statements got specific exemptions (`ecfcb02`). Ratchet now 151.
+- **Interrupted:** two of the three agents hit the spend limit. Their committed work is merged and verified (build, vet, unit, flows, onboarding and flagsoff all pass). Left to do: `services/oauth_as_service.go`, `scope_resolver.go` and `governance_certify_service.go`, and `database/ciba_auth_repository.go` and `user_repository.go`.
+
+### Verification
+- Build, vet and unit tests pass.
+- The flows, onboarding, flagsoff and igagraph suites pass.
+- Migrations 055, 066–070 were rehearsed on clones of the scratch DB; all are idempotent.
+- Schema parity: fresh == upgraded.
+
+### Release notes (deploy)
+- **Migrations:**
+  - 055: platform rows. The `migrations:*` permissions are removed, and every workspace admin role gains `users:read` and `users:write`.
+  - 069: indexes.
+  - 070: `entra_tenant_id`, kept in sync with the old column by a trigger.
+- **New or changed settings:**
+  - `SPIRE_K8S_INSECURE_SKIP_TOKEN_VERIFY` and `SPIRE_DEV_MTLS_BYPASS`: development only.
+  - `ICP_SERVICE_URL` is required in production when SPIFFE SVIDs are used.
+  - `ENABLE_EMBEDDED_SPIRE` is refused in production and staging.
+  - `ADMIN_CROSS_TENANT_ACCESS` is removed; nothing read it.
+- **Admin MFA status:** send `workspace_id`. Without it, an email that exists in more than one workspace now gets a 400.
+
+### Needs the owner
+- AS-098: `.env` is tracked with dev secrets. Confirm that no environment uses these values, then untrack the file.
+- AS-081: fix or remove the embedded SPIRE control plane.
+- AS-015: retire legacy `/uflow/auth/ciba` (needs a Python SDK change).
+- AS-097: run the contract migration after the next deploy.
+- OPS-001: the deploy-on-push process.
+- ENV-001: the root-owned Go module cache (needs `sudo`).
+
+---
+
+## 2026-10-07 (cont.) — Data layer, auth P0/P1 remainders, IGA reads
+
+Same branch (`fix/p0-containment`), nothing pushed.
+
+### Done
+- **Scoped layer:**
+  - Legacy CIBA, device codes, TOTP devices, and the workspace-plane devices, CIBA and TOTP repositories (`b8cf865`, `4a4c2a2`, `5489e6f`, `84b80ac`).
+  - The unused `EndUserRepository` was deleted (`143f93d`).
+  - IGA graph and Kubernetes graph reads take the workspace from the tenant context and run under RLS (`28c92ca`, `b940571`).
+  - Ratchet 464 → 445.
+- **Auth and security:**
+  - AS-014 (`fa5a39c`)
+  - AS-044 and AS-015 (`53e8b81`)
+  - AS-018 (`09a8bff`)
+  - AS-025 (`21396a2`)
+  - AS-038 (`f77562e`)
+  - AS-064 (`ea07bb1`)
+  - AS-083 (`e7ead9d`)
+  - AS-095 (`6a243ce`)
+- **Fixes found while merging:**
+  - A `//` TENANT-EXEMPT note inside a SQL string broke admin sign-up (`6b5a98a`).
+  - The IGA FK catalog test now covers 047's `cloud_*` workspace keys (`2bd9077`).
+
+### Verification
+- Build, vet and unit tests pass.
+- The flows, onboarding, flagsoff and igagraph suites pass.
+- The ratchet is at 445 against a baseline of 446.
+- Migrations 066–068 were applied twice to a clone of the scratch DB: they apply cleanly and are idempotent.
+- `001_bootstrap.sql` applies to an empty DB and reaches the same end state.
+
+### Release notes (deploy)
+- **Migrations:**
+  - 066 adds `workspace_ciba_auth_requests.resource_server_id`.
+  - 067 adds `discovery_collector_tokens`.
+  - 068 adds `otp_entries.workspace_id` and `purpose`.
+- **Discovery collectors:** collectors without an actuation token stop reporting. To keep them reporting, do one of these:
+  - mint a collector token (`POST /authsec/discovery/collector-tokens`) and set it as `controlPlane.sourceToken`;
+  - set `DISCOVERY_ALLOW_UNAUTHENTICATED_INGRESS=true`.
+- **CIBA:** workspace CIBA needs HTTP Basic client authentication. `CIBA_ALLOW_UNAUTHENTICATED_CLIENTS=true` is a temporary opt-out.
+- **Registration:** `POST /uflow/user/register` now only starts registration. The account is created by `/user/register/complete` with the emailed OTP.
+- **OTP codes:** codes issued before the upgrade no longer verify. Users request a new one.
+- **Host checks:** Host, Origin and `X-Forwarded-Host` count only for allow-listed hosts. Set `CORS_ALLOW_ORIGIN`, `BASE_URL` and `TRUSTED_PROXIES` correctly.
+
+### Still open
+- AS-015: retire legacy `/uflow/auth/ciba` (the Python SDK has no client secret).
+- AS-060, 065, 076, 078, 079, 080, 081, 094, 097.
+- The ratchet's remaining 445 raw statements.
+- UI-033, OPS-001, ENV-001.
+
+---
+
+## 2026-10-07 — Voice tables, row-level security, remaining areas and P2/P3
+
+**Owner asked for:** build the voice-auth tables; switch on RLS; move the remaining areas onto the scoped layer and work through P2/P3. Committed locally on `fix/p0-containment` (backend) and `feat/ui-voice-perf` (UI, stacked on `fix/ui-integrations`); nothing pushed.
+
+### Done
+- **Voice auth (AS-047), `208d8e7`:**
+  - Migration 053 adds `voice_active_sessions`.
+  - The voice flow was unsafe as well as broken, so voice backends must now authenticate as an OAuth client of the workspace, and a session belongs to its client.
+  - UI watcher re-mounted (`d773999`).
+- **Row-level security (AS-050), `978e8d7`:**
+  - Migration 054 enables and forces the `tenancy_isolation` policy on all 163 workspace tables.
+  - `internal/tenancy` transactions set `app.workspace_id` and `SET LOCAL ROLE authsec_tenant`, because superusers bypass RLS.
+  - A test fails if any workspace table lacks the policy.
+- **Multi-tenant sign-up (AS-030), `c9b6b11`:** single-tenant guard removed; a second workspace signs up end to end.
+- **Scoped-layer migration:**
+  - Admin users, seeding, the workspace registry, end-user lookups and sign-up writes (`f397c7a`, `fd643db`).
+  - Ratchet 482 → 464.
+- **P1/P2 fixes:** AS-033, 034, 004, 036, 042, 061, 067, 071, 072, 073, 075, 082, 096. See `ISSUES.md`.
+- **UI:** route-level code splitting (UI-034).
+
+### Interrupted
+- All three parallel agents hit the account spend limit.
+- Their committed work was merged and verified after each set (build, vet, unit, all integration suites, upgrade rehearsals 053, 054 and 065, each 0 failed).
+- Small uncommitted remainders were finished and verified here: the AS-061 connection-grant check, and the SSRF client.
+- One large uncommitted remainder was **discarded**: the database/ device, CIBA, TOTP and OTP repositories moved onto the scoped layer. It conflicted with the newly merged TOTP lockout code and was untested. That migration is still to do.
+
+### Release notes (deploy)
+- **Row-level security:** run `scripts/create-tenant-role.sql` if migration 054 logged that it could not create `authsec_tenant`.
+- **New settings:**
+  - `TRUSTED_PROXIES` (unset means forwarding headers are ignored)
+  - `AUTH_LOCKOUT_MAX_FAILURES`, `AUTH_LOCKOUT_WINDOW`, `AUTH_LOCKOUT_DURATION`
+  - `METRICS_TOKEN` or `METRICS_ADDR` (otherwise metrics are not exposed)
+  - `OUTBOUND_ALLOWED_HOSTS`, `OUTBOUND_ALLOWED_CIDRS`
+- **Startup now refuses to run when:**
+  - `ENVIRONMENT=production` and the native signing key is ephemeral, unless Vault works or `NATIVE_RSA_PRIVATE_KEY_B64` is set;
+  - XAA issuance flags are on without `XAA_NATIVE_SEALER`.
+- **Behaviour changes for clients:**
+  - Voice assistant backends must use OAuth client credentials.
+  - Session tokens are now class-bound: admin tokens work on the console, end-user tokens on self-service, SDK tokens on the SDK surface. Tokens issued before this change keep working until they expire.
+
+### Still open
+- AS-014: per-workspace collector credentials.
+- AS-015/044: CIBA client authentication.
+- AS-018, AS-025, AS-038: remaining parts.
+- AS-060: global `resource_uri` and issuer uniques.
+- AS-064, 065, 076, 078, 079, 080, 081, 083, 094, 095, 097.
+- The ratchet's remaining 464 raw statements.
+- UI-033: `Tenant*` naming.
+- OPS-001: deploy-on-push process.
+- ENV-001: local Go module cache owned by root (needs your `sudo`).
+
+## 2026-10-06 (cont.) — Phases 1–6 run back to back (owner: "complete each phase and commit, do not push")
+
+**Branches (local only, nothing pushed):**
+- Backend: `fix/p0-containment`, about 50 commits on top of `authsec-staging`.
+- UI: `fix/p0-admin-login-ticket` → `chore/ui-stabilize` → `feat/ui-tenancy` → `fix/ui-integrations`. Each branch is stacked on the previous one; the tip is `fix/ui-integrations`.
+
+### By phase
+- **P0 containment (before Phase 1).**
+  - Sign-in chain: login tickets.
+  - The token's workspace is enforced on path, query and body.
+  - User management and SCIM need owner/admin.
+  - Global listings are scoped, and password hashes are never serialized.
+  - OTPs no longer echoed; the TOTP key and its rotation are fixed; secrets are out of logs.
+  - Token exchange requires client authentication.
+  - Issuers and SPIFFE providers are scoped to a workspace.
+  - SAML signatures are verified; legacy CIBA, registration and OIDC paths are scoped.
+  - Discovery, provisioning, redirect approval, extsvc and delegation-token lookups stay in their workspace.
+  - OIDC sign-in is a first factor only.
+  - Policies enforced by default; session revocation and logout; audit persistence; one reconciler leader across replicas.
+- **Phase 1:** `docs/adr/0001-tenancy-model.md`.
+- **Phase 2:**
+  - Default tests green without local services.
+  - `go mod tidy`.
+  - `deploy/dev` stack (Postgres, Hydra, Vault) and a `Makefile`.
+  - `/authsec/healthz` and `/authsec/readyz`.
+  - `internal/tenancy` scoped layer.
+  - `TwoTenants` isolation harness.
+  - TENANT-EXEMPT ratchet wired into CI.
+  - UI type-check and lint at 0 errors.
+- **Phase 3:**
+  - Migrations 045–048: missing `workspace_id` columns, backfill with orphan report, FKs and NOT NULL added NOT VALID, per-workspace uniques. Plus 050 (session revocation), 051 (audit append-only) and 052 (`users:delete` for admins).
+  - Per-request membership re-check.
+  - Users and identity domain moved onto the scoped layer.
+  - Agent/resource-plane fixes.
+  - Isolation tests per endpoint for users, groups, RBAC, password reset, sync/SCIM and the agent plane.
+  - Ratchet 487 → 482.
+- **Phase 4 (UI):**
+  - Workspace from token claims.
+  - Full cache reset on identity change, cross-tab and logout, plus server-side logout.
+  - Workspace switcher (backed by `GET /authsec/workspaces`).
+  - OIDC `state_token`.
+  - About 12 broken integrations fixed.
+  - Global 401 handler, not-found states, HubSpot token leak closed.
+- **Phase 6 (in part):**
+  - `tests/integration/flows/e2e_agent_books_flight_test.go`: the two-tenant flight-booking story.
+  - Unscoped-SQL sweep: 482 statements remain outside the layer. By area: database 107, igaread 84, controllers/admin 62, services 51, controllers/platform 47, repository 46, other 85. 9 TENANT-EXEMPT markers.
+
+### Verification at the end
+- **Backend:** `go build`, `go vet` and `go test ./...` green. Integration flows, onboarding and flags-off green. Ratchet at its baseline.
+- **Upgrade rehearsals on the scratch DB:** 043 → 052 applied, 0 failed.
+- **UI:** type-check 0 errors, lint 0 errors (572 warnings), 26 files / 165 tests pass, build OK.
+
+### Not done / needs a decision
+- **RLS** is not enabled on tables yet. It needs the application/owner DB role split (ADR §4.4) and a deploy change.
+- **Caller migration** is finished for users and identity only. The other domains are still scoped by hand, and the ratchet tracks them.
+- **Interrupted agents.** Two delegated agents stopped on the account spend limit. Their committed work was merged and verified; the users-domain work-in-progress was finished by hand and verified.
+- **Phase 5 leftovers:** open P2/P3 rows in `docs/ISSUES.md`, e.g. AS-047 voice tables, AS-060 global `resource_uri`/issuer squatting, AS-079 platform-row convention, AS-080 bootstrap drift, AS-014 per-workspace collector credentials, AS-015 legacy CIBA client authentication.
+- **Release notes required:**
+  - TOTP key must be valid hex in production (startup fails otherwise).
+  - Collectors with actuation must set `controlPlane.sourceToken`.
+  - The Python SDK's legacy CIBA call must send `client_id`.
+  - SAML IdPs must sign responses.
+  - Run `scripts/tenancy-validate.sql` after the 047 deploy.
+  - Test passkey registration on Windows Hello.
+- **Housekeeping:**
+  - Agent worktrees remain under `.claude/worktrees/`, which git ignores; remove them with `git worktree remove`.
+  - Containers still running: `authsec-audit-pg` and the `authsec-dev` compose stack.
+
+## 2026-10-06 (cont.) — P0 containment track, item 1: interactive sign-in chain (AS-001/002/003/029, UI-001)
+
+**Status:** done, pending your review. **Uncommitted** on backend branch `fix/p0-containment` and UI branch `fix/p0-admin-login-ticket`. Nothing is pushed. You approved the two edits the permission classifier had blocked.
+
+### What changed
+- **Login tickets.**
+  - Migration `101_login_tickets.sql`, with the same end state in `001_bootstrap.sql`, plus a new package `internal/logintickets`.
+  - Tickets are opaque, stored as SHA-256 hashes, last 15 minutes, are single use, and carry a realm (`admin` or `enduser`).
+- **Issued only after a server-verified first factor:**
+  - admin: `/uflow/login`, `/auth/admin/login` (when MFA is required), the OIDC admin login response
+  - end user: `/uflow/user/login`, `/uflow/user/oidc/login`, the SAML ACS redirect
+  - **Never** issued by the anonymous `/uflow/user/saml/login` (AS-029).
+- **`middlewares.RequireLoginSubject`** gates every enrolment and verification route under `/authsec/webauthn/*`: admin, end-user, legacy, biometric, TOTP and SMS.
+  - It accepts a ticket or a Bearer session, and body or query `email`, `workspace_id` and `user_id` must match it.
+  - A 2xx from a verify route marks the ticket as MFA-verified.
+  - `mfa/status` and `mfa/loginStatus` stay open for the Python SDK.
+- **Both `webauthn-callback` endpoints** mint only by consuming a verified ticket of their realm, for that ticket's subject.
+- **The forged-attestation fallback is deleted** (`handlers/fallback.go`, plus its uses in all three handlers).
+- **CORS** allows `X-Login-Ticket`.
+- **UI:**
+  - `src/auth/loginTicket.ts` provides `withLoginTicket`, applied to `baseApi`, `userAuthApi` and `oidcApi`: it sends the header on MFA and callback URLs, captures `login_ticket` from responses, and clears the ticket after a successful callback.
+  - `main.tsx` picks up the ticket from the SAML redirect URL.
+
+### Verification
+- **Backend:** 9 new integration tests (`tests/integration/flows/{admin,enduser}_login_ticket_test.go`), all pass.
+  - Full flows suite: only the pre-existing `Test_MCP_RegisterDiscoverActivate` failure.
+  - `go test ./...`: only the 3 known "no Postgres on :5432" failures.
+  - `go build` and `go vet` are clean; gofmt is clean on every changed hunk.
+- **Upgrade rehearsal:** the audit's scratch DB (at 042, with data) applied 043 with "1 applied, 0 failed". The Phase-0 live exploit now returns 401.
+- **UI:** 5 new vitest tests; full suite 14 files / 123 tests pass; `vite build` OK; tsc error count unchanged (197, pre-existing); no new lint errors.
+- **Not tested end to end:** a real browser WebAuthn ceremony, and a SAML IdP round-trip. ⚠️ Check Windows Hello passkey registration manually; the deleted fallback existed for it.
+
+### Next
+- Review, then commit (one commit per repo).
+- Continue the P0 list: AS-006 (body `workspace_id`), AS-009, AS-019, AS-007/008/023, AS-010/011/012, …
+
+## 2026-10-06 — Phase 0: Discovery and audit (read-only)
+
+**Status:** complete, awaiting approval to start Phase 1 (ADR-0001).
+
+### Done
+- Read CLAUDE.md and AGENTS.md. The workspace-level `../AGENTS.md` and `../.claude/DEFINITION-OF-DONE.md` that AGENTS.md references **do not exist** in `merger/`.
+- Mapped both repos: stack, entry points, config, DB, migrations, auth, tests, CI. Filled the `<!-- FILL -->` sections of CLAUDE.md.
+- Built, vetted, tested and ran the backend against a scratch Postgres 16 container (`authsec-audit-pg`, `127.0.0.1:55432`, throwaway). Built, tested, type-checked, linted and started the frontend dev server.
+- Ran a smoke test over HTTP: register → OTP → complete → login for workspace A. To get a second workspace past the single-tenant guard, flipped A's `status` to `inactive` **in the scratch DB only**, registered B, then flipped A back.
+- Reproduced three cross-tenant P0s at runtime (AS-001, AS-006, AS-009) and several other issues.
+- Traced the multi-tenancy history: DB-per-tenant → extracted to `mt-plugin` (`764a654`) → single-tenant substrate (`69c82a3`) → tenant model removed, workspace replaces tenant (`05e289d`).
+- Ran parallel read-only audit agents (schema, request context, data access ×6 parts, tokens and runtime authz, core flows ×4 parts, frontend). Their reports are kept verbatim under `docs/audit/`.
+- Wrote `docs/AUDIT.md`, `docs/ISSUES.md` (about 95 rows) and this log.
+
+### Learned
+- The tenant is the **workspace**. A shared DB with `workspace_id` is about 82% present at the schema level, but enforcement is manual, inconsistent and absent in the older uflow, WebAuthn, CIBA, OIDC and SAML code.
+- The admin UI login currently depends on the AS-001 bypass, so it has to be fixed together with the UI (UI-001).
+- Without Vault, every backend restart invalidates all tokens (ephemeral native keys and HS secrets); expect this in local testing.
+- Admin-auth endpoints are rate-limited to 5/min per IP across register and login, which matters when scripting tests.
+
+### Housekeeping
+- `go.mod` was found modified mid-session (a `go mod tidy`-style reclassification, likely from an audit sub-agent). It was **reverted** to HEAD to keep Phase 0 read-only, and logged as AS-091.
+- The pre-existing uncommitted edit to `CLAUDE.md` (the new template) was kept; only its FILL sections were completed.
+- The scratch container `authsec-audit-pg` is still present (data: the two test workspaces). Remove with `docker rm -f authsec-audit-pg` when no longer needed.
+- Nothing was committed or pushed.
+
+### Next
+- Waiting for approval. Proposed next steps:
+  1. Decide whether P0 containment (AS-001…AS-028) runs **before** Phase 1/2 as a hotfix track, or inside Phase 3/5.
+  2. Phase 1: ADR-0001 tenancy model.
+- Open questions for the user:
+  - Can a user belong to several workspaces (memberships plus switching), or exactly one?
+  - Is a platform super-admin realm needed?
+  - Are the legacy uflow, CIBA and oocmgr endpoints still used by any client other than this UI (SDKs, demos)? If not, delete them rather than fix them.
+  - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
+  - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?

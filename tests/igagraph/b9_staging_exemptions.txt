@@ -1,0 +1,41 @@
+# B9 exemptions for references that are ALREADY IN PRODUCTION (authsec-staging,
+# migrations up to 163) and break a B9 rule. AS-199, reviewer decision
+# 2026-11-27: they are fixed later in a migration of their own (clean orphans,
+# ADD CONSTRAINT ... NOT VALID, VALIDATE CONSTRAINT separately, rehearsed on a
+# production schema copy), not in PR #110.
+#
+# A RATCHET, not a switch-off (TestB9ForeignKeyCatalogGuard,
+# staging_exemptions_ratchet):
+#   - the list may only shrink: more lines than b9_staging_exemptions.baseline
+#     fails, and a line whose finding is gone must be removed;
+#   - a line may name only a table created by a migration numbered <= 163: a
+#     table new after staging gets its key and its case, never a line here.
+# Permanent "never a key" columns (polymorphic, actor ids on evidence) are NOT
+# here: they are bfkNoForeignKey in p2_bfk_fk_test.go, each with its reason.
+#
+# Format: <check> <constraint> | <reason>
+#   no-case        the key exists and is workspace-qualified (or the anchor),
+#                  but B9 has no subtest for it yet
+#   single-column  a single-column reference to a workspace-scoped table (§2.9)
+#   b20            a reference to a collection fact (cloud_identity) that is
+#                  not (workspace_id, connector_id, id)
+
+no-case agent_activity_cursor_connector_fkey | 155 agent activity cursor; composite (workspace_id, connector_id) key, case to write
+no-case agent_event_stream_connector_fkey | 149 event stream; composite (workspace_id, connector_id) key, case to write
+no-case agent_finding_connector_fkey | 148 findings; composite (workspace_id, connector_id) key, case to write
+no-case agent_finding_identity_fkey | 148 findings; single-column (see below); the case comes with its conversion
+no-case agent_suggestion_connector_fkey | 148 suggestions; composite (workspace_id, connector_id) key, case to write
+no-case agent_suggestion_decision_fkey | 148 suggestions; composite (workspace_id, decision_id) key, case to write
+no-case agent_suggestion_identity_fkey | 148 suggestions; single-column (see below); the case comes with its conversion
+no-case agent_suggestion_workload_fkey | 148 suggestions; composite (workspace_id, workload_id) key, case to write
+no-case cloud_dns_cursor_connector_fkey | 153 DNS cursor; composite (workspace_id, connector_id) key, case to write
+no-case cloud_dns_cursor_workspace_id_fkey | 153 DNS cursor; the workspaces anchor, case to write
+no-case cloud_scan_schedule_connector_fkey | 139 scan schedule; composite (workspace_id, connector_id) key, case to write
+no-case cloud_trail_cursor_connector_fkey | 147 CloudTrail cursor; composite (workspace_id, connector_id) key, case to write
+no-case cloud_trail_cursor_workspace_id_fkey | 147 CloudTrail cursor; the workspaces anchor, case to write
+no-case cloud_trail_seen_event_connector_fkey | 160 seen events; composite (workspace_id, connector_id) key, case to write
+no-case cloud_trail_seen_event_workspace_id_fkey | 160 seen events; the workspaces anchor, case to write
+single-column agent_finding_identity_fkey | 148: agent_finding(identity_id) -> cloud_identity(id). Later: (workspace_id, connector_id, identity_id) REFERENCES cloud_identity (workspace_id, connector_id, id), NOT VALID then VALIDATE
+single-column agent_suggestion_identity_fkey | 148: agent_suggestion(identity_id) -> cloud_identity(id). Later: (workspace_id, connector_id, identity_id) REFERENCES cloud_identity (workspace_id, connector_id, id), NOT VALID then VALIDATE
+b20 agent_finding_identity_fkey | 148: same reference as above, seen by the B20 rule
+b20 agent_suggestion_identity_fkey | 148: same reference as above, seen by the B20 rule

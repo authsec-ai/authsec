@@ -51,13 +51,6 @@ type CloudPermissionRepository interface {
 	// table depends on was reached.
 	ReconcileGeneration(workspaceID, connectorID uuid.UUID, generation int) (edgesRemoved, permissionsRemoved, resourcesRemoved int64, err error)
 
-	// CountPodIdentityEdges counts the connector's EKS Pod Identity edges, any
-	// generation, that may come from the given region: those whose attrs name
-	// it, and every one whose attrs name no region (written before edges
-	// carried one), which may come from anywhere. Whether an earlier scan ever
-	// recorded a binding there (T3.8, writePodIdentityEdges).
-	CountPodIdentityEdges(workspaceID, connectorID uuid.UUID, region string) (int64, error)
-
 	// ReconcileGenerationKeeping is ReconcileGeneration with named assume
 	// edges exempt: rows the scan did not see because it did not LOOK where
 	// they live (an EKS Pod Identity binding in a region deselected since),
@@ -68,6 +61,10 @@ type CloudPermissionRepository interface {
 	// mechanism that the given generation has NOT seen (yet): the rows
 	// reconciliation would delete.
 	HeldOverAssumeEdges(workspaceID, connectorID uuid.UUID, generation int, mechanism string) ([]models.CloudAssumeEdge, error)
+
+	// ApplyCrownJewelTags applies one scan's crown-jewel tag read (C3,
+	// migration 260): see CrownJewelTagApply.
+	ApplyCrownJewelTags(in CrownJewelTagApply) (CrownJewelTagApplied, error)
 
 	// Fenced returns a view whose mutations refuse to commit unless the
 	// given run is still owned by the caller (§2.10A). Reads are unaffected.
@@ -323,7 +320,15 @@ func (r *cloudPermissionRepository) ListPermissions(workspaceID uuid.UUID, f Clo
 }
 
 func (r *cloudPermissionRepository) ListResources(workspaceID uuid.UUID, f CloudPermissionFilter) ([]models.CloudResource, int64, error) {
-	q := r.db.Model(&models.CloudResource{}).Where("workspace_id = ?", workspaceID)
+	// Azure writes its subscription inventory to cloud_resource too, under a
+	// different rule (every resource the Reader assignment reaches, not only
+	// those a permission statement names -- see services/azure_discovery.go).
+	// This list is the grant-target list, so it leaves those rows out; Azure's
+	// are listed by CloudAzureRepository.ListResources.
+	azureConnectors := r.db.Model(&models.CloudConnector{}).Select("id").
+		Where("workspace_id = ? AND provider = ?", workspaceID, models.CloudProviderAzure)
+	q := r.db.Model(&models.CloudResource{}).
+		Where("workspace_id = ? AND connector_id NOT IN (?)", workspaceID, azureConnectors)
 	if f.ConnectorID != nil {
 		q = q.Where("connector_id = ?", *f.ConnectorID)
 	}
@@ -356,17 +361,6 @@ func (r *cloudPermissionRepository) CountsForConnector(workspaceID, connectorID 
 		return 0, 0, 0, err
 	}
 	return edges, permissions, resources, nil
-}
-
-func (r *cloudPermissionRepository) CountPodIdentityEdges(
-	workspaceID, connectorID uuid.UUID, region string,
-) (int64, error) {
-	var n int64
-	err := r.db.Model(&models.CloudAssumeEdge{}).
-		Where("workspace_id = ? AND connector_id = ? AND mechanism = ? AND COALESCE(attrs->>'region', '') IN (?, '')",
-			workspaceID, connectorID, models.AssumeMechanismEKSPodIdentity, region).
-		Count(&n).Error
-	return n, err
 }
 
 // ReconcileGeneration removes what this connector did not see, in the order
@@ -418,4 +412,118 @@ func (r *cloudPermissionRepository) ReconcileGenerationKeeping(
 		return nil
 	})
 	return edgesRemoved, permissionsRemoved, resourcesRemoved, err
+}
+
+// CrownJewelTagApply is one scan's crown-jewel tag read (C3, migration 260):
+//
+//   - every Tagged row is created when missing (stamped with this connector
+//     and generation; a row of another connector is left to it) and, unless
+//     a person classified it (customer_classification), becomes crown_jewel,
+//     sensitivity high, source aws_tag, with Reason;
+//   - Complete (every selected region read): this connector's aws_tag rows
+//     the read did not return go back to Heuristic's rating, crown_jewel off;
+//   - not Complete: this connector's aws_tag rows are re-stamped with the
+//     generation, so reconciliation keeps what the read could not confirm;
+//   - always: this connector's rows a person classified are re-stamped too
+//     (DECISION C3-8): a scan never drops a person's classification, not by
+//     stamping over it and not by deleting the row when no statement names
+//     the resource any more.
+type CrownJewelTagApply struct {
+	WorkspaceID, ConnectorID uuid.UUID
+	Generation               int
+	Tagged                   []models.CloudResource
+	Reason                   string
+	Complete                 bool
+	// Heuristic is AuthSec's rule for a resource (sensitivity, reason).
+	Heuristic func(nativeID string) (string, string)
+}
+
+// CrownJewelTagApplied counts what ApplyCrownJewelTags changed.
+type CrownJewelTagApplied struct {
+	Created, Marked, Cleared int
+}
+
+func (r *cloudPermissionRepository) ApplyCrownJewelTags(in CrownJewelTagApply) (CrownJewelTagApplied, error) {
+	var out CrownJewelTagApplied
+	if in.WorkspaceID == uuid.Nil || in.ConnectorID == uuid.Nil {
+		return out, errors.New("workspace_id and connector_id are required")
+	}
+	natives := make([]string, 0, len(in.Tagged))
+	for i := range in.Tagged {
+		natives = append(natives, in.Tagged[i].NativeID)
+	}
+	now := time.Now()
+	err := runFencedTx(r.db, r.fence, func(tx *gorm.DB) error {
+		// 1. Rows the read found and no statement named yet.
+		if len(in.Tagged) > 0 {
+			rows := make([]models.CloudResource, len(in.Tagged))
+			copy(rows, in.Tagged)
+			for i := range rows {
+				rows[i].WorkspaceID, rows[i].ConnectorID, rows[i].LastSeenGeneration = in.WorkspaceID, in.ConnectorID, in.Generation
+				if rows[i].ID == uuid.Nil {
+					rows[i].ID = uuid.New()
+				}
+			}
+			res := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "workspace_id"}, {Name: "native_id"}},
+				DoNothing: true,
+			}).CreateInBatches(&rows, 200)
+			if res.Error != nil {
+				return res.Error
+			}
+			out.Created = int(res.RowsAffected)
+			// This connector's rows among them are seen at this generation.
+			if err := tx.Model(&models.CloudResource{}).
+				Where("workspace_id = ? AND connector_id = ? AND native_id IN ?", in.WorkspaceID, in.ConnectorID, natives).
+				Updates(map[string]any{"last_seen_generation": in.Generation, "last_seen_at": now}).Error; err != nil {
+				return err
+			}
+			// 2. The tag classifies; a person's classification wins.
+			res = tx.Model(&models.CloudResource{}).
+				Where("workspace_id = ? AND native_id IN ? AND sensitivity_source <> ?",
+					in.WorkspaceID, natives, models.SensitivityFromCustomer).
+				Updates(map[string]any{"crown_jewel": true, "sensitivity": models.SensitivityHigh,
+					"sensitivity_source": models.SensitivityFromAWSTag, "sensitivity_reason": in.Reason, "row_updated_at": now})
+			if res.Error != nil {
+				return res.Error
+			}
+			out.Marked = int(res.RowsAffected)
+		}
+		// 3. This connector's tag-classified rows the read did not return.
+		q := tx.Model(&models.CloudResource{}).Where("workspace_id = ? AND connector_id = ? AND sensitivity_source = ?",
+			in.WorkspaceID, in.ConnectorID, models.SensitivityFromAWSTag)
+		if len(natives) > 0 {
+			q = q.Where("native_id NOT IN ?", natives)
+		}
+		var gone []models.CloudResource
+		if err := q.Select("id, native_id").Find(&gone).Error; err != nil {
+			return err
+		}
+		for _, g := range gone {
+			upd := map[string]any{"last_seen_generation": in.Generation}
+			if in.Complete {
+				sens, reason := models.SensitivityLow, ""
+				if in.Heuristic != nil {
+					sens, reason = in.Heuristic(g.NativeID)
+				}
+				upd = map[string]any{"crown_jewel": false, "sensitivity": sens,
+					"sensitivity_source": models.SensitivityFromHeuristic, "sensitivity_reason": reason, "row_updated_at": now}
+			}
+			if err := tx.Model(&models.CloudResource{}).
+				Where("workspace_id = ? AND id = ? AND sensitivity_source = ?", in.WorkspaceID, g.ID, models.SensitivityFromAWSTag).
+				Updates(upd).Error; err != nil {
+				return err
+			}
+			if in.Complete {
+				out.Cleared++
+			}
+		}
+		// 4. A person's classification outlives the reference that created
+		// the row (C3-8).
+		return tx.Model(&models.CloudResource{}).
+			Where("workspace_id = ? AND connector_id = ? AND sensitivity_source = ?",
+				in.WorkspaceID, in.ConnectorID, models.SensitivityFromCustomer).
+			Update("last_seen_generation", in.Generation).Error
+	})
+	return out, err
 }
