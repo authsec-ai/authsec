@@ -57,6 +57,29 @@ Branch `secops/next-pr114-fixes` (worktree `wt/next-merge`) from `origin/authsec
     - The cases gate head is `186, 193, 271, 285, 286, 345, 360`, with the columns `agent_case.revision` and `agent_case_alert.outcome_class`.
   - **Record.** L1's shared redactor (RedactFact/RedactResource/RedactEvent) runs first; N2's canonical JSON is then hashed. The log-query class is computed on the raw query before the parser redacts it.
   - **second_person_answers.** Staging's entries with their sentences, plus F1's three routes and N1's `/indicators/:id/expire`, each with a sentence.
+- **N4 merged (2026-12-02)** (`secops/next-operations` @ b03f5bfe, migration 365).
+  - The bootstrap ends with 365's block.
+  - N4's copy of the console-client check (`controllers/platform/console_client.go`) is deleted. Both callers now use L1's `middlewares.GetAuthSecClient`.
+  - The content of efca120e is applied: `agent_alert.unsuppressed` is dropped from the event vocabulary.
+- **Final check (2026-12-02, tip after the fixes below).** Scratch Postgres 127.0.0.1:55250, `secops_next*` databases only, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`.
+  - `go build ./...`, `go vet ./...` and `go vet -tags integration ./tests/...`: clean.
+  - Integration on `secops_next_final` (fresh from the merged bootstrap): 128 pass, 0 fail, 0 skip. The run covered every `TestL*`, `TestF*` and `TestN*` test; contract and capabilities (`TestP2Contract*`, `TestP3T302*`, `*Capabilit*`); `TestP3T320EventVocabularyMatchesWriters`; and the alerts, cases, containment, remediation and exposure suites (`*Alert*`, `*Case*`, `TestC4/C5/C7`, `TestA2/A4`, `TestAgentContain*`, `TestContainW2*`, `TestRemediation*`, `TestExposure*`).
+  - `tests/integration/flows` passes, using database prefix `secops_next_flows`. `tests/integration/onboarding` passes, using `secops_next_onb`.
+  - B9 (`tests/igagraph`) ok. IGA isolation passes. Ratchet 70 (baseline 72).
+  - Bootstrap parity against `origin/authsec-staging` @ 01d8ab34, over the chain through 365: 0 schema and 0 data differences.
+  - Unit tests pass: `internal/awsremediate/...`, `internal/agentcontain`, `internal/agentruntime/...`, `internal/awsdiscovery`, `config`, `middlewares`, `routes`, `controllers/platform`. In `services`, only the 7 known cgo/sqlite resource-server failures.
+- **Fixed during the final check** (each a small commit):
+  - The staging-merge resolution of `Execute`'s lease claim left one parenthesis open. Every remediation run failed with `syntax error at or near "RETURNING"`.
+  - L2 x N1-5: D1 now runs for every principal, so External Secrets (a declared `secrets_sync` identity) opened a high D1 for every hourly read. A declared `secrets_sync` identity's read of a secret it has read before is now quiet and counted on the declaration. A secret it never read still alerts (`TestL2SecretsSyncQuietsRepeatD1`).
+  - Tests aligned to the merged behaviour:
+    - The p2 contract has N4's `write_recovery` fields.
+    - Today's console without a preview revision gets 409 `second_person_required` (L1), never `preview_revision_required`.
+    - The F1 test API sends the new console's header.
+    - The L3 rotation tests opt their user in (F3) and deactivate the old key explicitly (F1).
+    - The alert-isolation and C4 normal-day tests account for D1 on every principal (N1-5).
+  - N1's indicator-expiry answer wrote `withPending` directly, so today's console got a 202 it cannot read. It now goes through L1's `answerPending`, like every other second-person route. The L1 unit test counts 24 routes and 14 call sites.
+- **Open for the PR:** the C4 normal-day test now accepts exactly one D1 a day for an undeclared CI role that reads its deploy secret daily. N1-5 raises D1 on every secret read by design, and only a `secrets_sync` declaration quiets repeat reads. Whether a `ci_oidc` declaration, or a scoped suppression, should also quiet D1 is a product call.
+- `docs/pr114-traced-paths.md` is re-anchored to this tree. Every `file:line` was mapped from N2's tip by diff and checked by text; two changed anchors were checked by hand: `record.go:133-141` and `detect.go:763`.
 
 ## 2026-12-01 — SecOps review fix F3, least-privilege remediation role (branch `secops/fix-remediation-role`)
 
