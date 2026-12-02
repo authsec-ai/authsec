@@ -299,7 +299,7 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 		      AND (state = 'applying' OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st
 		            WHERE st.workspace_id = agent_remediation.workspace_id AND st.remediation_id = agent_remediation.id
 		              AND (st.state = 'waiting' OR (st.state = 'in_flight'
-		                AND NOT (agent_remediation.kind = 'rotate_iam_key' AND st.op IN ('deactivate_access_key', 'delete_access_key'))))))
+		                AND NOT (agent_remediation.kind = 'rotate_iam_key' AND st.op IN ('deactivate_access_key', 'delete_access_key')))))))
 		    RETURNING id`, now.Add(remediationLease), ws, id, now).Scan(&ids).Error; err != nil {
 			return err
 		}
