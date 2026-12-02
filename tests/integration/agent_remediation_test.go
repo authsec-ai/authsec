@@ -124,6 +124,8 @@ type remAPI struct {
 	eng    *gin.Engine
 	ws     uuid.UUID
 	claims map[string]string
+	// legacy: the request is today's console's (no X-AuthSec-Client).
+	legacy bool
 }
 
 func newRemAPI(t *testing.T, db *gorm.DB) *remAPI {
@@ -161,7 +163,9 @@ func (a *remAPI) do(method, path string, body any) (int, map[string]any) {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, "/api/iga/v1"+path, rd)
-	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
+	if !a.legacy {
+		req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

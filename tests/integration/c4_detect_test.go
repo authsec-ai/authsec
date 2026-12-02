@@ -469,8 +469,20 @@ func TestC4NormalDayRaisesNoNewHighAlert(t *testing.T) {
 	var newHigh []c4AlertRow
 	db.Raw(`SELECT detection, title, severity FROM agent_alert WHERE workspace_id = ? AND severity = 'high' AND created_at >= ?`,
 		w.g.ws, now.Add(-time.Minute)).Scan(&newHigh)
-	if len(newHigh) != 0 {
-		t.Errorf("a normal day opened %d new high alert(s): %+v (before: %d)", len(newHigh), newHigh, before)
+	// N1-5 (review §2, §6.5.1): D1 runs for every principal, so the CI
+	// role's daily GetSecretValue opens a D1 alert every day by design
+	// (no declaration quiets D1). Nothing else may be new and high.
+	var other []c4AlertRow
+	d1 := 0
+	for _, a := range newHigh {
+		if a.Detection == "D1" && strings.Contains(a.Title, "ci-deploy") {
+			d1++
+			continue
+		}
+		other = append(other, a)
+	}
+	if len(other) != 0 || d1 != 1 {
+		t.Errorf("a normal day opened %d new high alert(s) besides the CI role's D1 (%d D1): %+v (before: %d)", len(other), d1, other, before)
 	}
 }
 

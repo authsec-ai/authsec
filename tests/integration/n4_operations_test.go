@@ -429,7 +429,11 @@ func TestN4PreviewRevisionRequiredForNewConsole(t *testing.T) {
 	}
 	// Today's console (no header, or a header naming no known console).
 	oid := create(o)
-	if code, body := apply(o, oid, "some-other-tool/1", map[string]any{"reason": "today"}); code != http.StatusOK {
+	// It is never asked for a revision; since SecOps L1 it is told a
+	// second person is needed (409 second_person_required, the change
+	// recorded) instead of a 200 it cannot read.
+	if code, body := apply(o, oid, "some-other-tool/1", map[string]any{"reason": "today"}); code != http.StatusConflict ||
+		digs(body, "error", "code") != "second_person_required" {
 		t.Fatalf("today's console applies without a revision: %d %v", code, body)
 	}
 }

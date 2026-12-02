@@ -36,6 +36,7 @@ import (
 	"github.com/google/uuid"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/internal/agentcontain"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
 	"github.com/authsec-ai/authsec/internal/awsremediate/remediatetest"
@@ -197,6 +198,9 @@ func (a *f1API) do(method, path string, body any) (int, map[string]any) {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, path, rd)
+	// The new console (SecOps L1): today's console gets 409
+	// second_person_required on the routes that wait for a second person.
+	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -1258,6 +1258,13 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 			// L3 (DECISION L3-1): an unknown outcome is never run again.
 			contractReq("outcome_unknown", contractEnum("operation_outcome_unknown")),
 			contractReq("rerun_after", contractArrMin(1, contractInt)), contractReq("never_rerun", contractNonEmpty),
+			// N4: the reservation model (POST /operations, ?mine=1, 403
+			// operation_not_yours, deadlines and the reconcile states).
+			contractReq("reserve", contractNonEmpty), contractReq("list", contractNonEmpty),
+			contractReq("not_yours", contractEnum("operation_not_yours")),
+			contractReq("deadline_seconds", contractObj(contractReq("default", contractInt), contractReq("min", contractInt),
+				contractReq("max", contractInt))),
+			contractReq("states", contractArrMin(1, contractNonEmpty)),
 			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
 		)),
 		contractReq("pending_answers", contractAnyValue),
