@@ -144,11 +144,32 @@ func (f projectionFencer) AssertOwnedTx(tx *gorm.DB, jobID uuid.UUID, owner stri
 }
 
 func (f projectionFencer) AssertHeldTx(tx *gorm.DB, ws, runID uuid.UUID, version int64) error {
-	return f.pipeline.AssertHeldTx(tx, repositories.PipelineFence{
+	if err := f.pipeline.AssertHeldTx(tx, repositories.PipelineFence{
 		WorkspaceID: ws, Phase: models.PipelineProjecting, RunID: runID, Version: version,
 		Holder: models.PipelineJobHolder(f.jobID),
-	})
+	}); err != nil {
+		return err
+	}
+	// With the barrier row locked: a run of a REMOVED integration is never
+	// projected. Its removal (igagraph.RetireConnector) locks the same row,
+	// so it either committed before this read -- and this run would revive
+	// what it retired -- or it waits for this transaction and retires what
+	// this run publishes.
+	var status []string
+	if err := tx.Table("cloud_scan_run AS r").
+		Joins("JOIN cloud_connector c ON c.workspace_id = r.workspace_id AND c.id = r.connector_id").
+		Where("r.workspace_id = ? AND r.id = ?", ws, runID).Pluck("c.status", &status).Error; err != nil {
+		return err
+	}
+	if len(status) == 1 && status[0] == models.CloudConnectorRevoked {
+		return ErrProjectionIntegrationRemoved
+	}
+	return nil
 }
+
+// ErrProjectionIntegrationRemoved: the run's integration was removed; its
+// projection job is abandoned, never retried.
+var ErrProjectionIntegrationRemoved = errors.New("the run's integration was removed")
 
 // Run claims jobs until the context ends.
 //
@@ -378,6 +399,9 @@ func (s *ProjectionService) RunOnce(ctx context.Context) (bool, error) {
 	}
 	if errors.Is(err, igagraph.ErrSuperseded) {
 		return true, s.abandonAndRelease(ctx, job, version, "superseded by a newer publication")
+	}
+	if errors.Is(err, ErrProjectionIntegrationRemoved) {
+		return true, s.abandonAndRelease(ctx, job, version, "the integration was removed")
 	}
 	if err != nil {
 		return true, s.failKeepBarrier(ctx, job, version, err)

@@ -58,6 +58,17 @@ var (
 		contractReq("integration", contractRef("cloud_connector")),
 		contractReq("status", contractEnum("queued", "running", "published", "failed", "abandoned")),
 		contractReq("trigger", contractNonEmpty),
+		// The AWS change that queued an event-triggered run (trigger "event",
+		// services.EventScanTrigger); null for every other run.
+		contractReq("trigger_event", contractNullable(contractObj(
+			contractReq("event_id", contractNonEmpty),
+			contractReq("event_source", contractNonEmpty),
+			contractReq("event_name", contractNonEmpty),
+			contractReq("event_time", contractTime),
+			contractReq("region", contractStr),
+			contractReq("by", contractStr),
+			contractReq("events", contractInt),
+		))),
 		contractReq("attempts", contractInt),
 		contractReq("generation", contractInt),
 		contractReq("queued_at", contractTime),

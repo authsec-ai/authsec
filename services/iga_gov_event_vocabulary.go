@@ -341,7 +341,7 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentCaseNoteAdded, GovCatAgentCase, GovObjAgentCase, "A note was added to a case (the body is in the note, not the log)."},
 	{GovEventAgentCaseSplit, GovCatAgentCase, GovObjAgentCase, "Alerts of a case were split into a new case."},
 	{GovEventAgentCaseSeverityRaised, GovCatAgentCase, GovObjAgentCase, "A member raised a case's severity."},
-	{GovEventAgentCaseClosed, GovCatAgentCase, GovObjAgentCase, "A case was closed with an outcome (true_positive, benign, false_positive, duplicate)."},
+	{GovEventAgentCaseClosed, GovCatAgentCase, GovObjAgentCase, "A case was closed with an outcome (true_positive, benign, false_positive, duplicate), or by the system when its integration was removed (integration_removed)."},
 	{GovEventAgentCaseReopened, GovCatAgentCase, GovObjAgentCase, "A closed case was reopened (the previous outcome is in the entry)."},
 	{GovEventAgentCaseExported, GovCatAgentCase, GovObjAgentCase, "A case was exported as a bundle (its sha256 is in the entry)."},
 	{GovEventAgentCaseLinkSuggested, GovCatAgentCase, GovObjAgentCase, "A medium indicator tied an alert to a case: a suggested link, never a join, until an operator accepts it."},

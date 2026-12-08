@@ -160,6 +160,17 @@ type ConnectionCondition struct {
 	State      string  `json:"state"`
 	ReasonCode *string `json:"reason_code"`
 	VerifiedAt any     `json:"verified_at"`
+	// Since and ErrorCode are set only while access is lost (AWS,
+	// connections_access.go): when the first run of the unbroken streak of
+	// runs that lost access ended, and the AWS error code that run recorded
+	// (null when it recorded none). Null otherwise.
+	Since     any     `json:"since"`
+	ErrorCode *string `json:"error_code"`
+	// RemovedAt and PurgedAt are when the integration was removed and its
+	// collected data purged (AWS; migration 370). Null when not, or when the
+	// removal predates 370.
+	RemovedAt any `json:"removed_at"`
+	PurgedAt  any `json:"purged_at"`
 }
 
 // ConnectionScan is "the most recent attempt to read it".
@@ -302,6 +313,10 @@ func reasonOf(code string) *string {
 //	                             unclassified
 //	status active, never verified (verified_at null) -> not_verified
 //	status active, verified   -> connected
+//
+// AWS, before all but revoked: the newest scans could not assume the role
+// or were denied everywhere -> lost, with since and the error code
+// (connections_access.go). Lost retires nothing.
 func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	var connectors []models.CloudConnector
 	if err := q.DB().Where("workspace_id = ? AND provider IN ?", q.WS,
@@ -359,6 +374,10 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	for _, p := range pubs {
 		pubOf[p.ConnectorID] = &Revision{Rev: p.Rev, PublishedAt: p.PublishedAt}
 	}
+	lost, err := connAccessLost(q)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]Connection, 0, len(connectors))
 	for i := range connectors {
@@ -389,6 +408,12 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			conn.Scan = connAWSScan(run)
 			conn.Graph = connAWSGraph(c, run, pubOf[c.ID])
 			conn.Discovery = connAWSDiscovery(run, cov)
+			conn.Connection.RemovedAt, conn.Connection.PurgedAt = TS(c.RevokedAt), TS(c.PurgedAt)
+			if l := lost[c.ID]; l != nil && c.Status != models.CloudConnectorRevoked {
+				reason := l.Reason
+				conn.Connection.State, conn.Connection.ReasonCode = connLost, &reason
+				conn.Connection.Since, conn.Connection.ErrorCode = T(l.Since), l.ErrorCode
+			}
 		case models.CloudProviderAzure:
 			// The scope id is the lowercased tenant id: what the unified
 			// inventory gives every row of the tenant as scope.id
@@ -570,8 +595,8 @@ func connAWSScan(run *pipelineRun) ConnectionScan {
 //	not_published otherwise (never published, or first publication pending)
 //
 // rev and published_at are that newest publication of the connector's own
-// runs. A revoked connector keeps its earlier results in the graph, so it is
-// published when it ever was.
+// runs. A removed connector's objects are retired (D-89), but the revisions
+// that published them stand, so it reads published when it ever was.
 func connAWSGraph(c *models.CloudConnector, run *pipelineRun, pub *Revision) ConnectionGraph {
 	g := ConnectionGraph{State: connGraphNone}
 	if pub != nil {

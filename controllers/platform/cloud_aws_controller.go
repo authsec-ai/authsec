@@ -489,11 +489,16 @@ func (ctl *CloudAWSController) VerifyConnector(c *gin.Context) {
 	})
 }
 
-// RevokeConnector handles DELETE /authsec/discovery/aws/connectors/:id.
+// RevokeConnector handles DELETE /authsec/discovery/aws/connectors/:id:
+// remove the integration.
 //
 // Named for what it does, not for the HTTP verb it answers to: this revokes
-// the connection rather than deleting the connector row or anything it
-// discovered. See CloudConnectorRepository.Revoke for why.
+// the connection (status revoked, ExternalId purged, schedule off) and then
+// ARCHIVES what it discovered (services.ArchiveAWSIntegration: graph retired,
+// findings resolved, exposures closed, its cases closed, stream and bindings
+// revoked in AuthSec's records). Nothing is deleted -- that is
+// POST .../purge -- and nothing in AWS is called. Repeating it is safe: the
+// archive of an archived integration changes nothing.
 func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 	workspaceID, _, err := ctl.workspaceAndActor(c)
 	if err != nil {
@@ -515,21 +520,91 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 		c.JSON(status, body)
 		return
 	}
+	archive, aerr := services.ArchiveAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), svc.SecretStore())
+	if aerr != nil {
+		auditAdminMutation(c, workspaceID.String(), "revoke", "cloud_connector",
+			id.String(), http.StatusInternalServerError, nil, gin.H{"archive_error": aerr.Error()})
+		log.Printf("[integration] connector %s revoked; archiving failed: %v", id, aerr)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "The integration was removed and collection stopped, but archiving what it found failed. Remove it again to retry.",
+			"code":  "archive_failed",
+		})
+		return
+	}
 	auditAdminMutation(c, workspaceID.String(), "revoke", "cloud_connector",
-		id.String(), http.StatusOK, nil, nil)
+		id.String(), http.StatusOK, nil, archive)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"message": "AWS connector revoked and its stored external id purged",
+		"message": "AWS integration removed: collection stopped and what it found was archived",
+		"data":    archive,
 		"meta": gin.H{
+			"as_of": time.Now().UTC(),
 			"note": "the read-only role still exists in the customer account; " +
 				"deleting the CloudFormation stack is the customer's step. " +
-				"Everything already discovered through this connector (identities, " +
-				"permissions, resources) is kept, unchanged, for audit -- it is not " +
-				"deleted by revoking. Re-onboarding the same account reactivates " +
-				"this same connector rather than creating a second one.",
+				"What this integration found is archived out of the screens, not deleted: " +
+				"the audit log keeps everything, and POST .../purge deletes the collected data. " +
+				"Re-onboarding the same account reactivates this same connector.",
 		},
 	})
+}
+
+// PurgeConnector handles POST /authsec/discovery/aws/connectors/:id/purge:
+// delete a REMOVED integration's collected data. The body names the account
+// id ({"confirm": "<account id>"}); the answer counts, per table, what was
+// deleted and what was kept and why. One audit event records the purge.
+func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
+	workspaceID, _, err := ctl.workspaceAndActor(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		return
+	}
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid connector id"})
+		return
+	}
+	var body struct {
+		Confirm string `json:"confirm"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.Confirm) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "Type the integration's AWS account id as confirm to purge its data.",
+			"code":  services.IntegrationCodeConfirmMismatch,
+		})
+		return
+	}
+	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm)
+	if err != nil {
+		var ge *services.GovError
+		switch {
+		case errors.Is(err, repositories.ErrCloudConnectorNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "connector not found", "code": "not_found"})
+		case errors.As(err, &ge):
+			c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code})
+		default:
+			log.Printf("[integration] purge of connector %s failed: %v", id, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "The purge failed; nothing was deleted. Try again.", "code": "purge_failed"})
+		}
+		return
+	}
+	auditAdminMutation(c, workspaceID.String(), "purge", "cloud_connector",
+		id.String(), http.StatusOK, nil, gin.H{"account_id": res.AccountID, "deleted": res.Deleted, "kept": res.Kept})
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": res, "meta": gin.H{"as_of": time.Now().UTC()}})
+}
+
+// requestUserID is the signed-in person making the request, or nil for an
+// automation client (no user id that is a uuid).
+func requestUserID(c *gin.Context) *uuid.UUID {
+	s, err := middlewares.ResolveUserID(c)
+	if err != nil {
+		return nil
+	}
+	u, err := uuid.Parse(s)
+	if err != nil {
+		return nil
+	}
+	return &u
 }
 
 /* ------------------------------ identity scan ----------------------------- */

@@ -32,22 +32,40 @@ import (
                            provider (agent_runtime_config_hints.go)
      ai_network_traffic -- written by the DNS evidence path, never here: read
                            only, it makes its identity an AI workload
+     orphaned_machine_identity, user_key_in_workload -- IAM users' long-term
+                           keys, whatever calls them
+                           (agent_runtime_credential_findings.go)
 
    A finding is open while the newest inference of its connector sees it and
    resolved when it no longer does. Inference resolves only the kinds it
    writes (inferenceFindingKinds here, ai_config_hint in applyConfigHints). The
    three identity findings rest on model calls inside the last
    AgentRuntimeWindowDays days, so they resolve when the identity has made
-   none in it. */
+   none in it. A resolution records why (agent_finding.resolved_reason,
+   findingResolvedReason): subject_retired when what the finding is about is
+   gone from the inventory, condition_cleared otherwise. */
 
 // FindingKinds are the kind filter's legal values.
 var FindingKinds = map[string]bool{
 	FindingSharedRole: true, FindingHumanCredentials: true, FindingLongLivedKey: true, FindingModelKeySecret: true,
 	FindingAIConfigHint: true, FindingAINetworkTraffic: true,
+	FindingOrphanedMachineIdentity: true, FindingUserKeyInWorkload: true,
 }
 
 // inferenceFindingKinds are the kinds applyFindings writes and resolves.
-var inferenceFindingKinds = []string{FindingSharedRole, FindingHumanCredentials, FindingLongLivedKey, FindingModelKeySecret}
+var inferenceFindingKinds = []string{FindingSharedRole, FindingHumanCredentials, FindingLongLivedKey, FindingModelKeySecret,
+	FindingOrphanedMachineIdentity, FindingUserKeyInWorkload}
+
+// Why applyFindings resolved a finding (agent_finding.resolved_reason, 370).
+const (
+	// FindingResolvedSubjectRetired: the identity or secret the finding is
+	// about left the inventory (deleted in AWS and reconciled away by a
+	// complete scan), or the identity was recreated under its ARN.
+	FindingResolvedSubjectRetired = "subject_retired"
+	// FindingResolvedConditionCleared: the subject is still there and the
+	// finding's condition no longer holds.
+	FindingResolvedConditionCleared = "condition_cleared"
+)
 
 // FindingStates are the state filter's legal values.
 var FindingStates = map[string]bool{FindingOpen: true, FindingResolved: true}
@@ -66,6 +84,9 @@ type modelKeySecrets struct {
 	// known: the secret inventory was read for this connector, so a secret
 	// absent from it is gone rather than unknown.
 	known bool
+	// listed is every secret ARN the inventory names, model key or not: a
+	// model-key secret absent from it was deleted (subject_retired).
+	listed map[string]bool
 }
 
 func (m *modelKeySecrets) readableBy(identity uuid.UUID) []modelKeySecret {
@@ -105,12 +126,13 @@ func grantsSecretRead(actions []string) bool {
 // the identities whose declared allow grants (cloud_permission; conditions
 // stored, not evaluated) cover GetSecretValue on them.
 func loadModelKeySecrets(tx *gorm.DB, ws uuid.UUID, conn arConnector) (*modelKeySecrets, error) {
-	out := &modelKeySecrets{}
+	out := &modelKeySecrets{listed: map[string]bool{}}
 	byARN := map[string]*modelKeySecret{}
 	add := func(arn, region string) {
 		if arn == "" || byARN[arn] != nil {
 			return
 		}
+		out.listed[arn] = true
 		name := SecretNameFromARN(arn)
 		if name == "" || !IsModelKeySecretName(name) {
 			return
@@ -243,10 +265,8 @@ func findingDrafts(tx *gorm.DB, ws uuid.UUID, st *agentRuntimeState, ais []*AIWo
 		}
 		aiByIdentity[ai.Identity.ID] = true
 		id := ai.Identity.ID
-		calls := map[string]any{"calls": ai.win.Calls, "denied": ai.win.Denied, "errors": ai.win.Errors,
-			"models": arNonNil(ai.win.Models), "last_call_at": ai.LastCallAt,
-			"window": ai.Coverage, "window_days": AgentRuntimeWindowDays}
-		subject := map[string]any{"identity_id": id, "arn": ai.Identity.ARN, "name": ai.Identity.Name, "kind": ai.Identity.Kind}
+		calls := modelCallFacts(ai)
+		subject := identitySubject(ai.ident)
 		usageRefs := []uuid.UUID{}
 		if ai.UsageID != uuid.Nil {
 			usageRefs = append(usageRefs, ai.UsageID)
@@ -313,21 +333,53 @@ func findingDrafts(tx *gorm.DB, ws uuid.UUID, st *agentRuntimeState, ais []*AIWo
 	return out, nil
 }
 
-// accessKeyEvidence is an IAM user's access keys: id, status, age and last
-// use, never a secret.
-func accessKeyEvidence(tx *gorm.DB, ws, identity uuid.UUID, now time.Time) ([]map[string]any, error) {
-	var keys []struct {
-		ID         uuid.UUID
-		NativeID   string
-		Status     string
-		CreatedAt  *time.Time
-		LastUsedAt *time.Time
+// modelCallFacts is an AI workload's model calls inside the evaluation
+// window, as every identity finding's evidence carries them.
+func modelCallFacts(ai *AIWorkload) map[string]any {
+	return map[string]any{"calls": ai.win.Calls, "denied": ai.win.Denied, "errors": ai.win.Errors,
+		"models": arNonNil(ai.win.Models), "last_call_at": ai.LastCallAt,
+		"window": ai.Coverage, "window_days": AgentRuntimeWindowDays}
+}
+
+// identitySubject is an identity finding's subject.
+func identitySubject(i *arIdentity) map[string]any {
+	return map[string]any{"identity_id": i.ID, "arn": i.NativeID, "name": i.displayName(), "kind": i.Kind}
+}
+
+// accessKeyRow is one IAM access key as the inventory holds it (cloud_secret):
+// its id, never a secret.
+type accessKeyRow struct {
+	ID         uuid.UUID
+	IdentityID uuid.UUID
+	NativeID   string
+	Status     string
+	CreatedAt  *time.Time
+	LastUsedAt *time.Time
+}
+
+func (k accessKeyRow) active() bool { return strings.EqualFold(k.Status, models.CloudSecretActive) }
+
+// loadAccessKeys reads the access keys of the identities, by identity.
+func loadAccessKeys(tx *gorm.DB, ws uuid.UUID, identities []uuid.UUID) (map[uuid.UUID][]accessKeyRow, error) {
+	out := map[uuid.UUID][]accessKeyRow{}
+	if len(identities) == 0 {
+		return out, nil
 	}
-	if err := tx.Table("cloud_secret").Select("id, native_id, status, created_at, last_used_at").
-		Where("workspace_id = ? AND identity_id = ? AND kind = ?", ws, identity, models.CloudSecretAccessKey).
-		Order("native_id").Scan(&keys).Error; err != nil {
+	var keys []accessKeyRow
+	if err := tx.Table("cloud_secret").Select("id, identity_id, native_id, status, created_at, last_used_at").
+		Where("workspace_id = ? AND identity_id IN ? AND kind = ?", ws, identities, models.CloudSecretAccessKey).
+		Order("identity_id, native_id").Scan(&keys).Error; err != nil {
 		return nil, fmt.Errorf("read access keys: %w", err)
 	}
+	for _, k := range keys {
+		out[k.IdentityID] = append(out[k.IdentityID], k)
+	}
+	return out, nil
+}
+
+// accessKeyFacts is the evidence of keys: id, status, age and last use (the
+// date only: the inventory keeps no last-used service or region).
+func accessKeyFacts(keys []accessKeyRow, now time.Time) []map[string]any {
 	out := []map[string]any{}
 	for _, k := range keys {
 		var age any
@@ -337,7 +389,17 @@ func accessKeyEvidence(tx *gorm.DB, ws, identity uuid.UUID, now time.Time) ([]ma
 		out = append(out, map[string]any{"cloud_secret_id": k.ID, "access_key_id": k.NativeID, "status": k.Status,
 			"created_at": k.CreatedAt, "age_days": age, "last_used_at": k.LastUsedAt})
 	}
-	return out, nil
+	return out
+}
+
+// accessKeyEvidence is an IAM user's access keys: id, status, age and last
+// use, never a secret.
+func accessKeyEvidence(tx *gorm.DB, ws, identity uuid.UUID, now time.Time) ([]map[string]any, error) {
+	keys, err := loadAccessKeys(tx, ws, []uuid.UUID{identity})
+	if err != nil {
+		return nil, err
+	}
+	return accessKeyFacts(keys[identity], now), nil
 }
 
 func cloneMap(m map[string]any) map[string]any {
@@ -358,6 +420,11 @@ func (s *AgentRuntimeService) applyFindings(tx *gorm.DB, ws, connectorID uuid.UU
 	if err != nil {
 		return err
 	}
+	cred, err := credentialFindingDrafts(tx, ws, connectorID, ais, now)
+	if err != nil {
+		return err
+	}
+	drafts = append(drafts, cred.drafts...)
 	seen := map[string]bool{}
 	for _, d := range drafts {
 		if err := upsertAgentFinding(tx, ws, connectorID, d, now); err != nil {
@@ -367,40 +434,111 @@ func (s *AgentRuntimeService) applyFindings(tx *gorm.DB, ws, connectorID uuid.UU
 	}
 	res.FindingsOpen = len(drafts)
 
-	var open []struct {
-		ID         uuid.UUID
-		Kind       string
-		SubjectKey string
-		LastSeen   time.Time
-	}
+	var open []openFinding
 	// Only the kinds this pass writes: ai_config_hint has its own pass and
 	// ai_network_traffic is another writer's.
-	if err := tx.Table("agent_finding").Select("id, kind, subject_key, last_seen").
+	if err := tx.Table("agent_finding").Select("id, kind, subject_key, identity_id, last_seen").
 		Where("workspace_id = ? AND connector_id = ? AND state = ? AND kind IN ?", ws, connectorID, FindingOpen, inferenceFindingKinds).
 		Scan(&open).Error; err != nil {
 		return fmt.Errorf("read open findings: %w", err)
 	}
+	var unseen []openFinding
 	for _, f := range open {
-		if seen[f.Kind+"\x1f"+f.SubjectKey] || findingKindsOutsideInference[f.Kind] {
-			continue
+		if !seen[f.Kind+"\x1f"+f.SubjectKey] && !findingKindsOutsideInference[f.Kind] {
+			unseen = append(unseen, f)
 		}
-		if f.Kind == FindingModelKeySecret && (secrets == nil || !secrets.known) {
-			continue
+	}
+	idents, err := findingIdentities(tx, ws, unseen)
+	if err != nil {
+		return err
+	}
+	for _, f := range unseen {
+		var ident *arIdentity
+		if f.IdentityID != nil {
+			ident = idents[*f.IdentityID]
 		}
-		// The root finding is written by the evidence write, not drafted
-		// here: it resolves once no root call is left in the window.
-		if f.SubjectKey == rootFindingKey(connectorID) &&
-			!f.LastSeen.Before(now.AddDate(0, 0, -AgentRuntimeWindowDays)) {
-			continue
+		reason := findingResolvedReason(f, ident, connectorID, secrets)
+		// A subject that is gone resolves the finding whatever else is
+		// unknown; otherwise an input this run could not read keeps it open:
+		// unknown is not cleared.
+		if reason != FindingResolvedSubjectRetired {
+			if f.Kind == FindingModelKeySecret && (secrets == nil || !secrets.known) {
+				continue
+			}
+			if f.Kind == FindingUserKeyInWorkload && !cred.workloadEvidenceKnown {
+				continue
+			}
+			// The root finding is written by the evidence write, not
+			// drafted here: it resolves once no root call is left in the
+			// window.
+			if f.SubjectKey == rootFindingKey(connectorID) &&
+				!f.LastSeen.Before(now.AddDate(0, 0, -AgentRuntimeWindowDays)) {
+				continue
+			}
 		}
-		r := tx.Exec(`UPDATE agent_finding SET state = 'resolved', resolved_at = ?, updated_at = ?
-			WHERE workspace_id = ? AND id = ? AND state = 'open'`, now, now, ws, f.ID)
+		r := tx.Exec(`UPDATE agent_finding SET state = 'resolved', resolved_at = ?, resolved_reason = ?, updated_at = ?
+			WHERE workspace_id = ? AND id = ? AND state = 'open'`, now, reason, now, ws, f.ID)
 		if r.Error != nil {
 			return fmt.Errorf("resolve finding: %w", r.Error)
 		}
 		res.FindingsResolved += int(r.RowsAffected)
 	}
 	return nil
+}
+
+// openFinding is an open finding the pass may resolve.
+type openFinding struct {
+	ID         uuid.UUID
+	Kind       string
+	SubjectKey string
+	IdentityID *uuid.UUID
+	LastSeen   time.Time
+}
+
+// findingIdentities reads the inventory rows the findings still name.
+func findingIdentities(tx *gorm.DB, ws uuid.UUID, fs []openFinding) (map[uuid.UUID]*arIdentity, error) {
+	out := map[uuid.UUID]*arIdentity{}
+	var ids []uuid.UUID
+	for _, f := range fs {
+		if f.IdentityID != nil {
+			ids = append(ids, *f.IdentityID)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []*arIdentity
+	if err := tx.Table("cloud_identity").Select("id, connector_id, kind, native_id, name, attrs").
+		Where("workspace_id = ? AND id IN ?", ws, ids).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("read finding identities: %w", err)
+	}
+	for _, r := range rows {
+		out[r.ID] = r
+	}
+	return out, nil
+}
+
+// findingResolvedReason is why a finding the pass no longer derives is
+// resolved. subject_retired: a model-key secret the read inventory no longer
+// lists; an identity finding whose identity row is gone (a complete scan
+// reconciled it away and the foreign key set identity_id NULL), or whose row
+// is now another incarnation (recreated under the same ARN: both keys carry
+// an immutable id and they differ). Everything else -- the root user, a
+// subject still present -- is condition_cleared. Pure.
+func findingResolvedReason(f openFinding, ident *arIdentity, connectorID uuid.UUID, secrets *modelKeySecrets) string {
+	switch {
+	case f.Kind == FindingModelKeySecret:
+		if secrets != nil && secrets.known && !secrets.listed[f.SubjectKey] {
+			return FindingResolvedSubjectRetired
+		}
+	case f.SubjectKey == rootFindingKey(connectorID):
+	case f.IdentityID == nil:
+		return FindingResolvedSubjectRetired
+	case ident != nil && strings.Contains(f.SubjectKey, "#") && ident.uniqueID() != "" &&
+		ident.subjectKey() != f.SubjectKey:
+		return FindingResolvedSubjectRetired
+	}
+	return FindingResolvedConditionCleared
 }
 
 // upsertAgentFinding opens or refreshes one finding (one row per workspace,
@@ -415,7 +553,7 @@ func upsertAgentFinding(tx *gorm.DB, ws, connectorID uuid.UUID, d findingDraft, 
 		ON CONFLICT (workspace_id, kind, subject_key) DO UPDATE SET
 		  connector_id = excluded.connector_id, identity_id = excluded.identity_id,
 		  subject = excluded.subject, evidence = excluded.evidence, state = 'open',
-		  last_seen = excluded.last_seen, resolved_at = NULL, updated_at = excluded.updated_at`,
+		  last_seen = excluded.last_seen, resolved_at = NULL, resolved_reason = NULL, updated_at = excluded.updated_at`,
 		ws, connectorID, d.Kind, d.SubjectKey, d.IdentityID, string(subj), string(ev), now, now, now, now).Error; err != nil {
 		return fmt.Errorf("upsert finding %s: %w", d.Kind, err)
 	}
@@ -437,6 +575,10 @@ type AgentFinding struct {
 	FirstSeen   time.Time       `json:"first_seen"`
 	LastSeen    time.Time       `json:"last_seen"`
 	ResolvedAt  *time.Time      `json:"resolved_at"`
+	// ResolvedReason: subject_retired or condition_cleared when inference
+	// resolved it (370); null while open, and for a resolution that recorded
+	// none (other writers, and resolutions before 370).
+	ResolvedReason *string `json:"resolved_reason"`
 }
 
 // FindingListFilter is GET /agent-runtime/findings's parameters.
@@ -471,7 +613,7 @@ func (s *AgentRuntimeService) ListFindings(ctx context.Context, ws uuid.UUID, f 
 	var rows []AgentFinding
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		q := tx.Table("agent_finding").
-			Select("id, connector_id, kind, subject_key, identity_id, subject, evidence, state, first_seen, last_seen, resolved_at").
+			Select("id, connector_id, kind, subject_key, identity_id, subject, evidence, state, first_seen, last_seen, resolved_at, resolved_reason").
 			Where("workspace_id = ?", ws).
 			// A revoked connector's findings stay for audit but are not listed.
 			Where("connector_id NOT IN (SELECT id FROM cloud_connector WHERE workspace_id = ? AND status = ?)", ws, models.CloudConnectorRevoked)

@@ -61,9 +61,10 @@ import (
 // DECISION C1-6: a GuardDuty source is silent after 7 days without a
 // finding (no findings is the normal state of a healthy account) and is
 // never required for the step to be complete.
-// DECISION C1-7: new connectors get a daily schedule at connect time; an
-// existing connector's schedule is never changed by a deploy or a reconnect
-// (PUT .../schedule {"enabled": true, "interval_minutes": 1440} turns it on).
+// DECISION C1-7: new connectors get the default schedule at connect time
+// (every 6 hours since 2026-12-08; it was daily); an existing connector's
+// schedule is never changed by a deploy or a reconnect
+// (PUT .../schedule {"enabled": true, "interval_minutes": 360} turns it on).
 
 // AWSConnectSchemaHead names the migrations this file needs.
 const AWSConnectSchemaHead = "170, 250, 251"
@@ -160,7 +161,7 @@ func AWSConnectCapabilities(db *gorm.DB) map[string]any {
 		"event_stream_quick_create":     map[string]any{"available": qc, "reason": nullable(qcReason)},
 		"event_stream_variants":         []string{awsdiscovery.EventStreamVariantStackSet, awsdiscovery.EventStreamVariantRegion},
 		"guardduty_findings":            map[string]any{"available": ok, "reason": nullable(reason)},
-		"default_scan_interval_minutes": models.ScanScheduleDailyMinutes,
+		"default_scan_interval_minutes": models.ScanScheduleDefaultIntervalMinutes,
 	}
 }
 
@@ -656,8 +657,9 @@ func EventStreamDeployNotes() []string {
 
 /* --------------------------- default schedule ----------------------------- */
 
-// EnableDefaultScanSchedule gives a NEW connector a daily schedule
-// (DECISION C1-7). A connector that already has a schedule row, on or off,
+// EnableDefaultScanSchedule gives a NEW connector the default schedule
+// (DECISION C1-7; every 6 hours since 2026-12-08, models.
+// ScanScheduleDefaultIntervalMinutes). A connector that already has a schedule row, on or off,
 // is left exactly as it is; changed reports whether a row was written. The
 // first scheduled scan is one interval (plus the connector's jitter) after
 // now, as when an administrator turns Auto-scan on.
@@ -680,11 +682,11 @@ func EnableDefaultScanSchedule(ctx context.Context, db *gorm.DB, ws, connectorID
 			return gerr
 		}
 		now := time.Now()
-		interval := time.Duration(models.ScanScheduleDailyMinutes) * time.Minute
+		interval := time.Duration(models.ScanScheduleDefaultIntervalMinutes) * time.Minute
 		due := now.Add(interval + scheduleJitter(connectorID, interval))
 		row := &models.CloudScanSchedule{
 			ConnectorID: connectorID, WorkspaceID: ws, Enabled: true,
-			IntervalMinutes: models.ScanScheduleDailyMinutes, UpdatedBy: connectActor,
+			IntervalMinutes: models.ScanScheduleDefaultIntervalMinutes, UpdatedBy: connectActor,
 			Timezone: "UTC", NextDueAt: &due, StreakSince: &now,
 		}
 		if uerr := repo.Upsert(tx, row); uerr != nil {
@@ -753,7 +755,7 @@ func ConnectSteps(ctx context.Context, db *gorm.DB, ingest *AgentRuntimeIngestSe
 			out.ScanScheduleNote = "scans are scheduled"
 		default:
 			out.ScanScheduleNote = "scans are not scheduled; PUT /authsec/discovery/aws/connectors/" + connectorID.String() +
-				`/schedule {"enabled": true, "interval_minutes": 1440} turns on daily scans`
+				`/schedule {"enabled": true, "interval_minutes": 360} turns on scans every 6 hours`
 		}
 	}
 	if ingest == nil {
