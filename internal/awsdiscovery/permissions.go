@@ -214,6 +214,16 @@ func AdditionalPermissions() []Permission {
 			Redundant: true,
 		},
 		{
+			Surface: "event-stream-setup",
+			Actions: []string{"cloudformation:DescribeStacks"},
+			Why: "Shows whether the agent event stream's stack exists in each " +
+				"region, and its status (template 2026-12-01). Lists the " +
+				"region's stacks and reads their names, status and parameters " +
+				"only; no template body, no output and nothing is changed. " +
+				"SecurityAudit already grants it (cloudformation:DescribeStack*).",
+			Redundant: true,
+		},
+		{
 			Surface: "exposures",
 			Actions: append(CognitoReadActions(), S3PublicReadActions()...),
 			Why: "Finds open doors before any attack (template 2026-11-27): Cognito " +

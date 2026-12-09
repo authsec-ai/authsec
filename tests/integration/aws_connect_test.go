@@ -302,10 +302,10 @@ func TestAWSConnectDefaultScheduleNewConnectorsOnly(t *testing.T) {
 		t.Fatalf("onboard: %v %v", created, err)
 	}
 	steps := services.ConnectSteps(ctx, db, nil, wsA, c.ID)
-	if steps.ScanSchedule == nil || !steps.ScanSchedule.Enabled || steps.ScanSchedule.IntervalMinutes != 1440 || !steps.ScansScheduled {
-		t.Fatalf("a new connector must be scanned daily: %+v", steps.ScanSchedule)
+	if steps.ScanSchedule == nil || !steps.ScanSchedule.Enabled || steps.ScanSchedule.IntervalMinutes != 360 || !steps.ScansScheduled {
+		t.Fatalf("a new connector must be scanned every 6 hours: %+v", steps.ScanSchedule)
 	}
-	if steps.ScanSchedule.NextDueAt == nil || time.Until(*steps.ScanSchedule.NextDueAt) < 23*time.Hour {
+	if steps.ScanSchedule.NextDueAt == nil || time.Until(*steps.ScanSchedule.NextDueAt) < 5*time.Hour {
 		t.Errorf("first scheduled scan one interval out: %v", steps.ScanSchedule.NextDueAt)
 	}
 	if !strings.Contains(steps.ScanScheduleNote, "scheduled") {

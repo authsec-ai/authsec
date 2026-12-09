@@ -22,7 +22,10 @@ var consoleRoutes = struct{ exact, prefix []string }{
 		"/iga/agent-runtime/asks/", "/iga/agent-runtime/cases/",
 		// SecOps a4-console: an exposure's page (fix_href), a page of the new
 		// IGA console (SPEC-authsec-iga-backend §5.4 item 4).
-		"/iga/exposures/"},
+		"/iga/exposures/",
+		// SecOps review fix F4: a containment's page opened on one release
+		// request (?release=<request id>), the approval link.
+		"/iga/agent-runtime/containments/"},
 }
 
 var reConsolePath = regexp.MustCompile(`"(/iga/[^"]*)"`)

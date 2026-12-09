@@ -60,8 +60,8 @@ const (
 )
 
 // ErrScheduleInterval is an interval outside the allowed range.
-var ErrScheduleInterval = fmt.Errorf("interval_minutes must be %d (daily) or %d (weekly)",
-	models.ScanScheduleDailyMinutes, models.ScanScheduleWeeklyMinutes)
+var ErrScheduleInterval = fmt.Errorf("interval_minutes must be %d (every 6 hours), %d (daily) or %d (weekly)",
+	models.ScanScheduleSixHourMinutes, models.ScanScheduleDailyMinutes, models.ScanScheduleWeeklyMinutes)
 
 /* ------------------------------- pure helpers ------------------------------ */
 
@@ -131,10 +131,11 @@ func auditSchedule(workspaceID, connectorID uuid.UUID, action string, after map[
 }
 
 // specOf turns a schedule's chosen time into a scanslot.Spec. ok is false when
-// no time was chosen, or the stored zone cannot be loaded; either way the
+// no time was chosen, the schedule runs more often than daily (a time of day
+// names one slot a day), or the stored zone cannot be loaded; either way the
 // caller falls back to "one interval later", so a bad row never stops scans.
 func specOf(intervalMinutes int, tod *int, tz string, dow *int) (scanslot.Spec, bool) {
-	if tod == nil {
+	if tod == nil || intervalMinutes < models.ScanScheduleDailyMinutes {
 		return scanslot.Spec{}, false
 	}
 	loc, err := scanslot.LoadLocation(tz)
@@ -540,6 +541,10 @@ func (s *AWSScanScheduleService) PutWithTiming(
 		weekly := interval >= models.ScanScheduleWeeklyMinutes
 		if !weekly {
 			newDow = nil
+		}
+		if interval < models.ScanScheduleDailyMinutes {
+			// Every 6 hours has no time of day: it runs one interval apart.
+			newTod = nil
 		}
 		if weekly && newTod != nil && newDow == nil {
 			paramErr = &ScheduleParamError{

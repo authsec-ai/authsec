@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
 	"github.com/authsec-ai/authsec/internal/lockout"
 	"github.com/authsec-ai/authsec/internal/logintickets"
@@ -475,6 +476,10 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 
 	// Check if tenant domain already exists
 	workspaceDomain := fmt.Sprintf("%s.%s", strings.ToLower(input.WorkspaceDomain), config.AppConfig.WorkspaceDomainSuffix)
+	// A system address (api, login, the console's label...) is refused (F4).
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) {
+		return
+	}
 	db := config.GetDatabase()
 	var count int
 	// TENANT-EXEMPT: pre-auth sign-up; workspace_domain is unique across the tenant registry.
@@ -858,6 +863,13 @@ func (aac *AdminAuthController) AdminCompleteRegistration(c *gin.Context) {
 
 	// Phase 6: tenants table dropped. Workspace creation moved below; project FKs now
 	// reference workspaces(id). We must create the workspace first so projects FK is valid.
+	// A pending registration made before a name was reserved is refused
+	// here too (F4): nothing is created.
+	if err := config.CheckWorkspaceDomain(pendingReg.WorkspaceDomain); err != nil {
+		tx.Rollback()
+		shared.RespondReservedWorkspaceName(c, err)
+		return
+	}
 	workspaceSlug := strings.SplitN(pendingReg.WorkspaceDomain, ".", 2)[0]
 	workspaceName := strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName))
 	if workspaceName == "" {
@@ -1232,6 +1244,9 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	workspaceDomain := strings.ToLower(input.WorkspaceDomain)
 	if !strings.HasSuffix(workspaceDomain, config.AppConfig.WorkspaceDomainSuffix) {
 		workspaceDomain = fmt.Sprintf("%s.%s", workspaceDomain, config.AppConfig.WorkspaceDomainSuffix)
+	}
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) { // F4
+		return
 	}
 
 	// Check if admin user already exists

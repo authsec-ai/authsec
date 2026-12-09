@@ -1,0 +1,221 @@
+package awsdiscovery
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+)
+
+/* cfn_stacks.go: is the event stream's stack there? (SPEC-authsec-iga-backend
+   §5.4 item 5; SecOps review fix F4: "stack found" from CloudFormation, not
+   inferred from the first delivery.)
+
+   One read per region with the connector's discovery role:
+   cloudformation:DescribeStacks (no stack name: every live stack of the
+   region, paginated). The stream's member stack -- launched alone or as a
+   StackSet instance, whatever the customer named it -- is the one whose
+   ConnectorId parameter is the connector and which is not the StackSet
+   launcher (the launcher carries MemberTemplateUrl).
+
+   The SDK's CloudFormation module is not a dependency of this build, so the
+   call is the Query API (Action=DescribeStacks, Version=2010-05-15) signed
+   with SigV4 from the role's credentials -- the same call the SDK makes.
+   cloudformation:DescribeStacks is in the discovery role from template
+   2026-12-01 (StackStatusRead); SecurityAudit grants it too
+   (cloudformation:DescribeStack*), so older stacks normally have it. */
+
+// Stack states as the setup read reports them.
+const (
+	StackFound      = "found"       // a complete stack (create/update/import complete)
+	StackInProgress = "in_progress" // being created or updated
+	StackFailed     = "failed"      // failed, rolled back, or being deleted
+	StackNotFound   = "not_found"   // no stack of this connector in the region
+)
+
+// ErrStackReadDenied is DescribeStacks refused to the discovery role.
+var ErrStackReadDenied = errors.New("the discovery role may not call cloudformation:DescribeStacks (update the discovery stack to template 2026-12-01)")
+
+// StackStatus is the event stream stack of one region.
+type StackStatus struct {
+	Region      string     `json:"region"`
+	State       string     `json:"state"`
+	StackName   string     `json:"stack_name,omitempty"`
+	StackStatus string     `json:"stack_status,omitempty"`
+	At          *time.Time `json:"at,omitempty"`
+}
+
+// CloudFormationEndpoint is the regional endpoint (tests replace it).
+var CloudFormationEndpoint = func(region string) string {
+	host := "cloudformation." + region + ".amazonaws.com"
+	if PartitionForRegion(region) == PartitionChina {
+		host += ".cn"
+	}
+	return "https://" + host + "/"
+}
+
+type cfnParameter struct {
+	Key   string `xml:"ParameterKey"`
+	Value string `xml:"ParameterValue"`
+}
+
+type cfnStack struct {
+	StackName       string         `xml:"StackName"`
+	StackStatus     string         `xml:"StackStatus"`
+	CreationTime    string         `xml:"CreationTime"`
+	LastUpdatedTime string         `xml:"LastUpdatedTime"`
+	Parameters      []cfnParameter `xml:"Parameters>member"`
+}
+
+type describeStacksResponse struct {
+	Stacks    []cfnStack `xml:"DescribeStacksResult>Stacks>member"`
+	NextToken string     `xml:"DescribeStacksResult>NextToken"`
+}
+
+type cfnErrorResponse struct {
+	Code    string `xml:"Error>Code"`
+	Message string `xml:"Error>Message"`
+}
+
+const describeStacksMaxPages = 20
+
+// DescribeEventStreamStack finds connectorID's event stream member stack in
+// region with cfg (the connector's discovery role).
+func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, connectorID string) (StackStatus, error) {
+	out := StackStatus{Region: region, State: StackNotFound}
+	if err := ValidateRegion(region); err != nil {
+		return out, err
+	}
+	if cfg.Credentials == nil {
+		return out, errors.New("no AWS credentials")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	token := ""
+	for page := 0; page < describeStacksMaxPages; page++ {
+		form := url.Values{"Action": {"DescribeStacks"}, "Version": {"2010-05-15"}}
+		if token != "" {
+			form.Set("NextToken", token)
+		}
+		resp, err := describeStacksPage(ctx, cfg, client, region, form.Encode())
+		if err != nil {
+			return out, err
+		}
+		for _, st := range resp.Stacks {
+			if !isEventStreamMember(st, connectorID) {
+				continue
+			}
+			s := StackStatus{Region: region, State: StackStateFor(st.StackStatus), StackName: st.StackName, StackStatus: st.StackStatus}
+			for _, ts := range []string{st.LastUpdatedTime, st.CreationTime} {
+				if t, err := time.Parse(time.RFC3339, ts); err == nil {
+					t = t.UTC()
+					s.At = &t
+					break
+				}
+			}
+			// The best state wins when a region somehow has two.
+			if stackRank(s.State) > stackRank(out.State) {
+				out = s
+			}
+		}
+		if resp.NextToken == "" {
+			break
+		}
+		token = resp.NextToken
+	}
+	return out, nil
+}
+
+func describeStacksPage(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region, body string) (*describeStacksResponse, error) {
+	creds, err := cfg.Credentials.Retrieve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, CloudFormationEndpoint(region), strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	sum := sha256.Sum256([]byte(body))
+	if err := v4.NewSigner().SignHTTP(ctx, creds, req, hex.EncodeToString(sum[:]), "cloudformation", region, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		var e cfnErrorResponse
+		_ = xml.Unmarshal(raw, &e)
+		if e.Code == "AccessDenied" || e.Code == "AccessDeniedException" || e.Code == "UnauthorizedOperation" {
+			return nil, ErrStackReadDenied
+		}
+		if e.Code == "" {
+			e.Code = res.Status
+		}
+		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: %s", region, e.Code)
+	}
+	var out describeStacksResponse
+	if err := xml.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: unreadable answer: %v", region, err)
+	}
+	return &out, nil
+}
+
+// isEventStreamMember: the stack's ConnectorId parameter is connectorID and
+// it is not the StackSet launcher.
+func isEventStreamMember(st cfnStack, connectorID string) bool {
+	match, launcher := false, false
+	for _, p := range st.Parameters {
+		switch p.Key {
+		case "ConnectorId":
+			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
+		case "MemberTemplateUrl":
+			launcher = true
+		}
+	}
+	return match && !launcher
+}
+
+// StackStateFor maps a CloudFormation StackStatus to a setup state.
+func StackStateFor(status string) string {
+	switch status {
+	case "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE":
+		return StackFound
+	case "CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS", "REVIEW_IN_PROGRESS",
+		"IMPORT_IN_PROGRESS", "UPDATE_ROLLBACK_IN_PROGRESS", "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS", "IMPORT_ROLLBACK_IN_PROGRESS":
+		return StackInProgress
+	case "DELETE_COMPLETE":
+		return StackNotFound
+	}
+	return StackFailed // CREATE_FAILED, ROLLBACK_*, DELETE_IN_PROGRESS/FAILED, UPDATE_FAILED, UPDATE_ROLLBACK_FAILED, ...
+}
+
+func stackRank(s string) int {
+	switch s {
+	case StackFound:
+		return 3
+	case StackInProgress:
+		return 2
+	case StackFailed:
+		return 1
+	}
+	return 0
+}

@@ -207,6 +207,13 @@ func SetupRoutes(
 	identityProvidersController := adminCtrl.NewIdentityProvidersController()
 	applicationIDPPoliciesController := adminCtrl.NewApplicationIDPPoliciesController()
 
+	// WebAuthn Related Origin Requests (SecOps review fix F4, DECISION F4-4):
+	// the IGA console's origin may use the app's RP ID. 404 without a console
+	// (IGA_UI_ORIGIN unset), as before. The ingress must route
+	// https://<RP ID>/.well-known/webauthn here when the console is outside
+	// the RP ID (startup logs that URL).
+	r.GET("/.well-known/webauthn", WebAuthnRelatedOrigins)
+
 	// RFC 8414 — AS Metadata discovery (must be at root)
 	r.GET("/.well-known/oauth-authorization-server", oauthASController.CanonicalIssuerOnly(), oauthASController.ASMetadata)
 	// OpenID Connect Discovery 1.0 — same superset metadata. Relaxed host
@@ -1726,10 +1733,15 @@ func SetupRoutes(
 			discovery.DELETE("/aws/connectors/:id/event-stream", middlewares.Require("discovery", "admin"), agentRuntimeIngest.RevokeEventStream)
 			discovery.GET("/aws/connectors/:id/event-stream/template", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetEventStreamTemplate)
 			discovery.GET("/aws/templates/model-access", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetModelAccessTemplate)
-			// DELETE verb, revoke semantics: the connector row and everything it
-			// discovered stay for audit, aligned with GCP's planned behaviour. See
-			// CloudConnectorRepository.Revoke.
+			// Remove the integration (D-89 as revised 2026-12-08): the connector
+			// is revoked (collection stops) and what it discovered is ARCHIVED out
+			// of the screens -- graph retired as integration_removed, findings
+			// resolved, exposures closed, its cases closed, stream and bindings
+			// revoked -- never deleted; the audit log keeps everything. Purge
+			// (removed connectors only, the account id typed back) deletes the
+			// collected data. services/integration_lifecycle.go.
 			discovery.DELETE("/aws/connectors/:id", middlewares.Require("discovery", "admin"), cloudAWS.RevokeConnector)
+			discovery.POST("/aws/connectors/:id/purge", middlewares.Require("discovery", "admin"), cloudAWS.PurgeConnector)
 			// Phase 3 enforcement binding (SPEC-iga-phase3-policy.md §7.9,
 			// T3.09): the separate, customer-consented enforcement stack of a
 			// connected account. Behind the policy gate, with

@@ -106,8 +106,8 @@ func ValidAgentCaseOutcome(o string) bool {
 }
 
 // AgentCaseAlertOutcome is the outcome a case close gives its alerts: the
-// alert outcome of the same name (DECISION L4-2); not_recorded only for a
-// close that named none.
+// alert outcome of the same name (DECISION L4-2); not_recorded for a system
+// close (integration_removed, subject_deleted), which classifies nothing.
 func AgentCaseAlertOutcome(caseOutcome string) string {
 	switch caseOutcome {
 	case AgentCaseOutcomeTruePositive:
@@ -267,6 +267,25 @@ func readAgentCasePending(tx *gorm.DB, ws, id uuid.UUID, now time.Time) ([]Agent
 	return append(out, fixes...), nil
 }
 
+// agentCaseLiveAsks lists the live asks of case id: its own, about the case,
+// or about one of its alerts (members). None when agent_ask is absent.
+func agentCaseLiveAsks(tx *gorm.DB, ws, id uuid.UUID, members []uuid.UUID) ([]uuid.UUID, error) {
+	ok, err := agentCaseTableExists(tx, "agent_ask")
+	if err != nil || !ok {
+		return nil, err
+	}
+	alertRefs := make(pq.StringArray, 0, len(members))
+	for _, m := range members {
+		alertRefs = append(alertRefs, m.String())
+	}
+	var asks []uuid.UUID
+	err = tx.Raw(`SELECT id FROM agent_ask
+	               WHERE workspace_id = ? AND state IN ?
+	                 AND (case_id = ? OR (about_kind = 'case' AND about_id = ?) OR (about_kind = 'alert' AND about_id = ANY(?::text[])))
+	               ORDER BY id`, ws, []string{AskStateOpen, AskStatePendingStepUp}, id, id.String(), alertRefs).Scan(&asks).Error
+	return asks, err
+}
+
 // clipReason cuts s to at most n bytes on a character boundary.
 func clipReason(s string, n int) string {
 	if len(s) <= n {
@@ -286,6 +305,15 @@ type agentCaseCloseSpec struct {
 	duplicateOf *uuid.UUID
 	// emptied: the system closes a case left without alerts (L4-6).
 	emptied bool
+	// system: the system closes the case (outcome integration_removed, an AWS
+	// integration removed, integration_lifecycle.go; outcome subject_deleted,
+	// every identity of the case deleted, agent_case_auto_close.go):
+	// closed_by stays NULL and no classification is recorded. alertActor is
+	// the person whose act caused it (the removal), named on the alerts the
+	// close resolves; nil when no person did (subject_deleted): the alerts
+	// then resolve by the system, outcome not_recorded (migration 385).
+	system     bool
+	alertActor *uuid.UUID
 }
 
 // closeAgentCaseTx closes open case c of ws by the rule above (the case
@@ -293,7 +321,11 @@ type agentCaseCloseSpec struct {
 // case_has_pending (nothing changed).
 func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseCloseSpec, act agentCaseActor, now time.Time) (AgentCaseCloseChanges, error) {
 	ch := AgentCaseCloseChanges{AlertIDs: []uuid.UUID{}, AskIDs: []uuid.UUID{}, AlertOutcome: AgentCaseAlertOutcome(spec.outcome)}
-	if act.user == nil {
+	alertActor := act
+	switch {
+	case spec.system && spec.alertActor != nil:
+		alertActor = agentCaseUserActor(*spec.alertActor)
+	case !spec.system && act.user == nil:
 		return ch, errors.New("a case is closed by a person")
 	}
 	pending, err := readAgentCasePending(tx, ws, c.ID, now)
@@ -325,50 +357,42 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 			return ch, err
 		}
 		for _, aid := range open {
-			if _, err := transitionAgentAlertTx(tx, ws, aid, *act.user, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
+			if _, err := transitionAgentAlertTx(tx, ws, aid, alertActor, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
 				map[string]any{"case_id": c.ID, "via": agentCaseCloseVia}); err != nil {
 				return ch, err
 			}
 			ch.AlertIDs = append(ch.AlertIDs, aid)
 		}
 	}
-	// Asks: the case's own, about the case, or about one of its alerts.
-	ok, err := agentCaseTableExists(tx, "agent_ask")
+	asks, err := agentCaseLiveAsks(tx, ws, c.ID, members)
 	if err != nil {
 		return ch, err
 	}
-	if ok {
-		alertRefs := make(pq.StringArray, 0, len(members))
-		for _, m := range members {
-			alertRefs = append(alertRefs, m.String())
-		}
-		var asks []uuid.UUID
-		if err := tx.Raw(`SELECT id FROM agent_ask
-		                   WHERE workspace_id = ? AND state IN ?
-		                     AND (case_id = ? OR (about_kind = 'case' AND about_id = ?) OR (about_kind = 'alert' AND about_id = ANY(?::text[])))
-		                   ORDER BY id`, ws, []string{AskStateOpen, AskStatePendingStepUp}, c.ID, c.ID.String(), alertRefs).
-			Scan(&asks).Error; err != nil {
+	askReason := truncateRunes(why, AskMaxReason)
+	for _, qid := range asks {
+		row, err := readAgentAsk(tx, ws, qid, true)
+		if err != nil {
 			return ch, err
 		}
-		askReason := truncateRunes(why, AskMaxReason)
-		for _, qid := range asks {
-			row, err := readAgentAsk(tx, ws, qid, true)
-			if err != nil {
-				return ch, err
-			}
-			if !row.live() {
-				continue
-			}
-			if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, act.user, askReason, now); err != nil {
-				return ch, err
-			}
-			ch.AskIDs = append(ch.AskIDs, qid)
+		if !row.live() {
+			continue
 		}
+		if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, act.user, askReason, now); err != nil {
+			return ch, err
+		}
+		ch.AskIDs = append(ch.AskIDs, qid)
 	}
 	if err := pinAgentCaseEvidenceNow(tx, ws, c.ID, act.by, now); err != nil {
 		return ch, err
 	}
-	if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
+	if act.user == nil {
+		// A system close (migrations 370, 385): no person closed it, and
+		// nothing about the case was classified.
+		if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = NULL, closed_at = ?, close_reason = ?, updated_at = ?
+		                    WHERE workspace_id = ? AND id = ?`, spec.outcome, now, spec.reason, now, ws, c.ID).Error; err != nil {
+			return ch, err
+		}
+	} else if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
 	                          classified_at = COALESCE(classified_at, ?), classified_by = COALESCE(classified_by, ?), updated_at = ?
 	                    WHERE workspace_id = ? AND id = ?`,
 		spec.outcome, *act.user, now, spec.reason, now, *act.user, now, ws, c.ID).Error; err != nil {

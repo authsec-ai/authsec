@@ -97,6 +97,7 @@ services/workspace_member_directory.go
 services/workspace_permission_check.go
 repository/cloud_scan_schedule_repository.go
 services/cloud_aws_scan_schedule.go
+services/cloud_aws_event_rescan.go
 controllers/platform/cloud_azure_controller.go
 internal/azuregraph/project.go
 internal/azuregraph/reconcile.go
@@ -117,6 +118,7 @@ services/azure_resource_agents.go
 services/azure_signin_origin.go
 controllers/platform/agent_runtime_controller.go
 services/agent_runtime_findings.go
+services/agent_runtime_credential_findings.go
 services/agent_runtime_inference.go
 services/agent_runtime_suggest.go
 controllers/platform/agent_runtime_alerts_controller.go
@@ -130,8 +132,10 @@ controllers/platform/agent_runtime_cases_controller.go
 services/agent_runtime_cases.go
 services/agent_case_investigate.go
 services/agent_case_suggestions.go
+services/agent_case_correlation.go
 services/agent_runtime_case_log.go
 services/agent_case_close.go
+services/agent_case_auto_close.go
 services/agent_case_impact.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
@@ -201,6 +205,8 @@ services/secops_wiring.go
 # SecOps C4 (watch and detect): every statement in a workspace transaction;
 # the platform-wide indicator feed read carries its TENANT-EXEMPT reason.
 services/agent_runtime_detect_context.go
+services/agent_alert_citations.go
+services/agent_indicator_entries.go
 services/agent_rule_coverage.go
 services/agent_guardduty.go
 services/agent_access_keys.go
@@ -231,3 +237,18 @@ services/iga_operations.go
 services/agent_event_stream_setup.go
 services/agent_alert_attribution.go
 services/agent_event_stream_enable.go
+services/agent_remediation_old_key.go
+services/agent_leaked_key.go
+controllers/platform/agent_leaked_key_controller.go
+# SecOps N4: write recovery reservations (reserve, list, sweep, reconcilers)
+# and the retry blocks of containment and fix reads (every statement on a
+# workspace tx; the worker lists workspace ids only, TENANT-EXEMPT).
+services/iga_operations_reserve.go
+services/step_retry.go
+services/operation_reservation_worker.go
+services/operation_reconcilers.go
+services/agent_remediation_retry.go
+services/integration_lifecycle.go
+# RetireConnector, ConnectorCitedRows and ConnectorSupportRows run on the
+# caller's workspace transaction (integration_lifecycle.go, tenancy.InWorkspace).
+internal/igagraph/retire_connector.go

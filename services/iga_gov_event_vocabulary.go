@@ -306,9 +306,8 @@ var GovEventVocabulary = []GovEventKind{
 	// Agent runtime alerts (agent_runtime_alerts.go).
 	{GovEventAgentAlertOpened, GovCatAgentAlert, GovObjAgentAlert, "A detection opened an alert on an AI workload or agent (detection, severity, identity)."},
 	{GovEventAgentAlertAcknowledged, GovCatAgentAlert, GovObjAgentAlert, "A workspace member acknowledged an alert (actor and reason kept per transition)."},
-	{GovEventAgentAlertResolved, GovCatAgentAlert, GovObjAgentAlert, "An alert was resolved by a workspace member with an outcome code, or by retention (with the reason given)."},
+	{GovEventAgentAlertResolved, GovCatAgentAlert, GovObjAgentAlert, "An alert was resolved by a workspace member with an outcome code, by the system when its case closed itself (not_recorded), or by retention (with the reason given)."},
 	{GovEventAgentAlertReopened, GovCatAgentAlert, GovObjAgentAlert, "A resolved alert was reopened by a workspace member, with a reason."},
-	{GovEventAgentAlertUnsuppressed, GovCatAgentAlert, GovObjAgentAlert, "A suppressed alert recorded a harmful outcome that succeeded and was delivered after all."},
 	// Versioned detection rules (agent_runtime_alert_rules.go): before and after.
 	{GovEventAgentAlertRulesApplied, GovCatAgentAlert, GovObjAgentAlertRule, "A detection rule change that only tightens was applied at once."},
 	{GovEventAgentAlertRulesProposed, GovCatAgentAlert, GovObjAgentAlertRule, "A loosening detection rule change was proposed; it waits for a second person (tier 3)."},
@@ -329,6 +328,10 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentAutomationEnded, GovCatAgentAlert, GovObjAgentAutomation, "An automation identity declaration was ended."},
 	{GovEventAgentAlertSIEMDelivered, GovCatAgentAlert, GovObjAgentAlert, "An alert was delivered to a SIEM endpoint."},
 	{GovEventAgentAlertSIEMFailed, GovCatAgentAlert, GovObjAgentAlert, "An alert's delivery to a SIEM endpoint failed for good (the error carries no URL)."},
+	// Workspace R-INDICATOR entries (agent_indicator_entries.go, N1).
+	{GovEventAgentIndicatorAdded, GovCatAgentAlert, GovObjAgentIndicator, "A workspace member added an R-INDICATOR entry (an IP, CIDR or user-agent pattern) with its source and expiry."},
+	{GovEventAgentIndicatorExpireRequested, GovCatAgentAlert, GovObjAgentIndicator, "An early end of an indicator entry was requested; it waits for a second person (tier 3)."},
+	{GovEventAgentIndicatorExpired, GovCatAgentAlert, GovObjAgentIndicator, "An indicator entry was ended early (approved by a second person, or break-glass)."},
 	// Agent runtime cases (agent_runtime_cases.go).
 	{GovEventAgentCaseOpened, GovCatAgentCase, GovObjAgentCase, "A case was opened: by clustering (system) or by a member from alerts, or by a split."},
 	{GovEventAgentCaseAlertAdded, GovCatAgentCase, GovObjAgentCase, "An alert joined a case (clustered, moved in, or with a new case)."},
@@ -338,7 +341,7 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentCaseNoteAdded, GovCatAgentCase, GovObjAgentCase, "A note was added to a case (the body is in the note, not the log)."},
 	{GovEventAgentCaseSplit, GovCatAgentCase, GovObjAgentCase, "Alerts of a case were split into a new case."},
 	{GovEventAgentCaseSeverityRaised, GovCatAgentCase, GovObjAgentCase, "A member raised a case's severity."},
-	{GovEventAgentCaseClosed, GovCatAgentCase, GovObjAgentCase, "A case was closed with an outcome (true_positive, benign, false_positive, duplicate)."},
+	{GovEventAgentCaseClosed, GovCatAgentCase, GovObjAgentCase, "A case was closed with an outcome (true_positive, benign, false_positive, duplicate), or by the system when its integration was removed (integration_removed) or every identity in it was deleted (subject_deleted)."},
 	{GovEventAgentCaseReopened, GovCatAgentCase, GovObjAgentCase, "A closed case was reopened (the previous outcome is in the entry)."},
 	{GovEventAgentCaseExported, GovCatAgentCase, GovObjAgentCase, "A case was exported as a bundle (its sha256 is in the entry)."},
 	{GovEventAgentCaseLinkSuggested, GovCatAgentCase, GovObjAgentCase, "A medium indicator tied an alert to a case: a suggested link, never a join, until an operator accepts it."},
@@ -394,6 +397,8 @@ const (
 	// Audit governance (payload keys change_id, operator_id).
 	GovObjAuditChange = "audit_change"
 	GovObjOperator    = "operator"
+	// Workspace indicator entries (payload key indicator_id).
+	GovObjAgentIndicator = "agent_indicator_entry"
 )
 
 // govEventObjectFilters maps an object_kind to how an event names it: a
@@ -423,6 +428,7 @@ var govEventObjectFilters = map[string]struct{ column, payloadKey string }{
 	GovObjAuditChange:           {payloadKey: "change_id"},
 	GovObjOperator:              {payloadKey: "operator_id"},
 	GovObjAgent:                 {payloadKey: "agent_id"},
+	GovObjAgentIndicator:        {payloadKey: "indicator_id"},
 }
 
 // GovEventObjectKinds lists the object kinds the events API accepts.

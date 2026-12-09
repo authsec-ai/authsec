@@ -199,6 +199,18 @@ The one certain way to tell declared agents from everything else:
 | AI workload on a human session | Identity Center or federated session calling a model |
 | Model-key secret | Secrets Manager names matching `openai|anthropic|gemini|llm|api[-_]?key`, and which roles may read them (graph) — names only, no `GetSecretValue` |
 | Shared role | §5.2 step 3 |
+| `user_key_in_workload` (built 2026-12-08) | A long-term key (`AKIA…`, userIdentity `IAMUser`) whose CloudTrail records in the last 30 days (`agent_evidence_event`, every event of the connector) carry `exec-env/AWS_Lambda…`, `exec-env/AWS_ECS…` or a `bedrock-agentcore` token in the user agent (the SDK's `api/` and the CLI's `command/` tokens are not hints; the AgentCore token is unverified against a lab record), or an AWS service name as source on a call no service made for the caller. Evidence: per hint family the key ids, counts, first/last seen, user-agent families and sources; whether the user has a console password (then "a person's key"). High when a person's key or the user calls models |
+| `orphaned_machine_identity` (built 2026-12-08) | Every IAM user with an active access key, `password_enabled` false in its newest credential-report observation (no observation: unknown, nothing raised) and no tag whose key contains `owner`. Evidence: key ids, ages, last-used date (service and region are not collected: the IAM reader drops what `GetAccessKeyLastUsed` returns). High when the user called models in the window. Which secrets hold the key, and who may read them, is never claimed |
+
+Both rest on tags, the credential report and CloudTrail
+(`services/agent_runtime_credential_findings.go`). Ownership management is off
+(2026-10-13): "no owner" is the absence of an owner tag; nothing is asked or
+assigned. Every inference kind resolves when no longer derived, recording
+`agent_finding.resolved_reason` (370): `subject_retired` when the identity left
+the inventory (or was recreated under its ARN) or the secret left a read
+inventory, else `condition_cleared`; a re-opened finding clears it. Kinds other
+writers resolve (`ai_config_hint`, `ai_network_traffic`,
+`unaccounted_model_usage`) record none.
 
 ### 5.6 Event stream (P2)
 
@@ -235,6 +247,34 @@ Response 202; 401 unknown secret; 413; 429 per-connector limit
   eventID, so a second dispatch changes nothing. Before 161 the row was
   committed before dispatch and only a normal error removed it, so a crash in
   between lost the event for the live consumers.
+- **The inventory reacts, the event only hints (built 2026-12-08).** After the
+  sinks accept a delivery, its successful management calls that change what a
+  scan inventories ask for a debounced scan of the connector (trigger `event`,
+  at most one per 15 minutes, never while one runs;
+  [SPEC-aws-scheduled-scans.md](SPEC-aws-scheduled-scans.md), "Trigger and
+  audit"). The event never edits the inventory: a deletion is recorded when that
+  scan publishes. The event never changes a case either: `GET /cases/:id` reads
+  each attributed identity's lifecycle now (`attribution.identities[].lifecycle`
+  `active` / `retired` / `tombstoned` / `unknown`, with `retired_reason` and
+  `retired_at` from the graph's lifecycle history;
+  `services/agent_case_investigate.go`, `agentCaseSubjectLifecycle`), and the
+  console says so. Exports leave it out.
+- **A case closes itself when everything in it is gone (decision
+  2026-12-10, migration 385).** After each successful, complete AWS scan
+  (published, `ScanCoverage.Complete()`), the projection worker's hook
+  (`completeAndInfer`, after reconcile and inference) closes an open case with
+  an alert of that connector when every identity its alerts name is retired or
+  tombstoned as deleted (`unsupported` or `recreated`, with a recorded
+  retirement time), no alert joined it or saw a call after that time, and
+  nothing is in flight: no stop still acting, no fix outside a final state, no
+  live ask, no release request or pending change waiting for a second person,
+  no open leaked-key response. It closes through the case close rule as the
+  system (`closed_by` null), outcome `subject_deleted`, reason "Every identity
+  in this case was deleted in AWS; the scan on <time> confirmed it"; its open
+  alerts resolve by the system with outcome `not_recorded` (the one transition
+  whose `actor_id` may be null). Lost access or a partial scan never closes a
+  case; `unknown` or `active` keeps it open. System outcomes are left out of
+  the outcome mix (`soc.outcome_mix` v3). `services/agent_case_auto_close.go`.
 
 ### 5.7 Detections and alerts (P2)
 

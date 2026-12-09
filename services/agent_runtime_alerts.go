@@ -156,9 +156,10 @@ const (
 	// agentAlertBackfillAge: older findings are grouped per batch (DECISIONS).
 	agentAlertBackfillAge = 24 * time.Hour
 	// Evidence keeps the first agentAlertEvidenceHead references and the
-	// latest agentAlertEvidenceTail.
-	agentAlertEvidenceHead = 5
-	agentAlertEvidenceTail = 20
+	// latest agentAlertEvidenceTail (N1-3: 50 in all, so a finding's cited
+	// events, at most detect.MaxCites, fit on a new alert).
+	agentAlertEvidenceHead = 25
+	agentAlertEvidenceTail = 25
 )
 
 // AgentAlertLabels are the AI labels: a subject with one is "AI" for the
@@ -238,10 +239,12 @@ type AgentAlertTransition struct {
 	ID        uuid.UUID `json:"id" gorm:"column:id"`
 	FromState string    `json:"from_state" gorm:"column:from_state"`
 	ToState   string    `json:"to_state" gorm:"column:to_state"`
-	ActorID   uuid.UUID `json:"actor_id" gorm:"column:actor_id"`
-	Outcome   *string   `json:"outcome" gorm:"column:outcome"`
-	Reason    string    `json:"reason" gorm:"column:reason"`
-	At        time.Time `json:"at" gorm:"column:at"`
+	// ActorID is the person; null for a resolution by the system (a case
+	// that closed itself, migration 385).
+	ActorID *uuid.UUID `json:"actor_id" gorm:"column:actor_id"`
+	Outcome *string    `json:"outcome" gorm:"column:outcome"`
+	Reason  string     `json:"reason" gorm:"column:reason"`
+	At      time.Time  `json:"at" gorm:"column:at"`
 }
 
 // AgentAlertEventRef is one sanitised event reference in an alert's
@@ -667,6 +670,10 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	for i := range targets {
 		targets[i].own = len(targets[i].events) > 0 && env.isOwn(targets[i].events[0])
 	}
+	// TENANT-EXEMPT: not a statement here: loadInstanceProfileRoles reads in its own workspace transaction.
+	if env.profileRoles, err = loadInstanceProfileRoles(ctx, s.db, workspaceID, targets); err != nil {
+		return fmt.Errorf("agent alerts: instance profiles: %w", err)
+	}
 	chainTargets := targets
 	if len(orphans) > 0 {
 		chainTargets = append(append([]agentAlertTarget(nil), targets...), agentAlertTarget{events: orphans})
@@ -921,6 +928,7 @@ func mergeAgentAlertFindings(fs []detect.Finding) []detect.Finding {
 		if f.Detail != "" {
 			out[i].Detail = strings.TrimPrefix(out[i].Detail+"; "+f.Detail, "; ")
 		}
+		out[i].Cites = append(out[i].Cites, f.Cites...)
 	}
 	return out
 }
@@ -972,17 +980,30 @@ func agentAlertTitle(subj agentruntime.Subject, d detect.ID, e agentruntime.Even
 		if kind == "" {
 			kind = "principal"
 		}
+		// DECISION N1-6 (§3): "not an agent" is a person's decision, which
+		// this path does not see; an identity without an AI label is said to
+		// be just that ("no agent label"), never "not an agent".
 		switch subj.Label {
 		case AgentAlertLabelUnresolved:
-			label = kind + " not in the inventory, not an agent"
+			label = kind + " not in the inventory, no agent label"
 		case agentruntime.LabelPossibleAIWorkload:
 			label = kind + ", possible AI workload"
 		default:
-			label = kind + ", not an agent"
+			label = kind + ", no agent label"
 		}
 	}
-	return truncate(fmt.Sprintf("%s: %s (%s)", detect.Name(d), name, label), 300)
+	rule := detect.Name(d)
+	if d == detect.RKeyNewPlace && agentEvidenceResult(e) == "attempted" {
+		// F2: the key's calls from the new place were refused (§3): the
+		// title says so until one succeeds (agentKeyNewPlaceAttempted).
+		rule += agentKeyNewPlaceAttempted
+	}
+	return truncate(fmt.Sprintf("%s: %s (%s)", rule, name, label), 300)
 }
+
+// agentKeyNewPlaceAttempted qualifies R-KEY-NEW-PLACE's title while every
+// cited call from the new place was refused; removed when one succeeds.
+const agentKeyNewPlaceAttempted = ", attempted and refused"
 
 // agentEvidenceResult is what a cited call shows: "attempted" (refused or
 // failed) or "succeeded"; a GuardDuty finding is "reported".
@@ -1121,8 +1142,15 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
 			keyID, ip = "", ""
 		}
-		ev, err := appendAgentAlertEvidence(cur.Evidence, agentAlertRef(h))
+		refs, err := agentAlertCitedRefs(tx, ws, h)
 		if err != nil {
+			return uuid.Nil, err
+		}
+		ev, err := appendAgentAlertEvidenceRefs(cur.Evidence, refs)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if err := agentAlertClaimSucceeded(tx, ws, cur.ID, h); err != nil {
 			return uuid.Nil, err
 		}
 		sev := cur.Severity
@@ -1142,10 +1170,11 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		                       source_ips = CASE WHEN ? = '' OR ? = ANY(source_ips) OR cardinality(source_ips) >= 50
 		                                         THEN source_ips ELSE array_append(source_ips, ?::text) END,
 		                       evidence_result = CASE WHEN evidence_result = 'succeeded' OR ? = 'succeeded' THEN 'succeeded'
-		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END
+		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END,
+		                       title = CASE WHEN ? = 'succeeded' THEN replace(title, ?, '') ELSE title END
 		                 WHERE workspace_id = ? AND id = ?`,
 			at, at, capInc, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
-			keyID, keyID, keyID, ip, ip, ip, result, result, ws, cur.ID).Error; err != nil {
+			keyID, keyID, keyID, ip, ip, ip, result, result, result, agentKeyNewPlaceAttempted+":", ws, cur.ID).Error; err != nil {
 			return uuid.Nil, err
 		}
 		// The alert extended is of the hit's own suppression and declaration
@@ -1156,7 +1185,11 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		// that covers exactly that hit).
 		return cur.ID, nil
 	}
-	ev, err := appendAgentAlertEvidence(nil, agentAlertRef(h))
+	refs, err := agentAlertCitedRefs(tx, ws, h)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	ev, err := appendAgentAlertEvidenceRefs(nil, refs)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -1180,7 +1213,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	                  RETURNING id`,
 		ws, subj.ConnectorID, subj.IdentityID, string(wl), label, truncate(subj.Name, 300),
-		string(h.f.Detection), h.f.Severity, agentAlertTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
+		string(h.f.Detection), h.f.Severity, agentAlertClaimTitle(subj, h.f.Detection, h.e), key, at, at, string(ev), now,
 		suppressedBy, AgentAlertLabels[subj.Label], truncate(h.e.PrincipalType, 64),
 		truncate(agentruntime.RedactPrincipalARN(principalARN), 2048), keyID, pq.StringArray(keys),
 		sessKey, ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),
@@ -1477,7 +1510,7 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 	}
 	var out *AgentAlert
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		a, err := transitionAgentAlertTx(tx, ws, id, actor, to, outcome, reason, s.now().UTC(), nil)
+		a, err := transitionAgentAlertTx(tx, ws, id, agentCaseUserActor(actor), to, outcome, reason, s.now().UTC(), nil)
 		out = a
 		return err
 	})
@@ -1489,7 +1522,16 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 // the alert's columns and the iga_gov_event entry. extra is merged into the
 // event's payload (the case close rule names its case). reason must already
 // be trimmed and at most 1000 bytes.
-func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
+//
+// actor is a person, or the system for one transition only: a resolution
+// with outcome not_recorded when a case closes itself (migration 385; its
+// *_by columns and the transition's actor_id stay NULL, the log entry names
+// the system actor).
+func transitionAgentAlertTx(tx *gorm.DB, ws, id uuid.UUID, actor agentCaseActor, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
+	who := actor.user
+	if who == nil && (to != AgentAlertResolved || outcome != AgentAlertOutcomeNotRecorded) {
+		return nil, errors.New("an alert is acknowledged, reopened or classified by a person")
+	}
 	var rows []AgentAlert
 	if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? FOR UPDATE`, ws, id).Scan(&rows).Error; err != nil {
 		return nil, err
@@ -1514,21 +1556,21 @@ func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, r
 		event string
 		oc    *string
 	)
-	args := []any{to, actor, now, reason, actor, now}
+	args := []any{to, who, now, reason, who, now}
 	switch to {
 	case AgentAlertAcknowledged:
 		set, event = `acknowledged_by = ?, acknowledged_at = ?`, GovEventAgentAlertAcknowledged
-		a.AcknowledgedBy, a.AcknowledgedAt = &actor, &now
+		a.AcknowledgedBy, a.AcknowledgedAt = who, &now
 	case AgentAlertResolved:
 		oc = &outcome
 		set, event = `resolved_by = ?, resolved_at = ?, outcome = ?`, GovEventAgentAlertResolved
 		args = append(args, outcome)
-		a.ResolvedBy, a.ResolvedAt, a.Outcome = &actor, &now, oc
+		a.ResolvedBy, a.ResolvedAt, a.Outcome = who, &now, oc
 	case AgentAlertReopened:
 		// The previous resolution stays in agent_alert_transition.
 		set, event = `reopened_by = ?, reopened_at = ?, reopen_count = reopen_count + 1,
 		              resolved_by = NULL, resolved_at = NULL, outcome = NULL`, GovEventAgentAlertReopened
-		a.ReopenedBy, a.ReopenedAt, a.ReopenCount = &actor, &now, a.ReopenCount+1
+		a.ReopenedBy, a.ReopenedAt, a.ReopenCount = who, &now, a.ReopenCount+1
 		a.ResolvedBy, a.ResolvedAt, a.Outcome = nil, nil, nil
 	}
 	args = append(args, ws, id)
@@ -1537,7 +1579,7 @@ func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, r
 		return nil, err
 	}
 	if err := tx.Exec(`INSERT INTO agent_alert_transition (workspace_id, alert_id, from_state, to_state, actor_id, outcome, reason, at)
-	                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, actor, oc, reason, now).Error; err != nil {
+	                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ws, id, a.State, to, who, oc, reason, now).Error; err != nil {
 		return nil, err
 	}
 	payload := map[string]any{"alert_id": id, "detection": a.Detection, "identity_id": a.IdentityID, "from": a.State,
@@ -1548,10 +1590,10 @@ func transitionAgentAlertTx(tx *gorm.DB, ws, id, actor uuid.UUID, to, outcome, r
 	for k, v := range extra {
 		payload[k] = v
 	}
-	if err := appendGovEvent(tx, ws, event, models.GovActorUser, actor.String(), govEventRefs{}, payload); err != nil {
+	if err := appendGovEvent(tx, ws, event, actor.kind, actor.id, govEventRefs{}, payload); err != nil {
 		return nil, err
 	}
-	a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, &actor, &now, reason
+	a.State, a.StateChangedBy, a.StateChangedAt, a.Reason = to, who, &now, reason
 	return &a, nil
 }
 

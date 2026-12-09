@@ -202,3 +202,39 @@ func TestL2XAccountOwnAccounts(t *testing.T) {
 		t.Error("sharing to another connected account of the workspace")
 	}
 }
+
+// L2 x N1-5 (next-PR merge): D1 runs for every principal; a declared
+// secrets_sync identity reading a secret it read before is quiet (counted
+// on the declaration), a secret it never read alerts, and without the
+// declaration every read alerts.
+func TestL2SecretsSyncQuietsRepeatD1(t *testing.T) {
+	decl := []Automation{{ID: "decl-eso", Kind: DeclSecretsSync, Scope: Scope{PrincipalPattern: l2ESORole}}}
+	x := EvalContext{Automations: decl}
+	d1s := func(fs []Finding) (loud, quiet int) {
+		for _, f := range fs {
+			if f.Detection == D1 {
+				if f.Quiet && f.DeclaredBy == "decl-eso" {
+					quiet++
+				} else if !f.Quiet {
+					loud++
+				}
+			}
+		}
+		return
+	}
+	b := settled()
+	if loud, quiet := d1s(crun(b, x, l2Sweep(c4Now, "ASIAESO0000000000001", "app/a", "app/b")...)); loud != 2 || quiet != 0 {
+		t.Fatalf("first reads of new secrets: loud %d quiet %d", loud, quiet)
+	}
+	if loud, quiet := d1s(crun(b, x, l2Sweep(c4Now.Add(time.Hour), "ASIAESO0000000000002", "app/a", "app/b")...)); loud != 0 || quiet != 2 {
+		t.Errorf("repeat reads by the declared identity: loud %d quiet %d", loud, quiet)
+	}
+	if loud, _ := d1s(crun(b, x, l2Sweep(c4Now.Add(2*time.Hour), "ASIAESO0000000000003", "prod/root-db")...)); loud != 1 {
+		t.Errorf("a secret the identity never read: loud %d", loud)
+	}
+	b2 := settled()
+	crun(b2, EvalContext{}, l2Sweep(c4Now, "ASIAESO0000000000001", "app/a")...)
+	if loud, quiet := d1s(crun(b2, EvalContext{}, l2Sweep(c4Now.Add(time.Hour), "ASIAESO0000000000002", "app/a")...)); loud != 1 || quiet != 0 {
+		t.Errorf("undeclared repeat read: loud %d quiet %d", loud, quiet)
+	}
+}

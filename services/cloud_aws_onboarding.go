@@ -348,8 +348,8 @@ func (s *AWSOnboardingService) Onboard(
 		return nil, false, fmt.Errorf("failed to record the connector: %w", err)
 	}
 	if created {
-		// SecOps C1 (DECISION C1-7): a NEW connector is scanned daily from
-		// the start. A reconnected one keeps whatever schedule it had (a
+		// SecOps C1 (DECISION C1-7): a NEW connector is scanned on the
+		// default schedule (every 6 hours) from the start. A reconnected one keeps whatever schedule it had (a
 		// revoke turned it off, and it stays off). Not fatal: the connection
 		// is proven and recorded; the console can turn scans on.
 		if s.db != nil {
@@ -450,8 +450,9 @@ func (s *AWSOnboardingService) ConfigForConnector(
 }
 
 // RevokeConnector revokes a connector and purges its stored ExternalId. The
-// connector row and everything it discovered stay in place for audit -- see
-// CloudConnectorRepository.Revoke for why this is not a delete.
+// connector row and everything it discovered stay in place -- see
+// CloudConnectorRepository.Revoke for why this is not a delete; the removal
+// route then archives that data out of the screens (ArchiveAWSIntegration).
 //
 // The row goes first. A purge that fails leaves an unreferenced secret, which
 // is untidy; a revoke that fails after the purge would leave a connector that
@@ -474,6 +475,15 @@ func (s *AWSOnboardingService) RevokeConnector(workspaceID, id uuid.UUID) error 
 		}
 	}
 	return nil
+}
+
+// SecretStore is the service's secrets store as a SecretDeleter, for the
+// removal's archive (nil when the service has none).
+func (s *AWSOnboardingService) SecretStore() SecretDeleter {
+	if s.vault == nil {
+		return nil
+	}
+	return s.vault
 }
 
 // Connectors lists the workspace's AWS connectors.

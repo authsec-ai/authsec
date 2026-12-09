@@ -131,6 +131,27 @@ func main() {
 		log.Printf("[migration:phase6] workspaces=%d", workspaces)
 	}
 
+	// The IGA console's address (IGA_UI_ORIGIN, SecOps review fix F4): one
+	// setting for links, CORS, passkeys and the redirect allowlists. Invalid
+	// in production stops the process; the effective setting is logged.
+	if err := config.CheckConsoleAddressAtStartup(); err != nil {
+		log.Fatalf("[console] refusing to start: %v", err)
+	}
+	// Existing workspaces whose name is now reserved keep working; they are
+	// reported (AS-211).
+	if ws, err := services.ReservedWorkspaces(config.Database.DB); err != nil {
+		log.Printf("[console] reserved workspace names: could not check existing workspaces: %v", err)
+	} else if len(ws) > 0 {
+		log.Printf("[console] WARNING %d existing workspace(s) use a reserved name; they keep working, new ones cannot take it (AS-211):", len(ws))
+		for i, w := range ws {
+			if i == 50 {
+				log.Printf("[console]   ... and %d more", len(ws)-50)
+				break
+			}
+			log.Printf("[console]   workspace %s domain=%q slug=%q reserved=%q", w.ID, w.Domain, w.Slug, w.Reserved)
+		}
+	}
+
 	// Hydra reconciler: walks mcp_oauth_clients rows whose Hydra sync failed
 	// previously and converges them. Disabled when AUTHSEC_DISABLE_HYDRA_RECONCILER=true
 	// (e.g. unit-test boots without a Hydra). Interval defaults to 5 minutes
@@ -325,6 +346,9 @@ func main() {
 			// connection starts off). It only queues work, the worker above runs
 			// it, and it needs no environment switch.
 			go services.NewAWSScanScheduler(config.DB).Run(context.Background())
+			// A successful CloudTrail change on the live stream to what a scan
+			// inventories queues a debounced scan of its connector.
+			services.InstallEventRescan(config.DB)
 
 			// SecOps W1: trail-bucket backfills (asked for, and the windows a
 			// silent event stream missed), read with the connector's role.
@@ -381,11 +405,16 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Write recovery reservations (N4, DECISION N4-5): expired reservations
+	// to abandoned, writes in flight past their deadline to
+	// needs_reconciliation, and their reconcile (AUTHSEC_DISABLE_OPERATION_WORKER).
+	go services.RunOperationReservationWorker(context.Background(), config.DB)
 	// Exposures (track c6): Cognito and public-S3 reads through each
 	// connector's discovery role every 6 h (or on request), and the
 	// evaluation of every exposure kind
 	// (AUTHSEC_DISABLE_EXPOSURE_WORKER=true stops the worker on a replica).
 	services.InstallExposures(config.DB)
+	services.InstallEventStreamStackProbe(config.DB) // F4: stack_launched from cloudformation:DescribeStacks
 	go services.RunExposureWorker(context.Background(), config.DB)
 	// SecOps cross-workstream hooks (secops_wiring.go): remediation and gateway
 	// hold asks (W4), gateway rule removal on retire (W6), case evidence pins (W1).

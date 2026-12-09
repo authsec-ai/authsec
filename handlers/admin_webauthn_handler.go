@@ -88,6 +88,13 @@ func (h *AdminWebAuthnHandler) validateOriginAndCreateWebAuthn(c *gin.Context) (
 	requestOrigin := c.Request.Header.Get("Origin")
 	log.Printf("AdminWebAuthn validateOrigin: Request origin=%s", requestOrigin)
 
+	// The IGA console's own origin (IGA_UI_ORIGIN): the app's RP ID, so the
+	// app's passkeys work there (DECISION F4-4). Configuration, not a
+	// database row, decides it.
+	if wa, ok := config.ConsoleWebAuthnFor(requestOrigin, "AuthSec MFA Service"); ok {
+		return wa, nil
+	}
+
 	// Check for custom domain FIRST before standard validation
 	// This prevents custom domains from being overridden by standard validation
 	originURL, err := url.Parse(requestOrigin)

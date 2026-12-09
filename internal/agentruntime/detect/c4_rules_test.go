@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -58,8 +59,9 @@ func crun(b *Baseline, x EvalContext, evs ...agentruntime.Event) []Finding {
 
 func TestC4AIOnlyRulesAndEveryPrincipal(t *testing.T) {
 	read := cev("secretsmanager.amazonaws.com", "GetSecretValue", c4Now)
-	if fs := crun(settled(), EvalContext{AI: false}, read); chas(fs, D1) {
-		t.Error("D1 fired for a principal that is not AI-labelled")
+	// N1-5: D1 runs for every principal (§6.5.1).
+	if fs := crun(settled(), EvalContext{AI: false}, read); !chas(fs, D1) {
+		t.Error("D1 did not fire for a principal that is not AI-labelled")
 	}
 	if fs := crun(settled(), EvalContext{AI: true}, read); !chas(fs, D1) {
 		t.Error("D1 did not fire for an AI subject")
@@ -97,8 +99,9 @@ func TestC4WidenedD2D3(t *testing.T) {
 	if chas(crun(b, EvalContext{}, code), D3) {
 		t.Error("D3: a routine UpdateFunctionCode must not raise again")
 	}
-	if chas(crun(NewBeginning(), EvalContext{}, code), D3) {
-		t.Error("D3: learning")
+	// N1-4: no learning period for the widened D3.
+	if !chas(crun(NewBeginning(), EvalContext{}, code), D3) {
+		t.Error("D3: a brand-new identity's first UpdateFunctionCode must raise D3")
 	}
 	env := cfacts(cev("lambda.amazonaws.com", "UpdateFunctionConfiguration20150331v2", c4Now), agentruntime.FactLambdaChange, "environment")
 	if chas(crun(settled(), EvalContext{}, env), D3) {
@@ -372,8 +375,9 @@ func TestC4XAccount(t *testing.T) {
 	if chas(crun(b, EvalContext{}, assume), RXAccount) {
 		t.Error("a known cross-account role")
 	}
-	if chas(crun(NewBeginning(), EvalContext{}, assume), RXAccount) {
-		t.Error("learning")
+	// N1-4: no learning period for R-XACCOUNT.
+	if !chas(crun(NewBeginning(), EvalContext{}, assume), RXAccount) {
+		t.Error("a new identity's first cross-account AssumeRole")
 	}
 	ext := cev("s3.amazonaws.com", "ListBuckets", c4Now)
 	ext.PrincipalAccountID, ext.PrincipalARN = "999999999999", "arn:aws:iam::999999999999:user/x"
@@ -540,4 +544,71 @@ func TestC4RegistryAndTelemetryCoverEveryRule(t *testing.T) {
 	if DefaultSeverity(RRefusedSweep) != SeverityHigh || DefaultSeverity(RAnonS3) != SeverityMedium {
 		t.Error("default severities")
 	}
+}
+
+// F2 (review of PR #114): a leaked long-term key whose calls are all refused
+// still raises R-KEY-NEW-PLACE ("attempted and refused"); refused calls never
+// teach the key's places (DECISION F2-4); a refused sweep from one place
+// raises it once; a later success from that place raises it again
+// ("succeeded"); the learning period still holds.
+func TestF2KeyNewPlaceFiresOnRefusedCalls(t *testing.T) {
+	cfg := DefaultConfig()
+	b := NewBaseline(c4Now.Add(-72 * time.Hour))
+	// The key's owner, 48 h ago, from its usual place: learning then.
+	if fs := EvaluateCtx(cfg, b, cev("s3.amazonaws.com", "ListBuckets", c4Now.Add(-48*time.Hour)), c4Now.Add(-48*time.Hour), EvalContext{}); chas(fs, RKeyNewPlace) {
+		t.Fatal("learning key raised R-KEY-NEW-PLACE")
+	}
+	attack := func(i int, src, name string) agentruntime.Event {
+		e := cdenied(cev(src, name, c4Now.Add(time.Duration(i)*10*time.Second)))
+		e.EventID = fmt.Sprintf("f2-artex-%d", i)
+		e.SourceIP, e.UserAgent = "103.54.154.40", "python-requests/2.31"
+		return e
+	}
+	var fired []Finding
+	for i, c := range [][2]string{{"s3.amazonaws.com", "ListBuckets"}, {"secretsmanager.amazonaws.com", "ListSecrets"},
+		{"ssm.amazonaws.com", "DescribeParameters"}, {"sns.amazonaws.com", "ListTopics"}} {
+		for _, f := range EvaluateCtx(cfg, b, attack(i, c[0], c[1]), c4Now, EvalContext{}) {
+			if f.Detection == RKeyNewPlace {
+				fired = append(fired, f)
+			}
+		}
+	}
+	if len(fired) != 1 || !strings.HasPrefix(fired[0].Detail, "attempted and refused: long-term key") ||
+		!strings.Contains(fired[0].Detail, "103.54.154.0/24") || !strings.Contains(fired[0].Detail, "client ") {
+		t.Fatalf("an all-refused sweep from a new place: one attempted alert, got %+v", fired)
+	}
+	// The attacker's place was not learned from the refusals.
+	if b.Seen(KindKeyNet, "AKIAEXAMPLEKEY000001|103.54.154.0/24") || b.Seen(KindKeyUA, "AKIAEXAMPLEKEY000001|"+UAFamily("python-requests/2.31")) {
+		t.Fatal("a refused call taught the key's baseline")
+	}
+	// A success from that place: raised again, as succeeded; then learned.
+	ok := cev("s3.amazonaws.com", "ListBuckets", c4Now.Add(time.Minute))
+	ok.SourceIP, ok.UserAgent = "103.54.154.40", "python-requests/2.31"
+	fs := EvaluateCtx(cfg, b, ok, c4Now, EvalContext{})
+	if !chas(fs, RKeyNewPlace) || !strings.HasPrefix(cdetail(fs, RKeyNewPlace), "succeeded:") {
+		t.Fatalf("a success from the attempted place: %+v", fs)
+	}
+	if chas(EvaluateCtx(cfg, b, ok, c4Now, EvalContext{}), RKeyNewPlace) {
+		t.Fatal("the place is learned once it succeeded")
+	}
+	// The learning period holds for refused calls too: a key first seen now.
+	fresh := attack(9, "s3.amazonaws.com", "ListBuckets")
+	fresh.AccessKeyID = "AKIAEXAMPLEKEY000002"
+	if chas(EvaluateCtx(cfg, NewBaseline(c4Now.Add(-72*time.Hour)), fresh, c4Now, EvalContext{}), RKeyNewPlace) {
+		t.Fatal("a key in its learning period raised R-KEY-NEW-PLACE")
+	}
+	// A refused call from the key's KNOWN place raises nothing.
+	home := cdenied(cev("s3.amazonaws.com", "GetObject", c4Now.Add(2*time.Minute)))
+	if chas(EvaluateCtx(cfg, b, home, c4Now, EvalContext{}), RKeyNewPlace) {
+		t.Fatal("a refused call from the key's known place")
+	}
+}
+
+func cdetail(fs []Finding, id ID) string {
+	for _, f := range fs {
+		if f.Detection == id {
+			return f.Detail
+		}
+	}
+	return ""
 }

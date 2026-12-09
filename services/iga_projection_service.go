@@ -144,11 +144,32 @@ func (f projectionFencer) AssertOwnedTx(tx *gorm.DB, jobID uuid.UUID, owner stri
 }
 
 func (f projectionFencer) AssertHeldTx(tx *gorm.DB, ws, runID uuid.UUID, version int64) error {
-	return f.pipeline.AssertHeldTx(tx, repositories.PipelineFence{
+	if err := f.pipeline.AssertHeldTx(tx, repositories.PipelineFence{
 		WorkspaceID: ws, Phase: models.PipelineProjecting, RunID: runID, Version: version,
 		Holder: models.PipelineJobHolder(f.jobID),
-	})
+	}); err != nil {
+		return err
+	}
+	// With the barrier row locked: a run of a REMOVED integration is never
+	// projected. Its removal (igagraph.RetireConnector) locks the same row,
+	// so it either committed before this read -- and this run would revive
+	// what it retired -- or it waits for this transaction and retires what
+	// this run publishes.
+	var status []string
+	if err := tx.Table("cloud_scan_run AS r").
+		Joins("JOIN cloud_connector c ON c.workspace_id = r.workspace_id AND c.id = r.connector_id").
+		Where("r.workspace_id = ? AND r.id = ?", ws, runID).Pluck("c.status", &status).Error; err != nil {
+		return err
+	}
+	if len(status) == 1 && status[0] == models.CloudConnectorRevoked {
+		return ErrProjectionIntegrationRemoved
+	}
+	return nil
 }
+
+// ErrProjectionIntegrationRemoved: the run's integration was removed; its
+// projection job is abandoned, never retried.
+var ErrProjectionIntegrationRemoved = errors.New("the run's integration was removed")
 
 // Run claims jobs until the context ends.
 //
@@ -379,6 +400,9 @@ func (s *ProjectionService) RunOnce(ctx context.Context) (bool, error) {
 	if errors.Is(err, igagraph.ErrSuperseded) {
 		return true, s.abandonAndRelease(ctx, job, version, "superseded by a newer publication")
 	}
+	if errors.Is(err, ErrProjectionIntegrationRemoved) {
+		return true, s.abandonAndRelease(ctx, job, version, "the integration was removed")
+	}
 	if err != nil {
 		return true, s.failKeepBarrier(ctx, job, version, err)
 	}
@@ -391,13 +415,16 @@ func (s *ProjectionService) RunOnce(ctx context.Context) (bool, error) {
 
 // completeAndInfer completes the job and, once it has, runs agent-runtime
 // inference for the connector it projected: the graph (iga_workload) it reads
-// is this run's only now. It never fails or panics the projection
-// (RunAgentInferenceAfterScan logs); a job that did not complete runs nothing.
+// is this run's only now. Then the connector's open cases whose identities a
+// complete scan found deleted close themselves (agent_case_auto_close.go;
+// nothing unless this run is complete). Neither fails or panics the
+// projection (both log); a job that did not complete runs nothing.
 func (s *ProjectionService) completeAndInfer(ctx context.Context, job *models.IGAProjectionJob, barrierVersion int64) error {
 	if err := s.completeAndRelease(ctx, job, barrierVersion); err != nil {
 		return err
 	}
 	RunAgentInferenceAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
+	CloseCasesWithDeletedSubjectsAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID, job.ScanRunID)
 	return nil
 }
 

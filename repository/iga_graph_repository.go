@@ -178,8 +178,8 @@ func (r *igaGraphRepository) RestoreIdentity(
 ) (uuid.UUID, error) {
 	res := tx.Model(&models.IGAIdentityAccount{}).
 		Where(`workspace_id = ? AND id = ? AND lifecycle = 'retired'
-		       AND retired_reason = ? AND immutable_key = ?`,
-			ws, id, models.RetiredUnsupported, immutableKey).
+		       AND retired_reason IN ? AND immutable_key = ?`,
+			ws, id, models.RestorableRetiredReasons, immutableKey).
 		Updates(map[string]any{
 			"lifecycle": models.IGALifecycleActive, "retired_reason": "",
 			"display_name": desc.DisplayName, "account_kind": desc.AccountKind,
@@ -292,8 +292,8 @@ func (r *igaGraphRepository) RestorePolicy(
 ) (uuid.UUID, error) {
 	res := tx.Model(&models.IGAPolicy{}).
 		Where(`workspace_id = ? AND id = ? AND lifecycle = 'retired'
-		       AND retired_reason = ? AND immutable_key = ?`,
-			ws, id, models.RetiredUnsupported, immutableKey).
+		       AND retired_reason IN ? AND immutable_key = ?`,
+			ws, id, models.RestorableRetiredReasons, immutableKey).
 		Updates(map[string]any{
 			"lifecycle": models.IGALifecycleActive, "retired_reason": "",
 			"display_name": desc.DisplayName, "version_id": desc.VersionID,
@@ -386,8 +386,8 @@ func (r *igaGraphRepository) UpsertStatement(tx *gorm.DB, e *models.IGAEntitleme
 func (r *igaGraphRepository) RestoreStatement(tx *gorm.DB, ws, id uuid.UUID, immutableKey string, now time.Time) (uuid.UUID, error) {
 	res := tx.Model(&models.IGAEntitlement{}).
 		Where(`workspace_id = ? AND id = ? AND lifecycle = 'retired'
-		       AND retired_reason = ? AND immutable_key = ?`,
-			ws, id, models.RetiredUnsupported, immutableKey).
+		       AND retired_reason IN ? AND immutable_key = ?`,
+			ws, id, models.RestorableRetiredReasons, immutableKey).
 		Updates(map[string]any{"lifecycle": models.IGALifecycleActive, "retired_reason": "", "updated_at": now})
 	if res.Error != nil {
 		return uuid.Nil, res.Error

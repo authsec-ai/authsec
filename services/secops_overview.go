@@ -250,7 +250,7 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 		return nil, err
 	}
 	severities := []string{"high", "medium", "low"}
-	confidences := []string{AgentCaseConfidenceStrong, AgentCaseConfidenceMedium, AgentCaseConfidenceUnrecorded}
+	confidences := []string{AgentCaseConfidenceStrong, AgentCaseConfidenceMedium, AgentCaseConfidenceOperator, AgentCaseConfidenceUnrecorded}
 	bySev, byConf := zeroCounts(severities), zeroCounts(confidences)
 	matrix := map[string]map[string]int64{}
 	for _, s := range severities {

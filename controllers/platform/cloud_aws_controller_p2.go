@@ -588,9 +588,26 @@ func (ctl *CloudAWSController) ListConnectorScanRuns(c *gin.Context) {
 			Key: key, ID: last.ID,
 		})
 	}
+	// trigger_event: the AWS change that started an event-triggered run, from
+	// the audit row its enqueue wrote; null otherwise, or when unreadable.
+	var eventRuns []uuid.UUID
+	for _, rec := range recs {
+		if rec.Run.Trigger == services.CloudScanTriggerEvent {
+			eventRuns = append(eventRuns, rec.Run.ID)
+		}
+	}
+	triggers, terr := services.EventScanTriggers(c.Request.Context(), ctl.db, ws, eventRuns)
+	if terr != nil {
+		log.Printf("[discovery] scan-runs trigger events for %s: %v", id, terr)
+	}
 	items := make([]gin.H, 0, len(recs))
 	for _, rec := range recs {
-		items = append(items, scanRunHistoryItem(rec))
+		item := scanRunHistoryItem(rec)
+		item["trigger_event"] = nil
+		if t, ok := triggers[rec.Run.ID]; ok {
+			item["trigger_event"] = t
+		}
+		items = append(items, item)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

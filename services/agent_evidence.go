@@ -29,8 +29,11 @@ import (
 // What is stored (SPEC-authsec-iga-backend §5.1, SecOps C4): the body is
 // the ONE allowlisted evidence record (agentruntime.EvidenceRecord), built
 // from the normalised event, REDACTED, then hashed -- raw_hash is sha256 over
-// the redacted record's canonical JSON (record_version 2), never over the raw
-// CloudTrail record. Every producer (event stream, CloudTrail poll, trail
+// the redacted record's canonical JSON (record_version 3,
+// agentruntime.CanonicalJSON: an exported or jsonb-reordered body re-hashes
+// to it after CanonicalJSON; version 2 rows keep their Go-encoding hash,
+// agentruntime.VerifyRecordHashVersion), never over the raw CloudTrail
+// record. Every producer (event stream, CloudTrail poll, trail
 // backfill, Azure and Kubernetes collectors) reaches this sink through
 // agentruntime.Dispatch, so all of them store the same record. Never a
 // request or response body, an error message (it can echo input), a secret
@@ -52,7 +55,7 @@ import (
 // Sink name, schema head and 503 code.
 const (
 	AgentEvidenceSinkName              = "agent_evidence"
-	AgentEvidenceSchemaHead            = "170, 270"
+	AgentEvidenceSchemaHead            = "170, 270, 355"
 	GovCodeAgentEvidenceUnavailable    = "agent_evidence_unavailable"
 	agentEvidenceInsertChunk           = 400
 	agentEvidenceBodyString            = 512
@@ -79,7 +82,9 @@ var DefaultEvidenceRetentionDays = map[string]int{
 var agentEvidenceGate = &agentSchemaGate{head: AgentEvidenceSchemaHead, relations: []string{
 	"agent_evidence_event", "agent_evidence_retention", "source_heartbeat", "agent_capability_state",
 	"agent_capability_declaration", "agent_ingest_secret", "agent_trail_backfill"},
-	columns: [][2]string{{"agent_evidence_event", "record_version"}, {"agent_evidence_event", "access_key_id"}}}
+	columns: [][2]string{{"agent_evidence_event", "record_version"}, {"agent_evidence_event", "access_key_id"}},
+	// 355: record_version 3 (the canonical-JSON hash, SecOps N2).
+	checks: [][3]string{{"agent_evidence_event", "agent_evidence_event_typed_len_chk", "ARRAY[1, 2, 3]"}}}
 
 // AgentEvidenceStatus is whether the evidence store and coverage can run
 // (migration 170).

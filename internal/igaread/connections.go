@@ -160,6 +160,17 @@ type ConnectionCondition struct {
 	State      string  `json:"state"`
 	ReasonCode *string `json:"reason_code"`
 	VerifiedAt any     `json:"verified_at"`
+	// Since and ErrorCode are set only while access is lost (AWS,
+	// connections_access.go): when the first run of the unbroken streak of
+	// runs that lost access ended, and the AWS error code that run recorded
+	// (null when it recorded none). Null otherwise.
+	Since     any     `json:"since"`
+	ErrorCode *string `json:"error_code"`
+	// RemovedAt and PurgedAt are when the integration was removed and its
+	// collected data purged (AWS; migration 370). Null when not, or when the
+	// removal predates 370.
+	RemovedAt any `json:"removed_at"`
+	PurgedAt  any `json:"purged_at"`
 }
 
 // ConnectionScan is "the most recent attempt to read it".
@@ -252,11 +263,15 @@ func (r *Reader) ListConnections(ctx context.Context) (any, error) {
 		if err != nil {
 			return err
 		}
+		nodes, err := connReporting(q, now, models.DiscoverySourceK8sNode, connK8sNode)
+		if err != nil {
+			return err
+		}
 		machines, err := connMachines(q, now)
 		if err != nil {
 			return err
 		}
-		out.Connections = append(append(append(append(out.Connections, cloud...), k8s...), machines...), gh...)
+		out.Connections = append(append(append(append(append(out.Connections, cloud...), k8s...), nodes...), machines...), gh...)
 		return nil
 	})
 	if err != nil {
@@ -302,6 +317,10 @@ func reasonOf(code string) *string {
 //	                             unclassified
 //	status active, never verified (verified_at null) -> not_verified
 //	status active, verified   -> connected
+//
+// AWS, before all but revoked: the newest scans could not assume the role
+// or were denied everywhere -> lost, with since and the error code
+// (connections_access.go). Lost retires nothing.
 func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	var connectors []models.CloudConnector
 	if err := q.DB().Where("workspace_id = ? AND provider IN ?", q.WS,
@@ -359,6 +378,10 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	for _, p := range pubs {
 		pubOf[p.ConnectorID] = &Revision{Rev: p.Rev, PublishedAt: p.PublishedAt}
 	}
+	lost, err := connAccessLost(q)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]Connection, 0, len(connectors))
 	for i := range connectors {
@@ -389,6 +412,12 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			conn.Scan = connAWSScan(run)
 			conn.Graph = connAWSGraph(c, run, pubOf[c.ID])
 			conn.Discovery = connAWSDiscovery(run, cov)
+			conn.Connection.RemovedAt, conn.Connection.PurgedAt = TS(c.RevokedAt), TS(c.PurgedAt)
+			if l := lost[c.ID]; l != nil && c.Status != models.CloudConnectorRevoked {
+				reason := l.Reason
+				conn.Connection.State, conn.Connection.ReasonCode = connLost, &reason
+				conn.Connection.Since, conn.Connection.ErrorCode = T(l.Since), l.ErrorCode
+			}
 		case models.CloudProviderAzure:
 			// The scope id is the lowercased tenant id: what the unified
 			// inventory gives every row of the tenant as scope.id
@@ -570,8 +599,8 @@ func connAWSScan(run *pipelineRun) ConnectionScan {
 //	not_published otherwise (never published, or first publication pending)
 //
 // rev and published_at are that newest publication of the connector's own
-// runs. A revoked connector keeps its earlier results in the graph, so it is
-// published when it ever was.
+// runs. A removed connector's objects are retired (D-89), but the revisions
+// that published them stand, so it reads published when it ever was.
 func connAWSGraph(c *models.CloudConnector, run *pipelineRun, pub *Revision) ConnectionGraph {
 	g := ConnectionGraph{State: connGraphNone}
 	if pub != nil {
@@ -731,9 +760,16 @@ const machineReportSeconds int64 = 60
 // connMachines lists the workspace's machines: authsec-cli daemons, each a
 // discovery source of kind vm_sensor named after its host.
 func connMachines(q *Query, now time.Time) ([]Connection, error) {
+	return connReporting(q, now, models.DiscoverySourceVMSensor, connMachine)
+}
+
+// connReporting lists the workspace's sources of one kind that report on
+// their own (no scan, no sweep), each with the agents it has reported.
+func connReporting(q *Query, now time.Time, kind string,
+	build func(*models.DiscoverySource, int64, time.Time) Connection) ([]Connection, error) {
 	var sources []models.DiscoverySource
 	if err := q.DB().Select("id, display_name, enabled, cluster_name, last_heartbeat_at, created_at").
-		Where("workspace_id = ? AND kind = ?", q.WS, models.DiscoverySourceVMSensor).
+		Where("workspace_id = ? AND kind = ?", q.WS, kind).
 		Order("created_at, id").Find(&sources).Error; err != nil {
 		return nil, err
 	}
@@ -758,7 +794,7 @@ func connMachines(q *Query, now time.Time) ([]Connection, error) {
 	}
 	out := make([]Connection, 0, len(sources))
 	for i := range sources {
-		out = append(out, connMachine(&sources[i], agents[sources[i].ID], now))
+		out = append(out, build(&sources[i], agents[sources[i].ID], now))
 	}
 	return out, nil
 }
@@ -788,6 +824,21 @@ func connMachine(s *models.DiscoverySource, agents int64, now time.Time) Connect
 		conn.Discovery = ConnectionDiscovery{Ready: true, AsOf: T(*s.LastHeartbeatAt)}
 	}
 	conn.Scan = scan
+	return conn
+}
+
+// connK8sNode is a cluster's node-process DaemonSet (k8s_node) as a
+// connection: a Kubernetes connection of its own, beside the webhook's, built
+// as a machine is. Every node reads its processes on its own and reports, so
+// its last heartbeat is its "scan"; it has no sweep, no coverage and no graph
+// publication. Revoke removes the source, as for the webhook.
+func connK8sNode(s *models.DiscoverySource, agents int64, now time.Time) Connection {
+	conn := connMachine(s, agents, now)
+	cluster := nameOr(s.ClusterName, s.DisplayName)
+	conn.Provider, conn.ScopeKind = ConnProviderK8s, connScopeCluster
+	conn.NativeID, conn.ScopeID = cluster, cluster
+	conn.Scan.ReportsEverySeconds = nil // the DaemonSet's interval is its own setting
+	conn.Capabilities = connCapabilities[ConnProviderK8s]
 	return conn
 }
 

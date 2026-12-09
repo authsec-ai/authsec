@@ -403,17 +403,18 @@ func TestOffAndRevokedAreNeverServed(t *testing.T) {
 	t.Logf("off and revoked: never served")
 }
 
-// The interval limits: only daily and weekly are offered, and the database
-// refuses anything outside its own range as a second line of defence.
+// The interval limits: only every 6 hours, daily and weekly are offered, and
+// the database refuses anything outside its own range as a second line of
+// defence.
 func TestIntervalLimits(t *testing.T) {
 	f := newFixture(t)
-	for _, bad := range []int{5, 60, 359, 360, 720, 2880, 10081} {
+	for _, bad := range []int{5, 60, 359, 720, 2880, 10081} {
 		bad := bad
 		if _, _, err := f.sched.Put(context.Background(), f.ws, f.id, true, &bad, "test"); err == nil {
-			t.Fatalf("Put accepted interval %d; only daily (1440) and weekly (10080) are offered", bad)
+			t.Fatalf("Put accepted interval %d; only 6-hourly (360), daily (1440) and weekly (10080) are offered", bad)
 		}
 	}
-	for _, good := range []int{1440, 10080} {
+	for _, good := range []int{360, 1440, 10080} {
 		good := good
 		if _, _, err := f.sched.Put(context.Background(), f.ws, f.id, true, &good, "test"); err != nil {
 			t.Fatalf("Put refused interval %d: %v", good, err)

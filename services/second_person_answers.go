@@ -91,6 +91,17 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 		"The exposure was not accepted: accepting it needs a second person's approval."},
 	{"POST", igaV1 + "/remediations/:id/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
 		"The fix was not applied: applying it needs a second person's approval."},
+	// SecOps F1: deleting an old key always waits for a second person; a
+	// leaked key's rotation is a remediation apply.
+	{"POST", igaV1 + "/remediations/:id/old-key/delete", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The old key was not deleted: deleting it needs a second person's approval."},
+	{"POST", arV1 + "/leaked-keys/:id/rotate/apply", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The new key was not issued: applying the rotation needs a second person's approval."},
+	{"POST", arV1 + "/leaked-keys/:id/delete-old-key", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The old key was not deleted: deleting it needs a second person's approval."},
+	// SecOps N1: expiring a workspace indicator entry early.
+	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
+		"The indicator entry was not expired: expiring it needs a second person's approval."},
 }
 
 // SecondPersonRoute returns a route's entry (gin's full path).
