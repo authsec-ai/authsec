@@ -1,4 +1,4 @@
--- 370_discovery_source_k8s_node.sql
+-- 380_discovery_source_k8s_node.sql
 --
 -- The k8s_node discovery source kind: the iga-agent's node-process DaemonSet
 -- (iga-agent 0.7.0, nodeProcess.enabled) reports each AI agent PROCESS that

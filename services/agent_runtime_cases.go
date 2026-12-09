@@ -1199,6 +1199,12 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 		return nil, err
 	}
 	v.Attribution = agentCaseAttributionOf(v.Alerts)
+	if !forExport {
+		// Each identity's lifecycle now (deleted since?), never stored on the case.
+		if err := agentCaseSubjectLifecycle(tx, ws, v.Attribution.Identities); err != nil {
+			return nil, err
+		}
+	}
 	if v.Suggestions, err = readAgentCaseSuggestions(tx, ws, id, ""); err != nil {
 		return nil, err
 	}

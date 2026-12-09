@@ -64,6 +64,9 @@ type CloudConnectorRepository interface {
 	// says "we can no longer read this account", not "what we already found is
 	// gone" -- the same distinction status='error' already makes, and the reason
 	// hydra_reconciler.go revokes rather than deletes elsewhere in this codebase.
+	// For AWS the removal then archives that data out of the screens
+	// (services.ArchiveAWSIntegration) and a separate purge deletes it
+	// (services.PurgeAWSIntegration). revoked_at records the FIRST revoke.
 	//
 	// The purge is the CALLER's job, not this method's: the repository has no
 	// secrets client, and doing it here would put a network call inside a
@@ -112,7 +115,11 @@ func (r *cloudConnectorRepository) Upsert(c *models.CloudConnector) (*models.Clo
 		"verified_at":     c.VerifiedAt,
 		"last_error":      c.LastError,
 		"last_error_code": c.LastErrorCode,
-		"updated_at":      time.Now(),
+		// A re-onboard makes the integration live again: it is no longer
+		// removed, and what it collects from now on is not purged.
+		"revoked_at": c.RevokedAt,
+		"purged_at":  c.PurgedAt,
+		"updated_at": time.Now(),
 	}
 
 	err := r.db.Clauses(
@@ -227,6 +234,7 @@ func (r *cloudConnectorRepository) Revoke(workspaceID, id uuid.UUID) (string, er
 		Updates(map[string]interface{}{
 			"status":     models.CloudConnectorRevoked,
 			"auth_ref":   "",
+			"revoked_at": gorm.Expr("COALESCE(revoked_at, now())"),
 			"updated_at": time.Now(),
 		}).Error
 	if err != nil {

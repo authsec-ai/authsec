@@ -106,6 +106,13 @@ type CloudConnector struct {
 	// when the failure did not match a known sentinel. See ClassifyConnectorError.
 	LastErrorCode string `json:"last_error_code" gorm:"not null;default:''"`
 
+	// RevokedAt is when the integration was removed (migration 370); nil
+	// while active, and on a connector removed before 370 recorded it.
+	// PurgedAt is when its collected data was purged (nil: not purged). A
+	// re-onboard clears both.
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	PurgedAt  *time.Time `json:"purged_at,omitempty"`
+
 	CreatedBy string    `json:"created_by" gorm:"not null;default:''"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

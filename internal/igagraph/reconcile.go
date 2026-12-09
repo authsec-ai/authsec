@@ -381,7 +381,21 @@ func (rc *Reconciler) retireUnsupported(tx *gorm.DB, snap *Snapshot, events *Eve
 		}
 		retiredBy[class] = ids
 	}
+	return cascadeRetired(tx, ws, retiredBy, now)
+}
 
+// cascadeRetired ends what depends on the objects just retired (by class), in
+// the caller's transaction, with the table in retireUnsupported's comment:
+// an identity's relationships, assignments and grants, a workload's
+// execution edges, a policy's assignments and their grants, a statement's
+// grants and live revision; and a person's association with a retired
+// identity or workload is suspended, a derived one re-derived. Shared by the
+// reconciler and RetireConnector (an integration removed).
+func cascadeRetired(tx *gorm.DB, ws uuid.UUID, retiredBy map[string][]uuid.UUID, now time.Time) error {
+	ctx, q, err := txTenant(tx, ws)
+	if err != nil {
+		return err
+	}
 	end := map[string]any{"state": models.RelEnded, "valid_to": now}
 	endWith := func(reason string) map[string]any {
 		m := map[string]any{"ended_reason": reason}

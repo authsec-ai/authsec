@@ -874,6 +874,9 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 				p.WorkspaceID, p.ConnectorID, len(newEvents), derr)
 			return res, ErrAgentEventDispatch
 		}
+		// A change to what a scan inventories asks for a scan of the
+		// connector (cloud_aws_event_rescan.go); it never blocks the delivery.
+		requestEventScan(p.WorkspaceID, p.ConnectorID, newEvents)
 	}
 	if len(newIDs) > 0 {
 		s.markDispatched(p, newIDs)

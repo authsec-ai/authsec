@@ -1,6 +1,6 @@
 package integration
 
-// The k8s_node discovery source (migration 370): the iga-agent's node-process
+// The k8s_node discovery source (migration 380): the iga-agent's node-process
 // DaemonSet reports agent PROCESSES under its own connector, beside the
 // cluster's webhook connector. The two never overwrite, retire or speak for
 // each other, and neither crosses workspaces.

@@ -97,6 +97,7 @@ services/workspace_member_directory.go
 services/workspace_permission_check.go
 repository/cloud_scan_schedule_repository.go
 services/cloud_aws_scan_schedule.go
+services/cloud_aws_event_rescan.go
 controllers/platform/cloud_azure_controller.go
 internal/azuregraph/project.go
 internal/azuregraph/reconcile.go
@@ -245,3 +246,4 @@ services/step_retry.go
 services/operation_reservation_worker.go
 services/operation_reconcilers.go
 services/agent_remediation_retry.go
+services/integration_lifecycle.go

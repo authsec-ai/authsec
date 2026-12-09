@@ -286,6 +286,13 @@ type agentCaseCloseSpec struct {
 	duplicateOf *uuid.UUID
 	// emptied: the system closes a case left without alerts (L4-6).
 	emptied bool
+	// system: the system closes the case (outcome integration_removed, an AWS
+	// integration removed; integration_lifecycle.go): closed_by stays NULL and
+	// no classification is recorded. alertActor is the person whose removal
+	// caused it, named on the alerts the close resolves (an alert transition
+	// always names a person).
+	system     bool
+	alertActor *uuid.UUID
 }
 
 // closeAgentCaseTx closes open case c of ws by the rule above (the case
@@ -293,7 +300,11 @@ type agentCaseCloseSpec struct {
 // case_has_pending (nothing changed).
 func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseCloseSpec, act agentCaseActor, now time.Time) (AgentCaseCloseChanges, error) {
 	ch := AgentCaseCloseChanges{AlertIDs: []uuid.UUID{}, AskIDs: []uuid.UUID{}, AlertOutcome: AgentCaseAlertOutcome(spec.outcome)}
-	if act.user == nil {
+	alertActor := act.user
+	if spec.system {
+		alertActor = spec.alertActor
+	}
+	if alertActor == nil || (act.user == nil && !spec.system) {
 		return ch, errors.New("a case is closed by a person")
 	}
 	pending, err := readAgentCasePending(tx, ws, c.ID, now)
@@ -325,7 +336,7 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 			return ch, err
 		}
 		for _, aid := range open {
-			if _, err := transitionAgentAlertTx(tx, ws, aid, *act.user, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
+			if _, err := transitionAgentAlertTx(tx, ws, aid, *alertActor, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
 				map[string]any{"case_id": c.ID, "via": agentCaseCloseVia}); err != nil {
 				return ch, err
 			}
@@ -368,7 +379,14 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 	if err := pinAgentCaseEvidenceNow(tx, ws, c.ID, act.by, now); err != nil {
 		return ch, err
 	}
-	if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
+	if act.user == nil {
+		// A system close (migration 370): no person closed it, and nothing
+		// about the case was classified.
+		if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = NULL, closed_at = ?, close_reason = ?, updated_at = ?
+		                    WHERE workspace_id = ? AND id = ?`, spec.outcome, now, spec.reason, now, ws, c.ID).Error; err != nil {
+			return ch, err
+		}
+	} else if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
 	                          classified_at = COALESCE(classified_at, ?), classified_by = COALESCE(classified_by, ?), updated_at = ?
 	                    WHERE workspace_id = ? AND id = ?`,
 		spec.outcome, *act.user, now, spec.reason, now, *act.user, now, ws, c.ID).Error; err != nil {

@@ -68,6 +68,10 @@ const (
 	ExposureOpen     = "open"
 	ExposureFixed    = "fixed"
 	ExposureAccepted = "accepted"
+	// ExposureClosed left the open list without being fixed (migration 370):
+	// its integration was removed (status_reason says so). Fixed keeps
+	// meaning fixed. Observed again by a live integration, it reopens.
+	ExposureClosed = "closed"
 )
 
 // Exposure thresholds.
@@ -88,6 +92,7 @@ const (
 	GovEventExposureAcceptAsked = "exposure.accept_requested"
 	GovEventExposureAccepted    = "exposure.accepted"
 	GovEventExposureReopened    = "exposure.reopened"
+	GovEventExposureClosed      = "exposure.closed"
 )
 
 func init() {
@@ -97,6 +102,7 @@ func init() {
 		GovEventKind{GovEventExposureAcceptAsked, GovCatExposure, GovObjExposure, "Accepting an exposure (tier 3) waits for a second person with governance:approve."},
 		GovEventKind{GovEventExposureAccepted, GovCatExposure, GovObjExposure, "An exposure was accepted by a second person (or break-glass by the only approver)."},
 		GovEventKind{GovEventExposureReopened, GovCatExposure, GovObjExposure, "An accepted exposure was reopened (by a person, or its acceptance expired)."},
+		GovEventKind{GovEventExposureClosed, GovCatExposure, GovObjExposure, "An exposure left the open list unfixed: the integration that observed it was removed."},
 	)
 	registerPendingChangeKind(PendingChangeKindExpAcc, applyExposureAccept)
 }
@@ -247,8 +253,8 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	if f.Severity != "" && !oneOf(f.Severity, exposureSeverities) {
 		return nil, GovBadParam("severity", "severity must be one of critical, high, medium, low.")
 	}
-	if f.Status != "" && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted}) {
-		return nil, GovBadParam("status", "status must be open, fixed or accepted.")
+	if f.Status != "" && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted, ExposureClosed}) {
+		return nil, GovBadParam("status", "status must be open, fixed, accepted or closed.")
 	}
 	if f.Account != "" && (len(f.Account) > 64 || strings.ContainsAny(f.Account, " %_")) {
 		return nil, GovBadParam("account", "account must be an AWS account id.")
@@ -347,10 +353,20 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 			return err
 		}
 		res.Notes = notes
+		removed, err := removedIntegrations(tx, ws)
+		if err != nil {
+			return err
+		}
 		seen := map[string][]string{}
 		var unread []string
 		for _, f := range found {
 			seen[f.Kind] = append(seen[f.Kind], f.Fingerprint)
+			// A removed integration's inventory is not current evidence: what
+			// it last read neither opens nor reopens an exposure (its own were
+			// closed when it was removed), and is never taken as fixed.
+			if f.ConnectorID != nil && removed[*f.ConnectorID] {
+				continue
+			}
 			if f.Undetermined {
 				// Could not read (N3-4): kept as it is, never fixed on a guess.
 				unread = append(unread, f.Name+" ("+f.Why+")")
@@ -462,7 +478,7 @@ func upsertExposure(tx *gorm.DB, ws uuid.UUID, f exposureFinding, now time.Time)
 		return true, false, id, err
 	}
 	id = prior[0].ID
-	reopened = prior[0].Status == ExposureFixed
+	reopened = prior[0].Status == ExposureFixed || prior[0].Status == ExposureClosed
 	set := `connector_id = ?, severity = ?, account_id = ?, region = ?, resource_type = ?, resource_ref = ?, resource_name = ?,
 	    title = ?, why = ?, evidence = ?::jsonb, reaches = ?::jsonb, fix = ?::jsonb, last_seen_at = ?, updated_at = now()`
 	if reopened {

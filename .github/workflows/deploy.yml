@@ -78,6 +78,11 @@ jobs:
         run: ./scripts/ci-migration-check.sh
       - name: IGA isolation
         run: ./scripts/ci-iga-isolation-check.sh
+      # A template changed in code must be published before the build that
+      # links customers to it goes out (the enforcement v2 file drifted for a
+      # month). Read-only; it prints the upload command on failure.
+      - name: Published CloudFormation templates match the build
+        run: ./scripts/check-published-templates.sh
       - name: Unit tests
         run: go test -short ./tests/unit/ ./internal/... ./models/...
 

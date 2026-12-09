@@ -346,6 +346,9 @@ func main() {
 			// connection starts off). It only queues work, the worker above runs
 			// it, and it needs no environment switch.
 			go services.NewAWSScanScheduler(config.DB).Run(context.Background())
+			// A successful CloudTrail change on the live stream to what a scan
+			// inventories queues a debounced scan of its connector.
+			services.InstallEventRescan(config.DB)
 
 			// SecOps W1: trail-bucket backfills (asked for, and the windows a
 			// silent event stream missed), read with the connector's role.

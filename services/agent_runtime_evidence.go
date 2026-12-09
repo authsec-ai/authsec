@@ -336,7 +336,7 @@ func upsertRootFinding(tx *gorm.DB, w modelCallWrite, now time.Time) error {
 		      'last_call_at', CASE WHEN agent_finding.state = 'resolved' THEN excluded.evidence->'last_call_at'
 		          ELSE to_jsonb(GREATEST((agent_finding.evidence->>'last_call_at')::timestamptz,
 		                                 (excluded.evidence->>'last_call_at')::timestamptz)) END),
-		  state = 'open', resolved_at = NULL,
+		  state = 'open', resolved_at = NULL, resolved_reason = NULL,
 		  last_seen = GREATEST(agent_finding.last_seen, excluded.last_seen), updated_at = excluded.updated_at`,
 		w.WorkspaceID, w.ConnectorID, FindingHumanCredentials, rootFindingKey(w.ConnectorID),
 		string(subj), string(ev), last, last, now, now, r.Calls, r.Denied, r.Errors).Error
