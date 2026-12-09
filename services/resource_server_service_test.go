@@ -41,6 +41,7 @@ func newRSServiceTestDB(t *testing.T) *gorm.DB {
 			-- real schema has it (001_bootstrap.sql), only this hand-rolled
 			-- sqlite fixture was out of date.
 			managed                     NUMERIC NOT NULL DEFAULT 0,
+			is_sandbox                  NUMERIC NOT NULL DEFAULT 0,
 			state                       TEXT NOT NULL,
 			setup_completed_at          DATETIME,
 			setup_completed_by          TEXT,

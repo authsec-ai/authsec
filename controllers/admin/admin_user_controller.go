@@ -961,7 +961,7 @@ func listWorkspaceEndUsers(db *gorm.DB, clientID *uuid.UUID, provider string) ([
 	}
 	q := db.Table("users").
 		Select("id, email, name, client_id, provider, active, created_at, updated_at").
-		Where("deleted_at IS NULL")
+		Where("deleted_at IS NULL AND NOT is_sandbox") // Playground people show on the Playground only
 	if clientID != nil {
 		q = q.Where("client_id = ?", *clientID)
 	}

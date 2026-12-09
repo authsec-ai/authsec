@@ -101,6 +101,12 @@ type Config struct {
 	// Requires XAA_NATIVE_SEALER. token-exchange is only advertised in AS
 	// metadata when this flag is on.
 	XAAIssuance bool
+	// PlaygroundEnabled (default off) gives every workspace a sandbox
+	// Playground: a hosted Notes MCP server, two test people and a built-in
+	// agent that walks the ID-JAG flow (services/playground_service.go). Off,
+	// every Playground route returns 404 and sign-up creates nothing. The
+	// agent run needs XAA_NATIVE_SEALER, XAA_ISSUANCE and XAA_REDEMPTION.
+	PlaygroundEnabled bool
 	// EnableEmbeddedSpire (default off) mounts the embedded SPIRE control
 	// plane: the /authsec/spire headless routes and the /authsec/spiresvc
 	// identity service. It is workspace-scoped (AS-081): its spire_* tables
@@ -401,6 +407,7 @@ func LoadConfig() *Config {
 		XAADPOP:                 getEnvBool("XAA_DPOP", false),
 		XAACiba:                 getEnvBool("XAA_CIBA", false),
 		XAAIssuance:             getEnvBool("XAA_ISSUANCE", false),
+		PlaygroundEnabled:       getEnvBool("PLAYGROUND_ENABLED", false),
 		EnableEmbeddedSpire:     getEnvBool("ENABLE_EMBEDDED_SPIRE", false),
 		PolicyEngineMode:        getEnv("POLICY_ENGINE_MODE", "enforce"), // deny policies block (AS-035); "shadow"/"off" only for diagnosis
 		OktaDomain:              oktaDomain,

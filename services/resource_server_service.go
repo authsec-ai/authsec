@@ -452,7 +452,7 @@ func checkResourceURIAvailable(db *gorm.DB, ws uuid.UUID, uri string, exclude *u
 
 func (s *ResourceServerService) ListByTenant(workspaceID string) ([]models.ResourceServer, error) {
 	var servers []models.ResourceServer
-	if err := s.db.Where("workspace_id = ? AND active = true", workspaceID).Find(&servers).Error; err != nil {
+	if err := s.db.Where("workspace_id = ? AND active = true AND NOT is_sandbox", workspaceID).Find(&servers).Error; err != nil {
 		return nil, err
 	}
 	return servers, nil
@@ -467,7 +467,7 @@ func (s *ResourceServerService) ListByTenant(workspaceID string) ([]models.Resou
 func (s *ResourceServerService) ListByWorkspace(workspaceID string, applicationType string) ([]models.ResourceServer, error) {
 	var servers []models.ResourceServer
 	q := s.db.Where(
-		"(workspace_id = ? OR (workspace_id IS NULL AND workspace_id = ?)) AND active = true",
+		"(workspace_id = ? OR (workspace_id IS NULL AND workspace_id = ?)) AND active = true AND NOT is_sandbox",
 		workspaceID, workspaceID,
 	)
 	if applicationType != "" {

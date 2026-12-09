@@ -570,6 +570,34 @@ func SetupRoutes(
 			agents.POST("", applicationsController.RegisterAgent)
 		}
 
+		// Playground (PLAYGROUND_ENABLED): the console's sandbox page. Every
+		// route 404s while the flag is off. The callback is the built-in
+		// agent's OAuth redirect: public, bound to its run by state + PKCE.
+		playgroundCtl := platformCtrl.NewPlaygroundController(config.DB)
+		authsec.GET("/playground/callback", playgroundCtl.Callback)
+		playground := authsec.Group("/playground")
+		playground.Use(
+			middlewares.AuthMiddleware(),
+			middlewares.RequireWorkspaceRole("owner", "admin"),
+			middlewares.ValidateWorkspaceFromToken(),
+		)
+		{
+			playground.GET("", playgroundCtl.State)
+			playground.POST("/reset", playgroundCtl.Reset)
+			playground.PUT("/people/:person/role", playgroundCtl.SetRole)
+			playground.PUT("/tools/:tool/scope", playgroundCtl.SetToolScope)
+			playground.PUT("/agent-access", playgroundCtl.SetAgentAccess)
+			playground.POST("/agents/:client_id/approve", playgroundCtl.ApproveAgent)
+			playground.DELETE("/agents/:client_id", playgroundCtl.RemoveAgent)
+			playground.GET("/activity", playgroundCtl.Activity)
+			playground.POST("/runs", playgroundCtl.StartRun)
+			playground.GET("/runs/:id", playgroundCtl.GetRun)
+			playground.POST("/runs/:id/id-jag", playgroundCtl.IDJAG)
+			playground.POST("/runs/:id/token", playgroundCtl.Token)
+			playground.POST("/runs/:id/call", playgroundCtl.CallTool)
+			playground.POST("/runs/:id/revoke", playgroundCtl.RevokeRun)
+		}
+
 		// v1 IAM cockpit aggregate/read-model aliases. These routes expose the
 		// product vocabulary used by the AI/MCP access-control UI while reusing
 		// the existing scope matrix, bindings, and runtime resolver backends.
@@ -2095,6 +2123,15 @@ func SetupRoutes(
 			brokerMCP.GET("/tools", connectorBroker.MCPListTools)
 			brokerMCP.POST("/call", connectorBroker.MCPCallTool)
 		}
+
+		// Playground Notes server — an MCP server hosted by AuthSec. Like the
+		// broker it checks the bearer token itself (no auth middleware).
+		playgroundMCP := platformCtrl.NewPlaygroundMCPController(config.DB)
+		r.POST("/playground/:workspace_id/notes/mcp", playgroundMCP.Serve)
+		r.GET("/playground/:workspace_id/notes/mcp", playgroundMCP.MethodNotAllowed)
+		r.DELETE("/playground/:workspace_id/notes/mcp", playgroundMCP.MethodNotAllowed)
+		r.GET("/playground/:workspace_id/notes/.well-known/oauth-protected-resource", playgroundMCP.Metadata)
+		r.GET("/.well-known/oauth-protected-resource/playground/:workspace_id/notes/mcp", playgroundMCP.Metadata)
 
 		// Legacy login/register endpoints
 		uflow.POST("/register/verify", userController.VerifyOTPAndCompleteRegistration)
