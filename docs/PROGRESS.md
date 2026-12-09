@@ -4,6 +4,31 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-09 — k8s_node discovery source (iga-agent node-process DaemonSet)
+
+Branch `feat/k8s-node-source` from `authsec-staging` @ 8dfcb9c0. Local only, nothing pushed. Companion: iga-agent `feat/node-process` (0.7.0, `nodeProcess.enabled`).
+
+- **Why a new kind.** The iga-agent's DaemonSet reports agent PROCESSES that agent-detector sees running on a node. Under `k8s_webhook` its rows would collide with the webhook's on `(workspace_id, source, fingerprint)` (metadata replaced whole) and the webhook's complete resync manifest would retire every node sighting in the namespaces it swept (`MarkAbsent` scopes by cluster and namespace, not by node).
+- **Migration 370** (`370_discovery_source_k8s_node.sql`, block "k8s node-process source (370-374)" at the end of `001_bootstrap.sql`): widens `discovery_sources_kind_chk` and `discovered_agents_source_chk`. No table, column or data change.
+- **Code:**
+  - `models.DiscoverySourceK8sNode`;
+  - `ReconcileManifest` refuses k8s_node (a node cannot vouch for absence);
+  - a sighting naming a connector must match its kind whenever either side is k8s_node (`checkNodeSourceKind`);
+  - `RegisterAgent` under an actuation credential also checks the kind;
+  - the RBAC snapshot's cluster-name fallback (`resolveSource`) takes the webhook's connector only;
+  - actuation is refused on a k8s_node connector (`ErrNodeSourceNoActuation`, both enable paths), and `EnforceQuarantine` explains that a node-seen agent is enforced through the webhook connector;
+  - Connections lists each k8s_node source as provider `k8s`, scope cluster, built like a machine (heartbeat = scan; no sweep, coverage or graph). Revoke removes it.
+- **Checks** (scratch Postgres 16 `authsec-pg` 127.0.0.1:55432):
+  - `go build ./...`, `go vet` on the touched packages; ratchet 70 (baseline 72); IGA isolation passes.
+  - Schema parity: fresh bootstrap (176 applied) == a 365-era database upgraded by this branch (1 applied).
+  - New tests: `TestK8sNodeSource` (integration: two channels, no overwrite, kind mismatch 400, manifest refusal, the webhook manifest leaves node rows, no actuation, cross-workspace), `TestConnK8sNode`, `TestCheckNodeSourceKind`.
+  - Bootstrap parity (`scripts/bootstrap-parity-check.sh`, `BASE_REF=8dfcb9c0`): a == b == c == c2, schema and data.
+  - Full `tests/integration` package on the fresh database (`-p 1`, 553 s): all pass except `TestAgentLiveDiscovery` (an extra R-MODEL-THEN-ACT alert beside D1) and `TestAgentRuntimePossibleAIWorkloadFromConfigHints` (a possible AI workload raised "Read a secret"). Both fail identically on `authsec-staging` against a staging-migrated database (pre-existing).
+  - `routes` (`TestA4WriteRecoveryCoversEveryIGAWrite`, `POST /api/iga/v1/operations`), `controllers/admin` and `controllers/shared` fail identically on `authsec-staging` (pre-existing).
+- **Open:** AS-228.
+
+---
+
 ## 2026-12-01 — PR #114 review fixes, next-PR branch (F1-F4)
 
 Branch `secops/next-pr114-fixes` (worktree `wt/next-merge`) from `origin/authsec-staging` @ e85212bc (PR #114 merged as 4acd98f8, then #115/#116; highest staging migration 301). Local only, nothing pushed. The land-first branch (`secops/land-pr114-fixes`, L1-L4) is merged in later, so the next PR sits on top of it.

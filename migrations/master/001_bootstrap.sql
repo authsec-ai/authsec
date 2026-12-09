@@ -18464,3 +18464,15 @@ CREATE INDEX IF NOT EXISTS idx_iga_operation_deadline
 -- 403 operation_not_yours: a key held by another actor of the workspace.
 CREATE INDEX IF NOT EXISTS idx_iga_operation_ws_key
     ON public.iga_operation (workspace_id, idempotency_key);
+
+-- ============================================================================
+-- k8s node-process source (370-374)
+-- ============================================================================
+-- 370: the k8s_node discovery source kind (iga-agent node-process DaemonSet).
+ALTER TABLE public.discovery_sources DROP CONSTRAINT IF EXISTS discovery_sources_kind_chk;
+ALTER TABLE public.discovery_sources ADD CONSTRAINT discovery_sources_kind_chk CHECK (
+    kind IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));
+
+ALTER TABLE public.discovered_agents DROP CONSTRAINT IF EXISTS discovered_agents_source_chk;
+ALTER TABLE public.discovered_agents ADD CONSTRAINT discovered_agents_source_chk CHECK (
+    source IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));
