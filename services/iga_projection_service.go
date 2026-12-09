@@ -415,13 +415,16 @@ func (s *ProjectionService) RunOnce(ctx context.Context) (bool, error) {
 
 // completeAndInfer completes the job and, once it has, runs agent-runtime
 // inference for the connector it projected: the graph (iga_workload) it reads
-// is this run's only now. It never fails or panics the projection
-// (RunAgentInferenceAfterScan logs); a job that did not complete runs nothing.
+// is this run's only now. Then the connector's open cases whose identities a
+// complete scan found deleted close themselves (agent_case_auto_close.go;
+// nothing unless this run is complete). Neither fails or panics the
+// projection (both log); a job that did not complete runs nothing.
 func (s *ProjectionService) completeAndInfer(ctx context.Context, job *models.IGAProjectionJob, barrierVersion int64) error {
 	if err := s.completeAndRelease(ctx, job, barrierVersion); err != nil {
 		return err
 	}
 	RunAgentInferenceAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
+	CloseCasesWithDeletedSubjectsAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID, job.ScanRunID)
 	return nil
 }
 
