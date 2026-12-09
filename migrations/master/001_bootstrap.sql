@@ -18534,3 +18534,15 @@ BEGIN
                             'orphaned_machine_identity', 'user_key_in_workload'));
     END IF;
 END $$;
+
+-- ============================================================================
+-- k8s node-process source (380-384)
+-- ============================================================================
+-- 380: the k8s_node discovery source kind (iga-agent node-process DaemonSet).
+ALTER TABLE public.discovery_sources DROP CONSTRAINT IF EXISTS discovery_sources_kind_chk;
+ALTER TABLE public.discovery_sources ADD CONSTRAINT discovery_sources_kind_chk CHECK (
+    kind IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));
+
+ALTER TABLE public.discovered_agents DROP CONSTRAINT IF EXISTS discovered_agents_source_chk;
+ALTER TABLE public.discovered_agents ADD CONSTRAINT discovered_agents_source_chk CHECK (
+    source IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));

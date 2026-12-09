@@ -8,9 +8,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// Discovery connector kinds — the channel a sighting came from. k8s_webhook and
-// repo_scan are the active channels; the rest are designed but deferred and need
-// no schema change to enable.
+// Discovery connector kinds — the channel a sighting came from. k8s_webhook,
+// k8s_node, vm_sensor and repo_scan are the active channels; the rest are
+// designed but deferred and need no schema change to enable.
 const (
 	DiscoverySourceK8sWebhook = "k8s_webhook"
 	DiscoverySourceAWS        = "aws"
@@ -18,6 +18,14 @@ const (
 	DiscoverySourceGCP        = "gcp"
 	DiscoverySourceVMSensor   = "vm_sensor"
 	DiscoverySourceRepoScan   = "repo_scan"
+	// DiscoverySourceK8sNode is the iga-agent's node-process DaemonSet: an AI
+	// agent process seen RUNNING on a node (agent-detector), in a pod or on the
+	// node itself. Its own connector per cluster (instance k8s-node:<cluster>)
+	// and its own fingerprints, so it never overwrites or retires a
+	// k8s_webhook row. It sends no resync manifests: each node sees only its
+	// own processes, so no node can vouch for absence (ReconcileManifest
+	// refuses them).
+	DiscoverySourceK8sNode = "k8s_node"
 )
 
 // Evidence modes. These are not confidence levels and not a ranking; they are
@@ -160,6 +168,7 @@ func ValidDiscoverySourceKinds() []string {
 	return []string{
 		DiscoverySourceK8sWebhook, DiscoverySourceAWS, DiscoverySourceAzure,
 		DiscoverySourceGCP, DiscoverySourceVMSensor, DiscoverySourceRepoScan,
+		DiscoverySourceK8sNode,
 	}
 }
 
