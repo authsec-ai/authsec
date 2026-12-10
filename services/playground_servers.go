@@ -103,14 +103,12 @@ func (s *PlaygroundService) Servers(ctx context.Context, pg *models.Playground) 
 	}
 	// The sample servers first, in their own order.
 	rank := func(rs models.ResourceServer) int {
-		if PlaygroundExampleEnabled() {
-			for i, a := range playgroundSamples {
-				if a.resourceURI(pg.WorkspaceID) == rs.ResourceURI {
-					return i
-				}
+		for i, a := range PlaygroundSamples {
+			if a.ResourceURI(pg.WorkspaceID) == rs.ResourceURI {
+				return i
 			}
 		}
-		return len(playgroundSamples)
+		return len(PlaygroundSamples)
 	}
 	sort.SliceStable(others, func(i, j int) bool { return rank(others[i]) < rank(others[j]) })
 	// The built-in Notes server only stands in while the real sample Notes

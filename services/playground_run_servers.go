@@ -374,18 +374,21 @@ func (s *PlaygroundRunService) mcpPost(ctx context.Context, pg *models.Playgroun
 	var req *http.Request
 	var err error
 	client := s.http
-	if rs.ID == pg.NotesRSID {
+	target := mcpURL(rs)
+	base := strings.TrimRight(config.AppConfig.OAuthBaseURL(), "/")
+	switch {
+	case rs.ID == pg.NotesRSID:
 		req, err = newSelfRequest(ctx, fmt.Sprintf("/playground/%s/notes/mcp", pg.WorkspaceID), bytes.NewReader(body))
-	} else {
-		target := mcpURL(rs)
+	case isPlaygroundSampleURI(pg.WorkspaceID, rs.ResourceURI) && strings.HasPrefix(target, base+"/"):
+		// The sample servers are served by AuthSec itself.
+		req, err = newSelfRequest(ctx, strings.TrimPrefix(target, base), bytes.NewReader(body))
+	default:
 		u, perr := url.Parse(target)
 		if perr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return nil, fmt.Errorf("the server's MCP address %q isn't a web address", target)
 		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
-		if !isPlaygroundExampleHost(target) {
-			client = s.mcpHTTP()
-		}
+		client = s.mcpHTTP()
 	}
 	if err != nil {
 		return nil, err

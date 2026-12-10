@@ -79,3 +79,17 @@ type PlaygroundRun struct {
 }
 
 func (PlaygroundRun) TableName() string { return "playground_runs" }
+
+// PlaygroundSampleItem is a note or a task held by one of the Playground's
+// sample MCP servers (migration 400).
+type PlaygroundSampleItem struct {
+	ID          uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
+	WorkspaceID uuid.UUID `json:"-" gorm:"type:uuid;not null"`
+	App         string    `json:"-" gorm:"not null"`
+	Title       string    `json:"title" gorm:"not null"`
+	Body        string    `json:"body,omitempty" gorm:"not null;default:''"`
+	Done        bool      `json:"done" gorm:"not null;default:false"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+func (PlaygroundSampleItem) TableName() string { return "playground_sample_items" }

@@ -22,7 +22,3 @@ NUL
 
 # Agent instructions are private to each developer: never committed.
 AGENTS.md
-
-# The Playground sample MCP server's tenants (introspection secrets).
-deploy/dev/.sample-mcp.json
-*.sample-mcp.json.tmp

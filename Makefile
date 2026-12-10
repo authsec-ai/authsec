@@ -1,7 +1,7 @@
 # Developer entry points. CI runs the same commands (.github/workflows/go-ci.yml).
 COMPOSE := docker compose -f deploy/dev/docker-compose.yml
 
-.PHONY: build vet test test-integration fmt-check dev-up dev-down run run-sample-mcp tenant-exempt
+.PHONY: build vet test test-integration fmt-check dev-up dev-down run tenant-exempt
 
 build:
 	go build ./...
@@ -35,7 +35,3 @@ dev-down:
 
 run:
 	set -a && . deploy/dev/dev.env && set +a && go run ./cmd
-
-# The Playground's sample MCP server, next to `make run` (see deploy/playground-example-mcp).
-run-sample-mcp:
-	ADMIN_KEY=dev-playground-sample-mcp-key DATA_FILE=deploy/dev/.sample-mcp.json go run ./cmd/playground-example-mcp

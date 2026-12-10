@@ -174,12 +174,6 @@ type Config struct {
 	PlaygroundAIAPIKey  string
 	PlaygroundAIModel   string
 
-	// Playground sample MCP server (cmd/playground-example-mcp): its address
-	// and the shared key AuthSec registers workspaces with. Off while either
-	// is empty.
-	PlaygroundExampleMCPURL      string
-	PlaygroundExampleMCPAdminKey string
-
 	// SDK behavior flags
 	SDKAlwaysExposeProtectedTools bool   // default true
 	SDKHideUnauthorizedTools      bool   // default false
@@ -359,8 +353,6 @@ func LoadConfig() *Config {
 	playgroundAIKey := getEnv("PLAYGROUND_AI_API_KEY", getEnv("NVIDIA_API_KEY", ""))
 	playgroundAIBaseURL := strings.TrimRight(getEnv("PLAYGROUND_AI_BASE_URL", "https://integrate.api.nvidia.com/v1"), "/")
 	playgroundAIModel := getEnv("PLAYGROUND_AI_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
-	playgroundExampleMCPURL := strings.TrimRight(getEnv("PLAYGROUND_EXAMPLE_MCP_URL", ""), "/")
-	playgroundExampleMCPAdminKey := getEnv("PLAYGROUND_EXAMPLE_MCP_ADMIN_KEY", "")
 
 	// SDK behavior flags
 	sdkAlwaysExposeProtectedTools := getEnv("AUTHSEC_ALWAYS_EXPOSE_PROTECTED_TOOLS", "true") == "true"
@@ -459,8 +451,6 @@ func LoadConfig() *Config {
 		PlaygroundAIBaseURL:           playgroundAIBaseURL,
 		PlaygroundAIAPIKey:            playgroundAIKey,
 		PlaygroundAIModel:             playgroundAIModel,
-		PlaygroundExampleMCPURL:       playgroundExampleMCPURL,
-		PlaygroundExampleMCPAdminKey:  playgroundExampleMCPAdminKey,
 		AzureOpenAIEndpoint:           azureOpenAIEndpoint,
 		AzureOpenAIDeployment:         azureOpenAIDeployment,
 		AzureOpenAIVersion:            azureOpenAIVersion,
