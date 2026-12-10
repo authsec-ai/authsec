@@ -162,6 +162,12 @@ func (s *PlaygroundService) Get(ctx context.Context, ws uuid.UUID) (*models.Play
 	return &pg, nil
 }
 
+// PlaygroundAgentName is the sample agent's name in Agents and in apps'
+// Connections tabs.
+const PlaygroundAgentName = "Sample agent · Playground"
+
+const playgroundAgentOldName = "Playground Notes Agent"
+
 // Ensure returns the workspace's Playground, creating it first if needed.
 func (s *PlaygroundService) Ensure(ctx context.Context, ws uuid.UUID) (*models.Playground, error) {
 	if !PlaygroundEnabled() {
@@ -169,6 +175,13 @@ func (s *PlaygroundService) Ensure(ctx context.Context, ws uuid.UUID) (*models.P
 	}
 	pg, err := s.Get(ctx, ws)
 	if err == nil {
+		// Playgrounds made before the agent became a sample agent kept it
+		// hidden, under its old name: show it, and name it as now.
+		db := s.db.WithContext(ctx)
+		db.Model(&models.MCPOAuthClient{}).Where("id = ? AND (is_sandbox OR client_name = ?)", pg.AgentClientID, playgroundAgentOldName).
+			Updates(map[string]interface{}{"is_sandbox": false, "client_name": PlaygroundAgentName})
+		db.Table("service_accounts").Where("workspace_id = ? AND oauth_client_id = ? AND name = ?", ws, pg.AgentClientID, playgroundAgentOldName).
+			Update("name", PlaygroundAgentName)
 		return pg, nil
 	}
 	if !errors.Is(err, ErrPlaygroundNotFound) {
@@ -225,7 +238,8 @@ func (s *PlaygroundService) lock(ctx context.Context, ws uuid.UUID) (func(), err
 var playgroundLocks sync.Map
 
 // EnsurePlaygroundAfterSignup creates a new workspace's Playground in the
-// background. Sign-up never waits for it or fails because of it; the
+// background, with its sample MCP server and sample agent, so they are there
+// from the start. Sign-up never waits for it or fails because of it; the
 // Playground page calls Ensure again if this did not finish.
 func EnsurePlaygroundAfterSignup(ws uuid.UUID) {
 	if !PlaygroundEnabled() || config.DB == nil {
@@ -234,8 +248,22 @@ func EnsurePlaygroundAfterSignup(ws uuid.UUID) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err := NewPlaygroundService(config.DB).Ensure(ctx, ws); err != nil {
+		svc := NewPlaygroundService(config.DB)
+		pg, err := svc.Ensure(ctx, ws)
+		if err != nil {
 			log.Printf("[PLAYGROUND] provisioning after sign-up failed workspace=%s: %v", ws, err)
+			return
+		}
+		// The sample server's set-up is recorded against the workspace's
+		// first admin; without one yet, the Playground page sets it up.
+		var owner uuid.UUID
+		// TENANT-EXEMPT: the workspace's own registry row (workspaces has no workspace_id).
+		q := config.DB.WithContext(inWorkspace(ctx, ws)).Table("workspaces").Where("id = ?", ws)
+		if err := q.Select("owner_user_id").Row().Scan(&owner); err != nil || owner == uuid.Nil {
+			return
+		}
+		if _, err := svc.EnsureExample(ctx, pg, owner); err != nil {
+			log.Printf("[PLAYGROUND] sample MCP server after sign-up failed workspace=%s: %v", ws, err)
 		}
 	}()
 }
@@ -254,7 +282,21 @@ func (s *PlaygroundService) Reset(ctx context.Context, ws uuid.UUID) (*models.Pl
 	if err := s.Delete(ctx, ws); err != nil {
 		return nil, err
 	}
-	return s.Provision(ctx, ws)
+	pg, err := s.Provision(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	// The sample MCP server stays (it is a real app); the new Sam starts as
+	// its viewer again, and the new agent has to be approved there again.
+	if rs, _ := s.playgroundExample(ctx, ws); rs != nil {
+		var viewer models.RBACRole
+		if s.db.WithContext(ctx).Where("workspace_id = ? AND name = ?", ws, fmt.Sprintf("rs-%s:viewer", rs.ID)).First(&viewer).Error == nil {
+			if err := s.bindRole(s.db.WithContext(ctx), ws, pg.SamUserID, viewer.ID, viewer.Name, rs.ID); err != nil {
+				log.Printf("[PLAYGROUND] sample server role for Sam: %v", err)
+			}
+		}
+	}
+	return pg, nil
 }
 
 // Provision creates the Playground. A failure part-way removes whatever was
@@ -342,7 +384,7 @@ func (s *PlaygroundService) Provision(ctx context.Context, ws uuid.UUID) (pg *mo
 
 	// The built-in agent: confidential, authorization_code for the sign-in
 	// leg, token-exchange for ID-JAG, jwt-bearer to redeem it.
-	clientIDStr, secret, err := s.oauth.RegisterAgentClient(ws, "Playground Notes Agent", []string{PlaygroundCallbackURL()})
+	clientIDStr, secret, err := s.oauth.RegisterAgentClient(ws, PlaygroundAgentName, []string{PlaygroundCallbackURL()})
 	if err != nil {
 		return nil, fmt.Errorf("register playground agent: %w", err)
 	}
@@ -350,8 +392,10 @@ func (s *PlaygroundService) Provision(ctx context.Context, ws uuid.UUID) (pg *mo
 	if err := db.Where("client_id = ?", clientIDStr).First(&agent).Error; err != nil {
 		return nil, fmt.Errorf("load playground agent: %w", err)
 	}
+	// The sample agent is a real agent: it shows in Agents, and apps list it
+	// in their Connections tab like any other.
 	if err := db.Model(&models.MCPOAuthClient{}).Where("id = ?", agent.ID).Updates(map[string]interface{}{
-		"is_sandbox":  true,
+		"is_sandbox":  false,
 		"grant_types": pq.StringArray{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"tags":        pq.StringArray{"agent", "playground"},
 	}).Error; err != nil {
@@ -584,11 +628,15 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 		return fmt.Errorf("find playground people: %w", err)
 	}
 
-	// Clients: the built-in agent, and any agent connected only to the
+	// Clients: the sample agent, and any agent connected only to the
 	// Playground (an agent someone pointed at the Notes server).
 	var clientIDs []uuid.UUID
 	if err := db.Model(&models.MCPOAuthClient{}).Where("home_workspace_id = ? AND is_sandbox", ws).Pluck("id", &clientIDs).Error; err != nil {
 		return fmt.Errorf("find playground agent: %w", err)
+	}
+	var pgRow models.Playground
+	if db.Where("workspace_id = ?", ws).First(&pgRow).Error == nil {
+		clientIDs = append(clientIDs, pgRow.AgentClientID)
 	}
 	if len(rsIDs) > 0 {
 		var connected []uuid.UUID
@@ -661,6 +709,21 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 		}
 		if err := del("permissions", tx.Where("workspace_id = ? AND resource LIKE 'playground-%'", ws), &models.RBACPermission{}); err != nil {
 			return err
+		}
+		// What the agent and the people left on the workspace's real MCP
+		// servers: the company rules for the agent and the access requests
+		// it filed for Sam and Alex.
+		if len(clientIDs) > 0 {
+			if err := tx.Table("a2a_brokering_policies").
+				Where("workspace_id = ? AND client_id IN (SELECT client_id FROM mcp_oauth_clients WHERE id IN ?)", ws, clientIDs). // TENANT-EXEMPT: bound to workspace_id = ?
+				Delete(nil).Error; err != nil {
+				return fmt.Errorf("delete agent rules: %w", err)
+			}
+		}
+		if len(userIDs) > 0 {
+			if err := tx.Table("access_requests").Where("workspace_id = ? AND subject_type = 'user' AND subject_id IN ?", ws, userIDs).Delete(nil).Error; err != nil {
+				return fmt.Errorf("delete access requests: %w", err)
+			}
 		}
 		if len(userIDs) > 0 {
 			if err := del("people's role bindings", tx.Where("workspace_id = ? AND user_id IN ?", ws, userIDs), &models.RoleBinding{}); err != nil {

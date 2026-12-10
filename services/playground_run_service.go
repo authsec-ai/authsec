@@ -71,6 +71,29 @@ type RunStep struct {
 	Scope    string                 `json:"scope,omitempty"`
 	Asked    string                 `json:"asked_scope,omitempty"`
 	Dropped  []string               `json:"dropped_scopes,omitempty"`
+	// How is "automatic" when AuthSec played the person's part of the
+	// sign-in (typed the test password and allowed the consent page).
+	How string `json:"how,omitempty"`
+	// Approval is the agent's registration status with a server (register).
+	Approval string `json:"approval,omitempty"`
+	// AccessRequest is the access request AuthSec filed when the agent wasn't
+	// approved for the server yet (token).
+	AccessRequest string `json:"access_request_id,omitempty"`
+	// Tools are the tools a server listed (discover).
+	Tools []string `json:"tools,omitempty"`
+	// Consent is what the person allowed on the consent screen (sign_in).
+	Consent *RunConsent `json:"consent,omitempty"`
+}
+
+// RunConsent is what the person decided on AuthSec's consent screen.
+type RunConsent struct {
+	// Choice is "now" (decided on this sign-in), "earlier" (an earlier
+	// decision still runs, so AuthSec didn't ask) or "once" (this sign-in
+	// only; nothing is remembered).
+	Choice      string    `json:"choice"`
+	Scopes      []string  `json:"scopes,omitempty"`
+	Until       time.Time `json:"until,omitempty"`
+	TimeLimited bool      `json:"time_limited,omitempty"`
 }
 
 // RunView is a run as the console sees it.
@@ -81,11 +104,14 @@ type RunView struct {
 	HasToken  bool               `json:"has_token"`
 	ExpiresAt time.Time          `json:"expires_at"`
 	CreatedAt time.Time          `json:"created_at"`
+	// Servers is the agent's progress with each MCP server, by server id.
+	Servers map[string]RunServerView `json:"servers"`
 }
 
 // ToolCallResult is one agent call to the Notes server.
 type ToolCallResult struct {
 	Tool        string          `json:"tool"`
+	Server      string          `json:"server,omitempty"`
 	Request     json.RawMessage `json:"request"`
 	HTTPStatus  int             `json:"http_status"`
 	WWWAuth     string          `json:"www_authenticate,omitempty"`
@@ -217,7 +243,7 @@ func (s *PlaygroundRunService) saveStep(ctx context.Context, run *models.Playgro
 
 // View returns the run as the console sees it.
 func (s *PlaygroundRunService) View(run *models.PlaygroundRun) RunView {
-	return RunView{ID: run.ID, Person: run.Person, Steps: runSteps(run), HasToken: run.AccessToken != "", ExpiresAt: run.ExpiresAt, CreatedAt: run.CreatedAt}
+	return RunView{ID: run.ID, Person: run.Person, Steps: runSteps(run), HasToken: run.AccessToken != "", ExpiresAt: run.ExpiresAt, CreatedAt: run.CreatedAt, Servers: serverViews(run)}
 }
 
 // Get returns a run of the workspace.
@@ -290,6 +316,16 @@ func (s *PlaygroundRunService) Start(ctx context.Context, ws uuid.UUID, person s
 // error). It is not session-authenticated: the state must name an open run
 // that has not signed in yet, and the PKCE verifier binds the code to it.
 func (s *PlaygroundRunService) Callback(ctx context.Context, state, code, oauthErr, oauthErrDesc string) (*models.PlaygroundRun, error) {
+	return s.callback(ctx, state, code, oauthErr, oauthErrDesc, nil)
+}
+
+// callback finishes the sign-in. auto, when set, is what the automatic
+// sign-in did on the person's behalf; it is kept on the step.
+func (s *PlaygroundRunService) callback(ctx context.Context, state, code, oauthErr, oauthErrDesc string, auto map[string]string) (*models.PlaygroundRun, error) {
+	how := ""
+	if auto != nil {
+		how = "automatic"
+	}
 	if state == "" {
 		return nil, ErrRunNotFound
 	}
@@ -304,7 +340,7 @@ func (s *PlaygroundRunService) Callback(ctx context.Context, state, code, oauthE
 		return &run, ErrRunOutOfOrder // a replayed callback
 	}
 	if oauthErr != "" {
-		return &run, s.saveStep(ctx, &run, RunStepSignIn, RunStep{Status: "failed", At: time.Now().UTC(), Error: oauthErr, ErrorMsg: oauthErrDesc}, nil)
+		return &run, s.saveStep(ctx, &run, RunStepSignIn, RunStep{Status: "failed", At: time.Now().UTC(), How: how, Error: oauthErr, ErrorMsg: oauthErrDesc}, nil)
 	}
 	pg, err := s.pg.Get(ctx, run.WorkspaceID)
 	if err != nil {
@@ -326,9 +362,12 @@ func (s *PlaygroundRunService) Callback(ctx context.Context, state, code, oauthE
 	form.Set("code_verifier", verifier)
 	form.Set("resource", PlaygroundAssistantResourceURI(run.WorkspaceID))
 	status, body, _, err := s.post(ctx, "/oauth/token", form, "", "")
-	step := RunStep{At: time.Now().UTC(), HTTP: status, Request: map[string]string{
+	step := RunStep{At: time.Now().UTC(), HTTP: status, How: how, Request: map[string]string{
 		"grant_type": "authorization_code", "code": maskToken(code), "code_verifier": "•••", "resource": PlaygroundAssistantResourceURI(run.WorkspaceID),
 	}}
+	for k, v := range auto {
+		step.Request[k] = v
+	}
 	if err != nil {
 		step.Status, step.Error, step.ErrorMsg = "failed", "unreachable", err.Error()
 		return &run, s.saveStep(ctx, &run, RunStepSignIn, step, map[string]interface{}{"pkce_verifier": ""})
@@ -348,11 +387,30 @@ func (s *PlaygroundRunService) Callback(ctx context.Context, state, code, oauthE
 	step.Token = maskToken(idToken)
 	step.Header, step.Claims = decodeJWT(idToken)
 	step.Scope, _ = resp["scope"].(string)
+	step.Consent = s.consentFor(ctx, pg, &run)
 	enc, err := utils.Encrypt(idToken)
 	if err != nil {
 		return &run, err
 	}
 	return &run, s.saveStep(ctx, &run, RunStepSignIn, step, map[string]interface{}{"pkce_verifier": "", "id_token": enc, "id_jag": "", "access_token": ""})
+}
+
+// consentFor reads what the person allowed the agent on the consent screen.
+func (s *PlaygroundRunService) consentFor(ctx context.Context, pg *models.Playground, run *models.PlaygroundRun) *RunConsent {
+	userID, err := playgroundPersonID(pg, run.Person)
+	if err != nil {
+		return nil
+	}
+	var g models.OAuthConsentGrant
+	if s.db.WithContext(ctx).Where("workspace_id = ? AND user_id = ? AND oauth_client_id = ? AND revoked_at IS NULL AND expires_at > now()", pg.WorkspaceID, userID, pg.AgentClientID).
+		Order("updated_at DESC").First(&g).Error != nil {
+		return &RunConsent{Choice: "once"}
+	}
+	choice := "earlier"
+	if g.UpdatedAt.After(run.CreatedAt) {
+		choice = "now"
+	}
+	return &RunConsent{Choice: choice, Scopes: g.GrantedScopes, Until: g.ExpiresAt, TimeLimited: g.TimeLimited}
 }
 
 // IssueIDJAG trades the person's ID token for an ID-JAG aimed at the Notes
@@ -367,50 +425,13 @@ func (s *PlaygroundRunService) IssueIDJAG(ctx context.Context, ws, runID uuid.UU
 	if run.IDToken == "" {
 		return nil, ErrRunOutOfOrder
 	}
-	clientID, secret, err := s.agentCredentials(ctx, ws)
+	step, idJAG, err := s.exchangeIDJAG(ctx, run, PlaygroundNotesResourceURI(ws), scopeStrings())
 	if err != nil {
 		return nil, err
 	}
-	idToken, err := utils.Decrypt(run.IDToken)
-	if err != nil {
-		return nil, err
-	}
-	asked := strings.Join(scopeStrings(), " ")
-	form := url.Values{}
-	form.Set("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange")
-	form.Set("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag")
-	form.Set("subject_token", idToken)
-	form.Set("subject_token_type", "urn:ietf:params:oauth:token-type:id_token")
-	form.Set("audience", config.AppConfig.OAuthBaseURL())
-	form.Set("resource", PlaygroundNotesResourceURI(ws))
-	form.Set("scope", asked)
-	status, body, _, err := s.post(ctx, "/oauth/token", form, clientID, secret)
-	step := RunStep{At: time.Now().UTC(), HTTP: status, Asked: asked, Request: map[string]string{
-		"grant_type":           "urn:ietf:params:oauth:grant-type:token-exchange",
-		"requested_token_type": "urn:ietf:params:oauth:token-type:id-jag",
-		"subject_token":        maskToken(idToken) + " (the ID token)",
-		"subject_token_type":   "urn:ietf:params:oauth:token-type:id_token",
-		"audience":             config.AppConfig.OAuthBaseURL(),
-		"resource":             PlaygroundNotesResourceURI(ws),
-		"scope":                asked,
-		"client_auth":          "client_secret_basic (the agent's secret stays on the server)",
-	}}
-	if err != nil {
-		step.Status, step.Error, step.ErrorMsg = "failed", "unreachable", err.Error()
-		return s.finish(ctx, run, RunStepIDJAG, step, nil)
-	}
-	var resp map[string]interface{}
-	_ = json.Unmarshal(body, &resp)
-	idJAG, _ := resp["access_token"].(string)
-	if status != http.StatusOK || idJAG == "" {
-		step.Status = "failed"
-		step.Error, step.ErrorMsg = oauthErrorOf(resp, status)
+	if idJAG == "" {
 		return s.finish(ctx, run, RunStepIDJAG, step, map[string]interface{}{"id_jag": "", "access_token": ""})
 	}
-	step.Status = "done"
-	step.Token = maskToken(idJAG)
-	step.Header, step.Claims = decodeJWT(idJAG)
-	step.Scope, _ = step.Claims["scope"].(string)
 	enc, err := utils.Encrypt(idJAG)
 	if err != nil {
 		return nil, err
@@ -428,62 +449,23 @@ func (s *PlaygroundRunService) RedeemToken(ctx context.Context, ws, runID uuid.U
 	if run.IDJAG == "" {
 		return nil, ErrRunOutOfOrder
 	}
-	clientID, secret, err := s.agentCredentials(ctx, ws)
-	if err != nil {
-		return nil, err
-	}
 	idJAG, err := utils.Decrypt(run.IDJAG)
 	if err != nil {
 		return nil, err
 	}
-	_, jagClaims := decodeJWT(idJAG)
-	asked, _ := jagClaims["scope"].(string)
-	form := url.Values{}
-	form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
-	form.Set("assertion", idJAG)
-	form.Set("resource", PlaygroundNotesResourceURI(ws))
-	status, body, _, err := s.post(ctx, "/oauth/token", form, clientID, secret)
-	step := RunStep{At: time.Now().UTC(), HTTP: status, Asked: asked, Request: map[string]string{
-		"grant_type":  "urn:ietf:params:oauth:grant-type:jwt-bearer",
-		"assertion":   maskToken(idJAG) + " (the ID-JAG)",
-		"resource":    PlaygroundNotesResourceURI(ws),
-		"client_auth": "client_secret_basic",
-	}}
-	// An ID-JAG can be redeemed once; a retry needs a new one.
-	fields := map[string]interface{}{"id_jag": "", "access_token": ""}
-	if err != nil {
-		step.Status, step.Error, step.ErrorMsg = "failed", "unreachable", err.Error()
-		return s.finish(ctx, run, RunStepToken, step, fields)
-	}
-	var resp map[string]interface{}
-	_ = json.Unmarshal(body, &resp)
-	at, _ := resp["access_token"].(string)
-	if status != http.StatusOK || at == "" {
-		step.Status = "failed"
-		step.Error, step.ErrorMsg = oauthErrorOf(resp, status)
-		return s.finish(ctx, run, RunStepToken, step, fields)
-	}
-	step.Status = "done"
-	step.Token = maskToken(at)
-	step.Header, step.Claims = decodeJWT(at)
-	step.Scope, _ = resp["scope"].(string)
-	if step.Scope == "" {
-		step.Scope, _ = step.Claims["scope"].(string)
-	}
-	granted := map[string]bool{}
-	for _, sc := range strings.Fields(step.Scope) {
-		granted[sc] = true
-	}
-	for _, sc := range strings.Fields(asked) {
-		if !granted[sc] {
-			step.Dropped = append(step.Dropped, sc)
-		}
-	}
-	enc, err := utils.Encrypt(at)
+	step, at, err := s.redeemIDJAG(ctx, run, PlaygroundNotesResourceURI(ws), idJAG)
 	if err != nil {
 		return nil, err
 	}
-	fields["access_token"] = enc
+	// An ID-JAG can be redeemed once; a retry needs a new one.
+	fields := map[string]interface{}{"id_jag": "", "access_token": ""}
+	if at != "" {
+		enc, err := utils.Encrypt(at)
+		if err != nil {
+			return nil, err
+		}
+		fields["access_token"] = enc
+	}
 	return s.finish(ctx, run, RunStepToken, step, fields)
 }
 
@@ -561,31 +543,14 @@ func (s *PlaygroundRunService) Revoke(ctx context.Context, ws, runID uuid.UUID) 
 	if run.AccessToken == "" {
 		return nil, ErrRunOutOfOrder
 	}
-	clientID, secret, err := s.agentCredentials(ctx, ws)
-	if err != nil {
-		return nil, err
-	}
 	at, err := utils.Decrypt(run.AccessToken)
 	if err != nil {
 		return nil, err
 	}
-	form := url.Values{}
-	form.Set("token", at)
-	form.Set("token_type_hint", "access_token")
-	form.Set("client_id", clientID)
-	status, body, _, err := s.post(ctx, "/oauth/revoke", form, clientID, secret)
-	step := RunStep{At: time.Now().UTC(), HTTP: status, Request: map[string]string{"token": maskToken(at) + " (the access token)", "token_type_hint": "access_token"}}
-	if err != nil || status != http.StatusOK {
-		var resp map[string]interface{}
-		_ = json.Unmarshal(body, &resp)
-		step.Status = "failed"
-		step.Error, step.ErrorMsg = oauthErrorOf(resp, status)
-		if err != nil {
-			step.Error, step.ErrorMsg = "unreachable", err.Error()
-		}
-		return s.finish(ctx, run, RunStepRevoke, step, nil)
+	step, err := s.revokeToken(ctx, ws, at)
+	if err != nil {
+		return nil, err
 	}
-	step.Status = "done"
 	return s.finish(ctx, run, RunStepRevoke, step, nil)
 }
 

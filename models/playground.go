@@ -70,9 +70,12 @@ type PlaygroundRun struct {
 	IDJAG        string          `json:"-" gorm:"column:id_jag;not null;default:''"`
 	AccessToken  string          `json:"-" gorm:"column:access_token;not null;default:''"`
 	Steps        json.RawMessage `json:"steps" gorm:"type:jsonb;not null;default:'{}'"`
-	ExpiresAt    time.Time       `json:"expires_at" gorm:"not null"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	// Servers is the agent's state per MCP server (migration 381): keyed by
+	// resource server id. Tokens in it are encrypted.
+	Servers   json.RawMessage `json:"-" gorm:"type:jsonb;not null;default:'{}'"`
+	ExpiresAt time.Time       `json:"expires_at" gorm:"not null"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
 }
 
 func (PlaygroundRun) TableName() string { return "playground_runs" }

@@ -519,6 +519,12 @@ func splitAuthHeaderSegments(value string) []string {
 	return segments
 }
 
+// SafeDialContext is ssrfSafeDialer for callers outside this package that
+// talk to customer-registered MCP servers (the Playground agent).
+func SafeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return ssrfSafeDialer()
+}
+
 // ssrfSafeDialer rejects connections to private/loopback IPs.
 // Set MCP_ALLOW_LOOPBACK=true to bypass the check (integration-test use only).
 func ssrfSafeDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {

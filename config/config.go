@@ -168,6 +168,18 @@ type Config struct {
 	AzureOpenAIVersion       string
 	AzureOpenAITTSDeployment string
 
+	// Playground AI agent: an OpenAI-compatible chat completions API with
+	// tool calling (NVIDIA's API by default). Off while the key is empty.
+	PlaygroundAIBaseURL string
+	PlaygroundAIAPIKey  string
+	PlaygroundAIModel   string
+
+	// Playground sample MCP server (cmd/playground-example-mcp): its address
+	// and the shared key AuthSec registers workspaces with. Off while either
+	// is empty.
+	PlaygroundExampleMCPURL      string
+	PlaygroundExampleMCPAdminKey string
+
 	// SDK behavior flags
 	SDKAlwaysExposeProtectedTools bool   // default true
 	SDKHideUnauthorizedTools      bool   // default false
@@ -343,6 +355,13 @@ func LoadConfig() *Config {
 	azureOpenAIVersion := getEnv("AZURE_OPENAI_VERSION", "2024-02-15-preview")
 	azureOpenAITTSDeployment := getEnv("AZURE_OPENAI_TTS_DEPLOYMENT", "tts")
 
+	// Playground AI agent
+	playgroundAIKey := getEnv("PLAYGROUND_AI_API_KEY", getEnv("NVIDIA_API_KEY", ""))
+	playgroundAIBaseURL := strings.TrimRight(getEnv("PLAYGROUND_AI_BASE_URL", "https://integrate.api.nvidia.com/v1"), "/")
+	playgroundAIModel := getEnv("PLAYGROUND_AI_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+	playgroundExampleMCPURL := strings.TrimRight(getEnv("PLAYGROUND_EXAMPLE_MCP_URL", ""), "/")
+	playgroundExampleMCPAdminKey := getEnv("PLAYGROUND_EXAMPLE_MCP_ADMIN_KEY", "")
+
 	// SDK behavior flags
 	sdkAlwaysExposeProtectedTools := getEnv("AUTHSEC_ALWAYS_EXPOSE_PROTECTED_TOOLS", "true") == "true"
 	sdkHideUnauthorizedTools := getEnv("AUTHSEC_HIDE_UNAUTHORIZED_TOOLS", "false") == "true"
@@ -437,6 +456,11 @@ func LoadConfig() *Config {
 		OAuthRedirectURITemplate:      oauthRedirectURITemplate,
 		MCPToolTimeout:                mcpToolTimeout,
 		AzureOpenAIKey:                azureOpenAIKey,
+		PlaygroundAIBaseURL:           playgroundAIBaseURL,
+		PlaygroundAIAPIKey:            playgroundAIKey,
+		PlaygroundAIModel:             playgroundAIModel,
+		PlaygroundExampleMCPURL:       playgroundExampleMCPURL,
+		PlaygroundExampleMCPAdminKey:  playgroundExampleMCPAdminKey,
 		AzureOpenAIEndpoint:           azureOpenAIEndpoint,
 		AzureOpenAIDeployment:         azureOpenAIDeployment,
 		AzureOpenAIVersion:            azureOpenAIVersion,

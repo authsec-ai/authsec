@@ -595,7 +595,13 @@ func SetupRoutes(
 			playground.POST("/runs/:id/id-jag", playgroundCtl.IDJAG)
 			playground.POST("/runs/:id/token", playgroundCtl.Token)
 			playground.POST("/runs/:id/call", playgroundCtl.CallTool)
+			playground.POST("/runs/:id/think", playgroundCtl.Think)
 			playground.POST("/runs/:id/revoke", playgroundCtl.RevokeRun)
+			playground.GET("/servers", playgroundCtl.Servers)
+			playground.PUT("/servers/:rs/people/:person/role", playgroundCtl.SetServerRole)
+			playground.PUT("/servers/:rs/agent-access", playgroundCtl.SetServerAgentAccess)
+			playground.POST("/runs/:id/servers/:rs/steps/:step", playgroundCtl.ServerStep)
+			playground.POST("/runs/:id/servers/:rs/call", playgroundCtl.CallServerTool)
 		}
 
 		// v1 IAM cockpit aggregate/read-model aliases. These routes expose the
