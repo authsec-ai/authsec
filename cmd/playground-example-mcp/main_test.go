@@ -26,6 +26,8 @@ func newTestServer(t *testing.T) (*server, *httptest.Server) {
 		switch r.Form.Get("token") {
 		case "read":
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"active": true, "scope": "tasks:read", "sub": "sam"})
+		case "notes-read":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"active": true, "scope": "notes:read", "sub": "sam"})
 		case "write":
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"active": true, "scope": "tasks:read tasks:write", "sub": "sam"})
 		default:
@@ -36,7 +38,7 @@ func newTestServer(t *testing.T) (*server, *httptest.Server) {
 	s := &server{
 		authsecURL: authsec.URL, publicURL: "http://sample.test", adminKey: "admin-key",
 		dataFile: filepath.Join(t.TempDir(), "tenants.json"), http: authsec.Client(),
-		tenants: map[string]Tenant{}, tasks: map[string][]task{},
+		tenants: map[string]Tenant{}, tasks: map[string][]task{}, notes: map[string][]note{},
 	}
 	h := httptest.NewServer(s)
 	t.Cleanup(h.Close)
@@ -108,7 +110,7 @@ func TestTokensAndScopes(t *testing.T) {
 		t.Fatalf("initialize: %d %v", res.StatusCode, out)
 	}
 	_, out = do(t, http.MethodPost, mcp, "read", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
-	if n := len(out["result"].(map[string]interface{})["tools"].([]interface{})); n != len(tools) {
+	if n := len(out["result"].(map[string]interface{})["tools"].([]interface{})); n != len(tasksTools) {
 		t.Fatalf("tools/list: %d tools", n)
 	}
 
@@ -137,5 +139,33 @@ func TestTenantsSurviveARestart(t *testing.T) {
 	again.load()
 	if again.tenants[ws].RSID != "rs-1" {
 		t.Fatalf("after restart: %v", again.tenants)
+	}
+}
+
+func TestNotesIsItsOwnApp(t *testing.T) {
+	_, h := newTestServer(t)
+	register(t, h) // Tasks only
+	notes := h.URL + "/w/" + ws + "/notes/mcp"
+	if res, _ := do(t, http.MethodPost, notes, "notes-read", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("notes before it is registered: %d", res.StatusCode)
+	}
+	res, _ := do(t, http.MethodPut, h.URL+"/admin/tenants/"+ws+"/notes", "admin-key", `{"rs_id":"rs-1","secret":"s3cret","resource":"http://sample.test/w/`+ws+`/notes/mcp"}`)
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("register notes: %d", res.StatusCode)
+	}
+	_, out := do(t, http.MethodPost, notes, "notes-read", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if n := len(out["result"].(map[string]interface{})["tools"].([]interface{})); n != len(notesTools) {
+		t.Fatalf("notes tools/list: %d", n)
+	}
+	// notes:read only: reading works, writing is refused with the scope it needs.
+	if res, _ := do(t, http.MethodPost, notes, "notes-read", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_notes","arguments":{}}}`); res.StatusCode != http.StatusOK {
+		t.Fatalf("list_notes: %d", res.StatusCode)
+	}
+	res, _ = do(t, http.MethodPost, notes, "notes-read", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_note","arguments":{"title":"x"}}}`)
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(res.Header.Get("WWW-Authenticate"), `scope="notes:write"`) {
+		t.Fatalf("create_note without notes:write: %d %q", res.StatusCode, res.Header.Get("WWW-Authenticate"))
+	}
+	if !strings.Contains(res.Header.Get("WWW-Authenticate"), "/w/"+ws+"/notes/.well-known/oauth-protected-resource") {
+		t.Fatalf("notes metadata address: %q", res.Header.Get("WWW-Authenticate"))
 	}
 }

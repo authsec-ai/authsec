@@ -34,30 +34,73 @@ import (
 // Connections, roles and tools), so the agent's approval and people's roles
 // are handled on the real pages.
 
-// PlaygroundExampleName is the sample server's name in Applications.
-const PlaygroundExampleName = "Sample MCP · Tasks"
-
-// playgroundExampleTools are the sample server's tools and the scope each
-// needs. They match cmd/playground-example-mcp.
-var playgroundExampleTools = []struct{ Name, Title, Description, Scope string }{
-	{"list_tasks", "List tasks", "Lists the team's tasks, with their ids and whether they are done.", "tasks:read"},
-	{"add_task", "Add a task", "Adds a task to the team's list.", "tasks:write"},
-	{"complete_task", "Complete a task", "Marks a task done. The id comes from list_tasks.", "tasks:write"},
-	{"delete_task", "Delete a task", "Deletes a task. This can't be undone.", "tasks:delete"},
+// sampleApp is one of the Playground's sample MCP servers. They match
+// cmd/playground-example-mcp.
+type sampleApp struct {
+	Name   string
+	Path   string // after /w/<workspace id>: "" (Tasks) or "/notes"
+	Scopes []string
+	Reader string   // the scope the default viewer role gets
+	Editor []string // the scopes the editor role gets
+	Tools  []struct{ Name, Title, Description, Scope string }
 }
 
-var playgroundExampleScopes = []string{"tasks:read", "tasks:write", "tasks:delete"}
+// playgroundSamples are the sample MCP servers every workspace gets, in the
+// order the chat lists them.
+var playgroundSamples = []sampleApp{
+	{
+		Name: "Sample MCP · Notes", Path: "/notes",
+		Scopes: []string{"notes:read", "notes:write", "notes:delete"},
+		Reader: "notes:read", Editor: []string{"notes:read", "notes:write"},
+		Tools: []struct{ Name, Title, Description, Scope string }{
+			{"list_notes", "List notes", "Lists every note, newest first, with its id.", "notes:read"},
+			{"get_note", "Read a note", "Returns one note by its id.", "notes:read"},
+			{"create_note", "Write a note", "Creates a note with a title and a body.", "notes:write"},
+			{"delete_note", "Delete a note", "Deletes a note by its id. This can't be undone.", "notes:delete"},
+		},
+	},
+	{
+		Name: "Sample MCP · Tasks", Path: "",
+		Scopes: []string{"tasks:read", "tasks:write", "tasks:delete"},
+		Reader: "tasks:read", Editor: []string{"tasks:read", "tasks:write"},
+		Tools: []struct{ Name, Title, Description, Scope string }{
+			{"list_tasks", "List tasks", "Lists the team's tasks, with their ids and whether they are done.", "tasks:read"},
+			{"add_task", "Add a task", "Adds a task to the team's list.", "tasks:write"},
+			{"complete_task", "Complete a task", "Marks a task done. The id comes from list_tasks.", "tasks:write"},
+			{"delete_task", "Delete a task", "Deletes a task. This can't be undone.", "tasks:delete"},
+		},
+	},
+}
+
+// resourceURI is the sample app's address (and token audience) for a
+// workspace.
+func (a sampleApp) resourceURI(ws uuid.UUID) string {
+	return fmt.Sprintf("%s/w/%s%s/mcp", config.AppConfig.PlaygroundExampleMCPURL, ws, a.Path)
+}
+
+// adminURL is where AuthSec registers the workspace's app with the server.
+func (a sampleApp) adminURL(ws uuid.UUID) string {
+	return fmt.Sprintf("%s/admin/tenants/%s%s", config.AppConfig.PlaygroundExampleMCPURL, ws, a.Path)
+}
+
+// isPlaygroundSampleURI reports whether a resource URI is one of the
+// workspace's sample servers.
+func isPlaygroundSampleURI(ws uuid.UUID, uri string) bool {
+	if !PlaygroundExampleEnabled() {
+		return false
+	}
+	for _, a := range playgroundSamples {
+		if a.resourceURI(ws) == uri {
+			return true
+		}
+	}
+	return false
+}
 
 // PlaygroundExampleEnabled reports whether a sample MCP server is configured.
 func PlaygroundExampleEnabled() bool {
 	cfg := config.AppConfig
 	return cfg != nil && cfg.PlaygroundExampleMCPURL != "" && cfg.PlaygroundExampleMCPAdminKey != ""
-}
-
-// PlaygroundExampleResourceURI is the sample server's address (and token
-// audience) for a workspace.
-func PlaygroundExampleResourceURI(ws uuid.UUID) string {
-	return fmt.Sprintf("%s/w/%s/mcp", config.AppConfig.PlaygroundExampleMCPURL, ws)
 }
 
 // isPlaygroundExampleHost reports whether a URL points at the configured
@@ -76,18 +119,18 @@ func isPlaygroundExampleHost(target string) bool {
 // every few minutes.
 var (
 	exampleLocks   sync.Map // ws -> *sync.Mutex
-	exampleChecked sync.Map // ws -> time.Time
+	exampleChecked sync.Map // ws + app path -> time.Time
 )
 
 const exampleRecheck = 3 * time.Minute
 
-// playgroundExample returns the workspace's sample server app, if set up.
-func (s *PlaygroundService) playgroundExample(ctx context.Context, ws uuid.UUID) (*models.ResourceServer, error) {
+// playgroundSample returns the workspace's app for one sample server, if set up.
+func (s *PlaygroundService) playgroundSample(ctx context.Context, ws uuid.UUID, a sampleApp) (*models.ResourceServer, error) {
 	if !PlaygroundExampleEnabled() {
 		return nil, nil
 	}
 	var rs models.ResourceServer
-	err := s.db.WithContext(ctx).Where("workspace_id = ? AND resource_uri = ?", ws, PlaygroundExampleResourceURI(ws)).First(&rs).Error
+	err := s.db.WithContext(ctx).Where("workspace_id = ? AND resource_uri = ?", ws, a.resourceURI(ws)).First(&rs).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -97,14 +140,14 @@ func (s *PlaygroundService) playgroundExample(ctx context.Context, ws uuid.UUID)
 	return &rs, nil
 }
 
-// EnsureExample sets the sample server up for the workspace if it isn't yet,
-// and makes sure the server knows the workspace. admin is the person the
-// set-up is recorded against (the app's "set up by"). It is safe to call
-// often: after the first set-up it checks the server at most every few
-// minutes.
-func (s *PlaygroundService) EnsureExample(ctx context.Context, pg *models.Playground, admin uuid.UUID) (*models.ResourceServer, error) {
+// EnsureExamples sets the sample servers up for the workspace if they
+// aren't yet, and makes sure the server knows the workspace. admin is the
+// person the set-up is recorded against (each app's "set up by"). It is safe
+// to call often: after the first set-up it checks the server at most every
+// few minutes.
+func (s *PlaygroundService) EnsureExamples(ctx context.Context, pg *models.Playground, admin uuid.UUID) error {
 	if !PlaygroundExampleEnabled() {
-		return nil, nil
+		return nil
 	}
 	ws := pg.WorkspaceID
 	ctx = inWorkspace(ctx, ws)
@@ -112,54 +155,66 @@ func (s *PlaygroundService) EnsureExample(ctx context.Context, pg *models.Playgr
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
 
-	rs, err := s.playgroundExample(ctx, ws)
+	var errs []error
+	for _, a := range playgroundSamples {
+		if err := s.ensureSample(ctx, pg, a, admin); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *PlaygroundService) ensureSample(ctx context.Context, pg *models.Playground, a sampleApp, admin uuid.UUID) error {
+	ws := pg.WorkspaceID
+	key := ws.String() + a.Path
+	rs, err := s.playgroundSample(ctx, ws, a)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if rs == nil || rs.State != models.RSStateReady {
-		if rs, err = s.setUpExample(ctx, pg, rs, admin); err != nil {
-			return nil, err
+		if _, err = s.setUpExample(ctx, pg, a, rs, admin); err != nil {
+			return err
 		}
-		exampleChecked.Store(ws, time.Now())
-		return rs, nil
+		exampleChecked.Store(key, time.Now())
+		return nil
 	}
-	if last, ok := exampleChecked.Load(ws); ok && time.Since(last.(time.Time)) < exampleRecheck {
-		return rs, nil
+	if last, ok := exampleChecked.Load(key); ok && time.Since(last.(time.Time)) < exampleRecheck {
+		return nil
 	}
 	// The server may have lost the workspace (a new deploy without its data
 	// file): give it a fresh secret.
-	known, err := exampleKnows(ctx, ws, rs.ID)
+	known, err := exampleKnows(ctx, a, ws, rs.ID)
 	if err != nil {
 		log.Printf("[PLAYGROUND] sample MCP server unreachable for workspace %s: %v", ws, err)
-		return rs, nil
+		return nil
 	}
 	if !known {
 		secret, err := NewResourceServerService(s.db.WithContext(ctx)).RotateIntrospectionSecret(rs.ID.String(), ws.String())
 		if err != nil {
-			return rs, fmt.Errorf("rotate sample server secret: %w", err)
+			return fmt.Errorf("rotate sample server secret: %w", err)
 		}
-		if err := examplePush(ctx, ws, rs, secret); err != nil {
-			return rs, err
+		if err := examplePush(ctx, a, ws, rs, secret); err != nil {
+			return err
 		}
 	}
-	exampleChecked.Store(ws, time.Now())
-	return rs, nil
+	exampleChecked.Store(key, time.Now())
+	return nil
 }
 
 // setUpExample registers the sample server as an application and sets it up
 // the way an admin does in Applications: scopes, tools mapped to them, roles,
 // then activate. Each step can run again, so a set-up cut short is finished
 // next time.
-func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playground, rs *models.ResourceServer, admin uuid.UUID) (*models.ResourceServer, error) {
+func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playground, a sampleApp, rs *models.ResourceServer, admin uuid.UUID) (*models.ResourceServer, error) {
 	ws := pg.WorkspaceID
 	db := s.db.WithContext(ctx)
 	rsSvc := NewResourceServerService(db)
 	secret := ""
 	if rs == nil {
-		base := strings.TrimSuffix(PlaygroundExampleResourceURI(ws), "/mcp")
+		base := strings.TrimSuffix(a.resourceURI(ws), "/mcp")
 		created, resp, err := rsSvc.Create(CreateResourceServerRequest{
 			WorkspaceID:       ws,
-			Name:              PlaygroundExampleName,
+			Name:              a.Name,
 			PublicBaseURL:     base,
 			ProtectedBasePath: "/mcp",
 			ApplicationType:   models.ApplicationTypeMCPServer,
@@ -173,7 +228,7 @@ func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playgro
 	// Scopes, as the app's "add scope" step makes them: each with the
 	// permission roles grant it through.
 	scopeID, permID := map[string]uuid.UUID{}, map[string]uuid.UUID{}
-	for _, sc := range playgroundExampleScopes {
+	for _, sc := range a.Scopes {
 		scope := models.OAuthScope{WorkspaceID: ws, ResourceServerID: &rs.ID, ScopeString: sc, DisplayName: sc, RiskLevel: exampleRisk(sc), Source: "manual"}
 		if err := db.Where("workspace_id = ? AND resource_server_id = ? AND scope_string = ?", ws, rs.ID, sc).FirstOrCreate(&scope).Error; err != nil {
 			return nil, fmt.Errorf("add scope %s: %w", sc, err)
@@ -197,7 +252,7 @@ func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playgro
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		// Tools, each mapped to the scope it needs (the Tools tab).
-		for _, t := range playgroundExampleTools {
+		for _, t := range a.Tools {
 			tool := models.MCPTool{
 				ID: uuid.New(), WorkspaceID: ws, ResourceServerID: rs.ID,
 				Name: t.Name, Title: t.Title, Description: t.Description,
@@ -217,15 +272,15 @@ func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playgro
 		if err := tx.Where("workspace_id = ? AND name = ?", ws, fmt.Sprintf("rs-%s:viewer", rs.ID)).First(&viewer).Error; err != nil {
 			return fmt.Errorf("find sample server viewer role: %w", err)
 		}
-		if err := tx.Where("role_id = ? AND permission_id = ?", viewer.ID, permID["tasks:read"]).
-			FirstOrCreate(&models.RolePermission{RoleID: viewer.ID, PermissionID: permID["tasks:read"]}).Error; err != nil {
+		if err := tx.Where("role_id = ? AND permission_id = ?", viewer.ID, permID[a.Reader]).
+			FirstOrCreate(&models.RolePermission{RoleID: viewer.ID, PermissionID: permID[a.Reader]}).Error; err != nil {
 			return err
 		}
-		editor := models.RBACRole{WorkspaceID: &ws, Name: fmt.Sprintf("rs-%s:editor", rs.ID), Description: "Reads and changes tasks (Playground sample)"}
+		editor := models.RBACRole{WorkspaceID: &ws, Name: fmt.Sprintf("rs-%s:editor", rs.ID), Description: "Reads and writes (Playground sample)"}
 		if err := tx.Where("workspace_id = ? AND name = ?", ws, editor.Name).FirstOrCreate(&editor).Error; err != nil {
 			return fmt.Errorf("create sample server editor role: %w", err)
 		}
-		for _, sc := range []string{"tasks:read", "tasks:write"} {
+		for _, sc := range a.Editor {
 			if err := tx.Where("role_id = ? AND permission_id = ?", editor.ID, permID[sc]).
 				FirstOrCreate(&models.RolePermission{RoleID: editor.ID, PermissionID: permID[sc]}).Error; err != nil {
 				return err
@@ -251,29 +306,29 @@ func (s *PlaygroundService) setUpExample(ctx context.Context, pg *models.Playgro
 			return nil, fmt.Errorf("rotate sample server secret: %w", err)
 		}
 	}
-	if err := examplePush(ctx, ws, rs, secret); err != nil {
+	if err := examplePush(ctx, a, ws, rs, secret); err != nil {
 		// The app is ready; the next check gives the server a fresh secret.
 		log.Printf("[PLAYGROUND] %v", err)
 	}
 	if err := db.Where("id = ?", rs.ID).First(rs).Error; err != nil {
 		return nil, err
 	}
-	log.Printf("[PLAYGROUND] sample MCP server set up for workspace %s (app %s)", ws, rs.ID)
+	log.Printf("[PLAYGROUND] %s set up for workspace %s (app %s)", a.Name, ws, rs.ID)
 	return rs, nil
 }
 
 func exampleRisk(scope string) string {
-	switch scope {
-	case "tasks:read":
+	switch {
+	case strings.HasSuffix(scope, ":read"):
 		return "low"
-	case "tasks:write":
+	case strings.HasSuffix(scope, ":write"):
 		return "medium"
 	}
 	return "high"
 }
 
 // exampleAdmin calls the sample server's admin API.
-func exampleAdmin(ctx context.Context, method string, ws uuid.UUID, body interface{}) (int, error) {
+func exampleAdmin(ctx context.Context, method string, a sampleApp, ws uuid.UUID, body interface{}) (int, error) {
 	cfg := config.AppConfig
 	var rd *bytes.Reader
 	if body != nil {
@@ -284,7 +339,7 @@ func exampleAdmin(ctx context.Context, method string, ws uuid.UUID, body interfa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("%s/admin/tenants/%s", cfg.PlaygroundExampleMCPURL, ws), rd)
+	req, err := http.NewRequestWithContext(ctx, method, a.adminURL(ws), rd)
 	if err != nil {
 		return 0, err
 	}
@@ -299,8 +354,8 @@ func exampleAdmin(ctx context.Context, method string, ws uuid.UUID, body interfa
 }
 
 // examplePush gives the sample server the workspace's app id and secret.
-func examplePush(ctx context.Context, ws uuid.UUID, rs *models.ResourceServer, secret string) error {
-	status, err := exampleAdmin(ctx, http.MethodPut, ws, map[string]string{"rs_id": rs.ID.String(), "secret": secret, "resource": rs.ResourceURI})
+func examplePush(ctx context.Context, a sampleApp, ws uuid.UUID, rs *models.ResourceServer, secret string) error {
+	status, err := exampleAdmin(ctx, http.MethodPut, a, ws, map[string]string{"rs_id": rs.ID.String(), "secret": secret, "resource": rs.ResourceURI})
 	if err != nil {
 		return fmt.Errorf("register workspace with the sample MCP server: %w", err)
 	}
@@ -311,11 +366,11 @@ func examplePush(ctx context.Context, ws uuid.UUID, rs *models.ResourceServer, s
 }
 
 // exampleKnows asks the sample server whether it has the workspace's app.
-func exampleKnows(ctx context.Context, ws, rsID uuid.UUID) (bool, error) {
+func exampleKnows(ctx context.Context, a sampleApp, ws, rsID uuid.UUID) (bool, error) {
 	cfg := config.AppConfig
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/admin/tenants/%s", cfg.PlaygroundExampleMCPURL, ws), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.adminURL(ws), nil)
 	if err != nil {
 		return false, err
 	}

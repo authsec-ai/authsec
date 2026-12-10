@@ -1,25 +1,31 @@
-# Playground sample MCP server
+# Playground sample MCP servers
 
-A small "Tasks" MCP server that every workspace's Playground gets in
-Applications, so there is a real, protected MCP server to try with nothing to
-set up. It runs as its own service next to AuthSec and checks every token with
+Two small MCP servers, "Notes" and "Tasks", that every workspace's Playground
+gets in Applications, so there are real, protected MCP servers to try with
+nothing to set up. One process serves both. It runs as its own service next to AuthSec and checks every token with
 AuthSec's `/oauth/introspect`, the way a customer's MCP server does.
 
 ## How it fits together
 
-1. AuthSec registers the server for each workspace, at
-   `PLAYGROUND_EXAMPLE_MCP_URL/w/<workspace id>/mcp`: an application named
-   "Sample MCP · Tasks" with scopes `tasks:read`, `tasks:write` and
-   `tasks:delete`, its four tools mapped to them, a `viewer` and an `editor`
-   role, activated. This happens at sign-up, or on the first Playground visit
-   for older workspaces.
-2. AuthSec sends the server that application's id and introspection secret
-   (`PUT /admin/tenants/<workspace id>`, with `PLAYGROUND_EXAMPLE_MCP_ADMIN_KEY`).
+1. AuthSec registers both for each workspace, as applications set up the way
+   a customer sets theirs up (scopes, four tools mapped to them, a `viewer`
+   and an `editor` role, activated):
+   - "Sample MCP · Notes" at `PLAYGROUND_EXAMPLE_MCP_URL/w/<workspace id>/notes/mcp`,
+     scopes `notes:read`, `notes:write`, `notes:delete`;
+   - "Sample MCP · Tasks" at `PLAYGROUND_EXAMPLE_MCP_URL/w/<workspace id>/mcp`,
+     scopes `tasks:read`, `tasks:write`, `tasks:delete`.
+
+   This happens at sign-up, or on the first Playground visit for older
+   workspaces.
+2. AuthSec sends the server each application's id and introspection secret
+   (`PUT /admin/tenants/<workspace id>` for Tasks, `.../<workspace id>/notes`
+   for Notes, with `PLAYGROUND_EXAMPLE_MCP_ADMIN_KEY`).
    If the server forgets a workspace, AuthSec rotates the secret and sends it
    again within a few minutes.
-3. The Playground's sample agent connects like any agent: it registers (an
-   admin approves it in the app's **Connections** tab), gets an ID-JAG and an
-   access token, then calls `initialize`, `tools/list` and `tools/call`.
+3. In the Playground chat, the person chooses which servers the sample agent
+   may use. For each one it connects like any agent: it registers (an admin
+   approves it in the app's **Connections** tab), gets an ID-JAG and an access
+   token, then calls `initialize`, `tools/list` and `tools/call`.
 
 ## Run it
 

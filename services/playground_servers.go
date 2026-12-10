@@ -101,19 +101,32 @@ func (s *PlaygroundService) Servers(ctx context.Context, pg *models.Playground) 
 		Order("name").Find(&others).Error; err != nil {
 		return nil, fmt.Errorf("list MCP servers: %w", err)
 	}
-	// The sample server right after Notes.
-	sample := ""
-	if PlaygroundExampleEnabled() {
-		sample = PlaygroundExampleResourceURI(pg.WorkspaceID)
+	// The sample servers first, in their own order.
+	rank := func(rs models.ResourceServer) int {
+		if PlaygroundExampleEnabled() {
+			for i, a := range playgroundSamples {
+				if a.resourceURI(pg.WorkspaceID) == rs.ResourceURI {
+					return i
+				}
+			}
+		}
+		return len(playgroundSamples)
 	}
-	sort.SliceStable(others, func(i, j int) bool { return others[i].ResourceURI == sample && others[j].ResourceURI != sample })
+	sort.SliceStable(others, func(i, j int) bool { return rank(others[i]) < rank(others[j]) })
+	// The built-in Notes server only stands in while the real sample Notes
+	// server isn't there (the guided tour still uses it either way).
+	list := others
+	if len(others) == 0 || rank(others[0]) != 0 {
+		list = append([]models.ResourceServer{notes}, others...)
+	}
 	var agent models.MCPOAuthClient
 	if err := db.Where("id = ?", pg.AgentClientID).First(&agent).Error; err != nil {
 		return nil, fmt.Errorf("load agent: %w", err)
 	}
 
-	out := make([]PlaygroundServer, 0, len(others)+1)
-	for i, rs := range append([]models.ResourceServer{notes}, others...) {
+	out := make([]PlaygroundServer, 0, len(list))
+	for _, rs := range list {
+		builtIn := rs.ID == pg.NotesRSID
 		roles, err := s.serverRoles(ctx, pg.WorkspaceID, rs.ID)
 		if err != nil {
 			return nil, err
@@ -121,8 +134,8 @@ func (s *PlaygroundService) Servers(ctx context.Context, pg *models.Playground) 
 		v := PlaygroundServer{
 			ID:           rs.ID,
 			Name:         rs.Name,
-			BuiltIn:      i == 0,
-			Sample:       sample != "" && rs.ResourceURI == sample,
+			BuiltIn:      builtIn,
+			Sample:       isPlaygroundSampleURI(pg.WorkspaceID, rs.ResourceURI),
 			MCPURL:       mcpURL(&rs),
 			ResourceURI:  rs.ResourceURI,
 			Scopes:       append([]string{}, rs.ScopesSupported...),
@@ -130,7 +143,7 @@ func (s *PlaygroundService) Servers(ctx context.Context, pg *models.Playground) 
 			People:       map[string]string{},
 			AgentAllowed: s.agentAllowedOn(ctx, pg.WorkspaceID, rs.ID, agent.ClientID),
 			Approval:     s.agentApproval(ctx, rs.ID, agent.ID),
-			Ready:        i == 0 || rs.State == "" || rs.State == "ready",
+			Ready:        builtIn || rs.State == "" || rs.State == "ready",
 		}
 		if v.BuiltIn {
 			v.Name = "Notes"

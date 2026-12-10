@@ -32,6 +32,8 @@ import (
 //	discover  MCP initialize + tools/list, with that token
 //	call      MCP tools/call, with that token
 //	revoke    revokes that server's token
+//	forget    the person stops letting the agent use that server: its token
+//	          is revoked and the server and its tools leave the run
 //
 // Calls to the Notes server dial AuthSec's own listener; calls to a
 // customer's MCP server go through the SSRF-safe dialer MCP discovery uses.
@@ -43,6 +45,7 @@ const (
 	ServerStepToken    = "token"
 	ServerStepDiscover = "discover"
 	ServerStepRevoke   = "revoke"
+	ServerStepForget   = "forget"
 )
 
 const (
@@ -196,6 +199,8 @@ func (s *PlaygroundRunService) ServerStep(ctx context.Context, ws, runID, rsID u
 		return s.discoverOn(ctx, ws, runID, rsID)
 	case ServerStepRevoke:
 		return s.revokeOn(ctx, ws, runID, rsID)
+	case ServerStepForget:
+		return s.forgetOn(ctx, ws, runID, rsID)
 	}
 	return nil, fmt.Errorf("unknown step %q", step)
 }
@@ -297,6 +302,33 @@ func (s *PlaygroundRunService) revokeOn(ctx context.Context, ws, runID, rsID uui
 	}
 	// The token stays, so the next call shows the server refusing it.
 	return s.serverDone(ctx, run, rs.ID, st, ServerStepRevoke, step)
+}
+
+// forgetOn takes a server out of the run: the person no longer lets the
+// agent use it. Its token is revoked first, so it can't be used elsewhere.
+func (s *PlaygroundRunService) forgetOn(ctx context.Context, ws, runID, rsID uuid.UUID) (*RunView, error) {
+	run, err := s.load(ctx, ws, runID)
+	if err != nil {
+		return nil, err
+	}
+	key := rsID.String()
+	if st := runServers(run)[key]; st != nil && st.AccessToken != "" {
+		if at, err := utils.Decrypt(st.AccessToken); err == nil {
+			if _, err := s.revokeToken(ctx, ws, at); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := s.db.WithContext(ctx).Model(&models.PlaygroundRun{}).
+		Where("workspace_id = ? AND id = ?", ws, runID).
+		Updates(map[string]interface{}{"servers": gorm.Expr("servers - ?", key), "updated_at": time.Now().UTC()}).Error; err != nil {
+		return nil, err
+	}
+	all := runServers(run)
+	delete(all, key)
+	run.Servers, _ = json.Marshal(all)
+	v := s.View(run)
+	return &v, nil
 }
 
 // ── MCP ─────────────────────────────────────────────────────────────────

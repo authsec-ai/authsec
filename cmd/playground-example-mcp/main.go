@@ -1,11 +1,12 @@
-// Command playground-example-mcp is the Playground's sample MCP server: a
-// small "Tasks" server, protected by AuthSec the way a customer's MCP server
-// is. It runs as its own service next to AuthSec, and every workspace's
-// Playground registers it in Applications by itself, so a new workspace has a
-// real MCP server to try without setting anything up.
+// Command playground-example-mcp hosts the Playground's sample MCP servers,
+// "Tasks" and "Notes", each protected by AuthSec the way a customer's MCP
+// server is. It runs as its own service next to AuthSec, and every
+// workspace's Playground registers both in Applications by itself, so a new
+// workspace has real MCP servers to try without setting anything up.
 //
-// Each workspace is a tenant at its own address, /w/<workspace id>/mcp (an
-// AuthSec app's address must be unique). AuthSec hands the server each
+// Each workspace has each app at its own address (an AuthSec app's address
+// must be unique): Tasks at /w/<workspace id>/mcp, Notes at
+// /w/<workspace id>/notes/mcp. AuthSec hands the server each
 // tenant's app id and introspection secret over the admin API, the way a
 // customer puts them in their server's config. Every MCP request needs an
 // AuthSec access token, which the server checks with AuthSec's
@@ -52,7 +53,55 @@ type tool struct {
 	scope       string
 }
 
-var tools = []tool{
+// app is one sample MCP server.
+type app struct {
+	path         string // "" (Tasks) or "/notes": after /w/<workspace id>
+	name, title  string
+	instructions string
+	scopes       []string
+	tools        []tool
+	run          func(s *server, ws, name string, args map[string]interface{}) (string, bool)
+}
+
+var tasksApp = &app{
+	path: "", name: "authsec-sample-tasks", title: "Sample MCP · Tasks",
+	instructions: "The team's task list. Each tool needs a scope; AuthSec decides which the signed-in person's agent gets.",
+	scopes:       []string{"tasks:read", "tasks:write", "tasks:delete"},
+	tools:        tasksTools,
+	run:          (*server).runTasks,
+}
+
+var notesApp = &app{
+	path: "/notes", name: "authsec-sample-notes", title: "Sample MCP · Notes",
+	instructions: "The person's notes. Each tool needs a scope; AuthSec decides which the signed-in person's agent gets.",
+	scopes:       []string{"notes:read", "notes:write", "notes:delete"},
+	tools:        notesTools,
+	run:          (*server).runNotes,
+}
+
+var apps = []*app{tasksApp, notesApp}
+
+func appAt(path string) *app {
+	for _, a := range apps {
+		if a.path == path {
+			return a
+		}
+	}
+	return nil
+}
+
+var notesTools = []tool{
+	{Name: "list_notes", Title: "List notes", Description: "Lists every note, newest first, with its id.", scope: "notes:read",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
+	{Name: "get_note", Title: "Read a note", Description: "Returns one note by its id.", scope: "notes:read",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"The note id"}},"required":["id"]}`)},
+	{Name: "create_note", Title: "Write a note", Description: "Creates a note with a title and a body.", scope: "notes:write",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title"]}`)},
+	{Name: "delete_note", Title: "Delete a note", Description: "Deletes a note by its id. This can't be undone.", scope: "notes:delete",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"The note id"}},"required":["id"]}`)},
+}
+
+var tasksTools = []tool{
 	{Name: "list_tasks", Title: "List tasks", Description: "Lists the team's tasks, with their ids and whether they are done.", scope: "tasks:read",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
 	{Name: "add_task", Title: "Add a task", Description: "Adds a task to the team's list.", scope: "tasks:write",
@@ -76,17 +125,24 @@ type task struct {
 	Done  bool   `json:"done"`
 }
 
+type note struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
 type server struct {
 	authsecURL, authsecHost, publicURL, adminKey, dataFile string
 	http                                                   *http.Client
 
 	mu      sync.Mutex
-	tenants map[string]Tenant // workspace id -> tenant
+	tenants map[string]Tenant // workspace id + app path -> tenant
 	tasks   map[string][]task // workspace id -> tasks (in memory: a restart puts them back)
+	notes   map[string][]note // workspace id -> notes (likewise)
 }
 
-var wsPath = regexp.MustCompile(`^/w/([0-9a-fA-F-]{36})(/mcp|/\.well-known/oauth-protected-resource)$`)
-var adminPath = regexp.MustCompile(`^/admin/tenants/([0-9a-fA-F-]{36})$`)
+var wsPath = regexp.MustCompile(`^/w/([0-9a-fA-F-]{36})(/notes)?(/mcp|/\.well-known/oauth-protected-resource)$`)
+var adminPath = regexp.MustCompile(`^/admin/tenants/([0-9a-fA-F-]{36})(/notes)?$`)
 
 func main() {
 	port := env("PORT", "7480")
@@ -99,13 +155,14 @@ func main() {
 		http:        &http.Client{Timeout: 10 * time.Second},
 		tenants:     map[string]Tenant{},
 		tasks:       map[string][]task{},
+		notes:       map[string][]note{},
 	}
 	if s.adminKey == "" {
 		log.Fatal("ADMIN_KEY is required: AuthSec uses it to register workspaces with this server")
 	}
 	s.load()
 	srv := &http.Server{Addr: ":" + port, Handler: s, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("sample MCP server (Tasks) on :%s, public %s, AuthSec %s, %d workspaces", port, s.publicURL, s.authsecURL, len(s.tenants))
+	log.Printf("sample MCP servers (Tasks, Notes) on :%s, public %s, AuthSec %s, %d workspaces", port, s.publicURL, s.authsecURL, len(s.tenants))
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -144,7 +201,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m := adminPath.FindStringSubmatch(r.URL.Path); m != nil {
-		s.admin(w, r, strings.ToLower(m[1]))
+		s.admin(w, r, strings.ToLower(m[1])+m[2])
 		return
 	}
 	m := wsPath.FindStringSubmatch(r.URL.Path)
@@ -152,15 +209,15 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	ws := strings.ToLower(m[1])
+	ws, a := strings.ToLower(m[1]), appAt(m[2])
 	s.mu.Lock()
-	t, ok := s.tenants[ws]
+	t, ok := s.tenants[ws+a.path]
 	s.mu.Unlock()
 	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "error_description": "This workspace isn't registered with the sample MCP server."})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "error_description": "This workspace isn't registered with " + a.title + "."})
 		return
 	}
-	if m[2] != "/mcp" {
+	if m[3] != "/mcp" {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -168,9 +225,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"resource":                 t.Resource,
 			"authorization_servers":    []string{s.authsecURL},
-			"scopes_supported":         []string{"tasks:read", "tasks:write", "tasks:delete"},
+			"scopes_supported":         a.scopes,
 			"bearer_methods_supported": []string{"header"},
-			"resource_name":            "Sample MCP · Tasks",
+			"resource_name":            a.title,
 		})
 		return
 	}
@@ -179,12 +236,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	s.mcp(w, r, ws, t)
+	s.mcp(w, r, ws, t, a)
 }
 
 // ── admin API (AuthSec only) ────────────────────────────────────────────
 
-func (s *server) admin(w http.ResponseWriter, r *http.Request, ws string) {
+// admin handles the admin API for one tenant: a workspace's Tasks app
+// (key "<ws>") or Notes app (key "<ws>/notes").
+func (s *server) admin(w http.ResponseWriter, r *http.Request, key string) {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.adminKey)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
@@ -193,7 +252,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request, ws string) {
 	switch r.Method {
 	case http.MethodGet:
 		s.mu.Lock()
-		t, ok := s.tenants[ws]
+		t, ok := s.tenants[key]
 		s.mu.Unlock()
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
@@ -207,15 +266,14 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request, ws string) {
 			return
 		}
 		s.mu.Lock()
-		s.tenants[ws] = t
+		s.tenants[key] = t
 		s.save()
 		s.mu.Unlock()
-		log.Printf("workspace %s registered (app %s)", ws, t.RSID)
+		log.Printf("%s registered (app %s)", key, t.RSID)
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodDelete:
 		s.mu.Lock()
-		delete(s.tenants, ws)
-		delete(s.tasks, ws)
+		delete(s.tenants, key)
 		s.save()
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -239,16 +297,16 @@ type introspection struct {
 	Username string `json:"username"`
 }
 
-func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant) {
+func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant, a *app) {
 	var req rpcRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, rpcError(nil, -32700, "Parse error"))
 		return
 	}
-	meta := s.publicURL + "/w/" + ws + "/.well-known/oauth-protected-resource"
+	meta := s.publicURL + "/w/" + ws + a.path + "/.well-known/oauth-protected-resource"
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if token == "" || token == r.Header.Get("Authorization") {
-		challenge(w, http.StatusUnauthorized, meta, "", "Sign in with AuthSec to use the sample Tasks server.", "")
+		challenge(w, http.StatusUnauthorized, meta, "", "Sign in with AuthSec to use "+a.title+".", "")
 		return
 	}
 	info, err := s.introspect(t, token)
@@ -279,15 +337,15 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]interface{}{
 			"protocolVersion": version,
 			"capabilities":    map[string]interface{}{"tools": map[string]bool{"listChanged": false}},
-			"serverInfo":      map[string]string{"name": "authsec-sample-tasks", "title": "Sample MCP · Tasks", "version": "1.0.0"},
-			"instructions":    "The team's task list. Each tool needs a scope; AuthSec decides which the signed-in person's agent gets.",
+			"serverInfo":      map[string]string{"name": a.name, "title": a.title, "version": "1.0.0"},
+			"instructions":    a.instructions,
 		}))
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
 	case "ping":
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]interface{}{}))
 	case "tools/list":
-		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]interface{}{"tools": tools}))
+		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]interface{}{"tools": a.tools}))
 	case "tools/call":
 		var p struct {
 			Name      string                 `json:"name"`
@@ -295,9 +353,9 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant
 		}
 		_ = json.Unmarshal(req.Params, &p)
 		var tl *tool
-		for i := range tools {
-			if tools[i].Name == p.Name {
-				tl = &tools[i]
+		for i := range a.tools {
+			if a.tools[i].Name == p.Name {
+				tl = &a.tools[i]
 			}
 		}
 		if tl == nil {
@@ -308,7 +366,7 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant
 			challenge(w, http.StatusForbidden, meta, "insufficient_scope", fmt.Sprintf("%s needs %s", tl.Name, tl.scope), tl.scope)
 			return
 		}
-		text, isErr := s.run(ws, tl.Name, p.Arguments)
+		text, isErr := a.run(s, ws, tl.Name, p.Arguments)
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]interface{}{
 			"content": []map[string]string{{"type": "text", "text": text}},
 			"isError": isErr,
@@ -318,7 +376,7 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request, ws string, t Tenant
 	}
 }
 
-func (s *server) run(ws, name string, args map[string]interface{}) (string, bool) {
+func (s *server) runTasks(ws, name string, args map[string]interface{}) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list, ok := s.tasks[ws]
@@ -361,6 +419,59 @@ func (s *server) run(ws, name string, args map[string]interface{}) (string, bool
 		}
 	}
 	s.tasks[ws] = list
+	raw, _ := json.Marshal(out)
+	return string(raw), false
+}
+
+func (s *server) runNotes(ws, name string, args map[string]interface{}) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list, ok := s.notes[ws]
+	if !ok {
+		list = []note{
+			{ID: "n2", Title: "Team plan", Body: "Ship the Playground. Write the docs. Celebrate."},
+			{ID: "n1", Title: "Welcome", Body: "This is the sample Notes server. AuthSec decides what each agent may do here."},
+		}
+	}
+	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
+	find := func(id string) int {
+		for i := range list {
+			if list[i].ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	var out interface{}
+	switch name {
+	case "list_notes":
+		out = list
+	case "get_note":
+		i := find(str("id"))
+		if i < 0 {
+			return "No note with that id. Call list_notes for the ids.", true
+		}
+		out = list[i]
+	case "create_note":
+		title, body := str("title"), str("body")
+		if title == "" {
+			return "A title is required.", true
+		}
+		if len(title) > 200 || len(body) > 4000 || len(list) >= 100 {
+			return "That note is too long, or there are too many notes.", true
+		}
+		n := note{ID: "n" + newID()[:6], Title: title, Body: body}
+		list = append([]note{n}, list...)
+		out = n
+	case "delete_note":
+		i := find(str("id"))
+		if i < 0 {
+			return "No note with that id. Call list_notes for the ids.", true
+		}
+		out = map[string]string{"deleted": list[i].ID}
+		list = append(list[:i], list[i+1:]...)
+	}
+	s.notes[ws] = list
 	raw, _ := json.Marshal(out)
 	return string(raw), false
 }

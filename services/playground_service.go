@@ -262,7 +262,7 @@ func EnsurePlaygroundAfterSignup(ws uuid.UUID) {
 		if err := q.Select("owner_user_id").Row().Scan(&owner); err != nil || owner == uuid.Nil {
 			return
 		}
-		if _, err := svc.EnsureExample(ctx, pg, owner); err != nil {
+		if err := svc.EnsureExamples(ctx, pg, owner); err != nil {
 			log.Printf("[PLAYGROUND] sample MCP server after sign-up failed workspace=%s: %v", ws, err)
 		}
 	}()
@@ -286,13 +286,17 @@ func (s *PlaygroundService) Reset(ctx context.Context, ws uuid.UUID) (*models.Pl
 	if err != nil {
 		return nil, err
 	}
-	// The sample MCP server stays (it is a real app); the new Sam starts as
-	// its viewer again, and the new agent has to be approved there again.
-	if rs, _ := s.playgroundExample(ctx, ws); rs != nil {
+	// The sample MCP servers stay (they are real apps); the new Sam starts
+	// as their viewer again, and the new agent has to be approved there again.
+	for _, a := range playgroundSamples {
+		rs, _ := s.playgroundSample(ctx, ws, a)
+		if rs == nil {
+			continue
+		}
 		var viewer models.RBACRole
 		if s.db.WithContext(ctx).Where("workspace_id = ? AND name = ?", ws, fmt.Sprintf("rs-%s:viewer", rs.ID)).First(&viewer).Error == nil {
 			if err := s.bindRole(s.db.WithContext(ctx), ws, pg.SamUserID, viewer.ID, viewer.Name, rs.ID); err != nil {
-				log.Printf("[PLAYGROUND] sample server role for Sam: %v", err)
+				log.Printf("[PLAYGROUND] %s role for Sam: %v", a.Name, err)
 			}
 		}
 	}

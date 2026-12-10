@@ -115,7 +115,7 @@ func (ctl *PlaygroundController) State(c *gin.Context) {
 	// The sample MCP server: set up on first visit for workspaces made
 	// before it existed (best effort; the page works without it).
 	if admin := extractUserIDOptional(c); admin != nil {
-		if _, err := ctl.svc.EnsureExample(ctx, pg, *admin); err != nil {
+		if err := ctl.svc.EnsureExamples(ctx, pg, *admin); err != nil {
 			log.Printf("[PLAYGROUND] sample MCP server workspace=%s: %v", ws, err)
 		}
 	}
