@@ -18589,7 +18589,7 @@ ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_
     CHECK (actor_id IS NOT NULL OR (to_state = 'resolved' AND outcome = 'not_recorded'));
 
 -- ============================================================================
--- 380_playground.sql
+-- 390_playground.sql
 --
 -- The Playground (services/playground_service.go, PLAYGROUND_ENABLED): every
 -- workspace gets a sandbox to try AuthSec in -- a hosted Notes MCP server, a
@@ -18698,7 +18698,7 @@ BEGIN
 END $$;
 
 -- ============================================================================
--- 381 · Playground: the built-in agent works with more than one MCP server
+-- 395 · Playground: the built-in agent works with more than one MCP server
 -- ============================================================================
 -- The Playground agent connects to the Notes server and to any MCP server in
 -- the workspace's Applications. Each run keeps, per server, its own ID-JAG,

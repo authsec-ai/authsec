@@ -1,5 +1,5 @@
 -- ============================================================================
--- 380_playground.sql
+-- 390_playground.sql
 --
 -- The Playground (services/playground_service.go, PLAYGROUND_ENABLED): every
 -- workspace gets a sandbox to try AuthSec in -- a hosted Notes MCP server, a

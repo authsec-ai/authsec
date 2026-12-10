@@ -1,5 +1,5 @@
 -- ============================================================================
--- 381 · Playground: the built-in agent works with more than one MCP server
+-- 395 Â· Playground: the built-in agent works with more than one MCP server
 -- ============================================================================
 -- The Playground agent connects to the Notes server and to any MCP server in
 -- the workspace's Applications. Each run keeps, per server, its own ID-JAG,

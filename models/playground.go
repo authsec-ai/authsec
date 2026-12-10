@@ -7,7 +7,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Playground is one workspace's sandbox (migration 380). Secrets are stored
+// Playground is one workspace's sandbox (migration 390). Secrets are stored
 // encrypted (utils.Encrypt) and decrypted only to answer the workspace's own
 // admins.
 type Playground struct {
@@ -70,7 +70,7 @@ type PlaygroundRun struct {
 	IDJAG        string          `json:"-" gorm:"column:id_jag;not null;default:''"`
 	AccessToken  string          `json:"-" gorm:"column:access_token;not null;default:''"`
 	Steps        json.RawMessage `json:"steps" gorm:"type:jsonb;not null;default:'{}'"`
-	// Servers is the agent's state per MCP server (migration 381): keyed by
+	// Servers is the agent's state per MCP server (migration 395): keyed by
 	// resource server id. Tokens in it are encrypted.
 	Servers   json.RawMessage `json:"-" gorm:"type:jsonb;not null;default:'{}'"`
 	ExpiresAt time.Time       `json:"expires_at" gorm:"not null"`
