@@ -275,8 +275,12 @@ func socOutcomeMix(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, m *
 		Outcome string
 		N       int64
 	}
+	// A person's classifications only: a case the system closed (its
+	// integration removed, or every identity in it deleted: closed_by NULL)
+	// is no outcome, as an alert resolved not_recorded is none.
 	q := `SELECT outcome::text AS outcome, count(*) AS n FROM agent_case
-	       WHERE workspace_id = ? AND closed_at >= ? AND closed_at < ? AND COALESCE(outcome::text, '') <> ''
+	       WHERE workspace_id = ? AND closed_at >= ? AND closed_at < ?
+	         AND COALESCE(outcome::text, '') NOT IN ('', 'integration_removed', 'subject_deleted')
 	       GROUP BY 1`
 	if !v.caseOutcome {
 		q = `SELECT outcome::text AS outcome, count(*) AS n FROM agent_alert

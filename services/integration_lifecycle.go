@@ -334,7 +334,7 @@ func archiveCasesAndAlerts(tx *gorm.DB, ws, id uuid.UUID, account string, remove
 	}
 	why := clipReason("Integration removed: "+reason, 1000)
 	for _, aid := range alerts {
-		if _, err := transitionAgentAlertTx(tx, ws, aid, *removedBy, AgentAlertResolved, AgentAlertOutcomeNotRecorded, why, now,
+		if _, err := transitionAgentAlertTx(tx, ws, aid, agentCaseUserActor(*removedBy), AgentAlertResolved, AgentAlertOutcomeNotRecorded, why, now,
 			map[string]any{"connector_id": id, "via": IntegrationRemovedReason}); err != nil {
 			return err
 		}

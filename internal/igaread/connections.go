@@ -263,11 +263,15 @@ func (r *Reader) ListConnections(ctx context.Context) (any, error) {
 		if err != nil {
 			return err
 		}
+		nodes, err := connReporting(q, now, models.DiscoverySourceK8sNode, connK8sNode)
+		if err != nil {
+			return err
+		}
 		machines, err := connMachines(q, now)
 		if err != nil {
 			return err
 		}
-		out.Connections = append(append(append(append(out.Connections, cloud...), k8s...), machines...), gh...)
+		out.Connections = append(append(append(append(append(out.Connections, cloud...), k8s...), nodes...), machines...), gh...)
 		return nil
 	})
 	if err != nil {
@@ -756,9 +760,16 @@ const machineReportSeconds int64 = 60
 // connMachines lists the workspace's machines: authsec-cli daemons, each a
 // discovery source of kind vm_sensor named after its host.
 func connMachines(q *Query, now time.Time) ([]Connection, error) {
+	return connReporting(q, now, models.DiscoverySourceVMSensor, connMachine)
+}
+
+// connReporting lists the workspace's sources of one kind that report on
+// their own (no scan, no sweep), each with the agents it has reported.
+func connReporting(q *Query, now time.Time, kind string,
+	build func(*models.DiscoverySource, int64, time.Time) Connection) ([]Connection, error) {
 	var sources []models.DiscoverySource
 	if err := q.DB().Select("id, display_name, enabled, cluster_name, last_heartbeat_at, created_at").
-		Where("workspace_id = ? AND kind = ?", q.WS, models.DiscoverySourceVMSensor).
+		Where("workspace_id = ? AND kind = ?", q.WS, kind).
 		Order("created_at, id").Find(&sources).Error; err != nil {
 		return nil, err
 	}
@@ -783,7 +794,7 @@ func connMachines(q *Query, now time.Time) ([]Connection, error) {
 	}
 	out := make([]Connection, 0, len(sources))
 	for i := range sources {
-		out = append(out, connMachine(&sources[i], agents[sources[i].ID], now))
+		out = append(out, build(&sources[i], agents[sources[i].ID], now))
 	}
 	return out, nil
 }
@@ -813,6 +824,21 @@ func connMachine(s *models.DiscoverySource, agents int64, now time.Time) Connect
 		conn.Discovery = ConnectionDiscovery{Ready: true, AsOf: T(*s.LastHeartbeatAt)}
 	}
 	conn.Scan = scan
+	return conn
+}
+
+// connK8sNode is a cluster's node-process DaemonSet (k8s_node) as a
+// connection: a Kubernetes connection of its own, beside the webhook's, built
+// as a machine is. Every node reads its processes on its own and reports, so
+// its last heartbeat is its "scan"; it has no sweep, no coverage and no graph
+// publication. Revoke removes the source, as for the webhook.
+func connK8sNode(s *models.DiscoverySource, agents int64, now time.Time) Connection {
+	conn := connMachine(s, agents, now)
+	cluster := nameOr(s.ClusterName, s.DisplayName)
+	conn.Provider, conn.ScopeKind = ConnProviderK8s, connScopeCluster
+	conn.NativeID, conn.ScopeID = cluster, cluster
+	conn.Scan.ReportsEverySeconds = nil // the DaemonSet's interval is its own setting
+	conn.Capabilities = connCapabilities[ConnProviderK8s]
 	return conn
 }
 

@@ -253,12 +253,28 @@ Response 202; 401 unknown secret; 413; 429 per-connector limit
   at most one per 15 minutes, never while one runs;
   [SPEC-aws-scheduled-scans.md](SPEC-aws-scheduled-scans.md), "Trigger and
   audit"). The event never edits the inventory: a deletion is recorded when that
-  scan publishes. A case is never changed by it either: `GET /cases/:id` reads
+  scan publishes. The event never changes a case either: `GET /cases/:id` reads
   each attributed identity's lifecycle now (`attribution.identities[].lifecycle`
   `active` / `retired` / `tombstoned` / `unknown`, with `retired_reason` and
   `retired_at` from the graph's lifecycle history;
   `services/agent_case_investigate.go`, `agentCaseSubjectLifecycle`), and the
-  console says so; closing stays a person's action. Exports leave it out.
+  console says so. Exports leave it out.
+- **A case closes itself when everything in it is gone (decision
+  2026-12-10, migration 385).** After each successful, complete AWS scan
+  (published, `ScanCoverage.Complete()`), the projection worker's hook
+  (`completeAndInfer`, after reconcile and inference) closes an open case with
+  an alert of that connector when every identity its alerts name is retired or
+  tombstoned as deleted (`unsupported` or `recreated`, with a recorded
+  retirement time), no alert joined it or saw a call after that time, and
+  nothing is in flight: no stop still acting, no fix outside a final state, no
+  live ask, no release request or pending change waiting for a second person,
+  no open leaked-key response. It closes through the case close rule as the
+  system (`closed_by` null), outcome `subject_deleted`, reason "Every identity
+  in this case was deleted in AWS; the scan on <time> confirmed it"; its open
+  alerts resolve by the system with outcome `not_recorded` (the one transition
+  whose `actor_id` may be null). Lost access or a partial scan never closes a
+  case; `unknown` or `active` keeps it open. System outcomes are left out of
+  the outcome mix (`soc.outcome_mix` v3). `services/agent_case_auto_close.go`.
 
 ### 5.7 Detections and alerts (P2)
 

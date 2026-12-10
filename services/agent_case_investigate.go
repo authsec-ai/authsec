@@ -86,7 +86,7 @@ type AgentCaseIdentity struct {
 	// unknown (no record is not proof of deletion). RetiredReason and
 	// RetiredAt (the time of the scan pass that retired it, from the graph's
 	// lifecycle history; absent when that history has none) are set for a
-	// retired identity. GET
+	// retired or tombstoned identity. GET
 	// /cases/:id only: an export leaves them out, so its hash does not move
 	// with the inventory.
 	Lifecycle     string     `json:"lifecycle,omitempty"`
@@ -127,7 +127,7 @@ func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIden
 		for _, n := range rows {
 			if _, seen := nodes[n.SourceKey]; !seen {
 				nodes[n.SourceKey] = n
-				if n.Lifecycle == models.IGALifecycleRetired {
+				if agentCaseNodeGone(n.Lifecycle) {
 					retired = append(retired, n.ID)
 				}
 			}
@@ -166,7 +166,7 @@ func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIden
 		switch {
 		case ok && strings.HasPrefix(id.PrincipalARN, "arn:"):
 			id.Lifecycle = n.Lifecycle
-			if n.Lifecycle == models.IGALifecycleRetired {
+			if agentCaseNodeGone(n.Lifecycle) {
 				id.RetiredReason = n.RetiredReason
 				if at, found := retiredAt[n.ID]; found {
 					utc := at.UTC()
@@ -178,6 +178,12 @@ func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIden
 		}
 	}
 	return nil
+}
+
+// agentCaseNodeGone reports whether a graph node's lifecycle says it left the
+// inventory (retired or tombstoned).
+func agentCaseNodeGone(lifecycle string) bool {
+	return lifecycle == models.IGALifecycleRetired || lifecycle == models.IGALifecycleTombstoned
 }
 
 // AgentCaseAttribution is who did it: what the case's alerts name. The user

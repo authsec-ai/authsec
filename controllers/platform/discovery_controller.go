@@ -655,7 +655,7 @@ func (ctl *DiscoveryController) RegisterAgent(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if conn != nil && conn.InstanceID != req.InstanceID {
+	if conn != nil && (conn.InstanceID != req.InstanceID || conn.Kind != req.Kind) {
 		// A credential speaks for its own connector only.
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
