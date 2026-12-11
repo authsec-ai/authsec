@@ -147,12 +147,12 @@ func OperationsStatus(db *gorm.DB) (bool, string) { return operationsGate.status
 func OperationsCapabilities(db *gorm.DB) map[string]any {
 	ok, reason := OperationsStatus(db)
 	return map[string]any{"available": ok, "reason": nullable(reason),
-		"header":                  "Idempotency-Key",
-		"replayed_header":         "Idempotency-Replayed",
-		"read":                    "/api/iga/v1/operations/{key}",
-		"reserve":                 "/api/iga/v1/operations",
-		"list":                    "/api/iga/v1/operations?mine=1",
-		"deadline_seconds":        map[string]int{"default": int(OperationDeadlineDefault.Seconds()), "min": int(OperationDeadlineMin.Seconds()), "max": int(OperationDeadlineMax.Seconds())},
+		"header":           "Idempotency-Key",
+		"replayed_header":  "Idempotency-Replayed",
+		"read":             "/api/iga/v1/operations/{key}",
+		"reserve":          "/api/iga/v1/operations",
+		"list":             "/api/iga/v1/operations?mine=1",
+		"deadline_seconds": map[string]int{"default": int(OperationDeadlineDefault.Seconds()), "min": int(OperationDeadlineMin.Seconds()), "max": int(OperationDeadlineMax.Seconds())},
 		"states": []string{OperationReserved, OperationInProgress, OperationCompleted, OperationFailed, OperationOutcomeUnknown,
 			OperationAbandoned, OperationNeedsReconciliation, OperationReconcileFailed},
 		"not_yours":               OpCodeNotYours,
@@ -192,6 +192,12 @@ var OperationSecretActions = map[string]bool{
 // review queue's decisions. A request to them with Idempotency-Key runs as
 // without it. Second pass: tier them (routes/a4_write_recovery_test.go pins
 // the list).
+//
+// POST /api/iga/v1/operations (the reservation, DECISION N4-1) stays outside
+// for good, not for a second pass: it reserves a key for another write and is
+// idempotent by the key in its body (same key and request answers the
+// reservation as it is), so write recovery around it would key a key. It is
+// a write of the store, never of a governed object, so it has no tier.
 var OperationsNotCovered = []string{
 	"/api/iga/v1/policy/",
 	"/api/iga/v1/integrations",
@@ -199,6 +205,7 @@ var OperationsNotCovered = []string{
 	"/api/iga/v1/classification-candidates/",
 	"/api/iga/v1/ownership-candidates/",
 	"/api/iga/v1/workloads/",
+	"/api/iga/v1/operations",
 }
 
 // Why a completed operation's answer was not kept.
