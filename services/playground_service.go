@@ -636,8 +636,9 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 		return fmt.Errorf("find playground people: %w", err)
 	}
 
-	// Clients: the sample agent, and any agent connected only to the
-	// Playground (an agent someone pointed at the Notes server).
+	// Clients: only the Playground's own agent. An agent an admin made and
+	// pointed at the Notes server is theirs: it keeps existing and only
+	// loses its connections to the sandbox apps, deleted below.
 	var clientIDs []uuid.UUID
 	if err := db.Model(&models.MCPOAuthClient{}).Where("home_workspace_id = ? AND is_sandbox", ws).Pluck("id", &clientIDs).Error; err != nil {
 		return fmt.Errorf("find playground agent: %w", err)
@@ -645,16 +646,6 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 	var pgRow models.Playground
 	if db.Where("workspace_id = ?", ws).First(&pgRow).Error == nil {
 		clientIDs = append(clientIDs, pgRow.AgentClientID)
-	}
-	if len(rsIDs) > 0 {
-		var connected []uuid.UUID
-		if err := db.Table("resource_server_client_registrations").
-			Where("workspace_id = ? AND resource_server_id IN ?", ws, rsIDs).
-			Where("oauth_client_id NOT IN (SELECT oauth_client_id FROM resource_server_client_registrations WHERE workspace_id = ? AND resource_server_id NOT IN ?)", ws, rsIDs). // TENANT-EXEMPT: bound to workspace_id = ?
-			Pluck("oauth_client_id", &connected).Error; err != nil {
-			return fmt.Errorf("find connected agents: %w", err)
-		}
-		clientIDs = append(clientIDs, connected...)
 	}
 
 	var roleIDs []uuid.UUID

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -384,8 +385,15 @@ func (s *PlaygroundRunService) mcpPost(ctx context.Context, pg *models.Playgroun
 		req, err = newSelfRequest(ctx, strings.TrimPrefix(target, base), bytes.NewReader(body))
 	default:
 		u, perr := url.Parse(target)
-		if perr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		if perr != nil || u.Host == "" {
 			return nil, fmt.Errorf("the server's MCP address %q isn't a web address", target)
+		}
+		// The token travels in the request: https only, except a local
+		// server in development (MCP_ALLOW_LOOPBACK, as discovery allows).
+		localDev := os.Getenv("MCP_ALLOW_LOOPBACK") == "true" && u.Scheme == "http" &&
+			(u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")
+		if u.Scheme != "https" && !localDev {
+			return nil, fmt.Errorf("the server's MCP address %q must start with https://", target)
 		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 		client = s.mcpHTTP()

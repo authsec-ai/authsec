@@ -80,14 +80,19 @@ func (ctl *PlaygroundMCPController) SampleServe(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	if !ctl.limiter.allow(ws.String() + "/" + app.Key) {
-		c.Header("Retry-After", "60")
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate_limited", "error_description": "Too many calls to " + app.Name + ". Try again in a minute."})
-		return
+	ip := c.ClientIP()
+	// A refused sign-in counts against the caller's address, never the
+	// workspace; a valid token is never limited by address.
+	refused := func() bool {
+		if !ctl.anonLimiter.allow(ip) {
+			tooMany(c, "Too many calls without a valid token. Try again in a minute.")
+			return false
+		}
+		return true
 	}
 	var req rpcRequest
-	body, err := c.GetRawData()
-	if err != nil || len(body) > 64*1024 || json.Unmarshal(body, &req) != nil || req.Method == "" {
+	body, err := readMCPBody(c)
+	if err != nil || len(body) > maxMCPBody || json.Unmarshal(body, &req) != nil || req.Method == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"jsonrpc": "2.0", "id": nil, "error": rpcError{Code: -32700, Message: "parse error"}})
 		return
 	}
@@ -101,17 +106,31 @@ func (ctl *PlaygroundMCPController) SampleServe(c *gin.Context) {
 	// ── Token ────────────────────────────────────────────────────────────
 	token := bearerToken(c)
 	if token == "" {
+		if !refused() {
+			return
+		}
 		sampleChallenge(c, meta, http.StatusUnauthorized, "", "Sign in with AuthSec to use "+app.Name+".", "")
 		return
 	}
 	cls := tokens.Classify(token, tokens.NativeKeys().NativeKeyIDs())
 	if cls.Family != tokens.FamilyNative {
+		if !refused() {
+			return
+		}
 		sampleChallenge(c, meta, http.StatusUnauthorized, "invalid_token", "The access token isn't valid.", "")
 		return
 	}
 	authCtx, err := services.VerifyProtectedResourceToken(ctx, ctl.db, ctl.oauthSvc, ctl.scopeResolver, token, cls.Kid, rs)
 	if err != nil {
+		if !refused() {
+			return
+		}
 		sampleChallenge(c, meta, http.StatusUnauthorized, "invalid_token", friendlyTokenReason(err), "")
+		return
+	}
+	// Only calls with a valid token count against the workspace.
+	if !ctl.limiter.allow(ws.String() + "/" + app.Key) {
+		tooMany(c, "Too many calls to "+app.Name+". Try again in a minute.")
 		return
 	}
 

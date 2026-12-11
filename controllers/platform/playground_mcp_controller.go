@@ -48,7 +48,8 @@ type PlaygroundMCPController struct {
 	oauthSvc      *services.OAuthASService
 	rsService     *services.ResourceServerService
 	scopeResolver *services.ScopeResolver
-	limiter       *playgroundLimiter
+	limiter       *playgroundLimiter // calls with a valid token, per workspace
+	anonLimiter   *playgroundLimiter // calls refused at sign-in, per caller address
 }
 
 func NewPlaygroundMCPController(db *gorm.DB) *PlaygroundMCPController {
@@ -59,6 +60,7 @@ func NewPlaygroundMCPController(db *gorm.DB) *PlaygroundMCPController {
 		rsService:     services.NewResourceServerService(db),
 		scopeResolver: services.NewScopeResolver(db),
 		limiter:       newPlaygroundLimiter(120, time.Minute),
+		anonLimiter:   newPlaygroundLimiter(60, time.Minute),
 	}
 }
 
@@ -169,15 +171,11 @@ func (ctl *PlaygroundMCPController) Serve(c *gin.Context) {
 		return
 	}
 	ws := pg.WorkspaceID
-	if !ctl.limiter.allow(ws.String()) {
-		c.Header("Retry-After", "60")
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate_limited", "error_description": "Too many calls to the Playground Notes server. Try again in a minute."})
-		return
-	}
+	ip := c.ClientIP()
 
 	var req rpcRequest
-	body, err := c.GetRawData()
-	if err != nil || len(body) > 64*1024 || json.Unmarshal(body, &req) != nil || req.Method == "" {
+	body, err := readMCPBody(c)
+	if err != nil || len(body) > maxMCPBody || json.Unmarshal(body, &req) != nil || req.Method == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"jsonrpc": "2.0", "id": nil, "error": rpcError{Code: -32700, Message: "parse error"}})
 		return
 	}
@@ -196,15 +194,35 @@ func (ctl *PlaygroundMCPController) Serve(c *gin.Context) {
 	save := func() {
 		if err := ctl.db.Create(&record).Error; err != nil {
 			log.Printf("[PLAYGROUND] record call: %v", err)
+			return
 		}
+		ctl.pruneCalls(ws)
+	}
+	// A refused sign-in counts against the caller's address, never the
+	// workspace, so a stranger can't use up its real agents' calls. Past the
+	// limit it gets 429 and isn't recorded. A valid token is never limited
+	// by address: the agent's own calls all come from 127.0.0.1.
+	refused := func() bool {
+		if !ctl.anonLimiter.allow(ip) {
+			tooMany(c, "Too many calls without a valid token. Try again in a minute.")
+			return false
+		}
+		save()
+		return true
 	}
 
 	// ── Token ────────────────────────────────────────────────────────────
 	token := bearerToken(c)
 	if token == "" {
 		record.HTTPStatus, record.Reason = http.StatusUnauthorized, "No token: the caller hasn't signed in yet."
-		if req.Method != "notifications/initialized" {
-			save()
+		if req.Method == "notifications/initialized" {
+			// Counted, not recorded: it isn't a call anyone made on purpose.
+			if !ctl.anonLimiter.allow(ip) {
+				tooMany(c, "Too many calls without a valid token. Try again in a minute.")
+				return
+			}
+		} else if !refused() {
+			return
 		}
 		challenge(c, ws, http.StatusUnauthorized, "", "Sign in with AuthSec to use this server.", "")
 		return
@@ -212,7 +230,9 @@ func (ctl *PlaygroundMCPController) Serve(c *gin.Context) {
 	cls := tokens.Classify(token, tokens.NativeKeys().NativeKeyIDs())
 	if cls.Family != tokens.FamilyNative {
 		record.HTTPStatus, record.Reason = http.StatusUnauthorized, "The token isn't an AuthSec token."
-		save()
+		if !refused() {
+			return
+		}
 		challenge(c, ws, http.StatusUnauthorized, "invalid_token", "The access token isn't valid.", "")
 		return
 	}
@@ -224,8 +244,14 @@ func (ctl *PlaygroundMCPController) Serve(c *gin.Context) {
 	authCtx, err := services.VerifyProtectedResourceToken(c.Request.Context(), ctl.db, ctl.oauthSvc, ctl.scopeResolver, token, cls.Kid, notesRS)
 	if err != nil {
 		record.HTTPStatus, record.Reason = http.StatusUnauthorized, friendlyTokenReason(err)
-		save()
+		if !refused() {
+			return
+		}
 		challenge(c, ws, http.StatusUnauthorized, "invalid_token", "The access token isn't valid.", "")
+		return
+	}
+	if !ctl.limiter.allow(ws.String()) {
+		tooMany(c, "Too many calls to the Playground Notes server. Try again in a minute.")
 		return
 	}
 	record.Scopes = strings.Join(authCtx.Scopes, " ")
@@ -442,6 +468,31 @@ type limiterWindow struct {
 
 func newPlaygroundLimiter(max int, window time.Duration) *playgroundLimiter {
 	return &playgroundLimiter{max: max, window: window, hits: map[string]*limiterWindow{}}
+}
+
+// maxMCPBody is the largest JSON-RPC request the Playground's MCP servers
+// read; anything bigger is cut off while reading, not after.
+const maxMCPBody = 64 << 10
+
+func readMCPBody(c *gin.Context) ([]byte, error) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxMCPBody)
+	return c.GetRawData()
+}
+
+func tooMany(c *gin.Context, description string) {
+	c.Header("Retry-After", "60")
+	c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate_limited", "error_description": description})
+}
+
+// playgroundCallsKept is how many recorded calls a workspace keeps; older
+// ones are dropped as new ones arrive.
+const playgroundCallsKept = 500
+
+func (ctl *PlaygroundMCPController) pruneCalls(ws uuid.UUID) {
+	newest := ctl.db.Model(&models.PlaygroundCall{}).Select("id").Where("workspace_id = ?", ws).Order("at DESC").Offset(playgroundCallsKept)
+	if err := ctl.db.Where("workspace_id = ? AND id IN (?)", ws, newest).Delete(&models.PlaygroundCall{}).Error; err != nil {
+		log.Printf("[PLAYGROUND] prune calls: %v", err)
+	}
 }
 
 func (l *playgroundLimiter) allow(key string) bool {
