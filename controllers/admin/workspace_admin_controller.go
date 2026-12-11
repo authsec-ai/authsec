@@ -786,53 +786,26 @@ func (uc *UserController) WebAuthnCallback(c *gin.Context) {
 // Helper function to generate and send OTP
 func (uc *UserController) generateAndSendOTP(scope database.OTPScope, email string) error {
 	log.Printf("generateAndSendOTP: starting flow for %s", email)
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	// The live code again if one is still running, else a new one.
+	entry, reused, err := uc.otpRepo.IssueOTP(scope, email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("generateAndSendOTP: Failed to generate OTP for %s: %v", email, err)
-		return fmt.Errorf("failed to generate OTP: %w", err)
+		log.Printf("generateAndSendOTP: Failed to issue OTP for %s: %v", email, err)
+		return fmt.Errorf("failed to issue OTP: %w", err)
 	}
-
-	log.Printf("generateAndSendOTP: Generated OTP for %s", email)
-
-	// Delete any existing OTP for this email
-	if err := uc.otpRepo.DeleteOTPsByEmail(scope, email); err != nil {
-		log.Printf("generateAndSendOTP: Warning - failed to delete old OTPs for %s: %v", email, err)
-	} else {
-		log.Printf("generateAndSendOTP: Cleared previous OTPs for %s", email)
-	}
-
-	// Create new OTP entry
-	otpEntry := models.OTPEntry{
-		Email:       email,
-		OTP:         otp,
-		Purpose:     scope.Purpose,
-		WorkspaceID: scope.WorkspaceID,
-		ExpiresAt:   time.Now().Add(30 * time.Minute), // OTP expires in 30 minutes
-		Verified:    false,
-	}
-
-	log.Printf("generateAndSendOTP: Attempting to insert OTP for %s into database", email)
-
-	if err := uc.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("generateAndSendOTP: Failed to insert OTP into database for %s: %v", email, err)
-		return fmt.Errorf("failed to save OTP: %w", err)
-	}
-
-	log.Printf("generateAndSendOTP: Successfully inserted OTP (ID: %s) for %s", otpEntry.ID.String(), email)
+	log.Printf("generateAndSendOTP: OTP (ID: %s, reused=%t) for %s", entry.ID.String(), reused, email)
 
 	// Send OTP email asynchronously. The OTP is already persisted in the DB,
 	// so the HTTP response can return immediately. SMTP can take 10+ seconds.
 	// Failures are logged; users can request "resend OTP" if the email never
 	// arrives. Don't make the HTTP caller wait on SMTP.
-	go func(addr, code string) {
+	go func(addr, code string, expiresAt time.Time) {
 		log.Printf("generateAndSendOTP[async]: Sending OTP email to %s", addr)
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+		if err := utils.SendOTPEmail(addr, code, utils.AdminSignInCode, expiresAt); err != nil {
 			log.Printf("generateAndSendOTP[async]: Failed to send OTP email to %s: %v (OTP remains valid in DB)", addr, err)
 			return
 		}
 		log.Printf("generateAndSendOTP[async]: Successfully sent OTP email to %s", addr)
-	}(email, otp)
+	}(email, entry.OTP, entry.ExpiresAt)
 	log.Printf("generateAndSendOTP: completed flow for %s (email send in progress)", email)
 
 	return nil

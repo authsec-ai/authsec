@@ -1227,17 +1227,15 @@ func (euc *EndUserController) InitiateCustomLoginRegister(c *gin.Context) {
 		return
 	}
 
-	otp, err := utils.GenerateOTP()
-	if err != nil {
-		log.Printf("Failed to generate OTP: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send verification email"})
-		return
-	}
-
-	// Replace this workspace's pending registration and sign-up code for the
-	// email, in one transaction under row-level security for the workspace.
+	// Replace this workspace's pending registration for the email, and email
+	// its sign-up code, in one transaction under row-level security for the
+	// workspace. A live code (database.OTPReuseMinLeft or more to run) is sent
+	// again with its own expiry, so an earlier email that arrives late still
+	// holds a working code; otherwise the code is replaced by a new one.
 	// Phase A: client_id and project_id removed from pending_registrations;
 	// workspace_id is the only scope identifier.
+	var otp string
+	var otpExpiresAt time.Time
 	wsCtx := database.WithWorkspace(c.Request.Context(), workspaceID)
 	err = tenancy.WithTx(wsCtx, config.GetDatabase().DB, workspaceID, func(tx *sql.Tx) error {
 		if _, err := tenancy.ExecContext(wsCtx, tx, `
@@ -1248,11 +1246,27 @@ func (euc *EndUserController) InitiateCustomLoginRegister(c *gin.Context) {
 			input.Email, tempUser.PasswordHash, config.AppConfig.WorkspaceDomainSuffix, time.Now().Add(30*time.Minute)); err != nil {
 			return fmt.Errorf("pending registration: %w", err)
 		}
+		err := tenancy.QueryRowContext(wsCtx, tx, `
+			SELECT otp, expires_at FROM otp_entries
+			 WHERE workspace_id = $1 AND email = $2 AND purpose = $3 AND verified = false AND expires_at > $4
+			 ORDER BY created_at DESC LIMIT 1`,
+			[]interface{}{input.Email, database.OTPPurposeEndUserRegister, time.Now().Add(database.OTPReuseMinLeft)},
+			&otp, &otpExpiresAt)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, tenancy.ErrNotFound) {
+			return fmt.Errorf("live sign-up OTP: %w", err)
+		}
+		if otp, err = utils.GenerateOTP(); err != nil {
+			return fmt.Errorf("generate sign-up OTP: %w", err)
+		}
+		otpExpiresAt = time.Now().Add(10 * time.Minute)
 		if _, err := tenancy.ExecContext(wsCtx, tx, `
 			WITH replaced AS (DELETE FROM otp_entries WHERE workspace_id = $1 AND email = $2 AND purpose = $3)
 			INSERT INTO otp_entries (email, otp, expires_at, verified, created_at, updated_at, purpose, workspace_id)
 			VALUES ($2, $4, $5, false, NOW(), NOW(), $3, $1)`,
-			input.Email, database.OTPPurposeEndUserRegister, otp, time.Now().Add(10*time.Minute)); err != nil {
+			input.Email, database.OTPPurposeEndUserRegister, otp, otpExpiresAt); err != nil {
 			return fmt.Errorf("sign-up OTP: %w", err)
 		}
 		return nil
@@ -1264,7 +1278,7 @@ func (euc *EndUserController) InitiateCustomLoginRegister(c *gin.Context) {
 	}
 
 	// Send OTP via email
-	if err := utils.SendOTPEmail(input.Email, otp); err != nil {
+	if err := utils.SendOTPEmail(input.Email, otp, utils.EndUserSignupCode, otpExpiresAt); err != nil {
 		if strings.EqualFold(config.AppConfig.Environment, "development") && config.AppConfig.SMTPHost == "" {
 			log.Printf("Custom login registration initiated for %s with development OTP fallback: %s", input.Email, otp)
 			c.JSON(http.StatusOK, gin.H{

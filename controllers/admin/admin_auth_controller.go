@@ -497,43 +497,24 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 	// Check if pending registration already exists
 	existingPending, err := aac.pendingRepo.GetPendingRegistration(input.Email)
 	if err == nil && existingPending != nil {
-		// Regenerate OTP for existing pending registration
-		otp, err := utils.GenerateOTP()
+		// Send the pending sign-up's code again (or a new one if it is about
+		// to expire).
+		entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 		if err != nil {
-			log.Printf("Failed to generate OTP: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-			return
-		}
-
-		// Delete existing OTPs
-		if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email); err != nil {
-			log.Printf("Warning - failed to delete old OTPs: %v", err)
-		}
-
-		// Create new OTP entry
-		otpEntry := models.OTPEntry{
-			Email:     input.Email,
-			OTP:       otp,
-			Purpose:   database.OTPPurposeWorkspaceSignup,
-			ExpiresAt: time.Now().Add(30 * time.Minute),
-			Verified:  false,
-		}
-
-		if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-			log.Printf("Failed to create OTP: %v", err)
+			log.Printf("Failed to issue OTP: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 			return
 		}
 
 		// Send OTP via email — fire-and-forget. OTP persisted, response returns now.
-		go func(addr, code string) {
-			if err := utils.SendOTPEmail(addr, code); err != nil {
+		go func(addr, code string, expiresAt time.Time) {
+			if err := utils.SendOTPEmail(addr, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 				log.Printf("WARN: Failed to send OTP email to %s: %v", addr, err)
 			}
-		}(input.Email, otp)
+		}(input.Email, entry.OTP, entry.ExpiresAt)
 
 		c.JSON(http.StatusOK, gin.H{
-			"message": "OTP regenerated and sent to your email",
+			"message": "OTP sent to your email",
 			"email":   input.Email,
 		})
 		return
@@ -574,35 +555,19 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 		return
 	}
 
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("Failed to generate OTP: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("Failed to create OTP: %v", err)
+		log.Printf("Failed to issue OTP: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
 
 	// Send OTP via email — fire-and-forget. OTP already persisted.
-	go func(addr, code string) {
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+	go func(addr, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(addr, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: Failed to send OTP email to %s: %v", addr, err)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message": "Admin registration initiated. Please check your email for OTP to complete registration.",
@@ -659,41 +624,19 @@ func (aac *AdminAuthController) AdminForgotPassword(c *gin.Context) {
 	//     return
 	// }
 
-	// ✅ Generate OTP
-	otp, err := utils.GenerateOTP()
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-		return
-	}
-
-	// ✅ Delete existing OTPs
-	if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email); err != nil {
-		log.Printf("AdminForgotPassword: failed to delete existing OTPs for %s: %v", input.Email, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-		return
-	}
-
-	// ✅ Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeAdminPasswordReset,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("AdminForgotPassword: failed to persist OTP for %s: %v", input.Email, err)
+		log.Printf("AdminForgotPassword: failed to issue OTP for %s: %v", input.Email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
 		return
 	}
 
 	// Send OTP email — fire-and-forget. OTP is persisted in DB; user can resend if needed.
-	go func(addr, code string) {
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+	go func(addr, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(addr, code, utils.AdminPasswordResetCode, expiresAt); err != nil {
 			log.Printf("WARN: AdminForgotPassword: failed to send OTP email to %s: %v", addr, err)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	log.Printf("AdminForgotPassword: OTP dispatched (async) for %s", input.Email)
 
@@ -1331,30 +1274,11 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 		}
 	}
 
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	// The code to email: the live one again if a sign-up for this email is
+	// already waiting on it, else a new one.
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("ERROR: Failed to generate OTP: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Delete old OTPs for this email
-	if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email); err != nil {
-		log.Printf("WARN: Failed to delete old OTPs: %v", err)
-	}
-
-	// Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("ERROR: Failed to create OTP: %v", err)
+		log.Printf("ERROR: Failed to issue OTP: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
@@ -1363,13 +1287,13 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	// OTP is already persisted in the DB so the user-facing response can return
 	// immediately. Failures are logged but don't fail the request — the user
 	// will hit "resend OTP" if email doesn't arrive.
-	go func(email, code string) {
-		if err := utils.SendOTPEmail(email, code); err != nil {
+	go func(email, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(email, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: Failed to send OTP email to %s: %v", email, err)
 		} else {
 			log.Printf("INFO: OTP email sent successfully to: %s", email)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	log.Printf("INFO: Bootstrap initiated for: %s, tenant: %s", input.Email, workspaceDomain)
 
@@ -1381,20 +1305,21 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	})
 }
 
-// AdminResendOTP regenerates and emails a fresh OTP for an in-flight admin
-// signup (i.e. there's a pending_registrations row for this email). This
-// powers the "Resend code" button on the OTP verification screen.
+// AdminResendOTP emails the code of an in-flight admin signup again (i.e.
+// there's a pending_registrations row for this email): the live code, or a new
+// one when the live code is about to expire (database.OTPRepository.IssueOTP).
+// This powers the "Resend code" button on the OTP verification screen.
 //
 // Why this exists separately from AdminBootstrap:
 //   - AdminBootstrap binds required password + workspace_domain (it's the
 //     ground-truth signup path). The UI on the verify screen no longer has
 //     those — it just has the email — so reusing bootstrap there would 400.
 //   - Resend is intentionally narrower: it does NOT create/update pending
-//     state, only generates a new OTP row and emails it. Anti-abuse via the
-//     existing strict-auth rate-limit middleware in routes.
+//     state, only emails the code. Anti-abuse via the existing strict-auth
+//     rate-limit middleware in routes.
 //
 // @Summary Resend admin signup OTP
-// @Description Regenerates and emails a fresh OTP for an in-flight admin signup. Returns 404 if there's no pending registration for this email.
+// @Description Emails the code of an in-flight admin signup again (a new one only when the live code is about to expire). Returns 404 if there's no pending registration for this email.
 // @Tags Admin Authentication
 // @Accept json
 // @Produce json
@@ -1432,44 +1357,28 @@ func (aac *AdminAuthController) AdminResendOTP(c *gin.Context) {
 		return
 	}
 
-	otp, err := utils.GenerateOTP()
+	// Resend the live code, so an earlier email that arrives late still holds
+	// a working one; a new code only when the live one is about to expire.
+	entry, reused, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("ERROR: AdminResendOTP generate OTP failed: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Replace any prior OTP for this email — only the latest is valid.
-	if delErr := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, email); delErr != nil {
-		log.Printf("WARN: AdminResendOTP failed to delete old OTPs for %s: %v", email, delErr)
-	}
-
-	otpEntry := models.OTPEntry{
-		Email:     email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("ERROR: AdminResendOTP failed to create OTP for %s: %v", email, err)
+		log.Printf("ERROR: AdminResendOTP failed to issue OTP for %s: %v", email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
 
 	// Fire-and-forget mail send — same pattern as AdminBootstrap.
-	go func(em, code string) {
-		if err := utils.SendOTPEmail(em, code); err != nil {
+	go func(em, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(em, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: AdminResendOTP email send failed for %s: %v", em, err)
 		} else {
 			log.Printf("INFO: AdminResendOTP email sent successfully to: %s", em)
 		}
-	}(email, otp)
+	}(email, entry.OTP, entry.ExpiresAt)
 
-	log.Printf("INFO: AdminResendOTP OTP regenerated for: %s", email)
+	log.Printf("INFO: AdminResendOTP code sent for: %s (reused=%t)", email, reused)
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
-		"message": "A new OTP has been sent. Please check your email.",
+		"message": "The code has been sent again. Please check your email.",
 	})
 }
 

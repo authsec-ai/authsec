@@ -25,6 +25,11 @@ const (
 	OTPPurposeEndUserPasswordReset = "enduser_password_reset"
 )
 
+// OTPReuseMinLeft is how long a code must still run to be sent again instead
+// of replaced. Mail can arrive minutes late; a resend that replaced the code
+// would leave that late email holding a dead one.
+const OTPReuseMinLeft = 5 * time.Minute
+
 // OTPScope selects the otp_entries rows of one flow: the purpose, and the
 // workspace the code was issued in (nil when the flow has none). AnyWorkspace
 // matches every workspace of that purpose; use it only where the decisive
@@ -185,6 +190,39 @@ func deleteOTPs(e otpExecer, scope OTPScope, email string) error {
 // DeleteOTPsByEmail deletes the OTP entries of one scope for an email (cleanup)
 func (or *OTPRepository) DeleteOTPsByEmail(scope OTPScope, email string) error {
 	return deleteOTPs(or.db, scope, email)
+}
+
+// IssueOTP returns the code of scope to email to address. A live code (unused,
+// with at least OTPReuseMinLeft to run) is returned again with its own expiry,
+// so a resend repeats the code an earlier, slower email already carries;
+// otherwise the scope's codes are replaced by a new one valid for ttl. An
+// expiry never moves, so resending cannot keep a code alive.
+func (or *OTPRepository) IssueOTP(scope OTPScope, email string, ttl time.Duration, generate func() (string, error)) (entry *models.OTPEntry, reused bool, err error) {
+	live, err := or.getOTP(scope, email, "expires_at > $2 AND verified = false", time.Now().Add(OTPReuseMinLeft))
+	if err == nil {
+		return live, true, nil
+	}
+	if err != sql.ErrNoRows {
+		return nil, false, err
+	}
+	code, err := generate()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := or.DeleteOTPsByEmail(scope, email); err != nil {
+		return nil, false, err
+	}
+	entry = &models.OTPEntry{
+		Email:       email,
+		OTP:         code,
+		Purpose:     scope.Purpose,
+		WorkspaceID: scope.WorkspaceID,
+		ExpiresAt:   time.Now().Add(ttl),
+	}
+	if err := or.CreateOTP(entry); err != nil {
+		return nil, false, err
+	}
+	return entry, false, nil
 }
 
 // DeleteExpiredOTPs deletes all expired OTP entries (cleanup job)
