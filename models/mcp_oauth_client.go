@@ -51,8 +51,11 @@ type MCPOAuthClient struct {
 	// state (specifics (g)). authenticateClient and metadata read ONLY this array.
 	// Legacy TokenEndpointAuthMethod / IsConfidential are derived mirrors.
 	AllowedTokenEndpointAuthMethods pq.StringArray `json:"allowed_token_endpoint_auth_methods" gorm:"type:text[];not null;default:'{none}'"`
-	CreatedAt                       time.Time      `json:"created_at" gorm:"default:CURRENT_TIMESTAMP"`
-	UpdatedAt                       time.Time      `json:"updated_at" gorm:"default:CURRENT_TIMESTAMP"`
+	// IsSandbox marks the Playground's built-in agent (migration 390). It is
+	// left out of the Clients lists.
+	IsSandbox bool      `json:"is_sandbox" gorm:"column:is_sandbox;not null;default:false"`
+	CreatedAt time.Time `json:"created_at" gorm:"default:CURRENT_TIMESTAMP"`
+	UpdatedAt time.Time `json:"updated_at" gorm:"default:CURRENT_TIMESTAMP"`
 }
 
 // MCPOAuthClient sync status constants.

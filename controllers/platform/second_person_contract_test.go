@@ -129,6 +129,8 @@ var a4Accepted = map[string]struct {
 	"exposure_controller.go":               {1, "async"}, // the scan's audit record only
 	"iga_controller.go":                    {3, "async"},
 	"agent_indicator_controller.go":        {1, "second"}, // indicator early expiry (N1)
+	"playground_mcp_controller.go":         {1, "async"},  // MCP notifications: the protocol answers a notification 202 with no body
+	"playground_sample_controller.go":      {1, "async"},  // the sample MCP servers' notifications, likewise
 }
 
 func TestA4EveryAcceptedAnswerIsClassified(t *testing.T) {

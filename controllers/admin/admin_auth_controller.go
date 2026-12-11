@@ -1046,6 +1046,9 @@ func (aac *AdminAuthController) AdminCompleteRegistration(c *gin.Context) {
 		}
 	}(pendingReg.WorkspaceID.String())
 
+	// The Playground (PLAYGROUND_ENABLED) is ready on first login; best effort.
+	services.EnsurePlaygroundAfterSignup(pendingReg.WorkspaceID)
+
 	log.Printf("Admin registration completed for email: %s", input.Email)
 
 	c.JSON(http.StatusCreated, gin.H{

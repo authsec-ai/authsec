@@ -1274,8 +1274,16 @@ button.deny{background:#edf1f7;color:#16202a;}
 legend{font-weight:600;}
 @media (max-width:560px){.durations{grid-template-columns:repeat(2,minmax(0,1fr));}}
 </style></head><body><main>`)
+	// Name the app the way its admin named it; its id alone means nothing to
+	// the person deciding.
+	displayName := consentRequest.Client.ClientID
+	if ctrl.authzCtx != nil {
+		if cl, err := ctrl.authzCtx.GetMCPOAuthClientByClientID(consentRequest.Client.ClientID); err == nil && strings.TrimSpace(cl.ClientName) != "" {
+			displayName = cl.ClientName
+		}
+	}
 	builder.WriteString("<h1>Authorize access</h1>")
-	builder.WriteString("<p><strong>" + html.EscapeString(consentRequest.Client.ClientID) + "</strong> is requesting access to your resources.</p>")
+	builder.WriteString("<p><strong>" + html.EscapeString(displayName) + "</strong> is requesting access to your resources.</p>")
 	builder.WriteString("<form method=\"post\" action=\"/authsec/hmgr/consent\">")
 	builder.WriteString("<input type=\"hidden\" name=\"consent_challenge\" value=\"" + html.EscapeString(consentChallenge) + "\">")
 	builder.WriteString("<fieldset><legend>Select the permissions to grant</legend>")
@@ -1339,7 +1347,7 @@ legend{font-weight:600;}
 	}
 
 	builder.WriteString("</fieldset>")
-	clientName := html.EscapeString(consentRequest.Client.ClientID)
+	clientName := html.EscapeString(displayName)
 	builder.WriteString(`<fieldset><legend>How long can ` + clientName + ` act for you?</legend>`)
 	builder.WriteString(`<p class="scope-desc" style="margin:6px 0 0">When this runs out, it loses access and has to ask you again. You or an administrator can end it sooner.</p>`)
 	builder.WriteString(`<div class="durations">`)

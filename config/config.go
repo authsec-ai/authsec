@@ -101,6 +101,12 @@ type Config struct {
 	// Requires XAA_NATIVE_SEALER. token-exchange is only advertised in AS
 	// metadata when this flag is on.
 	XAAIssuance bool
+	// PlaygroundEnabled (default off) gives every workspace a sandbox
+	// Playground: a hosted Notes MCP server, two test people and a built-in
+	// agent that walks the ID-JAG flow (services/playground_service.go). Off,
+	// every Playground route returns 404 and sign-up creates nothing. The
+	// agent run needs XAA_NATIVE_SEALER, XAA_ISSUANCE and XAA_REDEMPTION.
+	PlaygroundEnabled bool
 	// EnableEmbeddedSpire (default off) mounts the embedded SPIRE control
 	// plane: the /authsec/spire headless routes and the /authsec/spiresvc
 	// identity service. It is workspace-scoped (AS-081): its spire_* tables
@@ -161,6 +167,12 @@ type Config struct {
 	AzureOpenAIDeployment    string
 	AzureOpenAIVersion       string
 	AzureOpenAITTSDeployment string
+
+	// Playground AI agent: an OpenAI-compatible chat completions API with
+	// tool calling (NVIDIA's API by default). Off while the key is empty.
+	PlaygroundAIBaseURL string
+	PlaygroundAIAPIKey  string
+	PlaygroundAIModel   string
 
 	// SDK behavior flags
 	SDKAlwaysExposeProtectedTools bool   // default true
@@ -337,6 +349,11 @@ func LoadConfig() *Config {
 	azureOpenAIVersion := getEnv("AZURE_OPENAI_VERSION", "2024-02-15-preview")
 	azureOpenAITTSDeployment := getEnv("AZURE_OPENAI_TTS_DEPLOYMENT", "tts")
 
+	// Playground AI agent
+	playgroundAIKey := getEnv("PLAYGROUND_AI_API_KEY", getEnv("NVIDIA_API_KEY", ""))
+	playgroundAIBaseURL := strings.TrimRight(getEnv("PLAYGROUND_AI_BASE_URL", "https://integrate.api.nvidia.com/v1"), "/")
+	playgroundAIModel := getEnv("PLAYGROUND_AI_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+
 	// SDK behavior flags
 	sdkAlwaysExposeProtectedTools := getEnv("AUTHSEC_ALWAYS_EXPOSE_PROTECTED_TOOLS", "true") == "true"
 	sdkHideUnauthorizedTools := getEnv("AUTHSEC_HIDE_UNAUTHORIZED_TOOLS", "false") == "true"
@@ -401,6 +418,7 @@ func LoadConfig() *Config {
 		XAADPOP:                 getEnvBool("XAA_DPOP", false),
 		XAACiba:                 getEnvBool("XAA_CIBA", false),
 		XAAIssuance:             getEnvBool("XAA_ISSUANCE", false),
+		PlaygroundEnabled:       getEnvBool("PLAYGROUND_ENABLED", false),
 		EnableEmbeddedSpire:     getEnvBool("ENABLE_EMBEDDED_SPIRE", false),
 		PolicyEngineMode:        getEnv("POLICY_ENGINE_MODE", "enforce"), // deny policies block (AS-035); "shadow"/"off" only for diagnosis
 		OktaDomain:              oktaDomain,
@@ -430,6 +448,9 @@ func LoadConfig() *Config {
 		OAuthRedirectURITemplate:      oauthRedirectURITemplate,
 		MCPToolTimeout:                mcpToolTimeout,
 		AzureOpenAIKey:                azureOpenAIKey,
+		PlaygroundAIBaseURL:           playgroundAIBaseURL,
+		PlaygroundAIAPIKey:            playgroundAIKey,
+		PlaygroundAIModel:             playgroundAIModel,
 		AzureOpenAIEndpoint:           azureOpenAIEndpoint,
 		AzureOpenAIDeployment:         azureOpenAIDeployment,
 		AzureOpenAIVersion:            azureOpenAIVersion,
