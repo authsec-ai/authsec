@@ -65,7 +65,11 @@ const (
 	// connRemoved is a cloud connector the operator removed and whose data
 	// is not yet purged (DECISION PV-1): it is listed only so it can be
 	// purged, with nothing it read (no scan, coverage, graph or access).
-	connRemoved         = "removed"
+	// connRemoving is the same while the removal's archive has not committed
+	// (models.CloudConnector.RemovalState "removing": a repeat removal or the
+	// removal worker finishes it). The states are RemovalState's.
+	connRemoved         = models.CloudConnectorRemoved
+	connRemoving        = models.CloudConnectorRemoving
 	connNotVerified     = "not_verified"
 	connScanNever       = "never_run"
 	connScanQueued      = "queued"
@@ -414,11 +418,13 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			continue
 		}
 		// A purged connector is gone from the console; a removed one is
-		// listed only as removed (DECISION PV-1).
-		if c.PurgedAt != nil {
+		// listed only as removed (DECISION PV-1). RemovalState is the one
+		// derivation of removing / removed / purged.
+		c.DeriveRemovalState()
+		if c.RemovalState == models.CloudConnectorPurged {
 			continue
 		}
-		if c.Status == models.CloudConnectorRevoked {
+		if c.RemovalState != "" {
 			out = append(out, connRemovedCloud(c))
 			continue
 		}
@@ -482,7 +488,8 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 
 // connRemovedCloud is a removed (revoked, not purged) cloud connector as the
 // Integrations page shows it (DECISION PV-1): its identity, when it was
-// removed, and purge -- AWS only -- as its one action. Nothing it read is
+// removed (state "removing" until the removal's archive commits, then
+// "removed"), and purge -- AWS only -- as its one action. Nothing it read is
 // current any more, so scan, coverage, graph and discovery say nothing
 // (never_run, unknown, not_applicable, not ready) and no access state,
 // scope summary or monitoring window is given.
@@ -493,6 +500,9 @@ func connRemovedCloud(c *models.CloudConnector) Connection {
 		Scan:       ConnectionScan{State: connScanNever},
 		Coverage:   ConnectionCoverage{State: connCovUnknown, Gaps: []ConnectionGap{}},
 		Graph:      ConnectionGraph{State: connGraphNA},
+	}
+	if c.RemovalState == models.CloudConnectorRemoving {
+		conn.Connection.State = connRemoving
 	}
 	switch c.Provider {
 	case models.CloudProviderAWS:

@@ -434,10 +434,11 @@ func (ctl *CloudAWSController) ListConnectors(c *gin.Context) {
 }
 
 // awsConnectorView is a connector as the AWS connector routes answer it
-// (DECISION PV-1): State is "removed" for a revoked connector, else its
-// status; a removed one carries no coverage (nothing it read is current)
-// and PurgeAvailable. A purged connector is never answered (404, and List
-// leaves it out).
+// (DECISION PV-1): State is the connector's RemovalState ("removing" until
+// the removal's archive commits, then "removed") for a revoked connector,
+// else its status; a removed one carries no coverage (nothing it read is
+// current) and PurgeAvailable. A purged connector is never answered (404,
+// and List leaves it out).
 type awsConnectorView struct {
 	models.CloudConnector
 	State          string `json:"state"`
@@ -445,9 +446,10 @@ type awsConnectorView struct {
 }
 
 func newAWSConnectorView(row models.CloudConnector) awsConnectorView {
+	row.DeriveRemovalState()
 	v := awsConnectorView{CloudConnector: row, State: row.Status}
-	if row.Status == models.CloudConnectorRevoked {
-		v.State, v.PurgeAvailable = "removed", row.PurgedAt == nil
+	if row.RemovalState != "" {
+		v.State, v.PurgeAvailable = row.RemovalState, row.RemovalState != models.CloudConnectorPurged
 		v.Coverage = json.RawMessage(`{}`)
 	}
 	return v
@@ -466,7 +468,7 @@ func (ctl *CloudAWSController) GetConnector(c *gin.Context) {
 		return
 	}
 	row, err := repositories.NewCloudConnectorRepository(ctl.db).Get(workspaceID, id)
-	if err == nil && row.PurgedAt != nil {
+	if err == nil && row.RemovalState == models.CloudConnectorPurged {
 		err = repositories.ErrCloudConnectorNotFound // purged: gone (DECISION PV-1)
 	}
 	if err != nil {

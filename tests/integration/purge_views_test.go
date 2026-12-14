@@ -60,11 +60,11 @@ func pvSeed(t *testing.T, db *gorm.DB, name string) *pvWorld {
 	arExec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, verified_at, coverage)
 		VALUES (?, ?, 'aws', 'account', ?, 'active', 'vault://aws/pv', now(), '{"surfaces":{"iam":{"state":"reached"}}}'::jsonb)`,
 		w.live, w.ws, w.liveAcct)
-	arExec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, revoked_at, coverage)
-		VALUES (?, ?, 'aws', 'account', ?, 'revoked', '', now(), '{"surfaces":{"iam":{"state":"reached"}}}'::jsonb)`,
+	arExec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, revoked_at, archived_at, coverage)
+		VALUES (?, ?, 'aws', 'account', ?, 'revoked', '', now(), now(), '{"surfaces":{"iam":{"state":"reached"}}}'::jsonb)`,
 		w.removed, w.ws, w.removedAcct)
-	arExec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, revoked_at, purged_at)
-		VALUES (?, ?, 'aws', 'account', ?, 'revoked', '', now(), now())`, w.purged, w.ws, pvAcct())
+	arExec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, revoked_at, archived_at, purged_at)
+		VALUES (?, ?, 'aws', 'account', ?, 'revoked', '', now(), now(), now())`, w.purged, w.ws, pvAcct())
 	ident := func(conn uuid.UUID, acct, n string) uuid.UUID {
 		id := uuid.New()
 		arExec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name) VALUES (?, ?, ?, 'iam_role', ?, ?)`,
@@ -112,6 +112,14 @@ func TestPurgeViewsIntegrations(t *testing.T) {
 	if _, ok := got[a.purged.String()]; ok {
 		t.Fatal("purged connector listed")
 	}
+	// A removal whose archive has not committed reads RemovalState
+	// "removing" (track R), still listed only for its purge.
+	arExec(t, db, `UPDATE cloud_connector SET archived_at = NULL WHERE workspace_id = ? AND id = ?`, a.ws, a.removed)
+	if c := list(a.ws)[a.removed.String()]; c.Connection.State != models.CloudConnectorRemoving || !c.PurgeAvailable ||
+		c.Scan.State != "never_run" || c.Coverage.State != "unknown" {
+		t.Fatalf("removing connector: %+v", c)
+	}
+	arExec(t, db, `UPDATE cloud_connector SET archived_at = now() WHERE workspace_id = ? AND id = ?`, a.ws, a.removed)
 	for id := range list(b.ws) {
 		if id == a.live.String() || id == a.removed.String() {
 			t.Fatalf("B lists A's connector %s", id)
