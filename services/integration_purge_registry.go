@@ -45,6 +45,7 @@ var IntegrationPurgeRules = map[string]string{
 	"cloud_dns_cursor":                  "delete",
 	"cloud_enforcement_binding":         "delete: its Vault ExternalId first",
 	"cloud_remediation_binding":         "delete: its Vault ExternalId first",
+	"integration_secret_deletion":       "delete: the removal's owed Vault deletions (395), destroyed first",
 
 	// Agent runtime (SecOps).
 	"agent_alert":                       "delete",

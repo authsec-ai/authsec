@@ -88,36 +88,67 @@ type IntegrationPurge struct {
 	Archive *IntegrationArchive `json:"archive"`
 }
 
-// purgeSecretPaths lists the Vault paths of the integration's secrets: its
-// discovery ExternalId (when the removal could not delete it), and its
-// enforcement and remediation ExternalIds. An account-keyed path is left
-// alone while another live connector of the same account uses it.
-func purgeSecretPaths(tx *gorm.DB, ws, id uuid.UUID, account string) ([]string, error) {
-	var refs []string
-	if err := tx.Raw(`SELECT auth_ref FROM cloud_connector WHERE workspace_id = ? AND id = ? AND auth_ref <> ''
-	                  UNION SELECT auth_ref FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''
-	                  UNION SELECT auth_ref FROM cloud_remediation_binding WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''`,
-		ws, id, ws, id, ws, id).Scan(&refs).Error; err != nil {
+// purgeSecretPaths lists the Vault paths of the integration's secrets, path
+// -> kind (integration_secret_deletion's kinds): its discovery ExternalId
+// (the connector's auth_ref and the account's discovery path, when the
+// removal could not delete it), its enforcement and remediation ExternalIds,
+// and every deletion the removal still owes for it. An account-keyed path is
+// left alone while another live connector of the same account uses it.
+func purgeSecretPaths(tx *gorm.DB, ws, id uuid.UUID, account string) (map[string]string, error) {
+	var refs []struct {
+		Path string
+		Kind string
+	}
+	if err := tx.Raw(`SELECT auth_ref AS path, ? AS kind FROM cloud_connector WHERE workspace_id = ? AND id = ? AND auth_ref <> ''
+	                  UNION SELECT auth_ref, ? FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''
+	                  UNION SELECT auth_ref, ? FROM cloud_remediation_binding WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''`,
+		secretKindDiscovery, ws, id, secretKindEnforcement, ws, id, secretKindRemediation, ws, id).Scan(&refs).Error; err != nil {
 		return nil, err
+	}
+	// The removal's owed deletions (track R, migration 395): a path its
+	// worker has not destroyed yet is destroyed here, before the purge.
+	if ok, err := agentCaseTableExists(tx, "integration_secret_deletion"); err != nil {
+		return nil, err
+	} else if ok {
+		var owed []struct {
+			Path string
+			Kind string
+		}
+		if err := tx.Raw(`SELECT secret_path AS path, kind FROM integration_secret_deletion
+		                  WHERE workspace_id = ? AND connector_id = ? AND done_at IS NULL`, ws, id).Scan(&owed).Error; err != nil {
+			return nil, err
+		}
+		refs = append(refs, owed...)
 	}
 	var shared int64
 	if err := tx.Raw(`SELECT count(*) FROM cloud_connector WHERE workspace_id = ? AND provider = ? AND scope_id = ? AND id <> ? AND status <> ?`,
 		ws, models.CloudProviderAWS, account, id, models.CloudConnectorRevoked).Scan(&shared).Error; err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	out := []string{}
-	for _, r := range append(refs, EnforcementExternalIDPath(ws, account), RemediationExternalIDPath(ws, account)) {
-		if r == "" || seen[r] {
-			continue
-		}
-		seen[r] = true
-		if shared > 0 && (r == EnforcementExternalIDPath(ws, account) || r == RemediationExternalIDPath(ws, account)) {
-			continue
-		}
-		out = append(out, r)
+	accountPaths := map[string]string{
+		awsExternalIDPath(ws, account):         secretKindDiscovery,
+		EnforcementExternalIDPath(ws, account): secretKindEnforcement,
+		RemediationExternalIDPath(ws, account): secretKindRemediation,
 	}
-	sort.Strings(out)
+	for p, k := range accountPaths {
+		refs = append(refs, struct {
+			Path string
+			Kind string
+		}{p, k})
+	}
+	out := map[string]string{}
+	for _, r := range refs {
+		if r.Path == "" {
+			continue
+		}
+		if _, ok := out[r.Path]; ok {
+			continue
+		}
+		if _, ok := accountPaths[r.Path]; ok && shared > 0 {
+			continue
+		}
+		out[r.Path] = r.Kind
+	}
 	return out, nil
 }
 
@@ -136,7 +167,7 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 		}}
 
 	// PD-2: the secrets first, from the rows that name them.
-	var paths []string
+	var paths map[string]string
 	if err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		c, err := loadRemovedAWSConnector(tx, ws, id)
 		if err != nil {
@@ -152,15 +183,36 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 		return nil, err
 	}
 	if secrets != nil {
-		for _, p := range paths {
+		sorted := make([]string, 0, len(paths))
+		for p := range paths {
+			sorted = append(sorted, p)
+		}
+		sort.Strings(sorted)
+		for i, p := range sorted {
 			// Destroyed (every version and the metadata) when the client can;
-			// DeleteSecret alone is a soft delete on KV v2.
+			// DeleteSecret alone is a soft delete on KV v2. Destroying a
+			// secret the removal already destroyed is not an error.
 			del := secrets.DeleteSecret
 			if d, ok := secrets.(vault.SecretDestroyer); ok {
 				del = d.DestroySecret
 			}
 			if err := del(p); err != nil {
 				log.Printf("[integration] purge of connector %s: deleting a Vault secret failed: %v", id, err)
+				// What is still in the vault stays owed to the removal
+				// worker's retry (integration_secret_deletion), whether or not
+				// the purge is tried again.
+				owed := map[string]string{}
+				for _, q := range sorted[i:] {
+					owed[q] = paths[q]
+				}
+				if rerr := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+					if ok, err := agentCaseTableExists(tx, "integration_secret_deletion"); err != nil || !ok {
+						return err
+					}
+					return recordSecretDeletions(tx, ws, id, owed)
+				}); rerr != nil {
+					log.Printf("[integration] purge of connector %s: recording the owed secret deletions failed: %v", id, rerr)
+				}
 				return nil, govErr(http.StatusBadGateway, IntegrationCodeSecretDeleteFailed,
 					"A secret of the integration could not be deleted from the vault; nothing was purged. Try again.", nil)
 			}
@@ -473,6 +525,10 @@ var secopsPurgeSteps = []purgeStep{
 	{"agent_ingest_secret", `DELETE FROM agent_ingest_secret WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_enforcement_binding", `DELETE FROM cloud_enforcement_binding WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_remediation_binding", `DELETE FROM cloud_remediation_binding WHERE workspace_id = @ws AND connector_id = @conn`},
+	// The removal's secret deletions (migration 395): every one is done by
+	// now -- the purge destroyed what was still owed before this
+	// transaction, or there is no vault (nothing to destroy).
+	{"integration_secret_deletion", `DELETE FROM integration_secret_deletion WHERE workspace_id = @ws AND connector_id = @conn`},
 }
 
 // cloudPurgeSteps delete the collected model, children first, then the

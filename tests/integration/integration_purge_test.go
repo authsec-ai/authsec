@@ -437,6 +437,8 @@ func pdCounts(t *testing.T, db *gorm.DB, tables []string, col string, v any) map
 type pdVault struct {
 	mu        sync.Mutex
 	destroyed []string
+	// fail names paths whose destroy fails.
+	fail map[string]bool
 }
 
 func (v *pdVault) WriteSecret(string, map[string]interface{}) error { return nil }
@@ -447,8 +449,93 @@ func (v *pdVault) DeleteSecret(p string) error { return v.DestroySecret(p) }
 func (v *pdVault) DestroySecret(p string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.fail[p] {
+		return fmt.Errorf("vault unavailable for %s", p)
+	}
 	v.destroyed = append(v.destroyed, p)
 	return nil
+}
+
+// TestIntegrationPurgeVaultFailureStaysOwed: a purge whose Vault delete fails
+// answers 502 and purges nothing, and the secret still in the vault is owed
+// to the removal worker's retry (integration_secret_deletion); a purge that
+// then succeeds destroys it again (idempotent) and leaves no owed row of the
+// account. The removal's own owed deletions (archived without a vault) are
+// destroyed by the purge too.
+func TestIntegrationPurgeVaultFailureStaysOwed(t *testing.T) {
+	db := igaDB(t)
+	ws := newWorkspace(t, db, "purge-vault")
+	u := pdUser(t, db, ws)
+	acct := pdAccount()
+	conn := uuid.New()
+	disc := "kv/data/secret/workspaces/" + ws.String() + "/cloud-discovery/aws/" + acct
+	if err := db.Exec(`INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, status, auth_ref, revoked_at)
+		VALUES (?, ?, 'aws', 'account', ?, 'revoked', ?, now())`, conn, ws, acct, disc).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM integration_secret_deletion WHERE workspace_id = ?`, ws)
+		db.Exec(`DELETE FROM cloud_connector WHERE workspace_id = ?`, ws)
+	})
+	// Removed with no vault: every ExternalId stays owed.
+	if _, err := services.ArchiveAWSIntegration(context.Background(), db, ws, conn, &u, nil); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	owed := func(path string) int64 {
+		var n int64
+		q := `SELECT count(*) FROM integration_secret_deletion WHERE workspace_id = ? AND done_at IS NULL`
+		args := []any{ws}
+		if path != "" {
+			q += ` AND secret_path = ?`
+			args = append(args, path)
+		}
+		if err := db.Raw(q, args...).Scan(&n).Error; err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if owed(disc) != 1 {
+		t.Fatalf("the removal without a vault owes the discovery ExternalId: %d", owed(disc))
+	}
+	prevAudit := config.AuditLogger
+	config.AuditLogger = monitoring.NewAuditLogger(db)
+	t.Cleanup(func() { config.AuditLogger = prevAudit })
+
+	rem := services.RemediationExternalIDPath(ws, acct)
+	v := &pdVault{fail: map[string]bool{rem: true}}
+	eng := pdAPI(db, ws, u, v)
+	path := "/authsec/discovery/aws/connectors/" + conn.String() + "/purge"
+	if code, body := pdPost(t, eng, path, map[string]any{"confirm": acct}); code != http.StatusBadGateway {
+		t.Fatalf("purge with a failing vault = %d %v, want 502", code, body)
+	}
+	if pdCount(t, db, "cloud_connector", "id", conn) != 1 {
+		t.Fatal("a refused purge deleted the connector")
+	}
+	if owed(rem) != 1 {
+		t.Errorf("the secret the purge could not delete is not owed: %d", owed(rem))
+	}
+
+	v.fail = nil
+	if code, body := pdPost(t, eng, path, map[string]any{"confirm": acct}); code != http.StatusOK {
+		t.Fatalf("purge = %d %v", code, body)
+	}
+	for _, p := range []string{disc, rem, services.EnforcementExternalIDPath(ws, acct)} {
+		found := false
+		for _, d := range v.destroyed {
+			found = found || d == p
+		}
+		if !found {
+			t.Errorf("vault secret %s was not destroyed (destroyed %v)", p, v.destroyed)
+		}
+	}
+	if n := owed(""); n != 0 {
+		t.Errorf("%d secret deletions still owed after the purge", n)
+	}
+	var left int64
+	db.Raw(`SELECT count(*) FROM integration_secret_deletion WHERE workspace_id = ? AND position(? in secret_path) > 0`, ws, acct).Scan(&left)
+	if left != 0 {
+		t.Errorf("%d secret-deletion rows still name the purged account", left)
+	}
 }
 
 /* --------------------------------- the test ------------------------------- */
