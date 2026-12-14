@@ -286,8 +286,8 @@ func (s *PlaygroundService) Reset(ctx context.Context, ws uuid.UUID) (*models.Pl
 	if err != nil {
 		return nil, err
 	}
-	// The sample MCP servers stay (they are real apps); their notes and tasks
-	// start over, the new Sam starts as their viewer again, and the new agent
+	// The sample MCP servers stay (they are real apps); their notes start
+	// over, the new Sam starts as their viewer again, and the new agent
 	// has to be approved there again.
 	for _, a := range PlaygroundSamples {
 		rs, _ := s.PlaygroundSample(ctx, ws, a)

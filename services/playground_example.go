@@ -17,16 +17,15 @@ import (
 	"github.com/authsec-ai/authsec/models"
 )
 
-// The Playground's sample MCP servers, "Sample MCP · Notes" and "Sample MCP ·
-// Tasks", served by AuthSec itself (controllers/platform/
-// playground_sample_controller.go) at /playground/<ws>/sample/<app>/mcp. Every
-// workspace gets both in Applications, set up the way a customer sets up
+// The Playground's sample MCP server, "Sample MCP · Notes", served by AuthSec
+// itself (controllers/platform/playground_sample_controller.go) at
+// /playground/<ws>/sample/<app>/mcp. Every workspace gets it in Applications, set up the way a customer sets up
 // theirs (scopes, tools mapped to scopes, roles, activated), so a new
-// workspace has real, protected MCP servers to try with nothing to run or
+// workspace has a real, protected MCP server to try with nothing to run or
 // configure. They check every token with the same verifier an MCP server
 // protected by AuthSec uses, against their own application.
 //
-// They are ordinary applications (they show in Applications, with their
+// It is an ordinary application (it shows in Applications, with its
 // Connections, roles and tools), so the agent's approval and people's roles
 // are handled on the real pages.
 
@@ -38,7 +37,7 @@ type SampleTool struct {
 
 // SampleApp is one of the Playground's sample MCP servers.
 type SampleApp struct {
-	Key    string // "notes" or "tasks": in the address
+	Key    string // "notes": in the address
 	Name   string
 	Scopes []string
 	Reader string   // the scope the default viewer role gets
@@ -71,22 +70,6 @@ var PlaygroundSamples = []SampleApp{
 		Seeds: []models.PlaygroundSampleItem{
 			{Title: "Welcome", Body: "This is the sample Notes server. AuthSec decides what each agent may do here."},
 			{Title: "Team plan", Body: "Ship the Playground. Write the docs. Celebrate."},
-		},
-	},
-	{
-		Key: "tasks", Name: "Sample MCP · Tasks",
-		Scopes: []string{"tasks:read", "tasks:write", "tasks:delete"},
-		Reader: "tasks:read", Editor: []string{"tasks:read", "tasks:write"},
-		Tools: []SampleTool{
-			{"list_tasks", "List tasks", "Lists the team's tasks, with their ids and whether they are done.", "tasks:read", schemaNone},
-			{"add_task", "Add a task", "Adds a task to the team's list.", "tasks:write",
-				json.RawMessage(`{"type":"object","properties":{"title":{"type":"string","description":"What needs doing"}},"required":["title"]}`)},
-			{"complete_task", "Complete a task", "Marks a task done. The id comes from list_tasks.", "tasks:write", schemaID("task")},
-			{"delete_task", "Delete a task", "Deletes a task. This can't be undone.", "tasks:delete", schemaID("task")},
-		},
-		Seeds: []models.PlaygroundSampleItem{
-			{Title: "Review the Q3 roadmap"},
-			{Title: "Rotate the staging API keys", Done: true},
 		},
 	},
 }
@@ -194,7 +177,7 @@ func (s *PlaygroundService) moveOldSample(ctx context.Context, ws uuid.UUID, a S
 	}).Error; err != nil {
 		return nil, fmt.Errorf("move %s into AuthSec: %w", a.Name, err)
 	}
-	// Its notes or tasks lived in the separate service: start them afresh.
+	// Its notes lived in the separate service: start them afresh.
 	if err := s.SeedSampleItems(ctx, ws, a); err != nil {
 		return nil, err
 	}
@@ -323,7 +306,7 @@ func exampleRisk(scope string) string {
 	return "high"
 }
 
-// SeedSampleItems puts a sample server's notes or tasks back to how they
+// SeedSampleItems puts a sample server's notes back to how they
 // start.
 func (s *PlaygroundService) SeedSampleItems(ctx context.Context, ws uuid.UUID, a SampleApp) error {
 	db := s.db.WithContext(inWorkspace(ctx, ws))
@@ -365,21 +348,10 @@ func (s *PlaygroundService) RunSampleTool(ctx context.Context, ws uuid.UUID, a S
 	asJSON := func(v interface{}) string { raw, _ := json.Marshal(v); return string(raw) }
 
 	switch tool {
-	case "list_notes", "list_tasks":
+	case "list_notes":
 		var items []models.PlaygroundSampleItem
-		q := db.Where("workspace_id = ? AND app = ?", ws, a.Key).Limit(100)
-		if a.Key == "notes" {
-			q = q.Order("created_at DESC")
-		} else {
-			q = q.Order("created_at ASC")
-		}
-		if err := q.Find(&items).Error; err != nil {
+		if err := db.Where("workspace_id = ? AND app = ?", ws, a.Key).Order("created_at DESC").Limit(100).Find(&items).Error; err != nil {
 			return "", false, err
-		}
-		if a.Key == "tasks" {
-			for i := range items {
-				items[i].Body = ""
-			}
 		}
 		return asJSON(items), false, nil
 	case "get_note":
@@ -388,11 +360,8 @@ func (s *PlaygroundService) RunSampleTool(ctx context.Context, ws uuid.UUID, a S
 			return notFound, item == nil, err
 		}
 		return asJSON(item), false, nil
-	case "create_note", "add_task":
+	case "create_note":
 		title, body := str("title"), str("body")
-		if a.Key == "tasks" {
-			body = ""
-		}
 		if title == "" {
 			return "A title is required.", true, nil
 		}
@@ -409,17 +378,7 @@ func (s *PlaygroundService) RunSampleTool(ctx context.Context, ws uuid.UUID, a S
 			return "", false, err
 		}
 		return asJSON(item), false, nil
-	case "complete_task":
-		item, err := find()
-		if err != nil || item == nil {
-			return notFound, item == nil, err
-		}
-		if err := db.Model(item).Update("done", true).Error; err != nil {
-			return "", false, err
-		}
-		item.Done = true
-		return asJSON(item), false, nil
-	case "delete_note", "delete_task":
+	case "delete_note":
 		item, err := find()
 		if err != nil || item == nil {
 			return notFound, item == nil, err

@@ -15,9 +15,8 @@ import (
 	"github.com/authsec-ai/authsec/services"
 )
 
-// The Playground's sample MCP servers ("Sample MCP · Notes" and "Sample MCP
-// · Tasks"), served by AuthSec itself. Each is a real application in the
-// workspace's Applications; like any MCP server protected by AuthSec, it
+// The Playground's sample MCP server ("Sample MCP · Notes"), served by AuthSec
+// itself. It is a real application in the workspace's Applications; like any MCP server protected by AuthSec, it
 // checks every token with the verifier (signature, audience = this app,
 // approved registration, live role check) and needs a scope per tool.
 //

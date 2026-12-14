@@ -2138,7 +2138,7 @@ func SetupRoutes(
 		r.DELETE("/playground/:workspace_id/notes/mcp", playgroundMCP.MethodNotAllowed)
 		r.GET("/playground/:workspace_id/notes/.well-known/oauth-protected-resource", playgroundMCP.Metadata)
 		r.GET("/.well-known/oauth-protected-resource/playground/:workspace_id/notes/mcp", playgroundMCP.Metadata)
-		// The sample MCP servers (Notes and Tasks), served by AuthSec itself.
+		// The sample MCP server (Notes), served by AuthSec itself.
 		r.POST("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.SampleServe)
 		r.GET("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.MethodNotAllowed)
 		r.DELETE("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.MethodNotAllowed)
