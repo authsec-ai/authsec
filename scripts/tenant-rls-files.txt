@@ -249,6 +249,9 @@ services/operation_reservation_worker.go
 services/operation_reconcilers.go
 services/agent_remediation_retry.go
 services/integration_lifecycle.go
+# The purge (AS-231): every statement on the caller workspace transaction.
+services/integration_purge.go
+services/agent_identity_purge.go
 # RetireConnector, ConnectorCitedRows and ConnectorSupportRows run on the
 # caller's workspace transaction (integration_lifecycle.go, tenancy.InWorkspace).
 internal/igagraph/retire_connector.go
