@@ -23,6 +23,7 @@ import "fmt"
 // row's workspace. A NULL col (a row of no connector: a model provider
 // finding, a gateway alert) is current.
 func notRemovedConnectorSQL(alias, col string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
 	   AND rc.id = %[1]s.%[2]s AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL))`, alias, col)
 }
@@ -31,6 +32,7 @@ func notRemovedConnectorSQL(alias, col string) string {
 // expression (a jsonb field such as subject->>'connector_id'). An empty or
 // absent value is current.
 func notRemovedConnectorTextSQL(alias, expr string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
 	   AND rc.id::text = %[2]s AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL))`, alias, expr)
 }
@@ -39,6 +41,7 @@ func notRemovedConnectorTextSQL(alias, expr string) string {
 // removed or purged connector (a row of several connectors is history once
 // any of them is removed only if all are: it stays while one is live).
 func notRemovedConnectorAnySQL(alias, col string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`(cardinality(COALESCE(%[1]s.%[2]s, '{}')) = 0 OR EXISTS (SELECT 1 FROM cloud_connector rc
 	   WHERE rc.workspace_id = %[1]s.workspace_id AND rc.id = ANY(%[1]s.%[2]s)
 	     AND rc.status <> 'revoked' AND rc.purged_at IS NULL))`, alias, col)
@@ -48,6 +51,7 @@ func notRemovedConnectorAnySQL(alias, col string) string {
 // is no longer current (retired, merged, transferred, deleted at source,
 // not an agent). A NULL col is current.
 func notEndedAgentSQL(alias, col string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM agent ea WHERE ea.workspace_id = %[1]s.workspace_id
 	   AND ea.id = %[1]s.%[2]s AND ea.state <> 'active')`, alias, col)
 }
@@ -57,6 +61,7 @@ func notEndedAgentSQL(alias, col string) string {
 // integration's history (the removal closes it, D-89). A case with no alert
 // (opened by hand) or with any current alert is current.
 func caseCurrentSQL(alias, col string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT (EXISTS (SELECT 1 FROM agent_case_alert cca WHERE cca.workspace_id = %[1]s.workspace_id AND cca.case_id = %[1]s.%[2]s)
 	   AND NOT EXISTS (SELECT 1 FROM agent_case_alert cca JOIN agent_alert cal ON cal.workspace_id = cca.workspace_id AND cal.id = cca.alert_id
 	                    WHERE cca.workspace_id = %[1]s.workspace_id AND cca.case_id = %[1]s.%[2]s
@@ -67,6 +72,7 @@ func caseCurrentSQL(alias, col string) string {
 // history read (a resolved alert, a closed case) keeps a removed
 // integration's items until the purge, never after it.
 func notPurgedConnectorSQL(alias, col string) string {
+	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
 	   AND rc.id = %[1]s.%[2]s AND rc.purged_at IS NOT NULL)`, alias, col)
 }
@@ -95,6 +101,7 @@ func historyStatesOnly(states []string, ended ...string) bool {
 
 // suppressionCurrentSQL is true for an agent_alert_suppression row that is
 // not about an identity a removed (or purged) integration collected.
+// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 var suppressionCurrentSQL = `(agent_alert_suppression.identity_id IS NULL OR NOT EXISTS (SELECT 1 FROM cloud_identity si
 	    WHERE si.workspace_id = agent_alert_suppression.workspace_id AND si.id = agent_alert_suppression.identity_id
 	      AND NOT ` + notRemovedConnectorSQL("si", "connector_id") + `))`
