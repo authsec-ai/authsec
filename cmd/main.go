@@ -405,7 +405,7 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
-	// Integration removal (migration 395): finishes removals whose archive
+	// Integration removal (migration 420): finishes removals whose archive
 	// did not commit (and, once, what older removals left open) and retries
 	// owed Vault deletions, every 15 minutes
 	// (AUTHSEC_DISABLE_INTEGRATION_REMOVAL_WORKER=true turns it off).

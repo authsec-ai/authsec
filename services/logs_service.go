@@ -44,7 +44,10 @@ func (s *LogsService) AuthLogs(workspaceID, status, action string, page, limit i
 	page, limit = clampPage(page, limit)
 
 	q := s.db.Model(&monitoring.AuditEvent{}).
-		Where("workspace_id = ? AND resource = ?", workspaceID, resourceAuthn)
+		Where("workspace_id = ? AND resource = ?", workspaceID, resourceAuthn).
+		// Playground people's sign-ins show on the Playground only. user_id is
+		// nullable (a failed sign-in for an unknown email): keep those rows.
+		Where("(user_id IS NULL OR (user_id NOT LIKE '%@playground.invalid' AND user_id NOT IN (SELECT id::text FROM users WHERE workspace_id = ? AND is_sandbox)))", workspaceID) // TENANT-EXEMPT: bound to workspace_id = ?
 	if action != "" {
 		q = q.Where("action = ?", action)
 	}
@@ -98,7 +101,9 @@ func (s *LogsService) M2MLogs(workspaceID, clientID string, page, limit int) ([]
 	page, limit = clampPage(page, limit)
 
 	q := s.db.Model(&models.AuthIssuanceAudit{}).
-		Where("workspace_id = ?", workspaceID)
+		Where("workspace_id = ?", workspaceID).
+		// Tokens for the Playground's sandbox apps show on the Playground only.
+		Where("resource_server_id NOT IN (SELECT id FROM resource_servers WHERE workspace_id = ? AND is_sandbox)", workspaceID) // TENANT-EXEMPT: bound to workspace_id = ?
 	if clientID != "" {
 		q = q.Where("client_id = ?", clientID)
 	}

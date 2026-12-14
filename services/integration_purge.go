@@ -21,12 +21,12 @@ package services
 // chained): the route writes one audit row with the connector id, the account
 // id, the actor and the per-table counts. iga_gov_event rows that name the
 // integration are REDACTED to {"purged": true, "connector_id": ...}
-// (migration 400); the purge's own governance entry carries the connector id
+// (migration 425); the purge's own governance entry carries the connector id
 // and the counts, never the account id.
 //
 // DECISION PD-4: the workspace's graph revisions stay (gap-free,
 // iga_publication): a revision the integration's runs published keeps its
-// number and loses its run (migration 401).
+// number and loses its run (migration 426).
 //
 // DECISION PD-5: what belongs to the account and to another integration
 // alike stays, minus the account's part: a case holding another
@@ -63,7 +63,7 @@ import (
 // secret of the integration could not be deleted (nothing was deleted).
 const IntegrationCodeSecretDeleteFailed = "secret_delete_failed"
 
-// connectorPurgeFlag opens the append-only guards of migration 400 for this
+// connectorPurgeFlag opens the append-only guards of migration 425 for this
 // transaction only.
 const connectorPurgeFlag = `SET LOCAL authsec.connector_purge = 'on'`
 
@@ -105,7 +105,7 @@ func purgeSecretPaths(tx *gorm.DB, ws, id uuid.UUID, account string) (map[string
 		secretKindDiscovery, ws, id, secretKindEnforcement, ws, id, secretKindRemediation, ws, id).Scan(&refs).Error; err != nil {
 		return nil, err
 	}
-	// The removal's owed deletions (track R, migration 395): a path its
+	// The removal's owed deletions (track R, migration 420): a path its
 	// worker has not destroyed yet is destroyed here, before the purge.
 	if ok, err := agentCaseTableExists(tx, "integration_secret_deletion"); err != nil {
 		return nil, err
@@ -443,7 +443,7 @@ var secopsPurgeSteps = []purgeStep{
 	   AND (p.alert_id = ANY(CAST(@alerts AS uuid[])) OR p.case_id = ANY(CAST(@cases AS uuid[]))
 	        OR EXISTS (SELECT 1 FROM agent_evidence_event e WHERE e.workspace_id = p.workspace_id AND e.connector_id = @conn
 	                     AND e.source = p.source AND e.event_id = p.event_id))`},
-	// Asks (events, with migration 400's flag, and external tickets cascade).
+	// Asks (events, with migration 425's flag, and external tickets cascade).
 	{"agent_ask", `DELETE FROM agent_ask WHERE workspace_id = @ws AND id = ANY(CAST(@asks AS uuid[]))`},
 	{"agent_ask_external", `DELETE FROM agent_ask_external WHERE workspace_id = @ws AND case_id = ANY(CAST(@cases AS uuid[]))`},
 	{"agent_containment_release_request", `DELETE FROM agent_containment_release_request WHERE workspace_id = @ws
@@ -457,7 +457,7 @@ var secopsPurgeSteps = []purgeStep{
 	{"agent_containment", `DELETE FROM agent_containment WHERE workspace_id = @ws AND id = ANY(CAST(@containments AS uuid[]))`},
 	{"agent_remediation_step", `DELETE FROM agent_remediation_step WHERE workspace_id = @ws AND remediation_id = ANY(CAST(@remediations AS uuid[]))`},
 	{"agent_remediation", `DELETE FROM agent_remediation WHERE workspace_id = @ws AND id = ANY(CAST(@remediations AS uuid[]))`},
-	// Cases wholly the integration's (notes -- migration 400's flag --, links,
+	// Cases wholly the integration's (notes -- migration 425's flag --, links,
 	// suggestions and holds cascade); a case with another integration's
 	// alerts stays without this one's (PD-5).
 	{"agent_case_note", `DELETE FROM agent_case_note WHERE workspace_id = @ws AND case_id = ANY(CAST(@cases AS uuid[]))`},
@@ -525,7 +525,7 @@ var secopsPurgeSteps = []purgeStep{
 	{"agent_ingest_secret", `DELETE FROM agent_ingest_secret WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_enforcement_binding", `DELETE FROM cloud_enforcement_binding WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_remediation_binding", `DELETE FROM cloud_remediation_binding WHERE workspace_id = @ws AND connector_id = @conn`},
-	// The removal's secret deletions (migration 395): every one is done by
+	// The removal's secret deletions (migration 420): every one is done by
 	// now -- the purge destroyed what was still owed before this
 	// transaction, or there is no vault (nothing to destroy).
 	{"integration_secret_deletion", `DELETE FROM integration_secret_deletion WHERE workspace_id = @ws AND connector_id = @conn`},

@@ -519,6 +519,12 @@ func splitAuthHeaderSegments(value string) []string {
 	return segments
 }
 
+// SafeDialContext is ssrfSafeDialer for callers outside this package that
+// talk to customer-registered MCP servers (the Playground agent).
+func SafeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return ssrfSafeDialer()
+}
+
 // ssrfSafeDialer rejects connections to private/loopback IPs.
 // Set MCP_ALLOW_LOOPBACK=true to bypass the check (integration-test use only).
 func ssrfSafeDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -529,22 +535,55 @@ func ssrfSafeDialer() func(ctx context.Context, network, addr string) (net.Conn,
 			return dialer.DialContext(ctx, network, addr)
 		}
 
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid address: %w", err)
 		}
-
-		ips, err := net.LookupIP(host)
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil {
 			return nil, fmt.Errorf("DNS lookup failed: %w", err)
 		}
-
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("DNS lookup for %s returned no addresses", host)
+		}
 		for _, ip := range ips {
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			if blockedIP(ip) {
 				return nil, fmt.Errorf("connection to private/loopback IP %s is not allowed (SSRF protection)", ip)
 			}
 		}
-
-		return dialer.DialContext(ctx, network, addr)
+		// Dial the address just checked, not the name: a second lookup could
+		// answer differently (DNS rebinding).
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
 	}
+}
+
+// blockedNets are ranges that aren't private by Go's IsPrivate but still
+// reach the host or the provider's network.
+var blockedNets = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, cidr := range []string{
+		"0.0.0.0/8",     // "this network"; 0.0.0.0 reaches localhost on Linux
+		"100.64.0.0/10", // carrier-grade NAT, used by some cloud networks
+		"192.0.0.0/24",  // IETF protocol assignments
+		"198.18.0.0/15", // benchmarking
+		"240.0.0.0/4",   // reserved, and broadcast
+		"64:ff9b::/96",  // NAT64: an IPv4 address inside IPv6
+	} {
+		_, n, _ := net.ParseCIDR(cidr)
+		out = append(out, n)
+	}
+	return out
+}()
+
+func blockedIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	for _, n := range blockedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

@@ -16,8 +16,9 @@ import (
 // of the tier map -- the SecOps console's creates, stops, releases, fixes and
 // approvals, and the event stream's enable and rotate. The only /api/iga/v1
 // writes outside it are the Policy product, the GitHub integration routes and
-// their webhook, and the classification/ownership decisions of the Phase 2
-// review queue (services.OperationsNotCovered, declared in /capabilities).
+// their webhook, the classification/ownership decisions of the Phase 2
+// review queue and the N4 reservation itself (POST /operations, idempotent by
+// its own key) (services.OperationsNotCovered, declared in /capabilities).
 // A new /api/iga/v1 write outside both fails here.
 func TestA4WriteRecoveryCoversEveryIGAWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)

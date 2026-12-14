@@ -1,5 +1,5 @@
 -- ============================================================================
--- 405: purge-views -- a resource deleted in AWS leaves the current state.
+-- 430: purge-views -- a resource deleted in AWS leaves the current state.
 --
 -- cloud_resource is not an existence inventory: a row stays while any
 -- policy statement names the ARN, so a deleted S3 bucket, secret, table,

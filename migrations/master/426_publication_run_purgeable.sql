@@ -1,5 +1,5 @@
 -- ============================================================================
--- 401_publication_run_purgeable.sql
+-- 426_publication_run_purgeable.sql
 --
 -- A purged integration's scan runs are deleted (AS-231). iga_publication is
 -- the workspace's revision log: per workspace, monotonic and gap-free, and

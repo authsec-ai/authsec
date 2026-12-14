@@ -1,7 +1,7 @@
 package services
 
 // A resource deleted in AWS leaves the current state (PURGE-REQUIREMENT §1,
-// migration 405, DECISION PV-8).
+// migration 430, DECISION PV-8).
 //
 // cloud_resource holds every ARN a policy statement names, so a scan keeps a
 // deleted bucket, secret, table, function, key, queue, topic or parameter

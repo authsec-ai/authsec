@@ -598,7 +598,7 @@ func (c *inventoryClass) filters(p *ListParams, ws uuid.UUID) ([]listsFilter, *i
 	fs := []listsFilter{c.readable(ws)}
 	fs = append(fs, listsLifecycle(p, c.alias+".lifecycle")...)
 	// An AWS resource the account deleted (a successful Delete* event marked
-	// its cloud_resource row, migration 405) is not current, though a policy
+	// its cloud_resource row, migration 430) is not current, though a policy
 	// still names it (DECISION PV-8). lifecycle=all still lists it.
 	if c == inventoryResources && p.Lifecycle != LifecycleAll {
 		fs = append(fs, listsFilter{sql: `NOT (` + c.isAWS() + ` AND EXISTS (SELECT 1 FROM cloud_resource cr

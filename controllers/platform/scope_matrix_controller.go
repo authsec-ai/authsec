@@ -1698,7 +1698,8 @@ func (ctrl *ScopeMatrixController) ListApplicationRoles(c *gin.Context) {
 	}
 
 	var apps []models.ResourceServer
-	if err := config.DB.Where("workspace_id = ?", workspaceID).Order("name ASC").Find(&apps).Error; err != nil {
+	// The Playground's sandbox apps (and so their roles) show on the Playground only.
+	if err := config.DB.Where("workspace_id = ? AND NOT is_sandbox", workspaceID).Order("name ASC").Find(&apps).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -2320,6 +2321,7 @@ func (ctrl *ScopeMatrixController) ListScopeCatalog(c *gin.Context) {
 			rs.id AS app_id, rs.name AS app_name, rs.resource_uri`).
 		Joins("LEFT JOIN resource_servers rs ON rs.id = os.resource_server_id").
 		Where("os.workspace_id = ?", workspaceID).
+		Where("rs.is_sandbox IS NOT TRUE"). // Playground scopes show on the Playground only
 		Order("COALESCE(rs.name, ''), os.scope_string ASC").
 		Scan(&rows).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

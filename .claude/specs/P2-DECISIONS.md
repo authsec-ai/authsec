@@ -686,7 +686,7 @@ defect that should be fixed in the spec itself.
   and leaked-key responses are kept. The audit log and the governance log are
   never deleted; each step appends to them.
 - **D-89a The console shows only the current state** (2026-12-14, track V,
-  migration 405). PV-1: a removed cloud connector is listed on Integrations
+  migration 430). PV-1: a removed cloud connector is listed on Integrations
   only as `removed` (AWS: `purge_available`, capability purge only) with
   nothing it read; a purged one is never listed and its detail is 404.
   PV-2: agent lists default to current agents (`/agent-identities` active,

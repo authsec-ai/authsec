@@ -113,7 +113,7 @@ type CloudConnector struct {
 	// re-onboard clears both.
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	PurgedAt  *time.Time `json:"purged_at,omitempty"`
-	// ArchivedAt is when the removal's archive committed (migration 395):
+	// ArchivedAt is when the removal's archive committed (migration 420):
 	// a revoked connector without it is still being removed. A re-onboard
 	// clears it.
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`

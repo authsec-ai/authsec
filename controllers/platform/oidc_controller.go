@@ -1029,6 +1029,7 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, userInfo.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.
@@ -1214,6 +1215,7 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, input.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.

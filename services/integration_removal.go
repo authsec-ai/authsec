@@ -3,7 +3,7 @@ package services
 // Removing an AWS integration closes everything pending about it,
 // automatically, as the system, whoever removed it (a person or an
 // automation client), and nothing keeps acting on the removed account
-// (2026-12-14, finishing f717864d; migration 395). integration_lifecycle.go
+// (2026-12-14, finishing f717864d; migration 420). integration_lifecycle.go
 // says what the archive is; this file is what it closes:
 //
 //   - every agent whose sources went away because their integrations were
@@ -54,7 +54,7 @@ import (
 )
 
 // AgentAlertOutcomeIntegrationRemoved is the outcome of an alert the system
-// resolved because its integration was removed (migration 395). Never a
+// resolved because its integration was removed (migration 420). Never a
 // client's code; excluded from every outcome metric.
 const AgentAlertOutcomeIntegrationRemoved = "integration_removed"
 
@@ -604,13 +604,13 @@ const IntegrationRemovalInterval = 15 * time.Minute
 
 // FinishPendingRemovals archives ws's removed AWS connectors whose archive
 // never committed (archived_at NULL: a removal that failed half-way, or one
-// made before migration 395), as the system, then retries ws's owed secret
+// made before migration 420), as the system, then retries ws's owed secret
 // deletions. It returns how many removals it finished.
 func FinishPendingRemovals(ctx context.Context, db *gorm.DB, ws uuid.UUID, secrets SecretDeleter) (int, error) {
 	var ids []uuid.UUID
 	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		var ok bool
-		// TENANT-EXEMPT: Postgres catalog only, whether 395's column is there.
+		// TENANT-EXEMPT: Postgres catalog only, whether 420's column is there.
 		if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
 		                   AND table_name = 'cloud_connector' AND column_name = 'archived_at')`).Scan(&ok).Error; err != nil || !ok {
 			return err

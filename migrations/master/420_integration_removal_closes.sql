@@ -1,4 +1,4 @@
--- 395_integration_removal_closes.sql
+-- 420_integration_removal_closes.sql
 --
 -- Removing an AWS integration closes everything pending about it, and
 -- nothing keeps acting on the removed account (finishing f717864d / 370;

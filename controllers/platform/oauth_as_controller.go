@@ -1540,6 +1540,22 @@ func (ctrl *OAuthASController) tokenJWTBearerGrant(c *gin.Context, _ *models.MCP
 		return
 	}
 
+	// ── 9b. Playground sample servers: the person's consent is recorded on the
+	// server (below), so a revoked one refuses the token until they sign in
+	// and consent again.
+	playgroundSample := services.IsPlaygroundSampleResource(rs.WorkspaceID, rs.ResourceURI)
+	if playgroundSample {
+		withdrawn, cErr := ctrl.consentService.ConsentWithdrawn(rs.WorkspaceID, localUserID, agentClient.ID, rs.ID)
+		if cErr != nil || withdrawn {
+			log.Printf("[XAA] tokenJWTBearerGrant: consent revoked user=%s client=%s rs=%s err=%v", localUserID, agentClient.ClientID, rs.ID, cErr)
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":             "access_denied",
+				"error_description": "consent_revoked: the person's consent for this agent was revoked; they have to sign in and consent again",
+			})
+			return
+		}
+	}
+
 	// ── 10. Mint a native XAA token; replay guard is atomic in the issuance tx.
 	actClientID := agentClient.ClientID
 	nativeClaims := tokens.NativeClaims{
@@ -1573,6 +1589,13 @@ func (ctrl *OAuthASController) tokenJWTBearerGrant(c *gin.Context, _ *models.MCP
 
 	log.Printf("[XAA] tokenJWTBearerGrant: issued jti=%s user=%s client=%s rs=%s scopes=%q",
 		jti, localUserID, agentClient.ClientID, rs.ID, nativeClaims.Scope)
+
+	if playgroundSample {
+		ttl := services.PlaygroundSampleConsentTTL(ctx, config.DB, rs.WorkspaceID, localUserID, agentClient.ID, nativeClaims.TTL)
+		if _, err := ctrl.consentService.UpsertConsent(rs.WorkspaceID, localUserID, agentClient.ID, rs.ID, grantedScopes, ttl, true); err != nil {
+			log.Printf("[XAA] tokenJWTBearerGrant: record sample consent user=%s rs=%s: %v", localUserID, rs.ID, err)
+		}
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"access_token": tokenStr,

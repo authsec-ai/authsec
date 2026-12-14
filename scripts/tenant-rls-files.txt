@@ -264,7 +264,7 @@ services/aws_monitoring_history.go
 # workspace transaction or in tenancy.InWorkspaceRead.
 services/agent_alert_title.go
 services/agent_case_summary.go
-# Integration removal closes everything (migration 395): every statement in
+# Integration removal closes everything (migration 420): every statement in
 # tenancy.InWorkspace / InWorkspaceRead, or the caller's workspace transaction.
 services/integration_removal.go
 services/agent_ask_agent_answers.go

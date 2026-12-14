@@ -329,7 +329,7 @@ func (r *cloudPermissionRepository) ListResources(workspaceID uuid.UUID, f Cloud
 		Where("workspace_id = ? AND provider = ?", workspaceID, models.CloudProviderAzure)
 	q := r.db.Model(&models.CloudResource{}).
 		Where("workspace_id = ? AND connector_id NOT IN (?)", workspaceID, azureConnectors).Where(liveConnectorSQL("cloud_resource")).
-		Where("deleted_at IS NULL") // deleted in AWS (migration 405, DECISION PV-8)
+		Where("deleted_at IS NULL") // deleted in AWS (migration 430, DECISION PV-8)
 	if f.ConnectorID != nil {
 		q = q.Where("connector_id = ?", *f.ConnectorID)
 	}

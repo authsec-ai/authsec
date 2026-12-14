@@ -19,7 +19,7 @@ import (
 // as the system, whoever removed it; the W7 sweep never asks about its
 // agents again; workers skip it; its Vault secrets are destroyed (a failed
 // delete is retried); a half-done removal is finished; another workspace is
-// untouched (2026-12-14, migration 395).
+// untouched (2026-12-14, migration 420).
 
 // prFakeVault records destroyed paths; failing makes every delete fail.
 type prFakeVault struct {
@@ -298,7 +298,7 @@ func TestIntegrationRemovalClosesEverything(t *testing.T) {
 }
 
 // A removal whose archive never committed (revoked, archived_at NULL: a
-// failed archive, or a database removed before 395) is finished by the
+// failed archive, or a database removed before 420) is finished by the
 // removal worker, and a failed secret delete is retried.
 func TestIntegrationRemovalHalfDoneIsFinished(t *testing.T) {
 	db := igaDB(t)

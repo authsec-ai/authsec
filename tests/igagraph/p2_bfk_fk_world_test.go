@@ -749,7 +749,7 @@ func (s *bfkSide) labelOverride(set ...any) bfkRow {
 }
 
 // secretDeletion is a removed integration's Vault ExternalId still to delete
-// (395): kind and path only, never the secret.
+// (420): kind and path only, never the secret.
 func (s *bfkSide) secretDeletion(set ...any) bfkRow {
 	return bfkRowOf("integration_secret_deletion", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
 		"kind", "discovery_external_id", "secret_path", "kv/data/secret/workspaces/" + s.ws.String() + "/cloud-discovery/aws/" + s.acct + "/" + uuid.NewString()[:8]}, set)

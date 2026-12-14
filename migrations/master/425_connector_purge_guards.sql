@@ -1,5 +1,5 @@
 -- ============================================================================
--- 400_connector_purge_guards.sql
+-- 425_connector_purge_guards.sql
 --
 -- Purge deletes every last bit of a removed AWS integration (AS-231,
 -- services/integration_purge.go). The append-only guards below refused that

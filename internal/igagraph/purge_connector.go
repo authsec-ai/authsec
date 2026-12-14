@@ -13,7 +13,7 @@ import (
 
 // PurgeInput is what the purge of one removed AWS integration hands the IGA
 // side (services/integration_purge.go). The caller runs it inside its one
-// workspace transaction, with authsec.connector_purge on (migration 400).
+// workspace transaction, with authsec.connector_purge on (migration 425).
 type PurgeInput struct {
 	ConnectorID uuid.UUID
 	AccountID   string
@@ -55,7 +55,7 @@ type PurgeResult struct {
 //
 // The workspace's revisions stay (iga_publication is gap-free): a revision
 // its runs published keeps its number and loses its run (scan_run_id NULL,
-// migration 401) and every manifest loses its partitions.
+// migration 426) and every manifest loses its partitions.
 //
 // It deletes no cloud_* row: the caller deletes the collected model after
 // this, when nothing here cites its runs or observations any more.
@@ -355,7 +355,7 @@ func (u *purger) graph() error {
 		}
 	}
 	// The revisions stay; their link to the purged runs and the purged
-	// partitions in every manifest go (migration 401).
+	// partitions in every manifest go (migration 426).
 	if err := u.exec("iga_publication", `UPDATE iga_publication SET scan_run_id = NULL
 		WHERE workspace_id = @ws AND scan_run_id = ANY(CAST(@runs AS uuid[]))`); err != nil {
 		return err
@@ -396,7 +396,7 @@ func (u *purger) graph() error {
 // stored answers hold the account's data), governance jobs and notices about
 // them -- and REDACTS the governance log entries that name them (iga_gov_event
 // is append-only: the payload becomes {"purged": true, "connector_id": ...},
-// migration 400). ids are every row id the purge deleted; a record names the
+// migration 425). ids are every row id the purge deleted; a record names the
 // integration when its text carries one of those ids, the connector id, or
 // the account id in an ARN or as a JSON string. Runs last in the purge's
 // transaction, with authsec.connector_purge on.
