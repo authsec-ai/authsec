@@ -586,6 +586,11 @@ var bfkCases = []bfkCase{
 	{fk: "agent_label_override_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.labelOverride("connector_id", p.conn)
 	}},
+	// 395: a removed integration's Vault secret still to delete names its
+	// connector (SET NULL (connector_id) when the connector row is purged).
+	{fk: "integration_secret_deletion_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.secretDeletion("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.
