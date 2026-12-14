@@ -221,9 +221,9 @@ func archiveFixes(tx *gorm.DB, ws, id uuid.UUID, why string, now time.Time, out 
 	}
 	if len(all) > 0 {
 		var cancelled []uuid.UUID
-		if err := tx.Raw(`UPDATE agent_remediation SET state = ?, state_reason = ?, updated_at = ?
+		if err := tx.Raw(`UPDATE agent_remediation SET state = ?, state_reason = ?, cancelled_at = ?, updated_at = ?
 		                   WHERE workspace_id = ? AND connector_id = ? AND state IN ?
-		               RETURNING id`, RemediationCancelled, clipReason(why, 2000), now, ws, id,
+		               RETURNING id`, RemediationCancelled, clipReason(why, 2000), now, now, ws, id,
 			[]string{RemediationDraft, RemediationPrepared, RemediationAwaitingApproval, RemediationApplying,
 				RemediationPROpen, RemediationPRClosed, "needs_attention"}).Scan(&cancelled).Error; err != nil {
 			return nil, err

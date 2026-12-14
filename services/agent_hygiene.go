@@ -129,8 +129,12 @@ func sweepDeletedAtSource(tx *gorm.DB, ws uuid.UUID, now time.Time, res *AgentSw
 	}
 	if err := tx.Raw(`SELECT a.id, a.display_name, a.kind FROM agent a WHERE a.workspace_id = ? AND a.state = 'active'
 	      AND a.gone_kept_at IS NULL
-	      AND EXISTS (SELECT 1 FROM agent_alias x WHERE x.workspace_id = a.workspace_id AND x.agent_id = a.id
-	                   AND x.source_table IN ('iga_workload', 'discovered_agents', 'iga_agents'))
+	      -- A source of a removed integration is not "gone": the operator
+	      -- removed the account. Only a source of a live integration (or of
+	      -- no integration) reporting it gone counts.
+	      AND EXISTS (SELECT 1 FROM agent_alias x`+aliasSourceJoins+`
+	                   WHERE x.workspace_id = a.workspace_id AND x.agent_id = a.id
+	                     AND x.source_table IN ('iga_workload', 'discovered_agents', 'iga_agents') AND NOT `+aliasOfRemovedSQL+`)
 	      AND NOT `+aliveAliasSQL+` ORDER BY a.id`, ws).Scan(&gone).Error; err != nil {
 		return err
 	}

@@ -18697,7 +18697,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_alert_ws_historical_created
 --                                    sweep does not ask again until a source
 --                                    changes (NULL: not kept)
 --   agent_alert.outcome              + 'integration_removed' (and on
---   agent_alert_transition.outcome     its transitions): resolved by the
+--   agent_alert_transition.outcome     its transitions, which the system
+--                                    makes alone): resolved by the
 --                                    system because the integration was
 --                                    removed; never a client's code and
 --                                    excluded from every outcome metric
@@ -18724,6 +18725,11 @@ ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_
 ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_outcome_check
     CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded',
                                           'integration_removed'));
+
+-- The system resolves on its own (no person) with integration_removed too.
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_actor_chk;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_actor_chk
+    CHECK (actor_id IS NOT NULL OR (to_state = 'resolved' AND outcome IN ('not_recorded', 'integration_removed')));
 
 ALTER TABLE public.agent_containment DROP CONSTRAINT IF EXISTS agent_containment_state_check;
 ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_state_check
