@@ -601,9 +601,11 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 }
 
 // PurgeConnector handles POST /authsec/discovery/aws/connectors/:id/purge:
-// delete a REMOVED integration's collected data. The body names the account
+// delete EVERY row a REMOVED integration collected or derived, its Vault
+// secrets and the connector itself. The body names the account
 // id ({"confirm": "<account id>"}); the answer counts, per table, what was
-// deleted and what was kept and why. One audit event records the purge.
+// deleted and redacted. One audit event (connector id, account id, actor,
+// counts) records the purge: the only record of the account that stays.
 func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 	workspaceID, _, err := ctl.workspaceAndActor(c)
 	if err != nil {
@@ -625,7 +627,11 @@ func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 		})
 		return
 	}
-	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm)
+	var secrets services.SecretDeleter
+	if svc, serr := ctl.service(); serr == nil {
+		secrets = svc.SecretStore()
+	}
+	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm, secrets)
 	if err != nil {
 		var ge *services.GovError
 		switch {
@@ -640,7 +646,7 @@ func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 		return
 	}
 	auditAdminMutation(c, workspaceID.String(), "purge", "cloud_connector",
-		id.String(), http.StatusOK, nil, gin.H{"account_id": res.AccountID, "deleted": res.Deleted, "kept": res.Kept})
+		id.String(), http.StatusOK, nil, gin.H{"connector_id": res.ConnectorID, "account_id": res.AccountID, "deleted": res.Deleted, "redacted": res.Redacted, "secrets_deleted": res.SecretsDeleted})
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": res, "meta": gin.H{"as_of": time.Now().UTC()}})
 }
 
