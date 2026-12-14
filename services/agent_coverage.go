@@ -116,7 +116,10 @@ const sourceHeartbeatColumns = `id, source_kind, source_ref, connector_id, last_
 
 func readHeartbeats(tx *gorm.DB, ws uuid.UUID) ([]SourceHeartbeat, error) {
 	var rows []SourceHeartbeat
+	// A removed integration's heartbeats are not a current source
+	// (DECISION PV-3).
 	err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat WHERE workspace_id = ?
+	               AND `+notRemovedConnectorSQL("source_heartbeat", "connector_id")+`
 	               ORDER BY source_kind, source_ref`, ws).Scan(&rows).Error
 	if rows == nil {
 		rows = []SourceHeartbeat{}

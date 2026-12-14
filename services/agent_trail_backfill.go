@@ -443,7 +443,9 @@ func (s *TrailBackfillService) ListFor(ctx context.Context, ws uuid.UUID, connec
 			return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ? AND connector_id = ?
 			               ORDER BY created_at DESC, id DESC LIMIT 100`, ws, *connectorID).Scan(&out).Error
 		}
+		// A removed integration's backfills are not current (DECISION PV-3).
 		return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ?
+		               AND `+notRemovedConnectorSQL("agent_trail_backfill", "connector_id")+`
 		               ORDER BY created_at DESC, id DESC LIMIT 100`, ws).Scan(&out).Error
 	})
 	if out == nil {

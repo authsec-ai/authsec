@@ -85,6 +85,26 @@ func loadJoinSettings(tx *gorm.DB, ws uuid.UUID) (AgentJoinSettings, error) {
 	r := rows[0]
 	_ = json.Unmarshal([]byte(r.EgressHosts), &out.EgressHosts)
 	_ = json.Unmarshal([]byte(r.FlowLogGroups), &out.FlowLogGroups)
+	// A removed (or purged) integration's flow-log groups are not current:
+	// not shown, not collected, and dropped by the next save (DECISION PV-3).
+	if len(out.FlowLogGroups) > 0 {
+		var removed []uuid.UUID
+		if err := tx.Raw(`SELECT id FROM cloud_connector WHERE workspace_id = ? AND (status = ? OR purged_at IS NOT NULL)`,
+			ws, "revoked").Scan(&removed).Error; err != nil {
+			return out, err
+		}
+		gone := make(map[uuid.UUID]bool, len(removed))
+		for _, id := range removed {
+			gone[id] = true
+		}
+		kept := out.FlowLogGroups[:0]
+		for _, g := range out.FlowLogGroups {
+			if !gone[g.ConnectorID] {
+				kept = append(kept, g)
+			}
+		}
+		out.FlowLogGroups = kept
+	}
 	at := r.UpdatedAt.UTC()
 	out.Version, out.UpdatedBy, out.UpdatedAt = r.Version, r.UpdatedBy, &at
 	return out, nil

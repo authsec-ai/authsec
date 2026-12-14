@@ -608,6 +608,13 @@ func (s *LeakedKeyService) List(ctx context.Context, ws uuid.UUID, state string,
 			q += ` AND state = ?`
 			args = append(args, state)
 		}
+		// DECISION PV-3: a removed integration's responses are history,
+		// listed only among closed ones.
+		if state == "closed" {
+			q += ` AND ` + notPurgedConnectorSQL("agent_leaked_key", "connector_id")
+		} else {
+			q += ` AND ` + notRemovedConnectorSQL("agent_leaked_key", "connector_id")
+		}
 		q += ` ORDER BY created_at DESC, id LIMIT ?`
 		return tx.Raw(q, append(args, limit)...).Scan(&rows).Error
 	})

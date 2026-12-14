@@ -243,7 +243,7 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	}
 	if err := tx.Raw(`WITH open AS (
 	                     SELECT c.id, c.severity, c.workspace_id FROM agent_case c
-	                      WHERE c.workspace_id = ? AND c.state = 'open'
+	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
 	                      ORDER BY c.opened_at DESC LIMIT ?)
 	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n
 	                    FROM open o GROUP BY 1, 2`, ws, overviewMaxOpenCases+1).Scan(&rows).Error; err != nil {
@@ -301,12 +301,14 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	}
 	if err := tx.Raw(`SELECT proof_state, count(*) AS n FROM agent_containment
 	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	                     AND `+notRemovedConnectorSQL("agent_containment", "connector_id")+`
 	                   GROUP BY proof_state`, ws, overviewInconclusive).Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	items := []OverviewStop{}
 	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, target, created_at FROM agent_containment
 	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	                     AND `+notRemovedConnectorSQL("agent_containment", "connector_id")+`
 	                   ORDER BY created_at DESC, id DESC LIMIT ?`, ws, overviewInconclusive, overviewItems).Scan(&items).Error; err != nil {
 		return nil, err
 	}
@@ -368,7 +370,8 @@ func overviewExposures(tx *gorm.DB, ws uuid.UUID, now time.Time) (map[string]any
 		New      int64
 	}
 	if err := tx.Raw(`SELECT severity, count(*) AS n, count(*) FILTER (WHERE first_seen_at >= ?) AS new
-	                    FROM exposure WHERE workspace_id = ? AND status = ? GROUP BY severity`,
+	                    FROM exposure WHERE workspace_id = ? AND status = ?
+	                     AND `+notRemovedConnectorSQL("exposure", "connector_id")+` GROUP BY severity`,
 		since, ws, ExposureOpen).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -417,6 +420,7 @@ func overviewSources(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, trun
 	var hbs []SourceHeartbeat
 	if err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat
 	                   WHERE workspace_id = ? AND source_kind NOT IN (?, ?, ?, ?)
+	                     AND `+notRemovedConnectorSQL("source_heartbeat", "connector_id")+`
 	                   ORDER BY source_kind, source_ref LIMIT ?`,
 		ws, CoverageSourceStream, CoverageSourcePoll, CoverageSourceGuardDuty, agentruntime.DeliveryTrailBackfill,
 		overviewMaxHeartbeats+1).Scan(&hbs).Error; err != nil {
