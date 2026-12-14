@@ -1638,7 +1638,7 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 // the system actor).
 func transitionAgentAlertTx(tx *gorm.DB, ws, id uuid.UUID, actor agentCaseActor, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
 	who := actor.user
-	if who == nil && (to != AgentAlertResolved || outcome != AgentAlertOutcomeNotRecorded) {
+	if who == nil && (to != AgentAlertResolved || (outcome != AgentAlertOutcomeNotRecorded && outcome != AgentAlertOutcomeIntegrationRemoved)) {
 		return nil, errors.New("an alert is acknowledged, reopened or classified by a person")
 	}
 	var rows []AgentAlert

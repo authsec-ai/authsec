@@ -85,7 +85,8 @@ func loadContainJob(tx *gorm.DB, ws, id uuid.UUID) (*containJobState, error) {
 
 // containTerminal: a containment its job no longer acts on.
 func containTerminal(state string) bool {
-	return state == agentcontain.StateReleased || state == agentcontain.StateFailed || state == agentcontain.StatePreviewed
+	return state == agentcontain.StateReleased || state == agentcontain.StateFailed || state == agentcontain.StatePreviewed ||
+		state == agentcontain.StateEnded
 }
 
 // jobNext is when the job runs next, and why (will it at all).

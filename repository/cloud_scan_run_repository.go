@@ -267,7 +267,10 @@ func (r *cloudScanRunRepository) claim(
 			   -- durable, fenced thing and two replicas cannot scan one tenant at
 			   -- once), but runs them itself; this worker would scan an Azure
 			   -- connector as an AWS account.
-			   AND connector_id IN (SELECT c.id FROM cloud_connector c WHERE c.provider = '` + models.CloudProviderAWS + `')
+			   -- A removed (revoked) integration's runs are never claimed:
+			   -- AuthSec no longer looks at that account.
+			   AND connector_id IN (SELECT c.id FROM cloud_connector c WHERE c.provider = '` + models.CloudProviderAWS + `'
+			                           AND c.status <> '` + models.CloudConnectorRevoked + `')
 			   ` + projectionPredicate + `
 			 ORDER BY requested_at
 			 FOR UPDATE SKIP LOCKED

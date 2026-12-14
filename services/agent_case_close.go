@@ -118,6 +118,8 @@ func AgentCaseAlertOutcome(caseOutcome string) string {
 		return AgentAlertOutcomeFalsePositive
 	case AgentCaseOutcomeDuplicate:
 		return AgentAlertOutcomeDuplicate
+	case AgentCaseOutcomeIntegrationRemoved:
+		return AgentAlertOutcomeIntegrationRemoved
 	}
 	return AgentAlertOutcomeNotRecorded
 }
@@ -314,6 +316,10 @@ type agentCaseCloseSpec struct {
 	// then resolve by the system, outcome not_recorded (migration 385).
 	system     bool
 	alertActor *uuid.UUID
+	// ignorePending: the case closes even with something pending (the
+	// integration was removed: removal wins, and its stops, fixes and
+	// requests were ended or withdrawn first; DECISION PR-3).
+	ignorePending bool
 }
 
 // closeAgentCaseTx closes open case c of ws by the rule above (the case
@@ -332,7 +338,7 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 	if err != nil {
 		return ch, err
 	}
-	if len(pending) > 0 {
+	if len(pending) > 0 && !spec.ignorePending {
 		return ch, govErr(http.StatusConflict, GovCodeCaseHasPending,
 			"The case has approvals or fixes still pending; finish or withdraw them, then close it.",
 			map[string]any{"pending": pending, "revision": c.Revision})

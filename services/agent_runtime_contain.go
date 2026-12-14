@@ -734,7 +734,7 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 func validContainState(s string) bool {
 	switch s {
 	case agentcontain.StatePreviewed, agentcontain.StateRequested, agentcontain.StateContaining, agentcontain.StateContained, agentcontain.StatePartial,
-		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased:
+		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased, agentcontain.StateEnded:
 		return true
 	}
 	return false

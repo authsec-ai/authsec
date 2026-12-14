@@ -34,7 +34,6 @@ package services
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -124,28 +123,37 @@ type IntegrationArchive struct {
 	// them the system withdrew.
 	AgentsRetired   int `json:"agents_retired"`
 	AgentAsksClosed int `json:"agent_asks_closed"`
+	// Closed is everything else the removal closed (integration_removal.go).
+	Closed IntegrationClosed `json:"closed"`
+	// ArchivedAt is when this archive committed (the connector reads
+	// removed from then on).
+	ArchivedAt *time.Time `json:"archived_at"`
 }
 
-// archiveAgents retires the agents whose only source was the removed
-// connector and withdraws the deleted-at-source asks about them: the
+// archiveAgents retires the agents whose sources went away because their
+// integrations were removed (retireAgentsOfRemovedIntegrations: every removed
+// integration of ws, so an agent of two removed accounts retires too) and
+// withdraws every live ask about them, whatever its reason: the
 // integration was removed, so nobody needs to be asked where they went.
 // Removal and purge both run it (idempotent: a retired agent is not read
 // again), so an agent the sweep marked between the two is settled too.
-func archiveAgents(tx *gorm.DB, ws, id uuid.UUID, account string, now time.Time, out *IntegrationArchive) error {
-	retired, err := retireAgentsOfRemovedConnector(tx, ws, id, account)
+func archiveAgents(tx *gorm.DB, ws, id uuid.UUID, account string, now time.Time, out *IntegrationArchive) ([]uuid.UUID, error) {
+	retired, err := retireAgentsOfRemovedIntegrations(tx, ws)
 	if err != nil {
-		return fmt.Errorf("retire agents: %w", err)
+		return nil, fmt.Errorf("retire agents: %w", err)
 	}
 	why := AgentEndedIntegrationRemoved + ": the AWS integration (account " + account + ") was removed and the agent retired with it."
+	ids := make([]uuid.UUID, 0, len(retired))
 	for _, a := range retired {
-		n, err := closeAgentAsksOfReasonTx(tx, ws, a.ID, AskReasonDeletedAtSource, why, now)
+		n, err := closeAllAgentAsksTx(tx, ws, a.ID, why, now)
 		if err != nil {
-			return fmt.Errorf("close asks of agent %s: %w", a.ID, err)
+			return nil, fmt.Errorf("close asks of agent %s: %w", a.ID, err)
 		}
 		out.AgentAsksClosed += n
+		ids = append(ids, a.ID)
 	}
 	out.AgentsRetired += len(retired)
-	return nil
+	return ids, nil
 }
 
 // SecretDeleter removes a secret by path (the Vault client).
@@ -194,19 +202,23 @@ func graphSchemaFor(db *gorm.DB) (bool, error) {
 	return true, nil
 }
 
-// ArchiveAWSIntegration archives a removed AWS connector's data (the header
-// above), in one transaction under ws's row-level security. removedBy is the
-// person who removed it (nil for an automation client: then cases and alerts
-// are left as they are, named in CasesLeftOpen). secrets, when set, deletes
-// the revoked enforcement binding's ExternalId after the commit, as the
-// enforcement revoke does.
+// ArchiveAWSIntegration archives a removed AWS connector's data and closes
+// everything pending about it (the headers above and in
+// integration_removal.go), in one transaction under ws's row-level
+// security, as the system whoever removed it: removedBy is the person who
+// removed it (nil for an automation client or the removal worker), recorded
+// on the governance entry only. The transaction ends by stamping
+// cloud_connector.archived_at, so a connector reads "removing" until it
+// commits; a repeat removal or the removal worker finishes it. secrets,
+// when set, destroys the account's ExternalIds (discovery, enforcement,
+// remediation) after the commit; one that fails stays owed
+// (integration_secret_deletion) and the removal worker retries it.
 func ArchiveAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, removedBy *uuid.UUID, secrets SecretDeleter) (*IntegrationArchive, error) {
 	graph, err := graphSchemaFor(db) // TENANT-EXEMPT: Postgres catalog only (to_regclass), no workspace rows.
 	if err != nil {
 		return nil, err
 	}
 	out := &IntegrationArchive{ConnectorID: id, CasesLeftOpen: []IntegrationCaseLeftOpen{}}
-	var enforcementRefs []string
 	err = tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		c, err := loadRemovedAWSConnector(tx, ws, id)
 		if err != nil {
@@ -214,24 +226,65 @@ func ArchiveAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, r
 		}
 		out.AccountID, out.RemovedAt = c.ScopeID, c.RevokedAt
 		now := time.Now().UTC()
+		why := integrationRemovedWhy(c.ScopeID)
 		if out.Graph, err = archiveGraph(tx, ws, id, graph, now); err != nil {
+			return err
+		}
+		if out.Closed.AgentMirrorsGone, err = archiveAgentMirrors(tx, ws, id, c.ScopeID, now); err != nil {
+			return err
+		}
+		agents, err := archiveAgents(tx, ws, id, c.ScopeID, now, out)
+		if err != nil {
 			return err
 		}
 		if out.FindingsResolved, err = archiveFindings(tx, ws, id, now); err != nil {
 			return err
 		}
-		if out.ExposuresClosed, err = archiveExposures(tx, ws, id, now); err != nil {
+		if out.Closed.HygieneFindingsResolved, err = archiveHygiene(tx, ws, id); err != nil {
 			return err
 		}
-		if err := archiveCasesAndAlerts(tx, ws, id, c.ScopeID, removedBy, now, out); err != nil {
+		var exposures []uuid.UUID
+		if out.ExposuresClosed, exposures, err = archiveExposures(tx, ws, id, now); err != nil {
 			return err
 		}
-		if enforcementRefs, err = archiveBindings(tx, ws, id, removedBy, out); err != nil {
+		stops, err := archiveStops(tx, ws, id, why, now, &out.Closed)
+		if err != nil {
 			return err
 		}
-		if err := archiveAgents(tx, ws, id, c.ScopeID, now, out); err != nil {
+		fixes, err := archiveFixes(tx, ws, id, why, now, &out.Closed)
+		if err != nil {
 			return err
 		}
+		if err := archivePendingChanges(tx, ws, id, fixes, exposures, agents, graph, why, now, &out.Closed); err != nil {
+			return err
+		}
+		closedCases, alerts, err := archiveAlertsAndCases(tx, ws, id, c.ScopeID, removedBy, now, out)
+		if err != nil {
+			return err
+		}
+		n, err := archiveAsks(tx, ws, id, alerts, closedCases, stops, fixes, agents, why, now)
+		if err != nil {
+			return err
+		}
+		out.Closed.AsksWithdrawn += n
+		if out.Closed.OperationsAbandoned, err = archiveOperations(tx, ws, id, append(append([]uuid.UUID{}, stops...), fixes...)); err != nil {
+			return err
+		}
+		if err := archiveCollection(tx, ws, id, why, now, &out.Closed); err != nil {
+			return err
+		}
+		secretPaths, err := archiveBindings(tx, ws, id, removedBy, out)
+		if err != nil {
+			return err
+		}
+		secretPaths[awsExternalIDPath(ws, c.ScopeID)] = secretKindDiscovery
+		if err := recordSecretDeletions(tx, ws, id, secretPaths); err != nil {
+			return err
+		}
+		if err := tx.Exec(`UPDATE cloud_connector SET archived_at = ? WHERE workspace_id = ? AND id = ?`, now, ws, id).Error; err != nil {
+			return err
+		}
+		out.ArchivedAt = &now
 		kind, actor := models.GovActorSystem, "integration_removal"
 		if removedBy != nil {
 			kind, actor = models.GovActorUser, removedBy.String()
@@ -242,19 +295,17 @@ func ArchiveAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, r
 			"cases_closed": out.CasesClosed, "alerts_resolved": out.AlertsResolved, "cases_left_open": out.CasesLeftOpen,
 			"event_stream_revoked": out.EventStreamRevoked, "enforcement_binding_revoked": out.EnforcementBindingRevoked,
 			"remediation_bindings_revoked": out.RemediationBindingsRevoked, "agents_retired": out.AgentsRetired,
-			"agent_asks_closed": out.AgentAsksClosed,
+			"agent_asks_closed": out.AgentAsksClosed, "closed": out.Closed,
 		})
 	})
 	if err != nil {
 		return nil, err
 	}
-	if secrets != nil {
-		for _, ref := range enforcementRefs {
-			if derr := secrets.DeleteSecret(ref); derr != nil {
-				log.Printf("[integration] connector %s removed; deleting its enforcement external id failed: %v", id, derr)
-			}
-		}
+	d, owed, derr := destroySecretDeletions(ctx, db, ws, &id, secrets)
+	if derr != nil {
+		log.Printf("[integration] connector %s removed; deleting its secrets failed (retried by the removal worker): %v", id, derr)
 	}
+	out.Closed.SecretsDestroyed, out.Closed.SecretsPending = d, owed
 	return out, nil
 }
 
@@ -281,105 +332,36 @@ func archiveFindings(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (int, error) 
 
 // archiveExposures closes the connector's open and accepted exposures: they
 // leave the open list unfixed (status closed), each logged.
-func archiveExposures(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (int, error) {
+func archiveExposures(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (int, []uuid.UUID, error) {
 	var ids []uuid.UUID
 	if err := tx.Raw(`UPDATE exposure SET status = ?, status_reason = 'integration removed', accepted_at = NULL,
 	                         accepted_by = NULL, accepted_until = NULL, updated_at = ?
 	                   WHERE workspace_id = ? AND connector_id = ? AND status IN ?
 	               RETURNING id`, ExposureClosed, now, ws, id, []string{ExposureOpen, ExposureAccepted}).
 		Scan(&ids).Error; err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for _, eid := range ids {
 		if err := appendGovEvent(tx, ws, GovEventExposureClosed, models.GovActorSystem, "integration_removal", govEventRefs{},
 			map[string]any{"exposure_id": eid, "connector_id": id, "reason": IntegrationRemovedReason}); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	return len(ids), nil
-}
-
-// archiveCasesAndAlerts closes, by the case close rule, every open case whose
-// every alert is this connector's (system actor, outcome
-// integration_removed; its alerts resolve naming removedBy), then resolves
-// the connector's alerts that are in no open case (outcome not_recorded).
-// Open cases that also hold another integration's alerts, or have something
-// pending, stay open and are listed.
-func archiveCasesAndAlerts(tx *gorm.DB, ws, id uuid.UUID, account string, removedBy *uuid.UUID, now time.Time, out *IntegrationArchive) error {
-	if err := lockAgentCases(tx, ws); err != nil {
-		return err
+	// Every exposure of the connector (closed now or before): a pending
+	// accept of one is about the account.
+	var all []uuid.UUID
+	if err := tx.Raw(`SELECT id FROM exposure WHERE workspace_id = ? AND connector_id = ?`, ws, id).Scan(&all).Error; err != nil {
+		return 0, nil, err
 	}
-	var cases []struct {
-		ID     uuid.UUID
-		Number int
-		Mixed  bool
-	}
-	if err := tx.Raw(`SELECT c.id, c.number,
-	                         EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	                                  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id <> ?) AS mixed
-	                    FROM agent_case c
-	                   WHERE c.workspace_id = ? AND c.state = 'open'
-	                     AND EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	                                  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id = ?)
-	                   ORDER BY c.number`, id, ws, id).Scan(&cases).Error; err != nil {
-		return err
-	}
-	reason := fmt.Sprintf("Its alerts came from AWS account %s, whose integration was removed.", account)
-	for _, k := range cases {
-		switch {
-		case k.Mixed:
-			out.CasesLeftOpen = append(out.CasesLeftOpen, IntegrationCaseLeftOpen{CaseID: k.ID, Number: k.Number, Why: "other_integrations"})
-			continue
-		case removedBy == nil:
-			out.CasesLeftOpen = append(out.CasesLeftOpen, IntegrationCaseLeftOpen{CaseID: k.ID, Number: k.Number, Why: "no_person"})
-			continue
-		}
-		c, err := getAgentCase(tx, ws, k.ID)
-		if err != nil {
-			return err
-		}
-		ch, err := closeAgentCaseTx(tx, ws, c, agentCaseCloseSpec{outcome: AgentCaseOutcomeIntegrationRemoved, reason: reason,
-			system: true, alertActor: removedBy}, integrationSystemActor, now)
-		var ge *GovError
-		if errors.As(err, &ge) && ge.Code == GovCodeCaseHasPending {
-			out.CasesLeftOpen = append(out.CasesLeftOpen, IntegrationCaseLeftOpen{CaseID: k.ID, Number: k.Number, Why: "pending"})
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		out.CasesClosed++
-		out.AlertsResolved += len(ch.AlertIDs)
-	}
-	if removedBy == nil {
-		return nil
-	}
-	var alerts []uuid.UUID
-	if err := tx.Raw(`SELECT a.id FROM agent_alert a
-	                   WHERE a.workspace_id = ? AND a.connector_id = ? AND a.state IN ?
-	                     AND NOT EXISTS (SELECT 1 FROM agent_case_alert ca
-	                                       JOIN agent_case c ON c.workspace_id = ca.workspace_id AND c.id = ca.case_id
-	                                      WHERE ca.workspace_id = a.workspace_id AND ca.alert_id = a.id AND c.state = 'open')
-	                   ORDER BY a.id`, ws, id, []string{AgentAlertOpen, AgentAlertAcknowledged, AgentAlertReopened}).
-		Scan(&alerts).Error; err != nil {
-		return err
-	}
-	why := clipReason("Integration removed: "+reason, 1000)
-	for _, aid := range alerts {
-		if _, err := transitionAgentAlertTx(tx, ws, aid, agentCaseUserActor(*removedBy), AgentAlertResolved, AgentAlertOutcomeNotRecorded, why, now,
-			map[string]any{"connector_id": id, "via": IntegrationRemovedReason}); err != nil {
-			return err
-		}
-		out.AlertsResolved++
-	}
-	return nil
+	return len(ids), all, nil
 }
 
 // archiveBindings marks the connector's event stream, enforcement binding
 // and remediation bindings revoked in AuthSec's records (no AWS call; the
-// roles may already be gone). It returns the enforcement ExternalId paths to
-// delete after the commit.
-func archiveBindings(tx *gorm.DB, ws, id uuid.UUID, removedBy *uuid.UUID, out *IntegrationArchive) ([]string, error) {
+// roles may already be gone). It returns the ExternalId paths to destroy
+// after the commit (enforcement and remediation, by kind), also those of
+// bindings an earlier removal revoked.
+func archiveBindings(tx *gorm.DB, ws, id uuid.UUID, removedBy *uuid.UUID, out *IntegrationArchive) (map[string]string, error) {
 	res := tx.Exec(`UPDATE agent_event_stream SET revoked_at = now()
 	                 WHERE workspace_id = ? AND connector_id = ? AND revoked_at IS NULL`, ws, id)
 	if res.Error != nil {
@@ -401,11 +383,8 @@ func archiveBindings(tx *gorm.DB, ws, id uuid.UUID, removedBy *uuid.UUID, out *I
 	               RETURNING id, account_id, auth_ref`, ws, id).Scan(&enf).Error; err != nil {
 		return nil, err
 	}
-	refs := make([]string, 0, len(enf))
+	refs := map[string]string{}
 	for _, b := range enf {
-		if b.AuthRef != "" {
-			refs = append(refs, b.AuthRef)
-		}
 		if err := appendGovEvent(tx, ws, EventEnforcementRevoked, kind, actor, govEventRefs{},
 			map[string]any{"binding_id": b.ID, "connector_id": id, "account_id": b.AccountID, "reason": IntegrationRemovedReason}); err != nil {
 			return nil, err
@@ -429,6 +408,20 @@ func archiveBindings(tx *gorm.DB, ws, id uuid.UUID, removedBy *uuid.UUID, out *I
 		}
 	}
 	out.RemediationBindingsRevoked = len(rem)
+	var paths []struct {
+		AuthRef string
+		Kind    string
+	}
+	if err := tx.Raw(`SELECT auth_ref, 'enforcement_external_id' AS kind FROM cloud_enforcement_binding
+	                   WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''
+	                  UNION
+	                  SELECT auth_ref, 'remediation_external_id' AS kind FROM cloud_remediation_binding
+	                   WHERE workspace_id = ? AND connector_id = ? AND auth_ref <> ''`, ws, id, ws, id).Scan(&paths).Error; err != nil {
+		return nil, err
+	}
+	for _, p := range paths {
+		refs[p.AuthRef] = p.Kind
+	}
 	return refs, nil
 }
 
@@ -583,7 +576,7 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 		if archive.Graph, err = archiveGraph(tx, ws, id, graph, now); err != nil {
 			return err
 		}
-		if err := archiveAgents(tx, ws, id, c.ScopeID, now, archive); err != nil {
+		if _, err := archiveAgents(tx, ws, id, c.ScopeID, now, archive); err != nil {
 			return err
 		}
 		out.Archive = archive
