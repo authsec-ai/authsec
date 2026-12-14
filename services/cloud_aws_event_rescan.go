@@ -256,6 +256,7 @@ const eventScanRecoverMax = 2000
 // it, so only a change no scan has read yet queues one. It returns how many
 // connectors were asked for.
 func (r *EventRescanner) RecoverEventScans(ctx context.Context) (int, error) {
+	// TENANT-EXEMPT: the workspace registry read (workspace ids only); every per-workspace read below runs under RLS.
 	wss, err := listWorkspaceIDs(ctx, r.db)
 	if err != nil {
 		return 0, err

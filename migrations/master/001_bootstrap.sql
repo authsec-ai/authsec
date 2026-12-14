@@ -18675,3 +18675,10 @@ ALTER TABLE public.agent_alert ADD COLUMN IF NOT EXISTS recurrence_key text NOT 
 
 CREATE INDEX IF NOT EXISTS idx_agent_alert_ws_historical_created
     ON public.agent_alert (workspace_id, historical, created_at DESC);
+
+-- purge-views (405-409)
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_by_event text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cloud_resource_ws_deleted
+    ON public.cloud_resource (workspace_id, native_id) WHERE deleted_at IS NOT NULL;

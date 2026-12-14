@@ -597,6 +597,13 @@ type inventoryRequest struct {
 func (c *inventoryClass) filters(p *ListParams, ws uuid.UUID) ([]listsFilter, *inventoryRequest, *Error) {
 	fs := []listsFilter{c.readable(ws)}
 	fs = append(fs, listsLifecycle(p, c.alias+".lifecycle")...)
+	// An AWS resource the account deleted (a successful Delete* event marked
+	// its cloud_resource row, migration 405) is not current, though a policy
+	// still names it (DECISION PV-8). lifecycle=all still lists it.
+	if c == inventoryResources && p.Lifecycle != LifecycleAll {
+		fs = append(fs, listsFilter{sql: `NOT (` + c.isAWS() + ` AND EXISTS (SELECT 1 FROM cloud_resource cr
+		        WHERE cr.workspace_id = r.workspace_id AND cr.native_id = ` + c.nativeSQL() + ` AND cr.deleted_at IS NOT NULL))`})
+	}
 	if p.Q != "" {
 		like := "%" + EscapeLike(p.Q) + "%"
 		fs = append(fs, listsFilter{
