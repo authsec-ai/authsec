@@ -228,6 +228,27 @@ func scanExposures(tx *gorm.DB, q string, args ...any) ([]ExposureView, error) {
 // exposureStatusAll lists exposures in every status (GET /exposures?status=all).
 const exposureStatusAll = "all"
 
+// ExposureReasonSubjectDeleted is the status reason of an exposure closed
+// because its subject is no longer in the account (DECISION PV-6): deleted,
+// never "fixed".
+const ExposureReasonSubjectDeleted = "subject_deleted"
+
+// exposureSubjectInventory and exposureSubjectColumn name, per kind, the
+// inventory row of an exposure's subject (resource_ref): a subject with no
+// row was deleted in AWS (each table is pruned by the scan that read it
+// completely). Kinds not listed (log groups searched for secrets) have no
+// inventory and are never taken as deleted.
+var (
+	exposureSubjectInventory = map[string]string{
+		ExposurePublicS3: "cloud_s3_public_access", ExposureCognitoSelfSign: "cloud_cognito_user_pool",
+		ExposureCognitoUnauth: "cloud_cognito_identity_pool", ExposureOldAccessKey: "cloud_secret",
+	}
+	exposureSubjectColumn = map[string]string{
+		ExposurePublicS3: "bucket_arn", ExposureCognitoSelfSign: "arn",
+		ExposureCognitoUnauth: "arn", ExposureOldAccessKey: "native_id",
+	}
+)
+
 // ExposureFilter narrows GET /exposures.
 type ExposureFilter struct {
 	Kind, Account, Severity, Status string
@@ -422,6 +443,30 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 				len(unread), strings.Join(unread, "; ")))
 		}
 		for kind := range evaluated {
+			// A subject gone from the account's inventory was deleted, not
+			// fixed: its exposure closes as subject_deleted (DECISION PV-6).
+			if inv, ok := exposureSubjectInventory[kind]; ok {
+				q := `UPDATE exposure SET status = 'closed', status_reason = ?, accepted_at = NULL,
+				        accepted_by = NULL, accepted_until = NULL, updated_at = now()
+				    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')
+				      AND NOT EXISTS (SELECT 1 FROM ` + inv + ` t WHERE t.workspace_id = exposure.workspace_id AND t.` +
+					exposureSubjectColumn[kind] + ` = exposure.resource_ref)`
+				args := []any{ExposureReasonSubjectDeleted, ws, kind}
+				if l := seen[kind]; len(l) > 0 {
+					q += ` AND fingerprint NOT IN ?`
+					args = append(args, l)
+				}
+				var gone []uuid.UUID
+				if err := tx.Raw(q+` RETURNING id`, args...).Scan(&gone).Error; err != nil {
+					return err
+				}
+				for _, id := range gone {
+					if err := appendGovEvent(tx, ws, GovEventExposureClosed, models.GovActorSystem, "exposures", govEventRefs{},
+						map[string]any{"exposure_id": id, "kind": kind, "reason": ExposureReasonSubjectDeleted}); err != nil {
+						return err
+					}
+				}
+			}
 			q := `UPDATE exposure SET status = 'fixed', fixed_at = ?, status_reason = 'no longer observed', accepted_at = NULL,
 			        accepted_by = NULL, accepted_until = NULL, updated_at = now()
 			    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')`
