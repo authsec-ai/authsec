@@ -53,7 +53,7 @@ func NewCloudObservationRepository(db *gorm.DB) CloudObservationRepository {
 func (r *cloudObservationRepository) ListObservations(
 	workspaceID uuid.UUID, f CloudObservationFilter,
 ) ([]models.CloudObservation, int64, error) {
-	q := r.db.Model(&models.CloudObservation{}).Where("workspace_id = ?", workspaceID)
+	q := r.db.Model(&models.CloudObservation{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_observation"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}

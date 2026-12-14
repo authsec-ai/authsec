@@ -18790,3 +18790,10 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.integration_secret_deletion');
     END IF;
 END $$;
+
+-- purge-views (405-409)
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_by_event text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cloud_resource_ws_deleted
+    ON public.cloud_resource (workspace_id, native_id) WHERE deleted_at IS NOT NULL;

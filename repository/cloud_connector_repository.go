@@ -168,8 +168,10 @@ func (r *cloudConnectorRepository) GetByScope(workspaceID uuid.UUID, provider, s
 	return &c, nil
 }
 
+// List is the workspace's connectors of provider (all when ""), never a
+// purged one: a purged integration is gone from every read (DECISION PV-1).
 func (r *cloudConnectorRepository) List(workspaceID uuid.UUID, provider string) ([]models.CloudConnector, error) {
-	q := r.db.Where("workspace_id = ?", workspaceID)
+	q := r.db.Where("workspace_id = ? AND purged_at IS NULL", workspaceID)
 	if provider != "" {
 		q = q.Where("provider = ?", provider)
 	}

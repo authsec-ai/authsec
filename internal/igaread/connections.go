@@ -59,9 +59,13 @@ const (
 	connScopeOrganisation = "organisation"
 	connScopeMachine      = "machine"
 
-	connConnected       = "connected"
-	connAuthFailed      = "authentication_failed"
-	connRevoked         = "revoked"
+	connConnected  = "connected"
+	connAuthFailed = "authentication_failed"
+	connRevoked    = "revoked"
+	// connRemoved is a cloud connector the operator removed and whose data
+	// is not yet purged (DECISION PV-1): it is listed only so it can be
+	// purged, with nothing it read (no scan, coverage, graph or access).
+	connRemoved         = "removed"
 	connNotVerified     = "not_verified"
 	connScanNever       = "never_run"
 	connScanQueued      = "queued"
@@ -158,6 +162,9 @@ type Connection struct {
 	// history_days, history_from). Absent for other providers and for an AWS
 	// connector connected before the start was recorded.
 	Monitoring *ConnectionMonitoring `json:"monitoring,omitempty"`
+	// PurgeAvailable is true on a removed AWS connector whose collected data
+	// can still be purged (POST /authsec/discovery/aws/connectors/:id/purge).
+	PurgeAvailable bool `json:"purge_available"`
 }
 
 // ConnectionMonitoring is an AWS connection's monitoring start. HistoryDays
@@ -232,6 +239,8 @@ type ConnectionCapabilities struct {
 	EditScope bool `json:"edit_scope"`
 	Revoke    bool `json:"revoke"`
 	Rules     bool `json:"rules"`
+	// Purge is a removed AWS connector's only action.
+	Purge bool `json:"purge"`
 }
 
 // connCapabilities are fixed per provider (SPEC-console-revamp "Actions by
@@ -404,6 +413,15 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 		if c.Provider == models.CloudProviderAzure && c.ScopeKind == models.CloudScopeSubscription {
 			continue
 		}
+		// A purged connector is gone from the console; a removed one is
+		// listed only as removed (DECISION PV-1).
+		if c.PurgedAt != nil {
+			continue
+		}
+		if c.Status == models.CloudConnectorRevoked {
+			out = append(out, connRemovedCloud(c))
+			continue
+		}
 		cov := models.DecodeScanCoverage(c.Coverage)
 		conn := Connection{
 			ID:        c.ID.String(),
@@ -460,6 +478,37 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 		out = append(out, conn)
 	}
 	return out, nil
+}
+
+// connRemovedCloud is a removed (revoked, not purged) cloud connector as the
+// Integrations page shows it (DECISION PV-1): its identity, when it was
+// removed, and purge -- AWS only -- as its one action. Nothing it read is
+// current any more, so scan, coverage, graph and discovery say nothing
+// (never_run, unknown, not_applicable, not ready) and no access state,
+// scope summary or monitoring window is given.
+func connRemovedCloud(c *models.CloudConnector) Connection {
+	conn := Connection{
+		ID: c.ID.String(), NativeID: c.ScopeID, ScopeID: c.ScopeID, CreatedAt: T(c.CreatedAt),
+		Connection: ConnectionCondition{State: connRemoved, VerifiedAt: TS(c.VerifiedAt), RemovedAt: TS(c.RevokedAt)},
+		Scan:       ConnectionScan{State: connScanNever},
+		Coverage:   ConnectionCoverage{State: connCovUnknown, Gaps: []ConnectionGap{}},
+		Graph:      ConnectionGraph{State: connGraphNA},
+	}
+	switch c.Provider {
+	case models.CloudProviderAWS:
+		conn.Provider, conn.ScopeKind = ConnProviderAWS, connScopeAccount
+		conn.Name = nameOr(c.AWSAttrs().DisplayName, c.ScopeID)
+		conn.PurgeAvailable = true
+		conn.Capabilities = ConnectionCapabilities{Purge: true}
+	case models.CloudProviderAzure:
+		conn.Provider, conn.ScopeKind, conn.ScopeID = ConnProviderAzure, connScopeTenant, strings.ToLower(c.ScopeID)
+		conn.Name = nameOr(c.AzureTenantAttrs().TenantDisplayName, c.ScopeID)
+	default:
+		conn.Provider, conn.ScopeID = ConnProviderGCP, ""
+		conn.ScopeKind, _ = connGCPScope(c.ScopeKind)
+		conn.Name = nameOr(c.GCPAttrs().DisplayName, c.ScopeID)
+	}
+	return conn
 }
 
 func nameOr(name, fallback string) string {

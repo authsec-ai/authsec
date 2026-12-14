@@ -877,6 +877,14 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 		// A change to what a scan inventories asks for a scan of the
 		// connector (cloud_aws_event_rescan.go); it never blocks the delivery.
 		requestEventScan(p.WorkspaceID, p.ConnectorID, newEvents)
+		// A resource the account deleted leaves the current state now, not
+		// at the next scan (cloud_resource_deleted.go). Best effort: the
+		// delivery is already recorded, and the rescan follows.
+		// TENANT-EXEMPT: hands the base handle to MarkResourcesFromEvents, which opens its own workspace transaction (tenancy.InWorkspace).
+		if _, merr := MarkResourcesFromEvents(ctx, s.db, p.WorkspaceID, newEvents); merr != nil {
+			log.Printf("[agent-event-ingest] stage=resource_deleted workspace=%s connector=%s outcome=failed err=%v",
+				p.WorkspaceID, p.ConnectorID, merr)
+		}
 	}
 	if len(newIDs) > 0 {
 		s.markDispatched(p, newIDs)

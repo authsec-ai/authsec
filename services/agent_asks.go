@@ -1321,6 +1321,24 @@ func (s *AgentAskService) Create(ctx context.Context, ws, actor uuid.UUID, req A
 	return out, err
 }
 
+// askStateAll lists asks in every state (GET /asks?state=all).
+const askStateAll = "all"
+
+// askCurrentSQL is true for an ask on table agent_ask whose subject is
+// current (DECISION PV-3): not about an ended W7 agent, nor about an alert,
+// stop, fix or key of a removed (or purged) integration, nor about a case
+// whose every alert is of a removed integration.
+var askCurrentSQL = `(` + notEndedAgentSQL("agent_ask", "agent_id") + `
+	AND (agent_ask.about_kind <> 'alert' OR NOT EXISTS (SELECT 1 FROM agent_alert al WHERE al.workspace_id = agent_ask.workspace_id
+	       AND al.id::text = agent_ask.about_id AND NOT ` + notRemovedConnectorSQL("al", "connector_id") + `))
+	AND (agent_ask.about_kind <> 'containment' OR NOT EXISTS (SELECT 1 FROM agent_containment ct WHERE ct.workspace_id = agent_ask.workspace_id
+	       AND ct.id::text = agent_ask.about_id AND NOT ` + notRemovedConnectorSQL("ct", "connector_id") + `))
+	AND (agent_ask.about_kind <> 'remediation' OR NOT EXISTS (SELECT 1 FROM agent_remediation rm WHERE rm.workspace_id = agent_ask.workspace_id
+	       AND rm.id::text = agent_ask.about_id AND NOT ` + notRemovedConnectorSQL("rm", "connector_id") + `))
+	AND (agent_ask.about_kind <> 'key' OR NOT EXISTS (SELECT 1 FROM cloud_secret ks WHERE ks.workspace_id = agent_ask.workspace_id
+	       AND ks.native_id = agent_ask.about_id AND NOT ` + notRemovedConnectorSQL("ks", "connector_id") + `))
+	AND (agent_ask.case_id IS NULL OR ` + caseCurrentSQL("agent_ask", "case_id") + `))`
+
 // AgentAskFilter narrows GET /asks.
 type AgentAskFilter struct {
 	State     string
@@ -1336,9 +1354,9 @@ type AgentAskFilter struct {
 // List is GET /asks, newest first.
 func (s *AgentAskService) List(ctx context.Context, ws, actor uuid.UUID, f AgentAskFilter) ([]AgentAskView, string, error) {
 	switch f.State {
-	case "", AskStateOpen, AskStatePendingStepUp, AskStateAnswered, AskStateWithdrawn, AskStateExpired:
+	case "", AskStateOpen, AskStatePendingStepUp, AskStateAnswered, AskStateWithdrawn, AskStateExpired, askStateAll:
 	default:
-		return nil, "", GovBadParam("state", "state must be open, pending_step_up, answered, withdrawn or expired.")
+		return nil, "", GovBadParam("state", "state must be open, pending_step_up, answered, withdrawn, expired or all.")
 	}
 	if f.AboutKind != "" && !validAskAbout(f.AboutKind) {
 		return nil, "", GovBadParam("about_kind", "about_kind is not a kind of ask.")
@@ -1348,7 +1366,17 @@ func (s *AgentAskService) List(ctx context.Context, ws, actor uuid.UUID, f Agent
 	}
 	q := `SELECT ` + agentAskCols + ` FROM agent_ask WHERE workspace_id = ?`
 	args := []any{ws}
-	if f.State != "" {
+	// No state is the open items (DECISION PV-3): what still waits for an
+	// answer, never about a removed integration's subject or an ended agent.
+	// A closed state (answered, withdrawn, expired) or all is history.
+	switch f.State {
+	case "":
+		q += ` AND state IN ('open', 'pending_step_up') AND ` + askCurrentSQL
+	case askStateAll:
+	case AskStateOpen, AskStatePendingStepUp:
+		q += ` AND state = ? AND ` + askCurrentSQL
+		args = append(args, f.State)
+	default:
 		q += ` AND state = ?`
 		args = append(args, f.State)
 	}

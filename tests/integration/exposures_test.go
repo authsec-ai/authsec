@@ -360,7 +360,7 @@ func TestExposuresScanEvaluateAcceptAndIsolation(t *testing.T) {
 	if _, err := services.ScanExposures(context.Background(), db, w.ws, w.conn, now.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	byKind = expByKind(expList(t, api, ""))
+	byKind = expByKind(expList(t, api, "?status=all"))
 	if byKind[services.ExposureCognitoUnauth]["status"] != "fixed" || byKind[services.ExposureCognitoSelfSign]["status"] != "fixed" ||
 		byKind[services.ExposurePublicS3]["status"] != "open" {
 		t.Fatalf("after the fix: %v", byKind)
@@ -424,7 +424,7 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if e := expByKind(expList(t, api, ""))[services.ExposureLogSearched]; e["status"] != "fixed" {
+	if e := expByKind(expList(t, api, "?status=all"))[services.ExposureLogSearched]; e["status"] != "fixed" {
 		t.Errorf("log search %v", e)
 	}
 }

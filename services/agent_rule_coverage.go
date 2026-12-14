@@ -221,7 +221,10 @@ func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector
 	}
 	f.feeds = feeds
 	evidence := func(need, q string, since time.Duration, missing, reason string, args ...any) error {
-		ok, err := existsTx(tx, `SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND event_time >= ? AND `+q,
+		// Only a current integration's evidence proves a rule's telemetry
+		// (DECISION PV-3).
+		ok, err := existsTx(tx, `SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND event_time >= ? AND `+
+			notRemovedConnectorSQL("agent_evidence_event", "connector_id")+` AND `+q,
 			append([]any{ws, now.Add(-since)}, args...)...)
 		if err != nil {
 			return err

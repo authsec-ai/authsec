@@ -276,10 +276,21 @@ func decodeAgentCursor(c string) (time.Time, uuid.UUID, error) {
 var validAgentStates = map[string]bool{AgentStateActive: true, AgentStateRetired: true, AgentStateMerged: true,
 	AgentStateTransferred: true, AgentStateDeletedAtSource: true, AgentStateNotAnAgent: true}
 
-// ListAgents lists ws's agents, newest first.
+// AgentStateAll is the list filter that names every state (state=all).
+const AgentStateAll = "all"
+
+// ListAgents lists ws's agents, newest first. With no state it lists the
+// current (active) agents only (DECISION PV-2): a retired, merged,
+// transferred or deleted-at-source agent is history, listed by naming its
+// state or with state=all.
 func (s *AgentIdentityService) ListAgents(ctx context.Context, ws uuid.UUID, f AgentListFilter) ([]AgentListItem, string, error) {
-	if f.State != "" && !validAgentStates[f.State] {
-		return nil, "", GovBadParam("state", "state must be one of active, retired, merged, transferred, deleted_at_source, not_an_agent.")
+	switch {
+	case f.State == "":
+		f.State = AgentStateActive
+	case f.State == AgentStateAll:
+		f.State = ""
+	case !validAgentStates[f.State]:
+		return nil, "", GovBadParam("state", "state must be one of active, retired, merged, transferred, deleted_at_source, not_an_agent, all.")
 	}
 	if f.Limit <= 0 || f.Limit > 200 {
 		f.Limit = 50

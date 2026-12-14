@@ -1059,6 +1059,11 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		q += ` AND c.state = ?`
 		args = append(args, f.State)
 	}
+	// DECISION PV-4: a case whose every alert is of a removed integration
+	// is history, listed only among closed cases.
+	if f.State != AgentCaseClosed {
+		q += ` AND ` + caseCurrentSQL("c", "id")
+	}
 	if f.Severity != "" {
 		q += ` AND c.severity = ?`
 		args = append(args, f.Severity)

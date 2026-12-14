@@ -615,8 +615,11 @@ func (s *AgentRuntimeService) ListFindings(ctx context.Context, ws uuid.UUID, f 
 		q := tx.Table("agent_finding").
 			Select("id, connector_id, kind, subject_key, identity_id, subject, evidence, state, first_seen, last_seen, resolved_at, resolved_reason").
 			Where("workspace_id = ?", ws).
-			// A revoked connector's findings stay for audit but are not listed.
-			Where("connector_id NOT IN (SELECT id FROM cloud_connector WHERE workspace_id = ? AND status = ?)", ws, models.CloudConnectorRevoked)
+			// A removed connector's findings stay for audit but are not
+			// listed. A finding of no connector (a model provider key,
+			// connector_id NULL) is listed: NOT IN dropped it once any
+			// connector was removed (AS-233).
+			Where(notRemovedConnectorSQL("agent_finding", "connector_id"))
 		if f.Kind != "" {
 			q = q.Where("kind = ?", f.Kind)
 		}
