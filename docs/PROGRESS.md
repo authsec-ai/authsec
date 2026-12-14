@@ -4,6 +4,13 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-10 — AS-229: staging's Go CI red on the N4 reservation route
+
+- `TestA4WriteRecoveryCoversEveryIGAWrite` (routes) failed on every authsec-staging push since N4 (`ecaa8a9a`): `POST /api/iga/v1/operations` is neither tiered nor a declared exception.
+- Fix: `/api/iga/v1/operations` added to `services.OperationsNotCovered` (published in `/capabilities` `write_recovery.not_covered`), with the reason: the reservation is idempotent by its own key (N4-1) and writes no governed object. Tiering it was rejected (write recovery around a key reservation would key a key).
+- Production was never affected: the operations group runs without `TierGuard`, so the route was served, not refused 403 `tier_unmapped`.
+- Checks: `go test ./routes ./services ./controllers/platform` pass; ratchet 70 (baseline 72).
+
 ## 2026-12-09 — k8s_node discovery source (iga-agent node-process DaemonSet)
 
 Branch `feat/k8s-node-source` from `authsec-staging` @ 8dfcb9c0. Local only, nothing pushed. Companion: iga-agent `feat/node-process` (0.7.0, `nodeProcess.enabled`).
