@@ -41,6 +41,11 @@ Branch `secops/purge-integration` (worktree `wt/purge-merge`) from `origin/auths
   - the bootstrap is staging c77cd08e's file plus the 420, 425-426 and 430 blocks, byte-identical and in number order;
   - no object is defined by both staging's 405-415 and these. The Playground tables have no `connector_id` and no key to `cloud_connector`, so they need no purge rule;
   - this branch's AS-229 (removal closes everything) is now AS-235; staging's AS-229 is the N4 operations route.
+  - Checks after the merge (eee8ddb6; `GOFLAGS=-p=1`, `secops_pm*` databases):
+    - static: `go build ./...`, `go vet ./...` and `go vet -tags integration ./tests/...` clean; migration hygiene passes (version prefixes unique); ratchet 72 (baseline 72), quarantine 0; IGA isolation passes;
+    - bootstrap parity (`BASE_REF=c77cd08e`): a == b == c == c2, 3871 objects, 0 schema and 0 data differences;
+    - upgrade: staging c77cd08e's bootstrap plus 420, 425, 426 and 430 (5 applied, 0 failed) equals a fresh bootstrap, 0 differences;
+    - tests: `services` `TestIntegrationPurge*` pass; integration `TestIntegrationRemoval*` (2), `TestPurgeViews*` (4) and `TestIntegrationPurge*` (2, incl. `TestIntegrationPurgeDeletesEveryLastBit`) pass on `secops_pm_par3_c`; `tests/igagraph -run TestB9` passes.
 - **Open:** AS-230, AS-232, AS-234 residuals. Not rehearsed against a production dump; not run against live AWS.
 
 ---
