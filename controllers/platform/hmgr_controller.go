@@ -1178,6 +1178,16 @@ func (ctrl *HmgrController) finalizeMCPConsent(
 		}
 	}
 
+	// Signing in to the Playground Assistant covers its sample servers: consent
+	// given again lifts a revocation recorded there.
+	if mcpClient != nil && workspaceUUID != uuid.Nil && subjectUUID != uuid.Nil {
+		for _, sampleID := range services.PlaygroundSampleServerIDs(c.Request.Context(), config.DB, workspaceUUID, rs.ID) {
+			if err := ctrl.consentService.MarkReconsented(workspaceUUID, subjectUUID, mcpClient.ID, sampleID); err != nil {
+				log.Printf("[MCP_AUTH] ConsentHandler: failed to clear sample consent context_id=%s rs=%s: %v", arcCtx.ContextID, sampleID, err)
+			}
+		}
+	}
+
 	log.Printf("[MCP_AUTH] ConsentHandler: consent completed context_id=%s client=%s rs=%s remember=%v scopes=%d",
 		arcCtx.ContextID, consentRequest.Client.ClientID, rs.ResourceURI, remember, len(grantedScopes))
 
