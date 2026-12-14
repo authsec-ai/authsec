@@ -115,6 +115,14 @@ func prSeedAccount(t *testing.T, db *gorm.DB, g *p3Gov) prSeed {
 	s.agentOnly, _ = prAgent(t, db, g, "only-"+g.ws.String()[:6], "current", false)
 	s.agentGone, _ = prAgent(t, db, g, "gone-"+g.ws.String()[:6], "ended", false)
 	s.agentMixed, _ = prAgent(t, db, g, "mixed-"+g.ws.String()[:6], "current", true)
+	// agentGone also had an Agent Kit machine's sighting, gone too: an agent
+	// whose every source is an AWS one that AWS ended retires without an ask
+	// (DECISION PV-5, track V); one with a non-AWS source is asked about.
+	kit := uuid.New()
+	p3exec(t, db, `INSERT INTO discovered_agents (id, workspace_id, source, fingerprint, display_name, runtime_status)
+		VALUES (?, ?, 'vm_sensor', ?, 'kit sighting', 'gone')`, kit, g.ws, "pr-kit:"+kit.String())
+	p3exec(t, db, `INSERT INTO agent_alias (workspace_id, agent_id, source_table, source_id) VALUES (?, ?, 'discovered_agents', ?)`,
+		g.ws, s.agentGone, kit.String())
 	// The sweep sees agentGone's every source gone (the integration is live
 	// yet) and asks: the ask the user saw.
 	if _, err := services.RunAgentIdentitySweep(ctx, db, g.ws, time.Now()); err != nil {

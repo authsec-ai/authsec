@@ -515,7 +515,9 @@ const AgentEndedDeletedInAWS = "deleted_in_aws"
 // or an AWS mirror row observed gone or of a removed integration. why is
 // integration_removed when every source ended with the integration, else
 // deleted_in_aws. An agent with any other source (Kubernetes, Agent Kit,
-// an IGA agent) is left to the ask.
+// an IGA agent, or an alias of a source table the sweep does not read) is
+// left to the ask: every alias counts, so only an agent whose sources are
+// all AWS ones retires here.
 func agentEndedByAWS(tx *gorm.DB, ws, id uuid.UUID) (string, bool, error) {
 	var r struct {
 		N         int64
@@ -534,7 +536,7 @@ func agentEndedByAWS(tx *gorm.DB, ws, id uuid.UUID) (string, bool, error) {
 	      LEFT JOIN discovered_agents d ON x.source_table = 'discovered_agents' AND d.workspace_id = x.workspace_id AND d.id::text = x.source_id
 	      LEFT JOIN cloud_connector rc ON rc.workspace_id = d.workspace_id AND rc.id::text = d.metadata->>'connector_id'
 	                                  AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL)
-	     WHERE x.workspace_id = ? AND x.agent_id = ? AND x.source_table IN ('iga_workload', 'discovered_agents', 'iga_agents')`,
+	     WHERE x.workspace_id = ? AND x.agent_id = ?`,
 		models.RetiredIntegrationRemoved, ws, id).Scan(&r).Error; err != nil {
 		return "", false, err
 	}
