@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	repositories "github.com/authsec-ai/authsec/repository"
 )
 
 // The reservation model of write recovery (PR #114 review §2 "Write recovery
@@ -443,4 +445,22 @@ func (s *IGAOperations) recordReconcile(ctx context.Context, ws uuid.UUID, op *O
 	args = append(args, OperationRetention.Seconds(), ws, op.Actor, op.Key)
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error { return tx.Exec(q, args...).Error })
 	return state, err
+}
+
+// archiveOperations abandons the recorded writes still waiting on the
+// account's objects (reserved, or needing a reconcile): nothing will act on
+// them now. A write in progress finishes on its own request.
+func archiveOperations(tx *gorm.DB, ws, id uuid.UUID, refs []uuid.UUID) (int, error) {
+	if ok, err := repositories.HasRelation(tx, "iga_operation"); err != nil || !ok {
+		return 0, err
+	}
+	ids := pq.StringArray{id.String()}
+	for _, r := range refs {
+		ids = append(ids, r.String())
+	}
+	res := tx.Exec(`UPDATE iga_operation o SET state = 'abandoned', outcome_reason = ?, completed_at = now()
+	                 WHERE o.workspace_id = ? AND o.state IN ('reserved', 'needs_reconciliation')
+	                   AND EXISTS (SELECT 1 FROM unnest(?::text[]) AS r(ref) WHERE strpos(o.path, r.ref) > 0)`,
+		OperationOutcomeIntegrationRemoved, ws, ids)
+	return int(res.RowsAffected), res.Error
 }

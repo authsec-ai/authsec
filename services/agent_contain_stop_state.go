@@ -40,6 +40,9 @@ const (
 	StopEffectFailed    = "failed"
 	StopEffectReleasing = "releasing"
 	StopEffectReleased  = "released"
+	// StopEffectEnded: AuthSec can no longer act on the stop (its
+	// integration was removed); what is in AWS was not changed by the end.
+	StopEffectEnded = "ended"
 )
 
 // StopApprovalNone: no release was requested.
@@ -99,6 +102,8 @@ func stopEffectOf(r AgentContainment) StopEffect {
 		e.Status = StopEffectReleasing
 	case agentcontain.StateReleased:
 		e.Status, e.At = StopEffectReleased, utcPtr(r.ReleasedAt)
+	case agentcontain.StateEnded:
+		e.Status = StopEffectEnded
 	default: // previewed, requested
 		e.Status = StopEffectRequested
 	}

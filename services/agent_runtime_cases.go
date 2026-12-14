@@ -1808,6 +1808,8 @@ func (s *AgentCaseService) ClusterPending(ctx context.Context, ws uuid.UUID) (in
 		if err := tx.Raw(`SELECT a.id FROM agent_alert a
 		                   WHERE a.workspace_id = ? AND a.state <> 'resolved' AND NOT a.historical
 		                     AND NOT EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = a.workspace_id AND m.alert_id = a.id)
+		                     AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = a.workspace_id AND c.id = a.connector_id
+		                                       AND c.status = 'revoked')
 		                   ORDER BY a.first_seen, a.created_at, a.id LIMIT ?`, ws, agentCaseClusterBatch).Scan(&ids).Error; err != nil {
 			return err
 		}
@@ -1851,6 +1853,8 @@ func (s *AgentCaseService) clusterAll(ctx context.Context) error {
 	if err := s.db.WithContext(ctx).Raw(`SELECT DISTINCT a.workspace_id FROM agent_alert a
 	                                     WHERE a.state <> 'resolved' AND NOT a.historical
 	                                       AND NOT EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = a.workspace_id AND m.alert_id = a.id)
+	                                       AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = a.workspace_id AND c.id = a.connector_id
+	                                                         AND c.status = 'revoked')
 	                                     LIMIT 200`).Scan(&wss).Error; err != nil {
 		return err
 	}

@@ -16,11 +16,14 @@ import (
 // are the revision and run its lifecycle events were recorded under (nil
 // when it retired nothing).
 type RetireConnectorResult struct {
-	ObjectsRetired int        `json:"objects_retired"`
-	SupportEnded   int        `json:"support_ended"`
-	ClaimsEnded    int        `json:"claims_ended"`
-	Rev            *int64     `json:"rev"`
-	RunID          *uuid.UUID `json:"run_id"`
+	ObjectsRetired int `json:"objects_retired"`
+	SupportEnded   int `json:"support_ended"`
+	ClaimsEnded    int `json:"claims_ended"`
+	// CredentialsRevoked counts the access keys of retired identities
+	// revoked (iga_credentials lifecycle revoked).
+	CredentialsRevoked int        `json:"credentials_revoked"`
+	Rev                *int64     `json:"rev"`
+	RunID              *uuid.UUID `json:"run_id"`
 }
 
 // RetireConnector withdraws everything one AWS connector vouched for, because
@@ -110,6 +113,18 @@ func RetireConnector(tx *gorm.DB, ws, connectorID uuid.UUID, at time.Time) (Reti
 	if err := cascadeRetired(tx, ws, retiredBy, at); err != nil {
 		return out, err
 	}
+	// The access keys of every identity the removal retired end with it
+	// (also those retired by a removal before cascadeRetired revoked them;
+	// idempotent).
+	idents, err := RetiredByConnectorRemoval(tx, ws, connectorID, models.ObjectIdentity)
+	if err != nil {
+		return out, err
+	}
+	if n, err := revokeCredentialsOf(tx, ws, idents, models.EndedIntegrationRemoved); err != nil {
+		return out, err
+	} else {
+		out.CredentialsRevoked = n
+	}
 	if out.ObjectsRetired == 0 {
 		return out, nil
 	}
@@ -196,4 +211,42 @@ func ConnectorSupportRows(tx *gorm.DB, ws, connectorID uuid.UUID) (int64, error)
 	err := tx.Raw(`SELECT count(*) FROM iga_object_support WHERE workspace_id = ? AND connector_id = ?`, ws, connectorID).
 		Scan(&n).Error
 	return n, err
+}
+
+// RetiredByConnectorRemoval lists the class's nodes of ws that a removal of
+// connectorID retired (lifecycle retired, reason integration_removed, with a
+// support row of the connector): what the removed integration's objects
+// were, for the records that name them (pending changes, credentials).
+func RetiredByConnectorRemoval(tx *gorm.DB, ws, connectorID uuid.UUID, class string) ([]uuid.UUID, error) {
+	col, table := models.SupportColumn(class), models.NodeTable(class)
+	if col == "" || table == "" {
+		return nil, fmt.Errorf("unmapped node class %q", class)
+	}
+	ctx, q, err := txTenant(tx, ws)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tenancy.QueryContext(ctx, q, fmt.Sprintf(`
+		SELECT n.id FROM %[1]s n
+		 WHERE n.workspace_id = $1 AND n.lifecycle = 'retired' AND n.retired_reason = $2
+		   AND EXISTS (SELECT 1 FROM iga_object_support s
+		                WHERE s.workspace_id = n.workspace_id AND s.%[2]s = n.id AND s.connector_id = $3)
+		 ORDER BY n.id`, table, col), models.RetiredIntegrationRemoved, connectorID)
+	if err != nil {
+		return nil, fmt.Errorf("read retired %s: %w", table, err)
+	}
+	return scanIDs(rows, nil)
+}
+
+// revokeCredentialsOf revokes the active access keys of identities ids
+// (lifecycle revoked, never rotated: nothing replaced them), with reason. It
+// returns how many it revoked.
+func revokeCredentialsOf(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, reason string) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := tx.Model(&models.IGACredential{}).
+		Where("workspace_id = ? AND lifecycle = ? AND identity_account_id IN ?", ws, models.LifecycleActive, ids).
+		Updates(map[string]any{"lifecycle": "revoked", "retired_reason": reason, "updated_at": time.Now()})
+	return int(res.RowsAffected), res.Error
 }

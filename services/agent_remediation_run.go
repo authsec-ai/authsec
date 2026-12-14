@@ -645,6 +645,8 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 		      OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
 		            AND st.remediation_id = r.id AND (st.state = 'waiting' OR (st.state = 'in_flight'
 		              AND NOT (r.kind = 'rotate_iam_key' AND st.op IN ('deactivate_access_key', 'delete_access_key')))))))
+		    AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = r.workspace_id AND c.id = r.connector_id
+		                      AND c.status = 'revoked')
 		    ORDER BY updated_at LIMIT 100`, ws, now.Add(-7*24*time.Hour)).Scan(&rows).Error
 	}); err != nil {
 		return err

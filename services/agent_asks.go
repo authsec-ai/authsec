@@ -1998,3 +1998,42 @@ func closeAgentAsksOfReasonTx(tx *gorm.DB, ws, agentID uuid.UUID, reason, why st
 	}
 	return n, nil
 }
+
+// closeAllAgentAsksTx withdraws, as the system, every live ask about the
+// agent, whatever its reason or kind: raised for it (agent_id), about it
+// (about_kind agent) or its system asks (dedupe key agent:<id>:...). why is
+// the recorded reason. Withdrawal notices go only to those the ask already
+// reached (closeAskTx, L4-7). Without the asks schema it closes none.
+func closeAllAgentAsksTx(tx *gorm.DB, ws, agentID uuid.UUID, why string, now time.Time) (int, error) {
+	return withdrawAsksWhereTx(tx, ws, `(agent_id = ? OR (about_kind = 'agent' AND about_id = ?) OR dedupe_key LIKE ?)`,
+		[]any{agentID, agentID.String(), "agent:" + agentID.String() + ":%"}, why, now)
+}
+
+// withdrawAsksWhereTx withdraws, as the system, every live ask of ws
+// matching where (a predicate over agent_ask columns, with args), recording
+// why. It returns how many it closed. Without the asks schema it closes none.
+func withdrawAsksWhereTx(tx *gorm.DB, ws uuid.UUID, where string, args []any, why string, now time.Time) (int, error) {
+	if ok, _ := agentAsksGate.status(tx); !ok {
+		return 0, nil
+	}
+	var ids []uuid.UUID
+	if err := tx.Raw(`SELECT id FROM agent_ask WHERE workspace_id = ? AND state IN ('open', 'pending_step_up') AND `+where+` ORDER BY id`,
+		append([]any{ws}, args...)...).Scan(&ids).Error; err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		row, err := readAgentAsk(tx, ws, id, true)
+		if err != nil {
+			return n, err
+		}
+		if !row.live() {
+			continue
+		}
+		if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, nil, clipText(why, AskMaxReason), now); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}

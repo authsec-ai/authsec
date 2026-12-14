@@ -530,18 +530,24 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
+	// Revoking an already revoked connector changes nothing, so a repeat
+	// DELETE goes on to finish a removal whose archive did not commit (the
+	// connector reads "removing" until it does; the removal worker also
+	// finishes it).
 	if err := svc.RevokeConnector(workspaceID, id); err != nil {
 		status, body := mapAWSOnboardingError(err)
 		c.JSON(status, body)
 		return
 	}
+	// The archive closes everything as the system whoever removed it; the
+	// person, when one did, is named on the governance entry.
 	archive, aerr := services.ArchiveAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), svc.SecretStore())
 	if aerr != nil {
 		auditAdminMutation(c, workspaceID.String(), "revoke", "cloud_connector",
 			id.String(), http.StatusInternalServerError, nil, gin.H{"archive_error": aerr.Error()})
 		log.Printf("[integration] connector %s revoked; archiving failed: %v", id, aerr)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "The integration was removed and collection stopped, but archiving what it found failed. Remove it again to retry.",
+			"error": "Collection stopped, but closing what the integration found did not finish. It reads \"removing\" until it does; remove it again, or AuthSec finishes it within 15 minutes.",
 			"code":  "archive_failed",
 		})
 		return

@@ -300,13 +300,13 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 		N          int64
 	}
 	if err := tx.Raw(`SELECT proof_state, count(*) AS n FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	                   WHERE workspace_id = ? AND state NOT IN ('released', 'ended') AND proof_state IN ? AND effective IS NOT FALSE
 	                   GROUP BY proof_state`, ws, overviewInconclusive).Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	items := []OverviewStop{}
 	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, target, created_at FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	                   WHERE workspace_id = ? AND state NOT IN ('released', 'ended') AND proof_state IN ? AND effective IS NOT FALSE
 	                   ORDER BY created_at DESC, id DESC LIMIT ?`, ws, overviewInconclusive, overviewItems).Scan(&items).Error; err != nil {
 		return nil, err
 	}
@@ -415,8 +415,10 @@ func overviewSources(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, trun
 	// W1's other heartbeats (the AWS ones are judged per connection above),
 	// bounded: truncated says when there are more.
 	var hbs []SourceHeartbeat
-	if err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat
+	if err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat h
 	                   WHERE workspace_id = ? AND source_kind NOT IN (?, ?, ?, ?)
+	                     AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = h.workspace_id AND c.id = h.connector_id
+	                                       AND c.status = 'revoked')
 	                   ORDER BY source_kind, source_ref LIMIT ?`,
 		ws, CoverageSourceStream, CoverageSourcePoll, CoverageSourceGuardDuty, agentruntime.DeliveryTrailBackfill,
 		overviewMaxHeartbeats+1).Scan(&hbs).Error; err != nil {

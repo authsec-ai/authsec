@@ -1372,9 +1372,13 @@ func dueContainments(ctx context.Context, db *gorm.DB, now time.Time) ([]Schedul
 	}
 	// TENANT-EXEMPT: the scheduler's due scan spans every workspace (rows
 	// carry workspace_id); each job runs under RLS for its row's workspace.
+	// A removed integration's stops are not run (the removal ended them;
+	// this keeps a half-removed one from being retried forever).
 	if err := db.WithContext(ctx).Model(&AgentContainment{}).Select("workspace_id, id").
-		Where("state IN ? OR (state = ? AND pending_restore_at IS NOT NULL AND pending_restore_at <= ?)",
-			agentcontain.LiveStates, agentcontain.StateReleased, now).Scan(&rows).Error; err != nil {
+		Where("(state IN ? OR (state = ? AND pending_restore_at IS NOT NULL AND pending_restore_at <= ?))",
+			agentcontain.LiveStates, agentcontain.StateReleased, now).
+		Where("NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = agent_containment.workspace_id AND c.id = agent_containment.connector_id AND c.status = ?)",
+			models.CloudConnectorRevoked).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("agent containment due scan: %w", err)
 	}
 	out := make([]ScheduledPolicyJob, 0, len(rows))

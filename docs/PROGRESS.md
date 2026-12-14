@@ -4,6 +4,20 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-14 — Integration removal closes everything (finishing f717864d)
+
+Branch `secops/purge-removal-workers` from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Migration 395 (block "purge-removal (395-399)" at the end of `001_bootstrap.sql`). AS-229 fixed, AS-230 open.
+
+- **Atomic, idempotent removal.** `ArchiveAWSIntegration` closes everything in one workspace transaction and ends by stamping `cloud_connector.archived_at`; until then `CloudConnector.RemovalState` reads `removing` (`removed`, `purged` after). A repeat DELETE (revoke is a no-op) finishes it; `RunIntegrationRemovalWorker` (every 15 min, `AUTHSEC_DISABLE_INTEGRATION_REMOVAL_WORKER`) finishes any revoked connector with `archived_at` NULL, so existing databases get the one-time cleanup automatically.
+- **What a removal closes (as the system, person or automation client alike).** Agents whose sources went away with removed integrations retire silently (`retireAgentsOfRemovedIntegrations`, every removed connector, support-based); the account's Agents-list mirror rows read gone; findings and hygiene findings resolve; every open alert resolves `integration_removed` (excluded from metrics); cases close (DECISION PR-3: removal wins over pending) or, when another live integration's alerts are in them, lose this account's alerts; every live ask about its agents, alerts, closed cases, stops, fixes, keys and its agents' gateway holds is withdrawn (DECISION PR-4: withdrawal notices only to those the ask reached); stops end (`state ended`), release requests withdraw, holds release, fixes cancel (steps skipped), leaked-key responses close, `pending_change` expires (PR-5), `agent_pending_change` withdraws, reserved/needs-reconciliation operations abandon, backfills and queued scan runs drop, heartbeats go, SIEM deliveries fail, ingest secrets revoke, the schedule turns off.
+- **Vault.** Discovery, enforcement and remediation ExternalIds are destroyed after the commit; a failure stays in `integration_secret_deletion` and the worker retries (never a path a live row uses again). The `aev_` stream secret is only a hash in `agent_event_stream` (revoked).
+- **Workers.** Containment due scan, scan-run claim, trail backfills, remediation sweep, case clustering, SIEM delivery, COV-01/coverage heartbeats, overview, history snapshots, usage reconcile, provider-key attribution and drift/IaC/activity jobs filter revoked connectors (SQL, no switch).
+- **W7.** The sweep never counts a removed integration's source as gone (no ask), resolves ended agents' findings, withdraws a reappeared agent's ask; `EndAgent` withdraws every ask; answering an agent ask now acts (retire, transferred, keep with `agent.gone_kept_at`, expected deployer). `cascadeRetired` revokes the access keys of retired identities.
+- **Tests.** `tests/integration/purge_removal_test.go` (person + automation removal, repeat, sweep, clustering skip, fake Vault, other workspace untouched; half-done removal + secret retry). Touched suites (agent identity, asks, L4 cases, contain, cases) pass on `secops_pr_purge_work`.
+- **Next.** AS-230.
+
+---
+
 ## 2026-12-09 — k8s_node discovery source (iga-agent node-process DaemonSet)
 
 Branch `feat/k8s-node-source` from `authsec-staging` @ 8dfcb9c0. Local only, nothing pushed. Companion: iga-agent `feat/node-process` (0.7.0, `nodeProcess.enabled`).

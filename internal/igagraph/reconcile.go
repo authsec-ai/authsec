@@ -405,6 +405,11 @@ func cascadeRetired(tx *gorm.DB, ws uuid.UUID, retiredBy map[string][]uuid.UUID,
 		return m
 	}
 	if ids := retiredBy[models.ObjectIdentity]; len(ids) > 0 {
+		// A retired identity's access keys end with it: a user deleted in
+		// AWS takes its keys along (lead audit 2026-12-14).
+		if _, err := revokeCredentialsOf(tx, ws, ids, models.EndedSubjectRetired); err != nil {
+			return err
+		}
 		if err := tx.Model(&models.IGARelationship{}).
 			Where("workspace_id = ? AND state <> ? AND (source_identity_account_id IN ? OR target_identity_account_id IN ?)",
 				ws, models.RelEnded, ids, ids).Updates(endWith(models.EndedSubjectRetired)).Error; err != nil {

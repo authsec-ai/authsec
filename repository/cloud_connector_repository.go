@@ -117,9 +117,10 @@ func (r *cloudConnectorRepository) Upsert(c *models.CloudConnector) (*models.Clo
 		"last_error_code": c.LastErrorCode,
 		// A re-onboard makes the integration live again: it is no longer
 		// removed, and what it collects from now on is not purged.
-		"revoked_at": c.RevokedAt,
-		"purged_at":  c.PurgedAt,
-		"updated_at": time.Now(),
+		"revoked_at":  c.RevokedAt,
+		"purged_at":   c.PurgedAt,
+		"archived_at": c.ArchivedAt,
+		"updated_at":  time.Now(),
 	}
 
 	err := r.db.Clauses(
