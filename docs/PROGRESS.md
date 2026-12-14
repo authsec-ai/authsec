@@ -4,6 +4,28 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-14 — The console shows only the current state (finishing f717864d)
+
+Branch `secops/purge-current-state-views` from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Track V of PURGE-REQUIREMENT (removal, purge, current state); decisions PV-1..PV-8 under D-89 in `.claude/specs/P2-DECISIONS.md`.
+
+- **Integrations (PV-1).** `GET /authsec/discovery/connections`: a removed cloud connector is listed only as `connection.state = removed` with `removed_at`, `purge_available` (AWS) and `capabilities.purge` only; scan `never_run`, coverage `unknown`, graph `not_applicable`, no access state, scope summary or monitoring. A purged one is never listed. `repository.List` leaves purged rows out; `GET /aws/connectors` carries `state` and `purge_available` and no coverage for a removed one; `GET /aws/connectors/:id` is 404 for a purged one.
+- **Current-state reads (PV-2..PV-4)**, shared predicates in `services/current_state.go` and `repository/cloud_current_state.go`:
+  - agents: `/agent-identities` defaults to active (`state=all` for every state); `/authsec/discovery/agents` defaults to live (`live=false` or `runtime_status=gone` for gone ones) and never lists a removed integration's mirror; `/agent-hygiene/findings` defaults to open findings not about an ended agent or a removed integration's key;
+  - actions: `/asks` defaults to open and step-up asks about current subjects (`state=all`); stops, fixes, leaked keys, suppressions and the approvals inbox leave out a removed integration's items (history states keep them);
+  - SecOps history: alerts (default and open states) and cases (open) leave out a removed account's; resolved alerts / closed cases / evidence keep them until the purge, never after; an alert of a purged integration is 404;
+  - exposures default to open and accepted (`status=all` for history); Cognito inventory, exposure scans, GuardDuty findings, backfills, join settings' flow-log groups, coverage heartbeats and rule evidence, the overview (cases, stops, exposures, heartbeats) and SOC metrics leave the removed account out;
+  - legacy `/authsec/discovery/aws/{identities,secrets,assume-edges,permissions,resources,workloads,usage,usage-summary,observations}` leave it out;
+  - AS-233: `/agent-runtime/findings` lists connector-less (model provider) findings again.
+- **Deleted in AWS (PV-5..PV-8).** A complete scan already deletes `cloud_*` rows not seen (`ReconcileGeneration`, gated on complete coverage) and the graph retires them (lifecycle events = Changes); partial scans retire nothing (D-89). Added:
+  - migration 405 (`cloud_resource.deleted_at`, `deleted_by_event`, partial index; block "purge-views (405-409)" at the end of `001_bootstrap.sql`): a successful Delete* on the stream marks the row and records `resource.deleted_in_aws`; a Create* clears it; inventory resources and the legacy list hide marked rows (`lifecycle=all` shows them);
+  - the event rescan follows EC2, ECS task definitions, instance profiles, OIDC/SAML providers, Cognito pools, KMS key deletion, SSM, SQS, SNS; a restart re-derives pending rescans from 24 h of stream evidence;
+  - an exposure whose bucket, pool or key is gone closes as `closed` / `subject_deleted`, not `fixed`;
+  - the W7 sweep retires an AWS agent whose every source AWS ended (`deleted_in_aws`, or `integration_removed`) with an `agent.retired` entry and no ask.
+- **Checks** (scratch Postgres 16 at 127.0.0.1:55250, database `secops_pv_it` from `001_bootstrap.sql`): `go build ./...`; `go vet` on services, repository, internal/igaread, controllers/platform, tests/integration; ratchet 70 (baseline 72); IGA isolation and migration hygiene pass. New `tests/integration/purge_views_test.go` (4 tests) pass; the touched suites pass (asks, identity, hygiene, alerts, cases, containment isolation, coverage, exposures incl. N3/B3, approvals inbox, A1/A2, L4, P2 connections/inventory/discovery contract, AWS onboarding/revoke, history). `TestExposures*` now read history with `status=all`. `services` unit tests: only the sqlite/cgo resource-server tests fail (environment, pre-existing).
+- **Open:** AS-234 residuals. Not rehearsed against a production dump; not run against live AWS.
+
+---
+
 ## 2026-12-09 — k8s_node discovery source (iga-agent node-process DaemonSet)
 
 Branch `feat/k8s-node-source` from `authsec-staging` @ 8dfcb9c0. Local only, nothing pushed. Companion: iga-agent `feat/node-process` (0.7.0, `nodeProcess.enabled`).
