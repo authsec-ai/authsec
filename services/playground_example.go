@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -389,4 +390,60 @@ func (s *PlaygroundService) RunSampleTool(ctx context.Context, ws uuid.UUID, a S
 		return asJSON(map[string]string{"deleted": item.ID.String()}), false, nil
 	}
 	return "Unknown tool", true, nil
+}
+
+// ── consent on the sample servers ─────────────────────────────────────────
+//
+// The agent reaches a sample server with an ID-JAG, which asks the person
+// nothing: their consent was given once, at sign-in, to the Playground
+// Assistant. So that the sample server's Consent grants page shows it (and an
+// admin can revoke it there), the token step records it on the sample server
+// as well; a revoked one refuses the next token until the person signs in and
+// consents again.
+
+// IsPlaygroundSampleResource reports whether a resource URI is one of the
+// workspace's Playground sample servers (and the Playground is on).
+func IsPlaygroundSampleResource(ws uuid.UUID, uri string) bool {
+	return PlaygroundEnabled() && isPlaygroundSampleURI(ws, uri)
+}
+
+// PlaygroundSampleConsentTTL is how long the consent recorded on a sample
+// server lasts: as long as the person's sign-in consent to the agent, and at
+// least as long as the token it comes with.
+func PlaygroundSampleConsentTTL(ctx context.Context, db *gorm.DB, ws, user, client uuid.UUID, tokenTTL time.Duration) time.Duration {
+	db = db.WithContext(inWorkspace(ctx, ws))
+	var pg models.Playground
+	if err := db.Where("workspace_id = ?", ws).First(&pg).Error; err != nil {
+		return tokenTTL
+	}
+	var signIn models.OAuthConsentGrant
+	err := db.Where("workspace_id = ? AND user_id = ? AND oauth_client_id = ? AND resource_server_id = ? AND revoked_at IS NULL",
+		ws, user, client, pg.AssistantRSID).First(&signIn).Error
+	if err == nil {
+		if left := time.Until(signIn.ExpiresAt); left > tokenTTL {
+			return left
+		}
+	}
+	return tokenTTL
+}
+
+// PlaygroundSampleServerIDs returns the ids of a workspace's sample server
+// apps, when rsID is the workspace's Playground Assistant: the person's
+// sign-in then covers the sample servers too. Otherwise it returns nothing.
+func PlaygroundSampleServerIDs(ctx context.Context, db *gorm.DB, ws, rsID uuid.UUID) []uuid.UUID {
+	if !PlaygroundEnabled() {
+		return nil
+	}
+	db = db.WithContext(inWorkspace(ctx, ws))
+	var pg models.Playground
+	if err := db.Where("workspace_id = ?", ws).First(&pg).Error; err != nil || pg.AssistantRSID != rsID {
+		return nil
+	}
+	uris := make([]string, 0, len(PlaygroundSamples))
+	for _, a := range PlaygroundSamples {
+		uris = append(uris, a.ResourceURI(ws))
+	}
+	var ids []uuid.UUID
+	db.Model(&models.ResourceServer{}).Where("workspace_id = ? AND resource_uri IN ?", ws, uris).Pluck("id", &ids)
+	return ids
 }
