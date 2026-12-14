@@ -47,8 +47,11 @@ import (
 // The trigger (event name, time, caller) is recorded in the audit row written
 // in the enqueue's own transaction (action scan.event_triggered, resource the
 // run): cloud_scan_run has no column for it, and GET .../scan-runs reads it
-// back from there (EventScanTriggers). Pending requests live in this process
-// only: a restart forgets them, and the next event or the schedule scans.
+// back from there (EventScanTriggers). Pending requests live in this process;
+// a restart re-derives them (RecoverEventScans, DECISION PV-7) from the
+// stream's evidence of the last EventScanRecoverWindow, which every delivery
+// records before it asks: a request whose change a later scan already read
+// settles as "covered", so recovering twice queues nothing twice.
 
 const (
 	// CloudScanTriggerEvent is cloud_scan_run.trigger for a scan an AWS event
@@ -118,7 +121,30 @@ var inventoryChangeEvents = map[string][]string{
 	"ecs.amazonaws.com":               {"CreateService", "DeleteService", "UpdateService", "RegisterTaskDefinition"},
 	"bedrock.amazonaws.com":           {"CreateAgent", "DeleteAgent", "UpdateAgent"},
 	"bedrock-agentcore.amazonaws.com": {"CreateAgentRuntime", "DeleteAgentRuntime", "CreateGateway", "DeleteGateway"},
-	"cognito-identity.amazonaws.com":  {"SetIdentityPoolRoles"},
+	"cognito-identity.amazonaws.com":  {"SetIdentityPoolRoles", "CreateIdentityPool", "DeleteIdentityPool", "UpdateIdentityPool"},
+	// Deletions a scan must see to drop what it inventoried (PURGE-REQUIREMENT
+	// §1, AS-234): instances, task definitions, instance profiles, identity
+	// providers, user pools, keys scheduled for deletion, parameters, queues
+	// and topics.
+	"ec2.amazonaws.com":         {"RunInstances", "TerminateInstances", "AssociateIamInstanceProfile", "DisassociateIamInstanceProfile", "ReplaceIamInstanceProfileAssociation"},
+	"cognito-idp.amazonaws.com": {"CreateUserPool", "DeleteUserPool", "UpdateUserPool"},
+	"kms.amazonaws.com":         {"ScheduleKeyDeletion", "CancelKeyDeletion", "PutKeyPolicy"},
+	"ssm.amazonaws.com":         {"DeleteParameter", "DeleteParameters"},
+	"sqs.amazonaws.com":         {"CreateQueue", "DeleteQueue", "SetQueueAttributes"},
+	"sns.amazonaws.com":         {"CreateTopic", "DeleteTopic", "SetTopicAttributes"},
+}
+
+func init() {
+	inventoryChangeEvents["iam.amazonaws.com"] = append(inventoryChangeEvents["iam.amazonaws.com"],
+		"CreateInstanceProfile", "DeleteInstanceProfile", "AddRoleToInstanceProfile", "RemoveRoleFromInstanceProfile",
+		"CreateOpenIDConnectProvider", "DeleteOpenIDConnectProvider", "CreateSAMLProvider", "DeleteSAMLProvider")
+	inventoryChangeEvents["ecs.amazonaws.com"] = append(inventoryChangeEvents["ecs.amazonaws.com"],
+		"DeregisterTaskDefinition", "DeleteTaskDefinitions")
+	for src, names := range inventoryChangeEvents {
+		for _, n := range names {
+			inventoryChangeSet[src+"|"+n] = true
+		}
+	}
 }
 
 var inventoryChangeSet = func() map[string]bool {
@@ -203,8 +229,87 @@ func NewEventRescanner(db *gorm.DB) *EventRescanner {
 var eventRescanner atomic.Pointer[EventRescanner]
 
 // InstallEventRescan turns on event-triggered scans in this process
-// (cmd/main.go, with the scan worker and the scheduler that run them).
-func InstallEventRescan(db *gorm.DB) { eventRescanner.Store(NewEventRescanner(db)) }
+// (cmd/main.go, with the scan worker and the scheduler that run them), and
+// re-derives the requests a restart forgot (RecoverEventScans).
+func InstallEventRescan(db *gorm.DB) {
+	r := NewEventRescanner(db)
+	eventRescanner.Store(r)
+	go func() {
+		if n, err := r.RecoverEventScans(context.Background()); err != nil {
+			log.Printf("[aws-event-scan] stage=recover outcome=error err=%v", err)
+		} else if n > 0 {
+			log.Printf("[aws-event-scan] stage=recover outcome=requested connectors=%d", n)
+		}
+	}()
+}
+
+// EventScanRecoverWindow is how far back a restart looks for stream events
+// whose rescan may not have been queued.
+const EventScanRecoverWindow = 24 * time.Hour
+
+// eventScanRecoverMax bounds the events read back per workspace.
+const eventScanRecoverMax = 2000
+
+// RecoverEventScans asks again, for every active AWS connector, for the
+// rescans the stream's inventory changes of the last EventScanRecoverWindow
+// asked for. try() settles each: a scan that started after the change covers
+// it, so only a change no scan has read yet queues one. It returns how many
+// connectors were asked for.
+func (r *EventRescanner) RecoverEventScans(ctx context.Context) (int, error) {
+	wss, err := listWorkspaceIDs(ctx, r.db)
+	if err != nil {
+		return 0, err
+	}
+	names := map[string]bool{}
+	for _, list := range inventoryChangeEvents {
+		for _, n := range list {
+			names[n] = true
+		}
+	}
+	nameList := make([]string, 0, len(names))
+	for n := range names {
+		nameList = append(nameList, n)
+	}
+	since := r.now().UTC().Add(-EventScanRecoverWindow)
+	asked := 0
+	for _, ws := range wss {
+		var rows []struct {
+			ConnectorID uuid.UUID
+			EventID     string
+			EventSource string
+			EventName   string
+			EventTime   time.Time
+			Region      string
+			Principal   string
+		}
+		err := tenancy.InWorkspaceRead(ctx, r.db, ws, func(tx *gorm.DB) error {
+			return tx.Raw(`SELECT e.connector_id, e.event_id, e.event_source, e.event_name, e.event_time, e.region, e.principal
+			                 FROM agent_evidence_event e
+			                 JOIN cloud_connector c ON c.workspace_id = e.workspace_id AND c.id = e.connector_id
+			                WHERE e.workspace_id = ? AND e.source = ? AND e.event_time >= ? AND COALESCE(e.error_code, '') = ''
+			                  AND e.event_name IN ? AND c.provider = ? AND c.status = ?
+			                ORDER BY e.event_time DESC LIMIT ?`,
+				ws, agentruntime.DeliveryAWSStream, since, nameList, models.CloudProviderAWS, models.CloudConnectorActive,
+				eventScanRecoverMax).Scan(&rows).Error
+		})
+		if err != nil {
+			return asked, err
+		}
+		by := map[uuid.UUID][]agentruntime.Event{}
+		for _, x := range rows {
+			e := agentruntime.Event{EventID: x.EventID, EventSource: x.EventSource, EventName: x.EventName,
+				EventTime: x.EventTime, Region: x.Region, PrincipalARN: x.Principal, EventCategory: "Management"}
+			if InventoryChangeEvent(e) {
+				by[x.ConnectorID] = append(by[x.ConnectorID], e)
+			}
+		}
+		for conn, events := range by {
+			r.Request(ws, conn, events)
+			asked++
+		}
+	}
+	return asked, nil
+}
 
 // requestEventScan hands a stream delivery's new events to the installed
 // rescanner; nothing without one. It never blocks or fails the delivery.
