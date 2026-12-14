@@ -319,9 +319,9 @@ func (s *AgentIdentityService) ListHygieneFindings(ctx context.Context, ws uuid.
 		return nil, GovBadParam("kind", "kind must be one of stale_agent, overdue_key, unknown_deployer.")
 	}
 	switch state {
-	case "", "open", "resolved":
+	case "", "open", "resolved", "all":
 	default:
-		return nil, GovBadParam("state", "state must be open or resolved.")
+		return nil, GovBadParam("state", "state must be open, resolved or all.")
 	}
 	var out []AgentHygieneFinding
 	err := s.readWS(ctx, ws, func(tx *gorm.DB) error {
@@ -331,7 +331,13 @@ func (s *AgentIdentityService) ListHygieneFindings(ctx context.Context, ws uuid.
 			q += ` AND kind = ?`
 			args = append(args, kind)
 		}
-		if state != "" {
+		// No state is the open findings about current subjects (DECISION
+		// PV-3): never an ended agent's, nor a key of a removed integration.
+		switch state {
+		case "", "open":
+			q += ` AND state = 'open' AND ` + notEndedAgentSQL("agent_hygiene_finding", "agent_id") + `
+			       AND ` + notRemovedConnectorTextSQL("agent_hygiene_finding", "agent_hygiene_finding.subject->>'connector_id'")
+		case "resolved":
 			q += ` AND state = ?`
 			args = append(args, state)
 		}
