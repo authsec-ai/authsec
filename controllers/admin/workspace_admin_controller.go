@@ -406,6 +406,9 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 		}
 	}(workspace.WorkspaceID.String(), workspace.Name, workspace.WorkspaceDomain, pendingReg.ProjectID.String(), pendingReg.WorkspaceID.String(), pendingReg.Email, pendingReg.WorkspaceDomain)
 
+	// The Playground (PLAYGROUND_ENABLED) is ready on first login; best effort.
+	services.EnsurePlaygroundAfterSignup(workspace.WorkspaceID)
+
 	log.Printf("User registration completed successfully: %s", workspace.Email)
 
 	// Generate JWT token for immediate login after registration

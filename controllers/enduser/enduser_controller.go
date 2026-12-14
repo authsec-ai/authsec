@@ -240,7 +240,7 @@ func (euc *EndUserController) GetEndUsers(c *gin.Context) {
 	}
 
 	// Exclude soft-deleted users from all listings.
-	query := tenantDB.Model(&models.User{}).Where("deleted_at IS NULL")
+	query := tenantDB.Model(&models.User{}).Where("deleted_at IS NULL AND NOT is_sandbox") // Playground people show on the Playground only
 
 	// Apply filters
 	if filter.Active != nil {

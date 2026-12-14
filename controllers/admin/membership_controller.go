@@ -173,7 +173,9 @@ func endUserStateQuery(db *gorm.DB) *gorm.DB {
 		// TENANT-EXEMPT: bound to wm.workspace_id
 		Joins(`LEFT JOIN LATERAL (
 			SELECT u.email AS user_email, u.name AS user_name, u.username AS user_username, u.last_login AS user_last_login
-			FROM users u WHERE u.workspace_id = s.workspace_id AND u.id = s.user_id) uu ON true`)
+			FROM users u WHERE u.workspace_id = s.workspace_id AND u.id = s.user_id) uu ON true`).
+		// Playground people show on the Playground only.
+		Where("NOT EXISTS (SELECT 1 FROM users su WHERE su.workspace_id = s.workspace_id AND su.id = s.user_id AND su.is_sandbox)") // TENANT-EXEMPT: bound to s.workspace_id
 }
 
 // ────────────────────────────────────────────────────────────────────
