@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -422,10 +423,34 @@ func (ctl *CloudAWSController) ListConnectors(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	views := make([]awsConnectorView, 0, len(rows))
+	for i := range rows {
+		views = append(views, newAWSConnectorView(rows[i]))
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": rows,
-		"meta": gin.H{"as_of": time.Now().UTC(), "count": len(rows)},
+		"data": views,
+		"meta": gin.H{"as_of": time.Now().UTC(), "count": len(views)},
 	})
+}
+
+// awsConnectorView is a connector as the AWS connector routes answer it
+// (DECISION PV-1): State is "removed" for a revoked connector, else its
+// status; a removed one carries no coverage (nothing it read is current)
+// and PurgeAvailable. A purged connector is never answered (404, and List
+// leaves it out).
+type awsConnectorView struct {
+	models.CloudConnector
+	State          string `json:"state"`
+	PurgeAvailable bool   `json:"purge_available"`
+}
+
+func newAWSConnectorView(row models.CloudConnector) awsConnectorView {
+	v := awsConnectorView{CloudConnector: row, State: row.Status}
+	if row.Status == models.CloudConnectorRevoked {
+		v.State, v.PurgeAvailable = "removed", row.PurgedAt == nil
+		v.Coverage = json.RawMessage(`{}`)
+	}
+	return v
 }
 
 // GetConnector handles GET /authsec/discovery/aws/connectors/:id.
@@ -441,13 +466,16 @@ func (ctl *CloudAWSController) GetConnector(c *gin.Context) {
 		return
 	}
 	row, err := repositories.NewCloudConnectorRepository(ctl.db).Get(workspaceID, id)
+	if err == nil && row.PurgedAt != nil {
+		err = repositories.ErrCloudConnectorNotFound // purged: gone (DECISION PV-1)
+	}
 	if err != nil {
 		status, body := mapAWSOnboardingError(err)
 		c.JSON(status, body)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": row,
+		"data": newAWSConnectorView(*row),
 		"meta": gin.H{"as_of": time.Now().UTC()},
 	})
 }
