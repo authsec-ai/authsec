@@ -582,7 +582,7 @@ var pendingChangeCurrentSQL = `CASE split_part(pending_change.target_ref, ':', 1
 func init() {
 	extra := map[string]string{
 		ApprovalKindPendingChange: pendingChangeCurrentSQL,
-		ApprovalKindSuppression:     suppressionCurrentSQL,
+		ApprovalKindSuppression:   suppressionCurrentSQL,
 		ApprovalKindCoverageDeclare: `NOT EXISTS (SELECT 1 FROM agent_capability_state cs WHERE cs.workspace_id = agent_capability_declaration.workspace_id
 		    AND cs.id = agent_capability_declaration.capability_state_id AND NOT ` + notRemovedConnectorSQL("cs", "connector_id") + `)`,
 		ApprovalKindAgentChange: notEndedAgentSQL("agent_pending_change", "subject_id"),

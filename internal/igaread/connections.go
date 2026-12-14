@@ -59,13 +59,13 @@ const (
 	connScopeOrganisation = "organisation"
 	connScopeMachine      = "machine"
 
-	connConnected       = "connected"
-	connAuthFailed      = "authentication_failed"
-	connRevoked         = "revoked"
+	connConnected  = "connected"
+	connAuthFailed = "authentication_failed"
+	connRevoked    = "revoked"
 	// connRemoved is a cloud connector the operator removed and whose data
 	// is not yet purged (DECISION PV-1): it is listed only so it can be
 	// purged, with nothing it read (no scan, coverage, graph or access).
-	connRemoved = "removed"
+	connRemoved         = "removed"
 	connNotVerified     = "not_verified"
 	connScanNever       = "never_run"
 	connScanQueued      = "queued"
