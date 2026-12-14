@@ -62,7 +62,8 @@ type PurgeResult struct {
 func PurgeConnector(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (*PurgeResult, error) {
 	u := &purger{tx: tx, out: &PurgeResult{Deleted: map[string]int64{}, Redacted: map[string]int64{}}}
 	u.p = map[string]any{"ws": ws, "conn": in.ConnectorID, "acct": in.AccountID,
-		"agents": uuidArray(in.Agents), "dagents": uuidArray(in.DiscoveredAgents)}
+		"agents": uuidArray(in.Agents), "dagents": uuidArray(in.DiscoveredAgents),
+		"scope": ScopeKey(models.CloudProviderAWS, "account", in.AccountID)}
 
 	// What is the integration's: its runs and the objects only it supports.
 	runs, err := u.ids(`SELECT id FROM cloud_scan_run WHERE workspace_id = @ws AND connector_id = @conn`)
