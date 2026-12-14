@@ -48,12 +48,13 @@ func notRemovedConnectorAnySQL(alias, col string) string {
 }
 
 // notEndedAgentSQL is true unless col (a uuid column) names a W7 agent that
-// is no longer current (retired, merged, transferred, deleted at source,
-// not an agent). A NULL col is current.
+// has ended (retired, merged, transferred, not an agent). A NULL col is
+// current, and so is an agent deleted at source: whether it is gone is the
+// open question its ask puts.
 func notEndedAgentSQL(alias, col string) string {
 	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
 	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM agent ea WHERE ea.workspace_id = %[1]s.workspace_id
-	   AND ea.id = %[1]s.%[2]s AND ea.state <> 'active')`, alias, col)
+	   AND ea.id = %[1]s.%[2]s AND ea.state NOT IN ('active', 'deleted_at_source'))`, alias, col)
 }
 
 // caseCurrentSQL is true unless col (a uuid column) names a case whose every
