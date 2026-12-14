@@ -631,8 +631,11 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 	if err := db.Model(&models.ResourceServer{}).Where("workspace_id = ? AND is_sandbox", ws).Pluck("id", &rsIDs).Error; err != nil {
 		return fmt.Errorf("find playground apps: %w", err)
 	}
+	// Only people not deleted yet: an earlier reset already removed (and
+	// renamed) the others, and renaming them again on every reset grows
+	// their email past the 255 characters users.email allows.
 	var userIDs []uuid.UUID
-	if err := db.Table("users").Where("workspace_id = ? AND is_sandbox", ws).Pluck("id", &userIDs).Error; err != nil {
+	if err := db.Table("users").Where("workspace_id = ? AND is_sandbox AND deleted_at IS NULL", ws).Pluck("id", &userIDs).Error; err != nil {
 		return fmt.Errorf("find playground people: %w", err)
 	}
 
@@ -734,7 +737,7 @@ func (s *PlaygroundService) Delete(ctx context.Context, ws uuid.UUID) error {
 			// Soft delete: other tables (sessions, audit) may still name them.
 			// A soft-deleted user can never sign in, and the unique email
 			// index ignores them, so a new Sam can be created.
-			if err := tx.Table("users").Where("workspace_id = ? AND id IN ?", ws, userIDs).
+			if err := tx.Table("users").Where("workspace_id = ? AND id IN ? AND deleted_at IS NULL", ws, userIDs).
 				Updates(map[string]interface{}{"deleted_at": time.Now().UTC(), "active": false, "email": gorm.Expr("email || '.deleted.' || id::text"), "provider_id": nil}).Error; err != nil {
 				return fmt.Errorf("delete people: %w", err)
 			}
