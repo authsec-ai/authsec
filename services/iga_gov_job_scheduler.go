@@ -245,7 +245,9 @@ func dueDriftChecks(ctx context.Context, db *gorm.DB, now time.Time) ([]Schedule
 		                WHERE ad.workspace_id = d.workspace_id AND ad.control_id = d.control_id
 		                  AND a.status = 'unknown' AND a.dispatched_at > ?) AS late_watch
 		  FROM iga_gov_deployment d
-		 WHERE d.state = 'verified'`, now.Add(-LateMutationWatch)).Scan(&rows).Error
+		 WHERE d.state = 'verified'
+		   -- never a deployment in a removed integration's account
+		   AND NOT EXISTS (SELECT 1 FROM iga_gov_control gc JOIN cloud_connector k ON k.workspace_id = gc.workspace_id AND k.id = gc.connector_id WHERE gc.workspace_id = d.workspace_id AND gc.id = d.control_id AND k.status = 'revoked')`, now.Add(-LateMutationWatch)).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -310,11 +312,13 @@ func dueIaCSyncs(ctx context.Context, db *gorm.DB, now time.Time) ([]ScheduledPo
 	// (J1 export, or a J2 change already in the source), subject = the
 	// deployment (DECISION in iga_gov_iac_delivery.go).
 	// TENANT-EXEMPT: scheduler due scan across every workspace (rows carry workspace_id).
-	err := db.Raw(`SELECT workspace_id, id FROM iga_gov_iac_change
-		WHERE state IN ('opening','open','changed_after_review','merged')
+	err := db.Raw(`SELECT x.workspace_id, x.id FROM iga_gov_iac_change x
+		WHERE x.state IN ('opening','open','changed_after_review','merged')
+		  AND NOT EXISTS (SELECT 1 FROM iga_gov_deployment d WHERE d.workspace_id = x.workspace_id AND d.id = x.deployment_id
+		                    AND NOT NOT EXISTS (SELECT 1 FROM iga_gov_control gc JOIN cloud_connector k ON k.workspace_id = gc.workspace_id AND k.id = gc.connector_id WHERE gc.workspace_id = d.workspace_id AND gc.id = d.control_id AND k.status = 'revoked'))
 		UNION ALL
 		SELECT d.workspace_id, d.id FROM iga_gov_deployment d
-		 WHERE d.state = 'awaiting_apply'
+		 WHERE d.state = 'awaiting_apply' AND NOT EXISTS (SELECT 1 FROM iga_gov_control gc JOIN cloud_connector k ON k.workspace_id = gc.workspace_id AND k.id = gc.connector_id WHERE gc.workspace_id = d.workspace_id AND gc.id = d.control_id AND k.status = 'revoked')
 		   AND NOT EXISTS (SELECT 1 FROM iga_gov_iac_change c WHERE c.workspace_id = d.workspace_id AND c.deployment_id = d.id
 		                     AND c.state IN ('opening','open','changed_after_review','merged'))`).Scan(&rows).Error
 	if err != nil {
@@ -340,6 +344,7 @@ func dueActivityRefreshes(ctx context.Context, db *gorm.DB, now time.Time) ([]Sc
 		  FROM iga_gov_rollout r
 		  JOIN iga_gov_target t ON t.workspace_id = r.workspace_id AND t.version_id = r.version_id
 		  JOIN iga_gov_control c ON c.workspace_id = t.workspace_id AND c.id = t.control_id
+		  JOIN cloud_connector k ON k.workspace_id = c.workspace_id AND k.id = c.connector_id AND k.status <> 'revoked'
 		 WHERE r.stage = 'observe' AND r.observe_evidence_required_after IS NOT NULL`).Scan(&rows).Error
 	if err != nil {
 		return nil, err

@@ -405,6 +405,21 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Integration removal (migration 395): finishes removals whose archive
+	// did not commit (and, once, what older removals left open) and retries
+	// owed Vault deletions, every 15 minutes
+	// (AUTHSEC_DISABLE_INTEGRATION_REMOVAL_WORKER=true turns it off).
+	{
+		var removalSecrets services.SecretDeleter
+		if va, vt := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN"); va != "" && vt != "" {
+			if vc, verr := vault.NewClient(va, vt); verr == nil {
+				removalSecrets = vc
+			} else {
+				log.Printf("[integration] removal worker without Vault (deletions stay owed): %v", verr)
+			}
+		}
+		go services.RunIntegrationRemovalWorker(context.Background(), config.DB, removalSecrets)
+	}
 	// Write recovery reservations (N4, DECISION N4-5): expired reservations
 	// to abandoned, writes in flight past their deadline to
 	// needs_reconciliation, and their reconcile (AUTHSEC_DISABLE_OPERATION_WORKER).
