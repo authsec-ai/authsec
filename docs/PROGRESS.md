@@ -4,6 +4,42 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-14 — Purge integration branch (R + V + P)
+
+Branch `secops/purge-integration` (worktree `wt/purge-merge`) from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Finishes Aditya's "AuthSec follows the account" (`wt/PURGE-REQUIREMENT.md`). The three track entries below are each track's own.
+
+- **Merges** (one `--no-ff` commit each, in this order):
+  - R `secops/purge-removal-workers` @ 5122573e (migration 395): clean.
+  - V `secops/purge-current-state-views` @ 9c40d98e (migration 405). Conflicts and resolutions:
+    - `services/agent_hygiene.go` is now one W7 sweep. R's `retireAgentsOfRemovedIntegrations` runs first (integration_removed, silent, asks withdrawn). The deleted-at-source pass keeps R's selection, where a removed integration's source is never "gone", and adds V's `agentEndedByAWS`: an agent whose every source AWS ended retires as `deleted_in_aws` / `integration_removed` with no ask, and its asks are withdrawn. An agent with a non-AWS source is still asked about.
+    - `agent_coverage.go` and `secops_overview.go` use V's shared `notRemovedConnectorSQL`; overview stops keep R's `state NOT IN ('released', 'ended')`.
+    - Docs: every entry is kept.
+  - P `secops/purge-delete-all` @ 0c3609e1 (migrations 400-401). Conflicts and resolutions:
+    - `services/integration_lifecycle.go`: R's archive is THE archive. Its body is now `archiveAWSIntegrationTx`, which `ArchiveAWSIntegration` runs and P's purge re-runs before deleting. P's copy of the old archive body is dropped.
+    - P's agent purge plan still needed the per-connector `agentOfConnectorSQL` (R had replaced it with `aliasOfRemovedSQL`), so it moved to `services/agent_identity_purge.go` unchanged.
+  - **Bootstrap:** staging's `001_bootstrap.sql` plus the blocks of 395, 400-404 and 405, byte-identical and in number order. No object is defined by two blocks.
+- **Fixes after the merges** (one commit each):
+  - Integrations use R's one `CloudConnector.RemovalState`: `connection.state` and the AWS connector view read `removing` until the archive commits, then `removed`. Purge is available in both states; a purged connector is hidden (404).
+  - `?state=ended` stops are history (R ends a removed integration's stops; V lists history states only).
+  - Only an agent whose every alias is an AWS source retires without an ask (V had counted only three source tables). R's removal test fixture gets a gone Agent Kit sighting so its pre-removal ask is still raised.
+  - Purge and removal share the owed Vault deletions:
+    - the purge destroys the account's ExternalIds plus every deletion the removal still owes (`integration_secret_deletion`) BEFORE its transaction;
+    - a Vault failure answers 502 `secret_delete_failed` and records what is still in the vault as owed, so the removal worker retries it;
+    - destroying a secret the removal already destroyed is fine;
+    - the purge deletes the connector's `integration_secret_deletion` rows, and the table has a registry rule.
+    - New test: `TestIntegrationPurgeVaultFailureStaysOwed`.
+  - B9 has a case for `integration_secret_deletion_connector_fkey` (395).
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_pm*` databases only, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`):
+  - Static: `go build ./...`, `go vet ./...` and `go vet -tags integration ./tests/...` are clean. Ratchet 72 (baseline 72), quarantine 0. IGA isolation passes.
+  - Bootstrap parity (`BASE_REF=fef18c51`, chain through 405): a == b == c == c2, 3836 objects, 0 schema and 0 data differences. Upgrade: staging fef18c51's bootstrap plus 395, 400, 401 and 405 (5 applied, 0 failed) equals a fresh bootstrap: 0 differences.
+  - `services` `TestIntegrationPurge*` (registry) pass.
+  - Integration (`secops_pm_par_c`, from the merged bootstrap) passes, 67 tests: `TestIntegrationRemoval*`, `TestPurgeViews*`, `TestIntegrationPurge*` (incl. `TestIntegrationPurgeDeletesEveryLastBit`), `TestA1*`, `TestA2*`, `TestAgentAsk*`, `TestCoverage*`, `TestAgentIdentity*`, `TestAgentHygiene*`, `TestAgentAlert*`, `TestAgentCases*`, `TestAgentContain*`, `TestContainW2*`, `TestL3Contain*`, `TestExposure*`, `TestApprovalsInbox*`, `TestL4*`, `TestC5Case*`.
+  - `tests/integration/onboarding` passes. `tests/igagraph -run TestB9` passes after the fix above.
+  - `tests/integration/flows` passes except `Test_Spire_PKIProvision_IsAdminOnlyAndOwnWorkspace`, which got 429 RATE_LIMITED in the full run (the admin limiter is per IP and shared by the suite). It passes alone. No file under middlewares, routes, internal/spire or flows changed since fef18c51.
+- **Open:** AS-230, AS-232, AS-234 residuals. Not rehearsed against a production dump; not run against live AWS.
+
+---
+
 ## 2026-12-14 — Integration removal closes everything (finishing f717864d)
 
 Branch `secops/purge-removal-workers` from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Migration 395 (block "purge-removal (395-399)" at the end of `001_bootstrap.sql`). AS-229 fixed, AS-230 open.
