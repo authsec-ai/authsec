@@ -55,6 +55,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -152,7 +153,13 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 	}
 	if secrets != nil {
 		for _, p := range paths {
-			if err := secrets.DeleteSecret(p); err != nil {
+			// Destroyed (every version and the metadata) when the client can;
+			// DeleteSecret alone is a soft delete on KV v2.
+			del := secrets.DeleteSecret
+			if d, ok := secrets.(vault.SecretDestroyer); ok {
+				del = d.DestroySecret
+			}
+			if err := del(p); err != nil {
 				log.Printf("[integration] purge of connector %s: deleting a Vault secret failed: %v", id, err)
 				return nil, govErr(http.StatusBadGateway, IntegrationCodeSecretDeleteFailed,
 					"A secret of the integration could not be deleted from the vault; nothing was purged. Try again.", nil)
