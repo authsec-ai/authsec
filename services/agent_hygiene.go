@@ -48,6 +48,9 @@ const (
 type AgentSweepResult struct {
 	Linked          int `json:"linked"`
 	DeletedAtSource int `json:"deleted_at_source"`
+	// RetiredByAWS are agents whose every source AWS ended (deleted in the
+	// account, or its integration removed), retired without an ask.
+	RetiredByAWS    int `json:"retired_by_aws"`
 	Reappeared      int `json:"reappeared"`
 	StaleOpened     int `json:"stale_opened"`
 	StaleResolved   int `json:"stale_resolved"`
@@ -104,6 +107,26 @@ func sweepDeletedAtSource(tx *gorm.DB, ws uuid.UUID, res *AgentSweepResult) erro
 	}
 	for _, g := range gone {
 		id := g.ID
+		// An AWS agent whose every source the account itself ended is no
+		// question for a person (DECISION PV-5): deleted in AWS while the
+		// integration is live, it retires as deleted_in_aws; its integration
+		// removed, as integration_removed. Either is recorded (governance
+		// log, the graph's lifecycle events) and asks no one.
+		if why, ok, err := agentEndedByAWS(tx, ws, id); err != nil {
+			return err
+		} else if ok {
+			if err := tx.Exec(`UPDATE agent SET state = 'retired', ended_reason = ?, ended_by = NULL, ended_at = now(),
+			        version = version + 1, updated_at = now() WHERE workspace_id = ? AND id = ? AND state = 'active'`,
+				why+": every source of the agent is gone from AWS.", ws, id).Error; err != nil {
+				return err
+			}
+			if err := appendGovEvent(tx, ws, GovEventAgentRetired, models.GovActorSystem, "agent_sweep", govEventRefs{},
+				map[string]any{"agent_id": id, "reason": why, "previous_state": AgentStateActive}); err != nil {
+				return err
+			}
+			res.RetiredByAWS++
+			continue
+		}
 		subject := map[string]any{"agent_name": g.DisplayName, "agent_kind": g.Kind}
 		if err := tx.Exec(`UPDATE agent SET state = 'deleted_at_source', ended_reason = 'Every source of the agent reports it gone.',
 		        ended_by = NULL, ended_at = now(), version = version + 1, updated_at = now()
@@ -398,6 +421,48 @@ const agentOfConnectorSQL = `COALESCE(
 	                     WHERE l.workspace_id = x.workspace_id AND l.iga_agent_id::text = x.source_id AND l.state <> 'rejected'
 	                       AND NOT COALESCE(d2.source = 'aws' AND d2.metadata->>'connector_id' = @conn, false))),
 	false)`
+
+// AgentEndedDeletedInAWS is the ended reason of an agent whose every
+// source was deleted in AWS while its integration was live (DECISION PV-5).
+const AgentEndedDeletedInAWS = "deleted_in_aws"
+
+// agentEndedByAWS says whether every source of agent id is an AWS source
+// that AWS ended: a graph workload retired by a scan (unsupported or
+// recreated: gone from a complete read) or by its integration's removal,
+// or an AWS mirror row observed gone or of a removed integration. why is
+// integration_removed when every source ended with the integration, else
+// deleted_in_aws. An agent with any other source (Kubernetes, Agent Kit,
+// an IGA agent) is left to the ask.
+func agentEndedByAWS(tx *gorm.DB, ws, id uuid.UUID) (string, bool, error) {
+	var r struct {
+		N         int64
+		AWSEnded  int64
+		ByRemoval int64
+	}
+	if err := tx.Raw(`SELECT count(*) AS n,
+	        count(*) FILTER (WHERE (x.source_table = 'iga_workload' AND w.provider = 'aws' AND w.lifecycle <> 'active')
+	                            OR (x.source_table = 'discovered_agents' AND d.source = 'aws'
+	                                AND (d.runtime_status = 'gone' OR rc.id IS NOT NULL))) AS aws_ended,
+	        count(*) FILTER (WHERE (x.source_table = 'iga_workload' AND w.provider = 'aws' AND w.lifecycle <> 'active'
+	                                AND w.retired_reason = ?)
+	                            OR (x.source_table = 'discovered_agents' AND d.source = 'aws' AND rc.id IS NOT NULL)) AS by_removal
+	      FROM agent_alias x
+	      LEFT JOIN iga_workload w ON x.source_table = 'iga_workload' AND w.workspace_id = x.workspace_id AND w.id::text = x.source_id
+	      LEFT JOIN discovered_agents d ON x.source_table = 'discovered_agents' AND d.workspace_id = x.workspace_id AND d.id::text = x.source_id
+	      LEFT JOIN cloud_connector rc ON rc.workspace_id = d.workspace_id AND rc.id::text = d.metadata->>'connector_id'
+	                                  AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL)
+	     WHERE x.workspace_id = ? AND x.agent_id = ? AND x.source_table IN ('iga_workload', 'discovered_agents', 'iga_agents')`,
+		models.RetiredIntegrationRemoved, ws, id).Scan(&r).Error; err != nil {
+		return "", false, err
+	}
+	if r.N == 0 || r.AWSEnded != r.N {
+		return "", false, nil
+	}
+	if r.ByRemoval == r.N {
+		return AgentEndedIntegrationRemoved, true, nil
+	}
+	return AgentEndedDeletedInAWS, true, nil
+}
 
 // RetiredAgent is an agent the removal of its only integration retired.
 type RetiredAgent struct {
