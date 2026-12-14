@@ -108,9 +108,10 @@ func Valid(id ID) bool {
 	return false
 }
 
-// Severities. No detection raises SeverityLow itself; a workspace's rules
-// may set it as a detection's severity (services' alert settings), and an
-// iac automation declaration lowers D3 to it (automation.go).
+// Severities. Only D4 raises SeverityLow itself (a logging change that keeps
+// management events, WeakensLogging); a workspace's rules may set it as a
+// detection's severity (services' alert settings), and an iac automation
+// declaration lowers D3 to it (automation.go).
 const (
 	SeverityHigh   = "high"
 	SeverityMedium = "medium"
@@ -652,11 +653,15 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		}
 		out = append(out, f)
 	}
-	// DECISION C4-3: AuthSec's own roles (discovery, enforcement,
-	// remediation) raise nothing and teach no baseline: they act on the
-	// workspace's instruction and are audited in AuthSec's own log.
+	// DECISION C4-3 as narrowed 2026-12-14 (OwnExpected): what AuthSec's own
+	// roles do by design raises nothing and teaches no baseline; anything
+	// else they do is evaluated like any principal's, its findings marked.
 	if x.AuthSecOwn {
-		return nil
+		if OwnExpected(e, x.AuthSecActuator) {
+			return nil
+		}
+		base := add
+		add = func(id ID, sev, detail string) { base(id, sev, OwnUnexpectedDetail+detail) }
 	}
 	learning := b.Learning(cfg, now)
 	at := e.EventTime.UTC()
@@ -863,13 +868,33 @@ func UnauthenticatedCognitoCredentials(e agentruntime.Event) bool {
 
 var loggingCalls = map[string]map[string]string{
 	"cloudtrail.amazonaws.com": {"StopLogging": SeverityHigh, "DeleteTrail": SeverityHigh, "PutEventSelectors": SeverityHigh,
-		"PutAdvancedEventSelectors": SeverityHigh, "UpdateTrail": SeverityHigh},
+		"PutAdvancedEventSelectors": SeverityHigh, "UpdateTrail": SeverityHigh,
+		// CloudTrail Lake: an event data store that stops ingesting or goes.
+		"StopEventDataStoreIngestion": SeverityHigh, "DeleteEventDataStore": SeverityHigh},
 	"bedrock.amazonaws.com": {"DeleteModelInvocationLoggingConfiguration": SeverityHigh},
 	"logs.amazonaws.com":    {"DeleteLogGroup": SeverityMedium},
 }
 
 // WeakensLogging is D4 with its severity.
+//
+// A configuration call (UpdateTrail, PutEventSelectors,
+// PutAdvancedEventSelectors) is judged by what its request sets
+// (agentruntime.FactLoggingEffect, parse_facts.go): a change that only
+// strengthens logging (log file validation on, multi-region on, a
+// CloudWatch Logs copy added) raises nothing; selectors that keep every
+// management event are low (a data-event selector may have been removed,
+// which the request alone cannot show); anything that narrows or redirects
+// logging, and any request the parser could not judge, keeps its severity.
 func WeakensLogging(e agentruntime.Event) (severity string, ok bool) {
 	sev, ok := loggingCalls[e.EventSource][e.EventName]
-	return sev, ok
+	if !ok {
+		return "", false
+	}
+	switch e.RequestFacts[agentruntime.FactLoggingEffect] {
+	case agentruntime.LoggingEffectStrengthens:
+		return "", false
+	case agentruntime.LoggingEffectKeepsManagement:
+		return SeverityLow, true
+	}
+	return sev, true
 }

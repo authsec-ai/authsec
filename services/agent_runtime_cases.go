@@ -421,6 +421,10 @@ type AgentCaseView struct {
 	// Impact is what closing the case leaves behind (L4; null when it
 	// could not be read, and in an export).
 	Impact *AgentCaseImpact `json:"impact"`
+	// Summary is what the case says, why it is likely harmless and what can
+	// be done now (agent_case_summary.go; GET /cases/:id only, never in an
+	// export).
+	Summary *AgentCaseSummary `json:"summary,omitempty"`
 }
 
 // agentCaseActor is who makes a change: the clustering ("system") or a user.
@@ -1110,6 +1114,7 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 		return nil, err
 	}
 	out.Impact = s.impactBestEffort(ctx, ws, id)
+	out.Summary = s.summaryBestEffort(ctx, ws, out)
 	return out, nil
 }
 
@@ -1794,13 +1799,14 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 
 // ClusterPending places ws's alerts that are not resolved and in no case
 // (alerts raised before 186, or left by the sink), oldest first. It returns
-// how many were placed.
+// how many were placed. A historical alert (activity before monitoring
+// started, migration 390) is context and never placed.
 func (s *AgentCaseService) ClusterPending(ctx context.Context, ws uuid.UUID) (int, error) {
 	n := 0
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
 		var ids []uuid.UUID
 		if err := tx.Raw(`SELECT a.id FROM agent_alert a
-		                   WHERE a.workspace_id = ? AND a.state <> 'resolved'
+		                   WHERE a.workspace_id = ? AND a.state <> 'resolved' AND NOT a.historical
 		                     AND NOT EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = a.workspace_id AND m.alert_id = a.id)
 		                   ORDER BY a.first_seen, a.created_at, a.id LIMIT ?`, ws, agentCaseClusterBatch).Scan(&ids).Error; err != nil {
 			return err
@@ -1843,7 +1849,7 @@ func (s *AgentCaseService) clusterAll(ctx context.Context) error {
 	var wss []uuid.UUID
 	// TENANT-EXEMPT: the cluster worker runs across workspaces (no request tenant) and lists workspace ids only; each workspace's alerts are placed in its own workspace_id-bound transaction under RLS.
 	if err := s.db.WithContext(ctx).Raw(`SELECT DISTINCT a.workspace_id FROM agent_alert a
-	                                     WHERE a.state <> 'resolved'
+	                                     WHERE a.state <> 'resolved' AND NOT a.historical
 	                                       AND NOT EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = a.workspace_id AND m.alert_id = a.id)
 	                                     LIMIT 200`).Scan(&wss).Error; err != nil {
 		return err

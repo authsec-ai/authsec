@@ -117,7 +117,7 @@ func decorateAccessKeys(tx *gorm.DB, ws uuid.UUID, rows []AccessKeySummary) erro
 			r.Accounts = pq.StringArray{}
 		}
 		if err := tx.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND access_key_ids @> ARRAY[?]::text[]
-		                    AND state IN ('open', 'reopened', 'acknowledged')`, ws, r.AccessKeyID).Scan(&r.OpenAlerts).Error; err != nil {
+		                    AND state IN ('open', 'reopened', 'acknowledged') AND NOT historical`, ws, r.AccessKeyID).Scan(&r.OpenAlerts).Error; err != nil {
 			return err
 		}
 		if r.Principal != "" {

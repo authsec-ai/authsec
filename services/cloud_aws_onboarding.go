@@ -79,6 +79,10 @@ var ErrExternalIDUnreadable = errors.New("AuthSec could not read the external ID
 // assume (ErrNotAssumable): this is "AWS never answered", a 504, not a 400.
 var ErrAWSProbeTimeout = errors.New("the AWS connection probe timed out before AWS answered")
 
+// ErrAWSInvalidHistory: the onboarding body's history is not a known mode
+// (caller input: 400).
+var ErrAWSInvalidHistory = errors.New("invalid history")
+
 // AWSOnboardingService owns the policy around connecting an AWS account:
 // validation, proving the connection, where the ExternalId is stored, and the
 // connector row. AWS itself is reached only through the Verifier.
@@ -204,6 +208,16 @@ type AWSOnboardInput struct {
 	ExternalID  string   `json:"external_id"`
 	Regions     []string `json:"regions"`
 	DisplayName string   `json:"display_name"`
+	// HistoryDays is how much past activity to import when AuthSec starts
+	// (or restarts) watching the account: 0 (none: start now), 1, 7, 30 or
+	// 90 (what CloudTrail keeps; the default). Imported activity builds
+	// baselines and raises historical alerts (context: no case, no Slack or
+	// SIEM). Ignored on a re-onboard of a connector that is still being
+	// watched (nothing restarts; AWSMonitoringNoticeFor says so).
+	HistoryDays *int `json:"history_days"`
+	// History is the earlier two-value form, still accepted: "import" is 90
+	// days, "none" is 0. A request naming both must agree.
+	History string `json:"history"`
 	// StackTemplateVersion is the template version the customer's stack
 	// itself reported (the registration custom resource's TemplateVersion
 	// property, Quick Create callback). Never bound from a request body.
@@ -244,6 +258,10 @@ func (s *AWSOnboardingService) Onboard(
 		return nil, false, err
 	}
 	regions, err := normalizeRegions(in.Regions)
+	if err != nil {
+		return nil, false, err
+	}
+	historyDays, err := ResolveAWSHistoryDays(in.HistoryDays, in.History)
 	if err != nil {
 		return nil, false, err
 	}
@@ -332,6 +350,7 @@ func (s *AWSOnboardingService) Onboard(
 	if in.StackTemplateVersion != nil {
 		attrs.TemplateVersionSource = models.AWSTemplateVersionFromStack
 	}
+	carryAWSMonitoringAttrs(&attrs, existing, roleARN, historyDays, now)
 	if err := connector.SetAWSAttrs(attrs); err != nil {
 		return nil, false, err
 	}
@@ -359,6 +378,126 @@ func (s *AWSOnboardingService) Onboard(
 		}
 	}
 	return stored, created, nil
+}
+
+// carryAWSMonitoringAttrs fills the attrs Onboard writes with what must
+// survive a re-onboard (the upsert replaces the whole attrs document):
+//   - RoleARNHistory: every discovery role the connector has used, so
+//     AuthSec's own earlier role is still recognised as its own after a
+//     reconnect onto a new role;
+//   - MonitoringSince, HistoryDays and HistoryFrom: kept while the connector
+//     is being watched (the choice in the request is then not applied);
+//     restarted (now, and the days asked for) for a new connector and for
+//     one that was removed or purged, whose activity since the removal is
+//     history.
+func carryAWSMonitoringAttrs(attrs *models.AWSConnectorAttrs, existing *models.CloudConnector, roleARN string, historyDays int, now time.Time) {
+	seen := map[string]bool{}
+	add := func(arn string) {
+		arn = strings.TrimSpace(arn)
+		if arn != "" && !seen[strings.ToLower(arn)] {
+			seen[strings.ToLower(arn)] = true
+			attrs.RoleARNHistory = append(attrs.RoleARNHistory, arn)
+		}
+	}
+	restart := true
+	if existing != nil {
+		prev := existing.AWSAttrs()
+		for _, a := range prev.RoleARNHistory {
+			add(a)
+		}
+		add(prev.RoleARN)
+		watched := existing.RevokedAt == nil && existing.PurgedAt == nil && existing.Status != models.CloudConnectorRevoked
+		if watched {
+			restart = false
+			attrs.MonitoringSince, attrs.HistoryDays, attrs.HistoryFrom = prev.MonitoringSince, prev.HistoryDays, prev.HistoryFrom
+		}
+	}
+	add(roleARN)
+	sort.Strings(attrs.RoleARNHistory)
+	if restart {
+		// Microseconds: what verified_at keeps once Postgres has it, so the
+		// notice can tell a restart by the two being equal.
+		t := now.UTC().Truncate(time.Microsecond)
+		from := t.Add(-time.Duration(historyDays) * 24 * time.Hour)
+		days := historyDays
+		attrs.MonitoringSince, attrs.HistoryDays, attrs.HistoryFrom = &t, &days, &from
+	}
+}
+
+// ResolveAWSHistoryDays is the history choice of an onboarding request:
+// history_days when given (one of models.AWSHistoryDayChoices), else the
+// legacy history string ("import" is 90 days, "none" 0), else the default
+// (90). A request naming both must agree. A bad value is
+// ErrAWSInvalidHistory (caller input: 400).
+func ResolveAWSHistoryDays(days *int, legacy string) (int, error) {
+	legacy = strings.ToLower(strings.TrimSpace(legacy))
+	fromLegacy := -1
+	switch legacy {
+	case "":
+	case "import":
+		fromLegacy = models.AWSHistoryDaysDefault
+	case "none":
+		fromLegacy = 0
+	default:
+		return 0, fmt.Errorf(`%w: history must be "import" or "none" (or use history_days)`, ErrAWSInvalidHistory)
+	}
+	switch {
+	case days != nil && !models.ValidAWSHistoryDays(*days):
+		return 0, fmt.Errorf("%w: history_days must be 0, 1, 7, 30 or 90", ErrAWSInvalidHistory)
+	case days != nil && fromLegacy >= 0 && *days != fromLegacy:
+		return 0, fmt.Errorf("%w: history and history_days disagree; send history_days only", ErrAWSInvalidHistory)
+	case days != nil:
+		return *days, nil
+	case fromLegacy >= 0:
+		return fromLegacy, nil
+	}
+	return models.AWSHistoryDaysDefault, nil
+}
+
+// AWSMonitoringNotice is what onboarding tells the console about history:
+// whether this call (re)started monitoring, from when, and from when the
+// CloudTrail reads take past activity.
+type AWSMonitoringNotice struct {
+	Restarted       bool       `json:"restarted"`
+	Reconnected     bool       `json:"reconnected"`
+	MonitoringSince *time.Time `json:"monitoring_since"`
+	HistoryDays     *int       `json:"history_days"`
+	HistoryFrom     *time.Time `json:"history_from"`
+	Message         string     `json:"message"`
+}
+
+// AWSMonitoringNoticeFor reads the notice off a connector Onboard just
+// recorded: Onboard stamps verified_at and, on a (re)start, monitoring_since
+// with the same instant. Nil when the connector has no recorded monitoring
+// start (connected before it was recorded and never removed since).
+func AWSMonitoringNoticeFor(c *models.CloudConnector, created bool) *AWSMonitoringNotice {
+	if c == nil {
+		return nil
+	}
+	a := c.AWSAttrs()
+	if a.MonitoringSince == nil || c.VerifiedAt == nil {
+		return nil
+	}
+	n := &AWSMonitoringNotice{Reconnected: !created, MonitoringSince: a.MonitoringSince, HistoryDays: a.HistoryDays,
+		HistoryFrom: a.HistoryFrom}
+	if d := a.MonitoringSince.Sub(c.VerifiedAt.UTC()); d > time.Millisecond || d < -time.Millisecond {
+		n.Reconnected = false
+		n.Message = "Monitoring continues from " + a.MonitoringSince.UTC().Format(time.RFC3339) + ". The choice of past " +
+			"activity applies only when monitoring starts: to choose again, remove the integration and connect it again."
+		return n
+	}
+	n.Restarted = true
+	if a.HistoryDays == nil || *a.HistoryDays == 0 {
+		n.Message = "Monitoring starts now. Earlier CloudTrail activity is not read."
+	} else {
+		n.Message = fmt.Sprintf("The first scan imports up to %d day(s) of past CloudTrail activity as history: it builds "+
+			"baselines and inventory evidence, and an alert on activity before now is marked historical (no case, no Slack "+
+			"or SIEM). Only activity after you connect opens incidents.", *a.HistoryDays)
+	}
+	if !created {
+		n.Message = "This account was connected before and was removed. Monitoring restarts now. " + n.Message
+	}
+	return n
 }
 
 // VerifyConnector re-proves an existing connection and records the verdict on

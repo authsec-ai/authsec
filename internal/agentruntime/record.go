@@ -65,6 +65,11 @@ type EvidenceRecord struct {
 	Facts              map[string]string `json:"facts,omitempty"`
 	Resources          []string          `json:"resources,omitempty"`
 	Provenance         Provenance        `json:"provenance"`
+
+	// FromConsole: the call was signed with an AWS console sign-in's
+	// credentials (userIdentity.sessionCredentialFromConsole): a person.
+	// Absent (false) on records written before it was kept.
+	FromConsole bool `json:"from_console,omitempty"`
 }
 
 // recordFacts is the allowlist of fact keys a record keeps.
@@ -76,7 +81,7 @@ var recordFacts = map[string]bool{
 	FactClientID: true, FactIdentityPoolID: true, FactCognitoIdentityID: true, FactCognitoLogins: true,
 	FactCognitoLoginPools: true,
 	FactTargetAccount:     true, FactRoleSessionName: true, FactPassedRole: true, FactInstanceProfile: true,
-	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true,
+	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true, FactLoggingEffect: true,
 	// Collectors' facts (Azure, Kubernetes).
 	FactNamespace: true, FactImpersonatedUser: true, FactCorrelationID: true, FactAppID: true,
 }
@@ -119,7 +124,7 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 		PrincipalType: clipRecord(e.PrincipalType), PrincipalARN: clipRecord(RedactPrincipalARN(e.PrincipalARN)),
 		PrincipalAccountID: clipRecord(e.PrincipalAccountID), AccessKeyID: clipRecord(RedactMarkers(e.AccessKeyID)),
 		SessionIssuer: clipRecord(RedactMarkers(e.SessionIssuerARN)), SessionName: clipRecord(RedactFree(e.SessionName)),
-		InvokedBy: clipRecord(RedactMarkers(e.InvokedBy)), SourceIP: clipRecord(RedactFree(e.SourceIP)),
+		InvokedBy: clipRecord(RedactMarkers(e.InvokedBy)), FromConsole: e.FromConsole, SourceIP: clipRecord(RedactFree(e.SourceIP)),
 		UserAgent: clipRecord(RedactFree(e.UserAgent)), AccountID: clipRecord(e.AccountID), Region: clipRecord(e.Region),
 		Provenance: Provenance{Producer: producer, ReceivedAt: receivedAt.UTC().Format(time.RFC3339Nano),
 			SkewMS: receivedAt.Sub(at).Milliseconds()},

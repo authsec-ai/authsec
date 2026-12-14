@@ -67,7 +67,7 @@ func TestN1LateArrivalSweepAndCitedEvidence(t *testing.T) {
 	if !ok {
 		t.Fatalf("the late, earlier refusal did not complete R-REFUSED-SWEEP; alerts %v", c4KeysOf(alerts))
 	}
-	if !strings.Contains(sw.Title, "attempted and refused") || sw.EvidenceResult != "attempted" {
+	if !strings.Contains(sw.Title, " was refused ") || sw.EvidenceResult != "attempted" {
 		t.Errorf("sweep title %q result %q", sw.Title, sw.EvidenceResult)
 	}
 	var want, got []string

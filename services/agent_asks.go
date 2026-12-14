@@ -357,50 +357,50 @@ type AgentAskSummary struct {
 }
 
 type agentAskRow struct {
-	ID                     uuid.UUID      `gorm:"column:id"`
-	WorkspaceID            uuid.UUID      `gorm:"column:workspace_id"`
-	AboutKind              string         `gorm:"column:about_kind"`
-	AboutID                string         `gorm:"column:about_id"`
-	AgentID                *uuid.UUID     `gorm:"column:agent_id"`
-	CaseID                 *uuid.UUID     `gorm:"column:case_id"`
-	Question               string         `gorm:"column:question"`
-	Choices                string         `gorm:"column:choices"`
-	Severity               string         `gorm:"column:severity"`
-	Tier                   int            `gorm:"column:tier"`
-	Role                   string         `gorm:"column:role"`
-	DeciderGroupID         *uuid.UUID     `gorm:"column:decider_group_id"`
-	DeciderUserID          *uuid.UUID     `gorm:"column:decider_user_id"`
-	Deciders               string         `gorm:"column:deciders"`
-	ResolvedVia            string         `gorm:"column:resolved_via"`
-	Path                   string         `gorm:"column:path"`
-	Step                   int            `gorm:"column:step"`
-	ExcludedUserIDs        string         `gorm:"column:excluded_user_ids"`
-	RequesterUserID        *uuid.UUID     `gorm:"column:requester_user_id"`
-	DueAt                  time.Time      `gorm:"column:due_at"`
-	DueSource              string         `gorm:"column:due_source"`
-	ExternalDeadlineAt     *time.Time     `gorm:"column:external_deadline_at"`
-	ExternalDeadlineSource string         `gorm:"column:external_deadline_source"`
-	HoursPerStep           int            `gorm:"column:hours_per_step"`
-	State                  string         `gorm:"column:state"`
-	Overdue                bool           `gorm:"column:overdue"`
-	OverdueAt              *time.Time     `gorm:"column:overdue_at"`
-	PendingChoice          *string        `gorm:"column:pending_choice"`
-	PendingBy              *uuid.UUID     `gorm:"column:pending_by"`
-	PendingAt              *time.Time     `gorm:"column:pending_at"`
-	AnswerChoice           *string        `gorm:"column:answer_choice"`
-	AnsweredBy             *uuid.UUID     `gorm:"column:answered_by"`
-	AnsweredAt             *time.Time     `gorm:"column:answered_at"`
-	AnswerChannel          *string        `gorm:"column:answer_channel"`
-	AnswerNote             string         `gorm:"column:answer_note"`
-	WithdrawnBy            *uuid.UUID     `gorm:"column:withdrawn_by"`
-	WithdrawnAt            *time.Time     `gorm:"column:withdrawn_at"`
-	WithdrawReason         string         `gorm:"column:withdraw_reason"`
-	CreatedByKind          string         `gorm:"column:created_by_kind"`
-	CreatedBy              *uuid.UUID     `gorm:"column:created_by"`
-	DedupeKey              *string        `gorm:"column:dedupe_key"`
-	Context                string         `gorm:"column:context"`
-	CreatedAt              time.Time      `gorm:"column:created_at"`
-	UpdatedAt              time.Time      `gorm:"column:updated_at"`
+	ID                     uuid.UUID  `gorm:"column:id"`
+	WorkspaceID            uuid.UUID  `gorm:"column:workspace_id"`
+	AboutKind              string     `gorm:"column:about_kind"`
+	AboutID                string     `gorm:"column:about_id"`
+	AgentID                *uuid.UUID `gorm:"column:agent_id"`
+	CaseID                 *uuid.UUID `gorm:"column:case_id"`
+	Question               string     `gorm:"column:question"`
+	Choices                string     `gorm:"column:choices"`
+	Severity               string     `gorm:"column:severity"`
+	Tier                   int        `gorm:"column:tier"`
+	Role                   string     `gorm:"column:role"`
+	DeciderGroupID         *uuid.UUID `gorm:"column:decider_group_id"`
+	DeciderUserID          *uuid.UUID `gorm:"column:decider_user_id"`
+	Deciders               string     `gorm:"column:deciders"`
+	ResolvedVia            string     `gorm:"column:resolved_via"`
+	Path                   string     `gorm:"column:path"`
+	Step                   int        `gorm:"column:step"`
+	ExcludedUserIDs        string     `gorm:"column:excluded_user_ids"`
+	RequesterUserID        *uuid.UUID `gorm:"column:requester_user_id"`
+	DueAt                  time.Time  `gorm:"column:due_at"`
+	DueSource              string     `gorm:"column:due_source"`
+	ExternalDeadlineAt     *time.Time `gorm:"column:external_deadline_at"`
+	ExternalDeadlineSource string     `gorm:"column:external_deadline_source"`
+	HoursPerStep           int        `gorm:"column:hours_per_step"`
+	State                  string     `gorm:"column:state"`
+	Overdue                bool       `gorm:"column:overdue"`
+	OverdueAt              *time.Time `gorm:"column:overdue_at"`
+	PendingChoice          *string    `gorm:"column:pending_choice"`
+	PendingBy              *uuid.UUID `gorm:"column:pending_by"`
+	PendingAt              *time.Time `gorm:"column:pending_at"`
+	AnswerChoice           *string    `gorm:"column:answer_choice"`
+	AnsweredBy             *uuid.UUID `gorm:"column:answered_by"`
+	AnsweredAt             *time.Time `gorm:"column:answered_at"`
+	AnswerChannel          *string    `gorm:"column:answer_channel"`
+	AnswerNote             string     `gorm:"column:answer_note"`
+	WithdrawnBy            *uuid.UUID `gorm:"column:withdrawn_by"`
+	WithdrawnAt            *time.Time `gorm:"column:withdrawn_at"`
+	WithdrawReason         string     `gorm:"column:withdraw_reason"`
+	CreatedByKind          string     `gorm:"column:created_by_kind"`
+	CreatedBy              *uuid.UUID `gorm:"column:created_by"`
+	DedupeKey              *string    `gorm:"column:dedupe_key"`
+	Context                string     `gorm:"column:context"`
+	CreatedAt              time.Time  `gorm:"column:created_at"`
+	UpdatedAt              time.Time  `gorm:"column:updated_at"`
 }
 
 const agentAskCols = `id, workspace_id, about_kind, about_id, agent_id, case_id, question, choices::text AS choices, severity, tier,
@@ -1966,4 +1966,35 @@ func (s *AgentAskService) EscalateDue(ctx context.Context) (int, error) {
 		}
 	}
 	return n, first
+}
+
+// closeAgentAsksOfReasonTx withdraws, as the system, every live ask about the
+// agent raised for reason (agent.ask_needed, dedupe key agent:<id>:<reason>;
+// a reason whose ask key carries no subject, as deleted_at_source)
+// with why as the recorded reason, and returns how many it closed. Without
+// the asks schema it closes none.
+func closeAgentAsksOfReasonTx(tx *gorm.DB, ws, agentID uuid.UUID, reason, why string, now time.Time) (int, error) {
+	if ok, _ := agentAsksGate.status(tx); !ok {
+		return 0, nil
+	}
+	var ids []uuid.UUID
+	if err := tx.Raw(`SELECT id FROM agent_ask WHERE workspace_id = ? AND dedupe_key = ? AND state IN ('open', 'pending_step_up')`,
+		ws, "agent:"+agentID.String()+":"+reason).Scan(&ids).Error; err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		row, err := readAgentAsk(tx, ws, id, true)
+		if err != nil {
+			return n, err
+		}
+		if !row.live() {
+			continue
+		}
+		if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, nil, clipText(why, AskMaxReason), now); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }

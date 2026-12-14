@@ -3,18 +3,14 @@ package services
 import (
 	"encoding/json"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/gorm"
-
-	"github.com/authsec-ai/authsec/internal/agentruntime"
-	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
 
-// What an alert cites and how its title states it (PR #114 review §2, N1).
+// What an alert cites (PR #114 review §2, N1); its title: agent_alert_title.go.
 //
 // DECISION N1-3: an alert cites every event that made its rule fire
 // (detect.Finding.Cites, at most detect.MaxCites): the event under evaluation
@@ -109,31 +105,4 @@ func appendAgentAlertEvidenceRefs(raw json.RawMessage, refs []AgentAlertEventRef
 		have = append(have[:agentAlertEvidenceHead:agentAlertEvidenceHead], have[len(have)-agentAlertEvidenceTail:]...)
 	}
 	return json.Marshal(have)
-}
-
-// agentAlertClaimTitle is agentAlertTitle with the rule named by what the
-// cited call shows (detect.ClaimName, DECISION N1-6).
-func agentAlertClaimTitle(subj agentruntime.Subject, d detect.ID, e agentruntime.Event) string {
-	t := agentAlertTitle(subj, d, e)
-	if c, plain := detect.ClaimName(d, e), detect.Name(d); c != plain && strings.HasPrefix(t, plain) {
-		t = truncate(c+strings.TrimPrefix(t, plain), 300)
-	}
-	return t
-}
-
-// agentAlertClaimSucceeded gives an alert titled by an attempt its plain rule
-// name once a call that succeeded extends it (the claim is then true).
-func agentAlertClaimSucceeded(tx *gorm.DB, ws, id uuid.UUID, h agentAlertHit) error {
-	if agentEvidenceResult(h.e) != "succeeded" {
-		return nil
-	}
-	plain := detect.Name(h.f.Detection)
-	for _, q := range detect.AttemptNames(h.f.Detection) {
-		if err := tx.Exec(`UPDATE agent_alert SET title = left(? || substr(title, ?), 300)
-		                    WHERE workspace_id = ? AND id = ? AND starts_with(title, ?)`,
-			plain, len(q)+1, ws, id, q).Error; err != nil {
-			return err
-		}
-	}
-	return nil
 }

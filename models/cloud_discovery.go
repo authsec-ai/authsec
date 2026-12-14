@@ -823,6 +823,53 @@ type AWSConnectorAttrs struct {
 	// is "not verified", never "current": read the version through
 	// StackReportedTemplateVersion wherever a decision rests on it.
 	TemplateVersionSource string `json:"template_version_source,omitempty"`
+
+	// RoleARNHistory is every discovery role ARN this connector has used,
+	// RoleARN included, carried over every re-onboard (sorted, unique). It is
+	// how detections still recognise AuthSec's own earlier role after a
+	// reconnect moved to a new one (its activity is still in CloudTrail).
+	RoleARNHistory []string `json:"role_arn_history,omitempty"`
+
+	// MonitoringSince is when AuthSec started watching the account: the first
+	// onboard, and again each time a removed (or purged) connector is
+	// reconnected. Activity before it is history: an alert on it is marked
+	// historical (context, never a fresh incident). Absent on connectors
+	// onboarded before it existed (long past their first read): nothing of
+	// theirs is history until they are reconnected.
+	MonitoringSince *time.Time `json:"monitoring_since,omitempty"`
+
+	// HistoryDays is the past activity the operator chose to import when
+	// monitoring (re)started: one of AWSHistoryDayChoices (0: none). Set with
+	// MonitoringSince and kept with it while the connector is watched; a
+	// re-onboard of a watched connector does not change it (its CloudTrail
+	// cursor is already past MonitoringSince, so a longer choice could not
+	// take effect without rewriting what was read). Remove and reconnect to
+	// choose again.
+	HistoryDays *int `json:"history_days,omitempty"`
+
+	// HistoryFrom is MonitoringSince less HistoryDays: the earliest event any
+	// CloudTrail read of this connector takes (the floor). Events between it
+	// and MonitoringSince are imported as history: they build baselines and
+	// raise historical alerts. Nothing before it is read.
+	HistoryFrom *time.Time `json:"history_from,omitempty"`
+}
+
+// AWSHistoryDayChoices are the legal HistoryDays: none, a day, a week, 30
+// days, or the 90 days CloudTrail's event history keeps.
+var AWSHistoryDayChoices = []int{0, 1, 7, 30, 90}
+
+// AWSHistoryDaysDefault is the choice when a request names none: the 90 days
+// (the behaviour before the choice existed).
+const AWSHistoryDaysDefault = 90
+
+// ValidAWSHistoryDays reports whether d is one of AWSHistoryDayChoices.
+func ValidAWSHistoryDays(d int) bool {
+	for _, c := range AWSHistoryDayChoices {
+		if c == d {
+			return true
+		}
+	}
+	return false
 }
 
 // AWSTemplateVersionFromStack is the TemplateVersionSource of a version the

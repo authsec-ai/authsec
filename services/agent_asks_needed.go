@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -18,7 +19,8 @@ import (
 func askNeededSpec(reason string, subject map[string]any) (question string, choices []AskChoice, severity, key string) {
 	switch reason {
 	case AskReasonDeletedAtSource:
-		return "Every source of this agent reports it gone. Retire it, say where it went, or keep it if it will come back.",
+		return fmt.Sprintf("Every source of agent %s reports it gone. Retire it, say where it went, or keep it if it will come back.",
+				askAgentNamed(subject)),
 			[]AskChoice{{ID: "retire", Label: "Retire it"}, {ID: "transferred", Label: "It moved elsewhere"},
 				{ID: "keep", Label: "Keep it: it will come back"}}, "low", ""
 	case AskReasonDeciderLeft:
@@ -49,4 +51,20 @@ func raiseAgentAskNeeded(tx *gorm.DB, ws, agentID uuid.UUID, reason string, subj
 	raiseSystemAskTx(tx, ws, AskInput{AboutKind: AskAboutAgent, AboutID: agentID.String(), AgentID: &a, Question: q,
 		Choices: choices, Severity: sev, ExcludeUserIDs: exclude, Context: ctx,
 		DedupeKey: "agent:" + agentID.String() + ":" + reason + key})
+}
+
+// askAgentNamed is how a question names the agent: its display name and
+// kind when the subject carries them ("\"support-bot\" (cloud_workload)"),
+// else "this agent" (asks raised before the name was recorded).
+func askAgentNamed(subject map[string]any) string {
+	name, _ := subject["agent_name"].(string)
+	kind, _ := subject["agent_kind"].(string)
+	name, kind = clipText(strings.TrimSpace(name), 200), strings.TrimSpace(kind)
+	switch {
+	case name != "" && kind != "" && kind != "unknown":
+		return fmt.Sprintf("%q (%s)", name, kind)
+	case name != "":
+		return fmt.Sprintf("%q", name)
+	}
+	return "this agent"
 }

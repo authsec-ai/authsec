@@ -123,14 +123,18 @@ type AWSAgentView struct {
 	// Kind is the runtime kind (bedrock_agent, bedrock_agentcore_runtime,
 	// lambda_function, ecs_task_definition, ec2_instance), or the identity
 	// kind (iam_role, iam_user) when nothing collected runs as it.
-	Kind        string    `json:"kind"`
-	Label       string    `json:"label"`
-	Name        string    `json:"name"`
-	NativeID    string    `json:"native_id"`
-	Status      string    `json:"status"`
-	ConnectorID uuid.UUID `json:"connector_id"`
-	Account     string    `json:"account"`
-	Region      string    `json:"region"`
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	// LabelAssessment is why the identity's AI label is what it is
+	// (confidence, reasons, the analyst's override); nil when the row has no
+	// AI evidence.
+	LabelAssessment *AILabelAssessment `json:"label_assessment,omitempty"`
+	Name            string             `json:"name"`
+	NativeID        string             `json:"native_id"`
+	Status          string             `json:"status"`
+	ConnectorID     uuid.UUID          `json:"connector_id"`
+	Account         string             `json:"account"`
+	Region          string             `json:"region"`
 
 	ExecutionRole *AWSAgentIdentityRef `json:"execution_role"`
 	Keys          []AWSAgentKey        `json:"keys"`
@@ -813,7 +817,7 @@ func (inv *awsInventory) loadAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) 
 		return err
 	}
 	if err := tx.Raw(`SELECT id, identity_id, workload_ids FROM agent_alert
-	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved'`, ws, ids).Scan(&inv.alerts).Error; err != nil {
+	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved' AND NOT historical`, ws, ids).Scan(&inv.alerts).Error; err != nil {
 		return fmt.Errorf("read alerts: %w", err)
 	}
 	alertIDs := make([]uuid.UUID, 0, len(inv.alerts))
@@ -976,6 +980,8 @@ func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, regio
 func (inv *awsInventory) identityRow(ai *AIWorkload) *AWSAgentView {
 	v := inv.newRow(ai.Identity.Kind, ai.Identity.Name, ai.Identity.ARN, ai.Identity.ConnectorID, "")
 	v.ID, v.IDKind, v.Label = ai.Identity.ID, AWSAgentIDIdentity, ai.Label
+	assessment := ai.Assessment
+	v.LabelAssessment = &assessment
 	id := ai.Identity.ID
 	v.identityID = &id
 	v.SharedRole = ai.SharedRole
@@ -1022,6 +1028,8 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 		v.Label = agentruntime.LabelAgent
 	case ai != nil:
 		v.Label = ai.Label
+		assessment := ai.Assessment
+		v.LabelAssessment = &assessment
 	case v.Suggestion != nil && v.Suggestion.State == SuggestionPending:
 		v.Label = agentruntime.LabelSuggestedAgent
 	default:

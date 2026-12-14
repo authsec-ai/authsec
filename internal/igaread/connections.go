@@ -153,6 +153,19 @@ type Connection struct {
 	// Capabilities is what the provider can do, whoever asks. Authorisation is
 	// the server's, per route.
 	Capabilities ConnectionCapabilities `json:"capabilities"`
+	// Monitoring is when AuthSec started watching an AWS account and the
+	// past activity the operator chose to import (attrs.monitoring_since,
+	// history_days, history_from). Absent for other providers and for an AWS
+	// connector connected before the start was recorded.
+	Monitoring *ConnectionMonitoring `json:"monitoring,omitempty"`
+}
+
+// ConnectionMonitoring is an AWS connection's monitoring start. HistoryDays
+// 0 is "no history imported"; HistoryFrom is the earliest event read.
+type ConnectionMonitoring struct {
+	Since       any  `json:"since"`
+	HistoryDays *int `json:"history_days"`
+	HistoryFrom any  `json:"history_from"`
 }
 
 // ConnectionCondition is "can AuthSec reach it".
@@ -413,6 +426,10 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			conn.Graph = connAWSGraph(c, run, pubOf[c.ID])
 			conn.Discovery = connAWSDiscovery(run, cov)
 			conn.Connection.RemovedAt, conn.Connection.PurgedAt = TS(c.RevokedAt), TS(c.PurgedAt)
+			if attrs.MonitoringSince != nil {
+				conn.Monitoring = &ConnectionMonitoring{Since: TS(attrs.MonitoringSince), HistoryDays: attrs.HistoryDays,
+					HistoryFrom: TS(attrs.HistoryFrom)}
+			}
 			if l := lost[c.ID]; l != nil && c.Status != models.CloudConnectorRevoked {
 				reason := l.Reason
 				conn.Connection.State, conn.Connection.ReasonCode = connLost, &reason

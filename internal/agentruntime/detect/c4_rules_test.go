@@ -70,8 +70,14 @@ func TestC4AIOnlyRulesAndEveryPrincipal(t *testing.T) {
 	if fs := crun(settled(), EvalContext{}, key); !chas(fs, D2) {
 		t.Error("D2 must run for every principal")
 	}
-	if fs := crun(settled(), EvalContext{AuthSecOwn: true}, key, cev("iam.amazonaws.com", "AttachRolePolicy", c4Now)); len(fs) != 0 {
+	// The roles AuthSec writes with (remediation rotates keys, enforcement
+	// attaches policies) raise nothing for their writes (OwnExpected); a
+	// read-only own role doing the same is outside its design and alerts.
+	if fs := crun(settled(), EvalContext{AuthSecOwn: true, AuthSecActuator: true}, key, cev("iam.amazonaws.com", "AttachRolePolicy", c4Now)); len(fs) != 0 {
 		t.Errorf("AuthSec's own role raised %v", fs)
+	}
+	if fs := crun(settled(), EvalContext{AuthSecOwn: true}, key); !chas(fs, D2) || !strings.HasPrefix(fs[0].Detail, OwnUnexpectedDetail) {
+		t.Errorf("a read-only own role creating a key: %v", fs)
 	}
 }
 

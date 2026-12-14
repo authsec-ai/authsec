@@ -85,6 +85,12 @@ type TrailWindowRequest struct {
 	Stream string
 	// Since is the previous successful read's read_to; zero for a first read.
 	Since time.Time
+	// Floor, when set, is the earliest time the read claims: the window
+	// starts no earlier (the connector's history_from: a connector whose
+	// operator chose to import no past activity starts at its monitoring
+	// start, not 90 days back). Since is unchanged, so the cursor still
+	// moves from it.
+	Floor time.Time
 }
 
 // TrailRecord is one event as both shapes its readers use: the legacy
@@ -197,6 +203,10 @@ func (r *CloudTrailReader) ReadWindow(ctx context.Context, req TrailWindowReques
 		if read.WindowFrom.Before(limit) {
 			read.WindowFrom = limit
 		}
+	}
+	if floor := req.Floor.UTC().Truncate(time.Second); !req.Floor.IsZero() && floor.After(read.WindowFrom) {
+		// Deliberately not read: not a gap, so not partial.
+		read.WindowFrom, read.Lapsed = floor, false
 	}
 	read.ReadTo = now.Add(-TrailIngestDelay).Truncate(time.Second)
 	if read.ReadTo.Before(read.WindowFrom) {

@@ -79,9 +79,16 @@ var govActions = map[string]GovAction{
 	// Agent runtime: suggested agents, containment.
 	"agent_runtime.suggestion.confirm": gt1,
 	"agent_runtime.suggestion.dismiss": gt1,
-	"agent_containment.preview":        gt0, // a read with a body
-	"agent_containment.create":         gt1,
-	GovActionContainIdentity:           gt2, // stops every workload on the role and revokes its sessions
+	// An analyst's AI-label correction (migration 390): "AI workload" (and
+	// removing "not an AI workload") tightens, tier 1 at once; "not an AI
+	// workload" (and removing or shortening "AI workload") hides the
+	// AI-only detections: tier 3, a second person, no break-glass
+	// (agent_label_override.go).
+	"agent_runtime.label_override.set":   gt13,
+	"agent_runtime.label_override.clear": gt13,
+	"agent_containment.preview":          gt0, // a read with a body
+	"agent_containment.create":           gt1,
+	GovActionContainIdentity:             gt2, // stops every workload on the role and revokes its sessions
 	// DECISION (W5): releasing a containment is tier 1 as today. Releasing a
 	// case's hold on a stop is tier 3 and is W2's (agent_containment_hold).
 	"agent_containment.release": gt1,
@@ -274,11 +281,13 @@ const (
 // govRouteActions maps "METHOD fullpath" (gin's route path) of every write
 // route of the tiered surfaces to its action.
 var govRouteActions = map[string]string{
-	"POST " + arV1 + "/suggestions/:id/confirm":  "agent_runtime.suggestion.confirm",
-	"POST " + arV1 + "/suggestions/:id/dismiss":  "agent_runtime.suggestion.dismiss",
-	"POST " + arV1 + "/containments/preview":     "agent_containment.preview",
-	"POST " + arV1 + "/containments":             "agent_containment.create",
-	"POST " + arV1 + "/containments/:id/release": "agent_containment.release",
+	"POST " + arV1 + "/suggestions/:id/confirm":           "agent_runtime.suggestion.confirm",
+	"POST " + arV1 + "/suggestions/:id/dismiss":           "agent_runtime.suggestion.dismiss",
+	"PUT " + arV1 + "/ai-workloads/:id/label-override":    "agent_runtime.label_override.set",
+	"DELETE " + arV1 + "/ai-workloads/:id/label-override": "agent_runtime.label_override.clear",
+	"POST " + arV1 + "/containments/preview":              "agent_containment.preview",
+	"POST " + arV1 + "/containments":                      "agent_containment.create",
+	"POST " + arV1 + "/containments/:id/release":          "agent_containment.release",
 
 	"POST " + arV1 + "/alerts/:id/acknowledge":              "agent_alert.acknowledge",
 	"POST " + arV1 + "/alerts/:id/resolve":                  "agent_alert.resolve",

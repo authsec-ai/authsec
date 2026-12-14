@@ -64,7 +64,7 @@ func TestF2KeyNewPlaceFiresWhenEveryCallIsRefused(t *testing.T) {
 	if !ok {
 		t.Fatalf("an all-refused leaked key raised no R-KEY-NEW-PLACE; alerts %v", c4KeysOf(c4Alerts(t, db, a.g.ws)))
 	}
-	if al.EvidenceResult != "attempted" || !strings.Contains(strings.ToLower(al.Title), "attempted") || al.AccessKeyID != c4LeakedKey ||
+	if al.EvidenceResult != "attempted" || !strings.Contains(al.Title, " was refused ") || al.AccessKeyID != c4LeakedKey ||
 		al.SourceIP != attackerIP || al.EventCount != 1 || al.Severity != "medium" {
 		t.Fatalf("attempted, once, with the key and place: %+v", al)
 	}
@@ -83,7 +83,7 @@ func TestF2KeyNewPlaceFiresWhenEveryCallIsRefused(t *testing.T) {
 	if code, body := c4Post(t, c4Engine(db), a.secret, c4Envelope(ok1)); code != http.StatusAccepted {
 		t.Fatalf("stream ingest: %d %s", code, body)
 	}
-	if al = c4Alerts(t, db, a.g.ws)["R-KEY-NEW-PLACE"]; al.EvidenceResult != "succeeded" || strings.Contains(al.Title, "attempted") {
+	if al = c4Alerts(t, db, a.g.ws)["R-KEY-NEW-PLACE"]; al.EvidenceResult != "succeeded" || strings.Contains(al.Title, " was refused ") {
 		t.Fatalf("a success from the attempted place: %+v", al)
 	}
 	if n := evCount(t, db, `SELECT count(*) FROM agent_alert WHERE workspace_id = ?`, b.g.ws); n != 0 {

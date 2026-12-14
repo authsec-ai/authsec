@@ -157,7 +157,7 @@ func socTimeToFirstAction(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWind
 	var secs []nullableSecs
 	if err := tx.Raw(`SELECT EXTRACT(EPOCH FROM (LEAST(`+ack+`, `+res+`, `+assign+`, `+contain+`) - a.created_at))::float8 AS secs
 	                    FROM agent_alert a
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func socTimeToContain(tx *gorm.DB, ws uuid.UUID, w MetricWindow, m *MetricResult
 	                          WHERE c.workspace_id = a.workspace_id AND c.identity_id = a.identity_id
 	                            AND c.contained_at IS NOT NULL AND c.created_at >= a.created_at
 	                            AND `+coveringLevelSQL+`) cov ON true
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -252,7 +252,7 @@ func socTimeToResolve(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, 
 	}
 	var secs []nullableSecs
 	if err := tx.Raw(`SELECT EXTRACT(EPOCH FROM (`+res+` - a.created_at))::float8 AS secs FROM agent_alert a
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
 		return err
 	}

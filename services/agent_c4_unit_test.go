@@ -117,12 +117,12 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 			t.Errorf("storedSubjectLabel(%q) = %q", in, got)
 		}
 	}
-	title := agentAlertTitle(agentruntime.Subject{Name: "ci-deployer"}, detect.RRefusedSweep, agentruntime.Event{PrincipalType: "AssumedRole"})
-	if !strings.Contains(title, "attempted and refused") || !strings.Contains(title, "IAM role, no agent label") {
-		t.Errorf("title %q", title)
-	}
-	title = agentAlertTitle(agentruntime.Subject{Name: "bot", Label: agentruntime.LabelAgent}, detect.RLogSecretSearch, agentruntime.Event{})
-	if title != "Searched logs for secrets: bot (agent)" {
+	sweep := detect.Finding{Detection: detect.RRefusedSweep,
+		Detail: "attempted and refused on 4 distinct services within 5 minutes (iam, s3, ec2, kms; completed by kms:ListKeys)"}
+	title := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "ci-deployer"}, Finding: sweep,
+		Event: agentruntime.Event{PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111111111111:role/ci-deployer",
+			EventSource: "kms.amazonaws.com", EventName: "ListKeys", ErrorCode: "AccessDenied", AuthorizationDenied: true}})
+	if title != "Role `ci-deployer` (IAM role) was refused across 4 services in 5 minutes (iam, s3, ec2, kms), the last `kms:ListKeys` on the account's KMS keys" {
 		t.Errorf("title %q", title)
 	}
 	if agentEvidenceResult(agentruntime.Event{ErrorCode: "AccessDenied", AuthorizationDenied: true}) != "attempted" ||

@@ -99,6 +99,11 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 		"The new key was not issued: applying the rotation needs a second person's approval."},
 	{"POST", arV1 + "/leaked-keys/:id/delete-old-key", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
 		"The old key was not deleted: deleting it needs a second person's approval."},
+	// Migration 390: an AI-label correction that hides the AI-only detections.
+	{"PUT", arV1 + "/ai-workloads/:id/label-override", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The AI label was not changed: marking an identity not an AI workload needs a second person's approval."},
+	{"DELETE", arV1 + "/ai-workloads/:id/label-override", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The AI label was not changed: removing an AI-workload label needs a second person's approval."},
 	// SecOps N1: expiring a workspace indicator entry early.
 	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
 		"The indicator entry was not expired: expiring it needs a second person's approval."},

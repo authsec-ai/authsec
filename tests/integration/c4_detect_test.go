@@ -246,7 +246,8 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 		if al.EvidenceResult != result {
 			t.Errorf("%s: evidence_result %q, want %q", det, al.EvidenceResult, result)
 		}
-		if al.SubjectLabel != "unresolved" || al.SubjectAI || !strings.Contains(al.Title, "no agent label") {
+		if al.SubjectLabel != "unresolved" || al.SubjectAI || strings.Contains(al.Title, "not an agent") ||
+			!(strings.Contains(al.Title, "not in AuthSec's inventory") || strings.HasPrefix(al.Title, "Anonymous caller")) {
 			t.Errorf("%s: subject %q ai %v title %q", det, al.SubjectLabel, al.SubjectAI, al.Title)
 		}
 		if al.CoverageState == "" {
@@ -270,7 +271,7 @@ func TestC4ARTEXFixturesThroughStreamAndPoll(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(alerts["R-REFUSED-SWEEP"].Title, "attempted and refused") || !strings.Contains(alerts["R-LOG-SECRET-SEARCH"].Title, "Searched logs for secrets") {
+	if !strings.Contains(alerts["R-REFUSED-SWEEP"].Title, " was refused ") || !strings.Contains(alerts["R-LOG-SECRET-SEARCH"].Title, " searched ") {
 		t.Errorf("claim boundaries: %q / %q", alerts["R-REFUSED-SWEEP"].Title, alerts["R-LOG-SECRET-SEARCH"].Title)
 	}
 	if alerts["R-REFUSED-SWEEP"].Severity != "high" || alerts["R-ANON-S3"].Severity != "medium" {
@@ -470,19 +471,19 @@ func TestC4NormalDayRaisesNoNewHighAlert(t *testing.T) {
 	db.Raw(`SELECT detection, title, severity FROM agent_alert WHERE workspace_id = ? AND severity = 'high' AND created_at >= ?`,
 		w.g.ws, now.Add(-time.Minute)).Scan(&newHigh)
 	// N1-5 (review §2, §6.5.1): D1 runs for every principal, so the CI
-	// role's daily GetSecretValue opens a D1 alert every day by design
-	// (no declaration quiets D1). Nothing else may be new and high.
-	var other []c4AlertRow
-	d1 := 0
-	for _, a := range newHigh {
-		if a.Detection == "D1" && strings.Contains(a.Title, "ci-deploy") {
-			d1++
-			continue
-		}
-		other = append(other, a)
+	// role's daily GetSecretValue raises D1 every day (no declaration quiets
+	// D1). Lab review 2026-12-11: the same call on the same secret from the
+	// same user agent and place, a day later, is a recurrence -- counted on
+	// day 1's open alert (recurrence_count), not a new alert and case.
+	// Nothing may be new and high.
+	if len(newHigh) != 0 {
+		t.Errorf("a normal day opened %d new high alert(s): %+v (before: %d)", len(newHigh), newHigh, before)
 	}
-	if len(other) != 0 || d1 != 1 {
-		t.Errorf("a normal day opened %d new high alert(s) besides the CI role's D1 (%d D1): %+v (before: %d)", len(other), d1, other, before)
+	var recurred int64
+	db.Raw(`SELECT COALESCE(sum(recurrence_count), 0) FROM agent_alert WHERE workspace_id = ? AND detection = 'D1'
+	          AND title LIKE '%ci-deploy%'`, w.g.ws).Scan(&recurred)
+	if recurred < 1 {
+		t.Errorf("the CI role's daily D1 was not counted as a recurrence on day 1's alert (recurrence_count %d)", recurred)
 	}
 }
 

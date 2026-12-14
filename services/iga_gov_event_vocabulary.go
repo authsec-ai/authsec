@@ -332,6 +332,10 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentIndicatorAdded, GovCatAgentAlert, GovObjAgentIndicator, "A workspace member added an R-INDICATOR entry (an IP, CIDR or user-agent pattern) with its source and expiry."},
 	{GovEventAgentIndicatorExpireRequested, GovCatAgentAlert, GovObjAgentIndicator, "An early end of an indicator entry was requested; it waits for a second person (tier 3)."},
 	{GovEventAgentIndicatorExpired, GovCatAgentAlert, GovObjAgentIndicator, "An indicator entry was ended early (approved by a second person, or break-glass)."},
+	// An analyst's correction of an identity's AI label (agent_label_override.go).
+	{GovEventAILabelOverrideSet, GovCatAgentAlert, GovObjIdentityAccount, "An identity's AI label was set by hand (ai_workload or not_ai_workload), with a reason and an optional expiry; approved_by names the second person when it loosened detection."},
+	{GovEventAILabelOverrideClear, GovCatAgentAlert, GovObjIdentityAccount, "A hand-set AI label was removed: the evidence decides the label again."},
+	{GovEventAILabelOverrideRequested, GovCatAgentAlert, GovObjIdentityAccount, "A label change that hides the AI-only detections was requested; it waits for a second person (tier 3, no break-glass)."},
 	// Agent runtime cases (agent_runtime_cases.go).
 	{GovEventAgentCaseOpened, GovCatAgentCase, GovObjAgentCase, "A case was opened: by clustering (system) or by a member from alerts, or by a split."},
 	{GovEventAgentCaseAlertAdded, GovCatAgentCase, GovObjAgentCase, "An alert joined a case (clustered, moved in, or with a new case)."},

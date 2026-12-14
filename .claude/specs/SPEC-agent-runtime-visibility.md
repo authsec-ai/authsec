@@ -300,6 +300,77 @@ are AI workloads or agents:
 - Thresholds per workspace; each detection can be turned off.
 - **Q3:** alerts as a new table, or as `iga_gov_event` kinds in the Logs view?
 
+**Titles (built 2026-12-14, `services/agent_alert_title.go`).** One grammar,
+from the event's facts and the inventory's, never guessed:
+`<Actor kind> <name> (<identity>) <outcome> <action> on <resource>`, e.g.
+"Role `aad-lab-scheduler-stop-role` (IAM role, deleted on 2026-12-03) turned
+off CloudTrail logging on trail `aad-test-trail` (`StopLogging`)".
+
+- Actor kind, first match: **AuthSec** (one of AuthSec's own roles,
+  `agentDetectEnv.isOwn`; such a role raises nothing, so only a case summary
+  over older alerts says it); **Person** (CloudTrail
+  `sessionCredentialFromConsole`, an `AWSReservedSSO_*` role session, or a SAML
+  user; "signed in to the AWS console" when the first); **AI agent**, **AI
+  workload** (the subject's label); **Workload** (compute runs as the role:
+  the one workload's name and kind, "runs as role X"); **Machine user** (an IAM
+  user whose newest credential report says no console password); **Unknown
+  principal** ("not in AuthSec's inventory"); else the CloudTrail type (Role,
+  User, Root user, Anonymous caller, Principal). A graph-retired identity says
+  "deleted on <date>"; another account's principal "in account N".
+- Outcome: "was refused `svc:Name`" for an authorization denial; "tried
+  `svc:Name` … and it failed (<code>)" for another error; else the action's
+  phrase (read, created an access key for, attached policy … to, turned off
+  CloudTrail logging on, assumed, called model, searched … for credential-like
+  text, …) with the call's name, or "called `svc:Name`".
+- Resource: the parsed request facts, else the record's resource ARNs (an S3
+  object, a DynamoDB table, …), else the service's account-level data ("Cost
+  Explorer billing data", "the account's IAM users").
+- Multi-event rules state count and window: D5 "was refused N calls in M
+  minutes, the last …"; R-REFUSED-SWEEP "across N services"; R-SECRET-SWEEP
+  "listed secrets, then read N of them in M minutes"; R-WRITE-DELETE; R-RHYTHM.
+- A title never names a Secrets Manager secret or SSM parameter ("read a
+  secret", "3 secrets"): it goes to Slack and the SIEM, which never get a
+  secret's name. The case summary, read in the console only, names them.
+- The rule stays its own field (`detection`, `detect.Name`): settings,
+  suppressions and filters read it, never the title. A title is stored when the
+  alert opens and rebuilt only when a call that succeeded extends an alert
+  whose calls had all been refused or failed. Existing rows keep their old
+  title (no backfill). A case still takes its title from the alert that opened
+  it.
+- **The console's own reads.** A refused read of `ce`, `cost-optimization-hub`,
+  `budgets`, `freetier`, `billing`, `billingconsole`, `health`,
+  `notifications`, `trustedadvisor`, `account`, `resource-explorer-2` or
+  `uxc` (Get/List/Describe/View/Search/BatchGet) by a person signed in to the
+  console is what the console home, the bell, the account menu and search fetch
+  by themselves. When the alert's call and every call it cites are such reads of
+  one console session (same temporary key, from the evidence store), the alert
+  is low and its title adds "a read the AWS console makes by itself while a
+  person browses". People are never suppressed.
+
+**Case summary (built 2026-12-14, `services/agent_case_summary.go`).**
+`GET /cases/:id` carries `summary` (absent when it cannot be read; never
+stored, never exported):
+`{sentence, likely_harmless: [{code, text}], next_steps: [{action, label,
+available, detail, how_to_enable, connector_id?}]}`.
+
+- `sentence`: the strongest alert's title in the grammar above, rebuilt from
+  its evidence record (so older cases read the same way), plus ", and N more
+  alerts until <time>".
+- `likely_harmless`, each only when it holds for every alert: `authsec_own`,
+  `person_in_console` (every cited call a refused console read, from the
+  record's `from_console`), `identity_deleted` (every identity retired, with
+  the date), `before_monitoring` (every alert `historical`, migration 390),
+  `declared_automation` (every alert lowered by an automation declaration).
+- `next_steps`, in order: `close_benign`, `stop_access` (the case's stop
+  scopes), `contain_workload` (the containment preview's workload level),
+  `plan_fix` (remediation readiness), `leaked_key_response` (a cited AKIA key of
+  an inventoried user), `ask`. When not available, `how_to_enable` names what to
+  add and where ("Add the enforcement stack to AWS 220171243705 (Integrations →
+  AWS 220171243705 → Enforcement) …"), or why it cannot be; a closed case says
+  to reopen it.
+- The evidence record (`agentruntime.EvidenceRecord`) keeps `from_console`
+  (omitted when false; older records lack it).
+
 ### 5.8 Containment (P3)
 
 `POST /api/iga/v1/agents/:id/contain` (preview), `…/contain/confirm`,

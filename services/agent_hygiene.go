@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -90,14 +91,20 @@ const aliveAliasSQL = `EXISTS (SELECT 1 FROM agent_alias x
 	      OR (x.source_table = 'iga_agents' AND g.lifecycle = 'active')))`
 
 func sweepDeletedAtSource(tx *gorm.DB, ws uuid.UUID, res *AgentSweepResult) error {
-	var gone []uuid.UUID
-	if err := tx.Raw(`SELECT a.id FROM agent a WHERE a.workspace_id = ? AND a.state = 'active'
+	var gone []struct {
+		ID          uuid.UUID
+		DisplayName string
+		Kind        string
+	}
+	if err := tx.Raw(`SELECT a.id, a.display_name, a.kind FROM agent a WHERE a.workspace_id = ? AND a.state = 'active'
 	      AND EXISTS (SELECT 1 FROM agent_alias x WHERE x.workspace_id = a.workspace_id AND x.agent_id = a.id
 	                   AND x.source_table IN ('iga_workload', 'discovered_agents', 'iga_agents'))
 	      AND NOT `+aliveAliasSQL+` ORDER BY a.id`, ws).Scan(&gone).Error; err != nil {
 		return err
 	}
-	for _, id := range gone {
+	for _, g := range gone {
+		id := g.ID
+		subject := map[string]any{"agent_name": g.DisplayName, "agent_kind": g.Kind}
 		if err := tx.Exec(`UPDATE agent SET state = 'deleted_at_source', ended_reason = 'Every source of the agent reports it gone.',
 		        ended_by = NULL, ended_at = now(), version = version + 1, updated_at = now()
 		        WHERE workspace_id = ? AND id = ? AND state = 'active'`, ws, id).Error; err != nil {
@@ -109,10 +116,11 @@ func sweepDeletedAtSource(tx *gorm.DB, ws uuid.UUID, res *AgentSweepResult) erro
 		}
 		if err := appendGovEvent(tx, ws, GovEventAgentAskNeeded, models.GovActorSystem, "", govEventRefs{},
 			map[string]any{"agent_id": id, "reason": AskReasonDeletedAtSource,
-				"subject": map[string]any{"question": "The agent is gone from every source: retire it, or say where it went."}}); err != nil {
+				"subject": map[string]any{"question": "The agent is gone from every source: retire it, or say where it went.",
+					"agent_name": g.DisplayName, "agent_kind": g.Kind}}); err != nil {
 			return err
 		}
-		raiseAgentAskNeeded(tx, ws, id, AskReasonDeletedAtSource, nil)
+		raiseAgentAskNeeded(tx, ws, id, AskReasonDeletedAtSource, subject)
 		res.DeletedAtSource++
 	}
 	var back []uuid.UUID
@@ -361,4 +369,76 @@ func RunAgentIdentityWorker(ctx context.Context, db *gorm.DB) {
 		case <-time.After(AgentIdentitySweepInterval):
 		}
 	}
+}
+
+// AgentEndedIntegrationRemoved is the reason code an agent is retired with
+// when the integration that was its only source is removed or purged.
+const AgentEndedIntegrationRemoved = "integration_removed"
+
+// agentOfConnectorSQL is true when alias x is a row of the AWS connector ?
+// (connector id) in account ? (the ARN's account field, ':<account>:'):
+// its graph workload (iga_workload keyed by the workload's ARN), its mirrored
+// Agents-list row (discovered_agents of source aws, metadata.connector_id),
+// or an IGA agent every live link of which is such a mirrored row. A source
+// row that is missing is not known to be the connector's (COALESCE false).
+const agentOfConnectorSQL = `COALESCE(
+	   (x.source_table = 'iga_workload' AND w.provider = 'aws' AND position(@acct in w.source_key) > 0)
+	OR (x.source_table = 'discovered_agents' AND d.source = 'aws' AND d.metadata->>'connector_id' = @conn)
+	OR (x.source_table = 'iga_agents'
+	    AND EXISTS (SELECT 1 FROM discovered_agent_iga_links l WHERE l.workspace_id = x.workspace_id
+	                  AND l.iga_agent_id::text = x.source_id AND l.state <> 'rejected')
+	    AND NOT EXISTS (SELECT 1 FROM discovered_agent_iga_links l
+	                      LEFT JOIN discovered_agents d2 ON d2.workspace_id = l.workspace_id AND d2.id = l.discovered_agent_id
+	                     WHERE l.workspace_id = x.workspace_id AND l.iga_agent_id::text = x.source_id AND l.state <> 'rejected'
+	                       AND NOT COALESCE(d2.source = 'aws' AND d2.metadata->>'connector_id' = @conn, false))),
+	false)`
+
+// RetiredAgent is an agent the removal of its only integration retired.
+type RetiredAgent struct {
+	ID          uuid.UUID `gorm:"column:id"`
+	DisplayName string    `gorm:"column:display_name"`
+	Kind        string    `gorm:"column:kind"`
+	State       string    `gorm:"column:state"`
+}
+
+// retireAgentsOfRemovedConnector retires, with reason integration_removed,
+// every agent still active or deleted at source whose every source is a row
+// of the removed AWS connector (agentOfConnectorSQL): the integration is
+// gone, so "every source reports it gone" is no question for a person. An
+// agent with any other source (another account, Kubernetes, Agent Kit, an
+// OAuth client) is left to the sweep. Each retirement is a governance event.
+// tx is under RLS for ws.
+func retireAgentsOfRemovedConnector(tx *gorm.DB, ws, connectorID uuid.UUID, account string) ([]RetiredAgent, error) {
+	if !agentIdentityReady(tx) || strings.TrimSpace(account) == "" {
+		return nil, nil
+	}
+	named := map[string]any{"ws": ws, "conn": connectorID.String(), "acct": ":" + account + ":"}
+	var rows []RetiredAgent
+	if err := tx.Raw(`SELECT a.id, a.display_name, a.kind, a.state FROM agent a
+	                   WHERE a.workspace_id = @ws AND a.state IN ('active', 'deleted_at_source')
+	                     AND EXISTS (SELECT 1 FROM agent_alias x
+	                                   LEFT JOIN iga_workload w ON x.source_table = 'iga_workload' AND w.workspace_id = x.workspace_id AND w.id::text = x.source_id
+	                                   LEFT JOIN discovered_agents d ON x.source_table = 'discovered_agents' AND d.workspace_id = x.workspace_id AND d.id::text = x.source_id
+	                                  WHERE x.workspace_id = a.workspace_id AND x.agent_id = a.id AND `+agentOfConnectorSQL+`)
+	                     AND NOT EXISTS (SELECT 1 FROM agent_alias x
+	                                   LEFT JOIN iga_workload w ON x.source_table = 'iga_workload' AND w.workspace_id = x.workspace_id AND w.id::text = x.source_id
+	                                   LEFT JOIN discovered_agents d ON x.source_table = 'discovered_agents' AND d.workspace_id = x.workspace_id AND d.id::text = x.source_id
+	                                  WHERE x.workspace_id = a.workspace_id AND x.agent_id = a.id AND NOT `+agentOfConnectorSQL+`)
+	                   ORDER BY a.id FOR UPDATE OF a`, named).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	why := AgentEndedIntegrationRemoved + ": the AWS integration (account " + account + ") that was its only source was removed."
+	for _, r := range rows {
+		if err := tx.Exec(`UPDATE agent SET state = 'retired', ended_reason = ?, ended_by = NULL, ended_at = now(),
+		        version = version + 1, updated_at = now() WHERE workspace_id = ? AND id = ? AND state IN ('active', 'deleted_at_source')`,
+			why, ws, r.ID).Error; err != nil {
+			return nil, err
+		}
+		if err := appendGovEvent(tx, ws, GovEventAgentRetired, models.GovActorSystem, "integration_removal", govEventRefs{},
+			map[string]any{"agent_id": r.ID, "reason": AgentEndedIntegrationRemoved, "previous_state": r.State,
+				"connector_id": connectorID, "account_id": account}); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }

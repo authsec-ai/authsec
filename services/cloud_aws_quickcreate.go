@@ -124,6 +124,7 @@ const (
 const (
 	AWSOnbCodeNotConfigured      = "aws_onb_not_configured"
 	AWSOnbCodeInvalidRegions     = "aws_onb_invalid_regions"
+	AWSOnbCodeInvalidHistory     = "aws_onb_invalid_history"
 	AWSOnbCodeStoreUnavailable   = "aws_onb_session_store_unavailable"
 	AWSOnbCodeTemplateMissing    = "aws_onb_template_missing"
 	AWSOnbCodeUnknownLink        = "aws_onb_unknown_link"
@@ -189,14 +190,18 @@ type AWSOnboardingSession struct {
 	// CreatorUserID is the signed-in user who started the launch (CreatedBy
 	// may be a workspace-level client id). Empty for sessions started before
 	// it was recorded.
-	CreatorUserID    string   `json:"creator_user_id,omitempty"`
-	ExternalID       string   `json:"external_id"`
-	Regions          []string `json:"regions"`
-	DeploymentRegion string   `json:"deployment_region"`
-	Suffix           string   `json:"suffix"`
-	StackName        string   `json:"stack_name"`
-	RoleName         string   `json:"role_name"`
-	QuickCreateURL   string   `json:"quick_create_url"`
+	CreatorUserID string   `json:"creator_user_id,omitempty"`
+	ExternalID    string   `json:"external_id"`
+	Regions       []string `json:"regions"`
+	// HistoryDays is the past activity to import when the stack reports back
+	// (AWSOnboardInput.HistoryDays). Absent on sessions started before it
+	// was recorded: the default then.
+	HistoryDays      *int   `json:"history_days,omitempty"`
+	DeploymentRegion string `json:"deployment_region"`
+	Suffix           string `json:"suffix"`
+	StackName        string `json:"stack_name"`
+	RoleName         string `json:"role_name"`
+	QuickCreateURL   string `json:"quick_create_url"`
 
 	Status  string `json:"status"`
 	Code    string `json:"code,omitempty"`
@@ -230,6 +235,7 @@ type AWSOnboardingSessionView struct {
 	Message           string                    `json:"message,omitempty"`
 	ExternalID        string                    `json:"external_id"`
 	Regions           []string                  `json:"regions"`
+	HistoryDays       *int                      `json:"history_days,omitempty"`
 	DeploymentRegion  string                    `json:"deployment_region"`
 	StackName         string                    `json:"stack_name"`
 	RoleName          string                    `json:"role_name"`
@@ -258,7 +264,7 @@ func (s *AWSOnboardingSession) StartedBy(userID, actor string) bool {
 func (s *AWSOnboardingSession) View() AWSOnboardingSessionView {
 	return AWSOnboardingSessionView{
 		ID: s.ID, Status: s.Status, Code: s.Code, Message: s.Message,
-		ExternalID: s.ExternalID, Regions: s.Regions, DeploymentRegion: s.DeploymentRegion,
+		ExternalID: s.ExternalID, Regions: s.Regions, HistoryDays: s.HistoryDays, DeploymentRegion: s.DeploymentRegion,
 		StackName: s.StackName, RoleName: s.RoleName, QuickCreateURL: s.QuickCreateURL,
 		AccountID: s.AccountID, RoleARN: s.RoleARN, PreviousRoleARN: s.PreviousRoleARN,
 		ConnectorID: s.ConnectorID, RegionStatus: s.RegionStatus,
@@ -431,15 +437,21 @@ func newSuffix() (string, error) {
 func (s *AWSQuickCreateService) StartSession(
 	ctx context.Context, workspaceID uuid.UUID, actor string, regions []string, deploymentRegion string,
 ) (*AWSOnboardingSession, error) {
-	return s.StartSessionFor(ctx, workspaceID, actor, "", regions, deploymentRegion)
+	return s.StartSessionFor(ctx, workspaceID, actor, "", regions, deploymentRegion, models.AWSHistoryDaysDefault)
 }
 
 // StartSessionFor is StartSession that also records the signed-in user who
-// started it. actor can be a workspace-level client id shared by every user,
-// so the per-user id is what decides who may see the launch link again.
+// started it and the past activity to import (historyDays, one of
+// models.AWSHistoryDayChoices). actor can be a workspace-level client id
+// shared by every user, so the per-user id is what decides who may see the
+// launch link again.
 func (s *AWSQuickCreateService) StartSessionFor(
 	ctx context.Context, workspaceID uuid.UUID, actor, creatorUserID string, regions []string, deploymentRegion string,
+	historyDays int,
 ) (*AWSOnboardingSession, error) {
+	if !models.ValidAWSHistoryDays(historyDays) {
+		return nil, onbErr(AWSOnbCodeInvalidHistory, "history_days must be 0, 1, 7, 30 or 90")
+	}
 	if !s.cfg.Enabled() || s.principal == "" {
 		return nil, onbErr(AWSOnbCodeNotConfigured, "automatic AWS onboarding is not configured on this deployment")
 	}
@@ -519,7 +531,7 @@ func (s *AWSQuickCreateService) StartSessionFor(
 	topic, _ := s.cfg.TopicFor(dr)
 	sess := &AWSOnboardingSession{
 		ID: uuid.New(), WorkspaceID: workspaceID, CreatedBy: actor, CreatorUserID: creatorUserID, ExternalID: externalID,
-		Regions: regs, DeploymentRegion: dr, Suffix: suffix,
+		Regions: regs, HistoryDays: &historyDays, DeploymentRegion: dr, Suffix: suffix,
 		StackName: awsOnbStackName(suffix), RoleName: awsOnbRoleName(suffix),
 		Status: AWSOnbPending,
 	}
@@ -1007,7 +1019,7 @@ func (s *AWSQuickCreateService) onboardWithRetry(
 	start := s.now()
 	// The version the STACK reported is what is recorded (review P2): an old
 	// stack must look old to every gate that reads it.
-	in := AWSOnboardInput{RoleARN: roleARN, ExternalID: sess.ExternalID, Regions: sess.Regions,
+	in := AWSOnboardInput{RoleARN: roleARN, ExternalID: sess.ExternalID, Regions: sess.Regions, HistoryDays: sess.HistoryDays,
 		StackTemplateVersion: &stackTemplateVersion}
 	for attempt := 1; ; attempt++ {
 		// !Before, not After: the wait below is capped at lastStart, so the loop

@@ -140,6 +140,10 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		if v := str("name"); v != "" {
 			setFact(e, FactTrailName, v)
 		}
+		if v := str("trailName"); v != "" && e.RequestFacts[FactTrailName] == "" {
+			setFact(e, FactTrailName, v)
+		}
+		setFact(e, FactLoggingEffect, LoggingChangeEffect(name, req))
 	case "secretsmanager.amazonaws.com":
 		if v := joinCapped(rawStrings(req["secretIdList"]), nil); v != "" && e.RequestFacts[FactSecretID] == "" {
 			setFact(e, FactSecretID, v)
@@ -309,4 +313,3 @@ var logSearchCalls = map[string]bool{
 func IsLogSearch(e Event) bool {
 	return e.EventSource == "logs.amazonaws.com" && logSearchCalls[e.EventName]
 }
-

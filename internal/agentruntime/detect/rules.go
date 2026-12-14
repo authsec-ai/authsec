@@ -35,6 +35,10 @@ type EvalContext struct {
 	Compute bool
 	// AuthSecOwn: the principal is one of AuthSec's own roles.
 	AuthSecOwn bool
+	// AuthSecActuator: that own role is one AuthSec writes with
+	// (enforcement, self-test, remediation); otherwise it is read-only by
+	// design (OwnExpected).
+	AuthSecActuator bool
 	// Unresolved: the principal is not in the inventory (an unknown key, a
 	// principal of another account, an anonymous caller).
 	Unresolved bool

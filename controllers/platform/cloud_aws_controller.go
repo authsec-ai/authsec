@@ -209,10 +209,13 @@ func (ctl *CloudAWSController) automaticBlock() gin.H {
 
 // StartOnboardingSession handles POST /authsec/discovery/aws/onboarding/sessions.
 //
-// Body: {"regions": [...], "deployment_region": "..."}. regions are the AWS
-// Regions to scan; deployment_region (optional) is where the one stack is
-// created. Returns the session with its Quick Create link. The link carries a
-// fresh ExternalId and is usable once, for one hour.
+// Body: {"regions": [...], "deployment_region": "...", "history_days": N}.
+// regions are the AWS Regions to scan; deployment_region (optional) is where
+// the one stack is created; history_days (optional: 0, 1, 7, 30 or 90, the
+// default; the older "history": "import" | "none" is still read) is the past
+// activity to import when the stack reports back. Returns the session with
+// its Quick Create link. The link carries a fresh ExternalId and is usable
+// once, for one hour.
 func (ctl *CloudAWSController) StartOnboardingSession(c *gin.Context) {
 	workspaceID, actor, err := ctl.workspaceAndActor(c)
 	if err != nil {
@@ -222,9 +225,16 @@ func (ctl *CloudAWSController) StartOnboardingSession(c *gin.Context) {
 	var in struct {
 		Regions          []string `json:"regions"`
 		DeploymentRegion string   `json:"deployment_region"`
+		HistoryDays      *int     `json:"history_days"`
+		History          string   `json:"history"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
+		return
+	}
+	historyDays, err := services.ResolveAWSHistoryDays(in.HistoryDays, in.History)
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error(), "code": services.AWSOnbCodeInvalidHistory})
 		return
 	}
 	qc, err := ctl.quickCreate()
@@ -233,7 +243,7 @@ func (ctl *CloudAWSController) StartOnboardingSession(c *gin.Context) {
 		return
 	}
 	userID, _ := middlewares.ResolveUserID(c)
-	sess, err := qc.StartSessionFor(c.Request.Context(), workspaceID, actor, userID, in.Regions, in.DeploymentRegion)
+	sess, err := qc.StartSessionFor(c.Request.Context(), workspaceID, actor, userID, in.Regions, in.DeploymentRegion, historyDays)
 	if err != nil {
 		status, body := mapAWSQuickCreateError(err)
 		c.JSON(status, body)
@@ -242,6 +252,7 @@ func (ctl *CloudAWSController) StartOnboardingSession(c *gin.Context) {
 	auditAdminMutation(c, workspaceID.String(), "start_onboarding", "aws_onboarding_session",
 		sess.ID.String(), http.StatusCreated, nil, gin.H{
 			"regions": sess.Regions, "deployment_region": sess.DeploymentRegion, "stack_name": sess.StackName,
+			"history_days": historyDays,
 		})
 	c.JSON(http.StatusCreated, gin.H{
 		"success": true,
@@ -308,7 +319,7 @@ func mapAWSQuickCreateError(err error) (int, gin.H) {
 	var oe *services.AWSOnbError
 	if errors.As(err, &oe) {
 		status := http.StatusServiceUnavailable
-		if oe.Code == services.AWSOnbCodeInvalidRegions {
+		if oe.Code == services.AWSOnbCodeInvalidRegions || oe.Code == services.AWSOnbCodeInvalidHistory {
 			status = http.StatusUnprocessableEntity
 		}
 		return status, gin.H{"error": oe.Message, "code": oe.Code}
@@ -381,6 +392,10 @@ func (ctl *CloudAWSController) CreateConnector(c *gin.Context) {
 			// SecOps C1: whether scans are scheduled (daily for a new
 			// connector) and the event stream step.
 			"connect_steps": services.ConnectSteps(c.Request.Context(), ctl.db, nil, workspaceID, connector.ID),
+			// Whether monitoring (re)started with this call, from when, and
+			// from when past activity is imported (history_days); a
+			// re-onboard of a watched connector keeps its start.
+			"monitoring": services.AWSMonitoringNoticeFor(connector, created),
 		},
 	})
 }

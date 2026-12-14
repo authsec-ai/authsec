@@ -22,15 +22,17 @@ const (
 	// AgentAlertsSchemaHead names the migrations alerts need: 150, rule
 	// versions (164), the lifecycle (165), suppressions (166), and SecOps
 	// C4's detections for every principal (271) and GuardDuty findings and
-	// the indicator feed (272), automation declarations (335) and scoped
-	// suppressions and the cap for every rule (336, L2).
-	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336"
+	// the indicator feed (272), automation declarations (335), scoped
+	// suppressions and the cap for every rule (336, L2), and historical and
+	// recurring alerts (390).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
-	// SecOps C5), the case revision (345, the close rule) and each alert's
-	// outcome when it joined its case (360, N3).
-	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 345, 360"
+	// SecOps C5), the case revision (345, the close rule), each alert's
+	// outcome when it joined its case (360, N3) and historical alerts, which
+	// the cluster worker never places (390).
+	AgentCasesSchemaHead = "186, 193, 271, 285, 286, 345, 360, 390"
 	// AgentRuntimeSchemaHead names the migrations the runtime (inference,
 	// suggestions, findings, event stream, CloudTrail cursor) needs.
 	AgentRuntimeSchemaHead = "147, 148, 149, 160, 161"
@@ -73,11 +75,12 @@ var (
 	agentAlertsGate = &agentSchemaGate{head: AgentAlertsSchemaHead, relations: agentAlertsSchemaRelations,
 		columns: [][2]string{{"agent_alert", "reopen_count"}, {"agent_alert", "suppressed_by"}, {"agent_alert", "access_key_ids"},
 			{"agent_alert", "coverage_state"}, {"agent_alert", "over_cap_count"}, {"agent_alert", "automation_id"},
-			{"agent_alert_suppression", "principal_pattern"}, {"agent_alert_suppression", "hit_count"}}}
+			{"agent_alert_suppression", "principal_pattern"}, {"agent_alert_suppression", "hit_count"},
+			{"agent_alert", "historical"}, {"agent_alert", "recurrence_count"}, {"agent_alert", "recurrence_key"}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
 			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},
-			{"agent_case", "revision"}, {"agent_case_alert", "outcome_class"}}}
+			{"agent_case", "revision"}, {"agent_case_alert", "outcome_class"}, {"agent_alert", "historical"}}}
 	agentRuntimeGate = &agentSchemaGate{head: AgentRuntimeSchemaHead, relations: agentRuntimeSchemaRelations,
 		columns: [][2]string{{"agent_event_seen", "dispatched_at"}}}
 )

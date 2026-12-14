@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/awsranges"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -87,6 +89,23 @@ type modelCallDayBucket struct {
 	Denied        int            `json:"denied"`
 	Models        map[string]int `json:"models,omitempty"`
 	OtherServices map[string]int `json:"other_services,omitempty"`
+	// The human signals among the day's model calls (ModelCallUsage).
+	Interactive int `json:"interactive,omitempty"`
+	OffAWS      int `json:"off_aws,omitempty"`
+}
+
+// modelCallHumanSignals reports whether a model call was signed with a
+// console sign-in's credentials, and whether it came from an address outside
+// AWS (false when AWS's ranges are not loaded or the address is unreadable:
+// never claimed without evidence).
+func modelCallHumanSignals(ev agentruntime.Event) (interactive, offAWS bool) {
+	interactive = ev.FromConsole
+	if set := awsranges.Current(); set != nil {
+		if inside, ok := awsranges.InsideAWSOrPrivate(set, strings.TrimSpace(ev.SourceIP)); ok && !inside {
+			offAWS = true
+		}
+	}
+	return interactive, offAWS
 }
 
 func modelCallDayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -99,6 +118,7 @@ func modelCallDayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
 func (d modelCallDoc) windowedUsage(now time.Time) agentruntime.ModelCallUsage {
 	u := d.ModelCallUsage
 	u.Calls, u.Errors, u.Denied = 0, 0, 0
+	u.Interactive, u.OffAWS = 0, 0
 	u.Models, u.OtherServices = nil, nil
 	cutoff := modelCallDayKey(now.UTC().AddDate(0, 0, -(AgentRuntimeWindowDays - 1)))
 	days := d.Days
@@ -112,6 +132,8 @@ func (d modelCallDoc) windowedUsage(now time.Time) agentruntime.ModelCallUsage {
 		u.Calls += b.Calls
 		u.Errors += b.Errors
 		u.Denied += b.Denied
+		u.Interactive += b.Interactive
+		u.OffAWS += b.OffAWS
 		for k, n := range b.Models {
 			u.Models = addModelCallCount(u.Models, k, n)
 		}
@@ -409,6 +431,17 @@ func aggregateModelCalls(
 				u.Errors++
 				day.Errors++
 			}
+			if ev.ErrorCode == "" || ev.AuthorizationDenied {
+				interactive, offAWS := modelCallHumanSignals(ev)
+				if interactive {
+					u.Interactive++
+					day.Interactive++
+				}
+				if offAWS {
+					u.OffAWS++
+					day.OffAWS++
+				}
+			}
 			if !streamingModelCalls[ev.EventName] {
 				u.Tokens += rec.Tokens
 			}
@@ -485,6 +518,8 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 		u.Calls += du.Calls
 		u.Errors += du.Errors
 		u.Denied += du.Denied
+		u.Interactive += du.Interactive
+		u.OffAWS += du.OffAWS
 		u.Tokens += du.Tokens
 		u.Models = mergeModelCallCounts(u.Models, du.Models)
 		u.Endpoints = mergeModelCallCounts(u.Endpoints, du.Endpoints)
@@ -523,6 +558,8 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 				c.Calls += b.Calls
 				c.Errors += b.Errors
 				c.Denied += b.Denied
+				c.Interactive += b.Interactive
+				c.OffAWS += b.OffAWS
 				c.Models = mergeModelCallCounts(c.Models, b.Models)
 				c.OtherServices = mergeModelCallCounts(c.OtherServices, b.OtherServices)
 			}
@@ -595,6 +632,7 @@ func (doc *modelCallDoc) recomputeCoverage() {
 	}
 	if liveCoveredByScan(*doc) {
 		u.LiveCalls, u.LiveDenied, u.LiveModels, u.LiveRegions = 0, 0, nil, nil
+		u.LiveInteractive, u.LiveOffAWS = 0, 0
 	}
 }
 

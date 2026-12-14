@@ -43,8 +43,9 @@ func l1Path(route string) string {
 
 func TestL1EverySecondPersonRouteAnswersBothClients(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	// 20 at L1, plus F1's three key-workflow routes and N1's indicator expiry.
-	if len(services.SecondPersonAnswers) != 24 {
+	// 20 at L1, plus F1's three key-workflow routes, N1's indicator expiry and
+	// the two AI-label override routes (390).
+	if len(services.SecondPersonAnswers) != 26 {
 		t.Fatalf("enumeration has %d routes; this test covers each one, update it with the table", len(services.SecondPersonAnswers))
 	}
 	for _, route := range services.SecondPersonAnswers {

@@ -118,6 +118,34 @@ type IntegrationArchive struct {
 	EventStreamRevoked         bool                      `json:"event_stream_revoked"`
 	EnforcementBindingRevoked  bool                      `json:"enforcement_binding_revoked"`
 	RemediationBindingsRevoked int                       `json:"remediation_bindings_revoked"`
+	// AgentsRetired are the W7 agents whose only source was this
+	// integration, retired with reason integration_removed;
+	// AgentAsksClosed the open "every source reports it gone" asks about
+	// them the system withdrew.
+	AgentsRetired   int `json:"agents_retired"`
+	AgentAsksClosed int `json:"agent_asks_closed"`
+}
+
+// archiveAgents retires the agents whose only source was the removed
+// connector and withdraws the deleted-at-source asks about them: the
+// integration was removed, so nobody needs to be asked where they went.
+// Removal and purge both run it (idempotent: a retired agent is not read
+// again), so an agent the sweep marked between the two is settled too.
+func archiveAgents(tx *gorm.DB, ws, id uuid.UUID, account string, now time.Time, out *IntegrationArchive) error {
+	retired, err := retireAgentsOfRemovedConnector(tx, ws, id, account)
+	if err != nil {
+		return fmt.Errorf("retire agents: %w", err)
+	}
+	why := AgentEndedIntegrationRemoved + ": the AWS integration (account " + account + ") was removed and the agent retired with it."
+	for _, a := range retired {
+		n, err := closeAgentAsksOfReasonTx(tx, ws, a.ID, AskReasonDeletedAtSource, why, now)
+		if err != nil {
+			return fmt.Errorf("close asks of agent %s: %w", a.ID, err)
+		}
+		out.AgentAsksClosed += n
+	}
+	out.AgentsRetired += len(retired)
+	return nil
 }
 
 // SecretDeleter removes a secret by path (the Vault client).
@@ -201,6 +229,9 @@ func ArchiveAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, r
 		if enforcementRefs, err = archiveBindings(tx, ws, id, removedBy, out); err != nil {
 			return err
 		}
+		if err := archiveAgents(tx, ws, id, c.ScopeID, now, out); err != nil {
+			return err
+		}
 		kind, actor := models.GovActorSystem, "integration_removal"
 		if removedBy != nil {
 			kind, actor = models.GovActorUser, removedBy.String()
@@ -210,7 +241,8 @@ func ArchiveAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, r
 			"findings_resolved": out.FindingsResolved, "exposures_closed": out.ExposuresClosed,
 			"cases_closed": out.CasesClosed, "alerts_resolved": out.AlertsResolved, "cases_left_open": out.CasesLeftOpen,
 			"event_stream_revoked": out.EventStreamRevoked, "enforcement_binding_revoked": out.EnforcementBindingRevoked,
-			"remediation_bindings_revoked": out.RemediationBindingsRevoked,
+			"remediation_bindings_revoked": out.RemediationBindingsRevoked, "agents_retired": out.AgentsRetired,
+			"agent_asks_closed": out.AgentAsksClosed,
 		})
 	})
 	if err != nil {
@@ -520,6 +552,8 @@ var purgeKept = []struct {
 		"Fixes are records of what AuthSec did or prepared in the account: kept."},
 	{"agent_leaked_key", `SELECT count(*) FROM agent_leaked_key WHERE workspace_id = @ws AND connector_id = @conn`,
 		"Leaked-key responses are records of what AuthSec did: kept."},
+	{"agent_label_override", `SELECT count(*) FROM agent_label_override WHERE workspace_id = @ws AND connector_id = @conn`,
+		"Analysts' AI-label corrections are people's decisions (by role ARN): kept, so a reconnect does not undo them."},
 }
 
 // PurgeAWSIntegration deletes a removed AWS connector's collected
@@ -547,6 +581,9 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 		now := time.Now().UTC()
 		archive := &IntegrationArchive{ConnectorID: id, AccountID: c.ScopeID, RemovedAt: c.RevokedAt, CasesLeftOpen: []IntegrationCaseLeftOpen{}}
 		if archive.Graph, err = archiveGraph(tx, ws, id, graph, now); err != nil {
+			return err
+		}
+		if err := archiveAgents(tx, ws, id, c.ScopeID, now, archive); err != nil {
 			return err
 		}
 		out.Archive = archive
@@ -600,6 +637,7 @@ func PurgeAWSIntegration(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, act
 		}
 		return appendGovEvent(tx, ws, GovEventIntegrationPurged, kind, by, govEventRefs{}, map[string]any{
 			"connector_id": id, "account_id": c.ScopeID, "deleted": out.Deleted, "kept": out.Kept, "graph": archive.Graph,
+			"agents_retired": archive.AgentsRetired, "agent_asks_closed": archive.AgentAsksClosed,
 		})
 	})
 	if err != nil {
