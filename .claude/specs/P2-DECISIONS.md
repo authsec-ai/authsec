@@ -685,6 +685,29 @@ defect that should be fixed in the spec itself.
   observations its history cites, cases with notes (append-only), stops, fixes
   and leaked-key responses are kept. The audit log and the governance log are
   never deleted; each step appends to them.
+- **D-89a The console shows only the current state** (2026-12-14, track V,
+  migration 430). PV-1: a removed cloud connector is listed on Integrations
+  only as `removed` (AWS: `purge_available`, capability purge only) with
+  nothing it read; a purged one is never listed and its detail is 404.
+  PV-2: agent lists default to current agents (`/agent-identities` active,
+  `state=all`; `/discovery/agents` live, `live=false`), never a removed
+  integration's mirror. PV-3: action and posture lists (asks, stops, fixes,
+  leaked keys, suppressions, approvals, exposures, findings, coverage,
+  overview, legacy AWS lists) default to open/current items and leave out a
+  removed or purged integration's subjects and ended agents (an agent
+  deleted at source stays current: its ask is the question). PV-4: alerts,
+  cases and evidence are history: the default and open views leave a
+  removed account out; resolved/closed/all keep it until the purge; a
+  purged one's alert is 404; graph details of retired objects stay
+  readable (`lifecycle=all` lists). PV-5: an AWS agent whose every source
+  AWS ended retires without an ask (`deleted_in_aws` with the integration
+  live, else `integration_removed`); any non-AWS source keeps the ask.
+  PV-6: an exposure whose subject left the inventory closes as
+  `subject_deleted`, never `fixed`. PV-7: event rescans follow every
+  inventoried deletion and a restart re-derives pending requests from 24 h
+  of stream evidence (covered ones settle). PV-8: a successful Delete* on
+  the stream marks `cloud_resource.deleted_at`; current reads hide it, a
+  Create* clears it; partial scans still retire nothing (D-89).
 - **D-90 Regions failure modes.** `GET …/regions` when `ec2:DescribeRegions`
   fails: 200 with the selected regions, `enabled: null`, and `error: {code, api:
   "ec2:DescribeRegions"}` plus `template_outdated`. `PATCH` then answers `422

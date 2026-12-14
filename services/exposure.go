@@ -225,6 +225,30 @@ func scanExposures(tx *gorm.DB, q string, args ...any) ([]ExposureView, error) {
 	return out, nil
 }
 
+// exposureStatusAll lists exposures in every status (GET /exposures?status=all).
+const exposureStatusAll = "all"
+
+// ExposureReasonSubjectDeleted is the status reason of an exposure closed
+// because its subject is no longer in the account (DECISION PV-6): deleted,
+// never "fixed".
+const ExposureReasonSubjectDeleted = "subject_deleted"
+
+// exposureSubjectInventory and exposureSubjectColumn name, per kind, the
+// inventory row of an exposure's subject (resource_ref): a subject with no
+// row was deleted in AWS (each table is pruned by the scan that read it
+// completely). Kinds not listed (log groups searched for secrets) have no
+// inventory and are never taken as deleted.
+var (
+	exposureSubjectInventory = map[string]string{
+		ExposurePublicS3: "cloud_s3_public_access", ExposureCognitoSelfSign: "cloud_cognito_user_pool",
+		ExposureCognitoUnauth: "cloud_cognito_identity_pool", ExposureOldAccessKey: "cloud_secret",
+	}
+	exposureSubjectColumn = map[string]string{
+		ExposurePublicS3: "bucket_arn", ExposureCognitoSelfSign: "arn",
+		ExposureCognitoUnauth: "arn", ExposureOldAccessKey: "native_id",
+	}
+)
+
 // ExposureFilter narrows GET /exposures.
 type ExposureFilter struct {
 	Kind, Account, Severity, Status string
@@ -253,8 +277,8 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	if f.Severity != "" && !oneOf(f.Severity, exposureSeverities) {
 		return nil, GovBadParam("severity", "severity must be one of critical, high, medium, low.")
 	}
-	if f.Status != "" && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted, ExposureClosed}) {
-		return nil, GovBadParam("status", "status must be open, fixed, accepted or closed.")
+	if f.Status != "" && f.Status != exposureStatusAll && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted, ExposureClosed}) {
+		return nil, GovBadParam("status", "status must be open, fixed, accepted, closed or all.")
 	}
 	if f.Account != "" && (len(f.Account) > 64 || strings.ContainsAny(f.Account, " %_")) {
 		return nil, GovBadParam("account", "account must be an AWS account id.")
@@ -266,11 +290,26 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		q := `SELECT ` + exposureCols + ` FROM exposure WHERE workspace_id = ?`
 		args := []any{ws}
-		for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}, {"status", f.Status}} {
+		for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}} {
 			if c.v != "" {
 				q += ` AND ` + c.col + ` = ?`
 				args = append(args, c.v)
 			}
+		}
+		// DECISION PV-3: no status is the current attack surface (open and
+		// accepted), never a removed integration's; fixed, closed or all is
+		// history, kept until the purge.
+		switch f.Status {
+		case "":
+			q += ` AND status IN ('open', 'accepted') AND ` + notRemovedConnectorSQL("exposure", "connector_id")
+		case ExposureOpen, ExposureAccepted:
+			q += ` AND status = ? AND ` + notRemovedConnectorSQL("exposure", "connector_id")
+			args = append(args, f.Status)
+		case exposureStatusAll:
+			q += ` AND ` + notPurgedConnectorSQL("exposure", "connector_id")
+		default:
+			q += ` AND status = ? AND ` + notPurgedConnectorSQL("exposure", "connector_id")
+			args = append(args, f.Status)
 		}
 		q += ` ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, last_seen_at DESC, id LIMIT ?`
 		args = append(args, f.Limit)
@@ -404,6 +443,30 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 				len(unread), strings.Join(unread, "; ")))
 		}
 		for kind := range evaluated {
+			// A subject gone from the account's inventory was deleted, not
+			// fixed: its exposure closes as subject_deleted (DECISION PV-6).
+			if inv, ok := exposureSubjectInventory[kind]; ok {
+				q := `UPDATE exposure SET status = 'closed', status_reason = ?, accepted_at = NULL,
+				        accepted_by = NULL, accepted_until = NULL, updated_at = now()
+				    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')
+				      AND NOT EXISTS (SELECT 1 FROM ` + inv + ` t WHERE t.workspace_id = exposure.workspace_id AND t.` +
+					exposureSubjectColumn[kind] + ` = exposure.resource_ref)`
+				args := []any{ExposureReasonSubjectDeleted, ws, kind}
+				if l := seen[kind]; len(l) > 0 {
+					q += ` AND fingerprint NOT IN ?`
+					args = append(args, l)
+				}
+				var gone []uuid.UUID
+				if err := tx.Raw(q+` RETURNING id`, args...).Scan(&gone).Error; err != nil {
+					return err
+				}
+				for _, id := range gone {
+					if err := appendGovEvent(tx, ws, GovEventExposureClosed, models.GovActorSystem, "exposures", govEventRefs{},
+						map[string]any{"exposure_id": id, "kind": kind, "reason": ExposureReasonSubjectDeleted}); err != nil {
+						return err
+					}
+				}
+			}
 			q := `UPDATE exposure SET status = 'fixed', fixed_at = ?, status_reason = 'no longer observed', accepted_at = NULL,
 			        accepted_by = NULL, accepted_until = NULL, updated_at = now()
 			    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')`
@@ -1271,7 +1334,8 @@ func GetCognitoInventory(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*Cogni
 			LastSeenAt       time.Time
 		}
 		if err := tx.Raw(`SELECT connector_id, account_id, region, pool_id, arn, name, self_sign_up, mfa_configuration, estimated_users,
-		        attrs::text AS attrs, last_seen_at FROM cloud_cognito_user_pool WHERE workspace_id = ? ORDER BY arn LIMIT 2000`, ws).Scan(&ups).Error; err != nil {
+		        attrs::text AS attrs, last_seen_at FROM cloud_cognito_user_pool WHERE workspace_id = ?
+		      AND `+notRemovedConnectorSQL("cloud_cognito_user_pool", "connector_id")+` ORDER BY arn LIMIT 2000`, ws).Scan(&ups).Error; err != nil {
 			return err
 		}
 		for _, u := range ups {
@@ -1296,7 +1360,8 @@ func GetCognitoInventory(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*Cogni
 		}
 		if err := tx.Raw(`SELECT id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated, allow_classic_flow,
 		        providers::text AS providers, role_mappings::text AS role_mappings, roles_error, last_seen_at
-		    FROM cloud_cognito_identity_pool WHERE workspace_id = ? ORDER BY arn LIMIT 2000`, ws).Scan(&ips).Error; err != nil {
+		    FROM cloud_cognito_identity_pool WHERE workspace_id = ?
+		     AND `+notRemovedConnectorSQL("cloud_cognito_identity_pool", "connector_id")+` ORDER BY arn LIMIT 2000`, ws).Scan(&ips).Error; err != nil {
 			return err
 		}
 		var roles []struct {
@@ -1355,7 +1420,8 @@ func ListExposureScanStates(ctx context.Context, db *gorm.DB, ws uuid.UUID) ([]E
 	var out []ExposureScanState
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		return tx.Raw(`SELECT connector_id, requested_at, last_started_at, last_finished_at, (lease_until IS NOT NULL AND lease_until > now()) AS running,
-		        coverage::text AS coverage, error FROM exposure_scan_state WHERE workspace_id = ? ORDER BY connector_id`, ws).Scan(&out).Error
+		        coverage::text AS coverage, error FROM exposure_scan_state WHERE workspace_id = ?
+		     AND `+notRemovedConnectorSQL("exposure_scan_state", "connector_id")+` ORDER BY connector_id`, ws).Scan(&out).Error
 	})
 	for i := range out {
 		out[i].Coverage = rawOr(out[i].CoverageText, "{}")

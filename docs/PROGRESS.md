@@ -4,6 +4,104 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-14 — Purge integration branch (R + V + P)
+
+Branch `secops/purge-integration` (worktree `wt/purge-merge`) from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Finishes Aditya's "AuthSec follows the account" (`wt/PURGE-REQUIREMENT.md`). The three track entries below are each track's own.
+
+- **Merges** (one `--no-ff` commit each, in this order):
+  - R `secops/purge-removal-workers` @ 5122573e (migration 395, now 420): clean.
+  - V `secops/purge-current-state-views` @ 9c40d98e (migration 405, now 430). Conflicts and resolutions:
+    - `services/agent_hygiene.go` is now one W7 sweep. R's `retireAgentsOfRemovedIntegrations` runs first (integration_removed, silent, asks withdrawn). The deleted-at-source pass keeps R's selection, where a removed integration's source is never "gone", and adds V's `agentEndedByAWS`: an agent whose every source AWS ended retires as `deleted_in_aws` / `integration_removed` with no ask, and its asks are withdrawn. An agent with a non-AWS source is still asked about.
+    - `agent_coverage.go` and `secops_overview.go` use V's shared `notRemovedConnectorSQL`; overview stops keep R's `state NOT IN ('released', 'ended')`.
+    - Docs: every entry is kept.
+  - P `secops/purge-delete-all` @ 0c3609e1 (migrations 400-401, now 425-426). Conflicts and resolutions:
+    - `services/integration_lifecycle.go`: R's archive is THE archive. Its body is now `archiveAWSIntegrationTx`, which `ArchiveAWSIntegration` runs and P's purge re-runs before deleting. P's copy of the old archive body is dropped.
+    - P's agent purge plan still needed the per-connector `agentOfConnectorSQL` (R had replaced it with `aliasOfRemovedSQL`), so it moved to `services/agent_identity_purge.go` unchanged.
+  - **Bootstrap:** staging's `001_bootstrap.sql` plus the blocks of 420, 425-429 and 430, byte-identical and in number order. No object is defined by two blocks.
+- **Fixes after the merges** (one commit each):
+  - Integrations use R's one `CloudConnector.RemovalState`: `connection.state` and the AWS connector view read `removing` until the archive commits, then `removed`. Purge is available in both states; a purged connector is hidden (404).
+  - `?state=ended` stops are history (R ends a removed integration's stops; V lists history states only).
+  - Only an agent whose every alias is an AWS source retires without an ask (V had counted only three source tables). R's removal test fixture gets a gone Agent Kit sighting so its pre-removal ask is still raised.
+  - Purge and removal share the owed Vault deletions:
+    - the purge destroys the account's ExternalIds plus every deletion the removal still owes (`integration_secret_deletion`) BEFORE its transaction;
+    - a Vault failure answers 502 `secret_delete_failed` and records what is still in the vault as owed, so the removal worker retries it;
+    - destroying a secret the removal already destroyed is fine;
+    - the purge deletes the connector's `integration_secret_deletion` rows, and the table has a registry rule.
+    - New test: `TestIntegrationPurgeVaultFailureStaysOwed`.
+  - B9 has a case for `integration_secret_deletion_connector_fkey` (420).
+- **Checks** (scratch Postgres 16 127.0.0.1:55250, `secops_pm*` databases only, `GOFLAGS=-p=1`, `TESTSUPPORT_PG_PASSWORD=unused`):
+  - Static: `go build ./...`, `go vet ./...` and `go vet -tags integration ./tests/...` are clean. Ratchet 72 (baseline 72), quarantine 0. IGA isolation passes.
+  - Bootstrap parity (`BASE_REF=fef18c51`, chain through 405): a == b == c == c2, 3836 objects, 0 schema and 0 data differences. Upgrade: staging fef18c51's bootstrap plus 395, 400, 401 and 405 (5 applied, 0 failed) equals a fresh bootstrap: 0 differences.
+  - `services` `TestIntegrationPurge*` (registry) pass.
+  - Integration (`secops_pm_par_c`, from the merged bootstrap) passes, 67 tests: `TestIntegrationRemoval*`, `TestPurgeViews*`, `TestIntegrationPurge*` (incl. `TestIntegrationPurgeDeletesEveryLastBit`), `TestA1*`, `TestA2*`, `TestAgentAsk*`, `TestCoverage*`, `TestAgentIdentity*`, `TestAgentHygiene*`, `TestAgentAlert*`, `TestAgentCases*`, `TestAgentContain*`, `TestContainW2*`, `TestL3Contain*`, `TestExposure*`, `TestApprovalsInbox*`, `TestL4*`, `TestC5Case*`.
+  - `tests/integration/onboarding` passes. `tests/igagraph -run TestB9` passes after the fix above.
+  - `tests/integration/flows` passes except `Test_Spire_PKIProvision_IsAdminOnlyAndOwnWorkspace`, which got 429 RATE_LIMITED in the full run (the admin limiter is per IP and shared by the suite). It passes alone. No file under middlewares, routes, internal/spire or flows changed since fef18c51.
+- **Staging c77cd08e merged** (Playground, PR #123). Staging took migrations 405, 410 and 415 and issue AS-229, so this branch renumbered its own:
+  - migrations 395 → 420, 400 → 425, 401 → 426 and 405 → 430 (`git mv`; contents kept; file headers, bootstrap block headers and code comments updated);
+  - the bootstrap is staging c77cd08e's file plus the 420, 425-426 and 430 blocks, byte-identical and in number order;
+  - no object is defined by both staging's 405-415 and these. The Playground tables have no `connector_id` and no key to `cloud_connector`, so they need no purge rule;
+  - this branch's AS-229 (removal closes everything) is now AS-235; staging's AS-229 is the N4 operations route.
+  - Checks after the merge (eee8ddb6; `GOFLAGS=-p=1`, `secops_pm*` databases):
+    - static: `go build ./...`, `go vet ./...` and `go vet -tags integration ./tests/...` clean; migration hygiene passes (version prefixes unique); ratchet 72 (baseline 72), quarantine 0; IGA isolation passes;
+    - bootstrap parity (`BASE_REF=c77cd08e`): a == b == c == c2, 3871 objects, 0 schema and 0 data differences;
+    - upgrade: staging c77cd08e's bootstrap plus 420, 425, 426 and 430 (5 applied, 0 failed) equals a fresh bootstrap, 0 differences;
+    - tests: `services` `TestIntegrationPurge*` pass; integration `TestIntegrationRemoval*` (2), `TestPurgeViews*` (4) and `TestIntegrationPurge*` (2, incl. `TestIntegrationPurgeDeletesEveryLastBit`) pass on `secops_pm_par3_c`; `tests/igagraph -run TestB9` passes.
+- **Open:** AS-230, AS-232, AS-234 residuals. Not rehearsed against a production dump; not run against live AWS.
+
+---
+
+## 2026-12-14 — Integration removal closes everything (finishing f717864d)
+
+Branch `secops/purge-removal-workers` from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Migration 395, now 420 (block "purge-removal (420-424)" at the end of `001_bootstrap.sql`). AS-235 fixed (numbered AS-229 on its branch; staging took AS-229), AS-230 open.
+
+- **Atomic, idempotent removal.** `ArchiveAWSIntegration` closes everything in one workspace transaction and ends by stamping `cloud_connector.archived_at`; until then `CloudConnector.RemovalState` reads `removing` (`removed`, `purged` after). A repeat DELETE (revoke is a no-op) finishes it; `RunIntegrationRemovalWorker` (every 15 min, `AUTHSEC_DISABLE_INTEGRATION_REMOVAL_WORKER`) finishes any revoked connector with `archived_at` NULL, so existing databases get the one-time cleanup automatically.
+- **What a removal closes (as the system, person or automation client alike).** Agents whose sources went away with removed integrations retire silently (`retireAgentsOfRemovedIntegrations`, every removed connector, support-based); the account's Agents-list mirror rows read gone; findings and hygiene findings resolve; every open alert resolves `integration_removed` (excluded from metrics); cases close (DECISION PR-3: removal wins over pending) or, when another live integration's alerts are in them, lose this account's alerts; every live ask about its agents, alerts, closed cases, stops, fixes, keys and its agents' gateway holds is withdrawn (DECISION PR-4: withdrawal notices only to those the ask reached); stops end (`state ended`), release requests withdraw, holds release, fixes cancel (steps skipped), leaked-key responses close, `pending_change` expires (PR-5), `agent_pending_change` withdraws, reserved/needs-reconciliation operations abandon, backfills and queued scan runs drop, heartbeats go, SIEM deliveries fail, ingest secrets revoke, the schedule turns off.
+- **Vault.** Discovery, enforcement and remediation ExternalIds are destroyed after the commit; a failure stays in `integration_secret_deletion` and the worker retries (never a path a live row uses again). The `aev_` stream secret is only a hash in `agent_event_stream` (revoked).
+- **Workers.** Containment due scan, scan-run claim, trail backfills, remediation sweep, case clustering, SIEM delivery, COV-01/coverage heartbeats, overview, history snapshots, usage reconcile, provider-key attribution and drift/IaC/activity jobs filter revoked connectors (SQL, no switch).
+- **W7.** The sweep never counts a removed integration's source as gone (no ask), resolves ended agents' findings, withdraws a reappeared agent's ask; `EndAgent` withdraws every ask; answering an agent ask now acts (retire, transferred, keep with `agent.gone_kept_at`, expected deployer). `cascadeRetired` revokes the access keys of retired identities.
+- **Tests.** `tests/integration/purge_removal_test.go` (person + automation removal, repeat, sweep, clustering skip, fake Vault, other workspace untouched; half-done removal + secret retry). Touched suites (agent identity, asks, L4 cases, contain, cases) pass on `secops_pr_purge_work`.
+- **Next.** AS-230.
+
+---
+
+## 2026-12-14 — The console shows only the current state (finishing f717864d)
+
+Branch `secops/purge-current-state-views` from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Track V of PURGE-REQUIREMENT (removal, purge, current state); decisions PV-1..PV-8 under D-89 in `.claude/specs/P2-DECISIONS.md`.
+
+- **Integrations (PV-1).** `GET /authsec/discovery/connections`: a removed cloud connector is listed only as `connection.state = removed` with `removed_at`, `purge_available` (AWS) and `capabilities.purge` only; scan `never_run`, coverage `unknown`, graph `not_applicable`, no access state, scope summary or monitoring. A purged one is never listed. `repository.List` leaves purged rows out; `GET /aws/connectors` carries `state` and `purge_available` and no coverage for a removed one; `GET /aws/connectors/:id` is 404 for a purged one.
+- **Current-state reads (PV-2..PV-4)**, shared predicates in `services/current_state.go` and `repository/cloud_current_state.go`:
+  - agents: `/agent-identities` defaults to active (`state=all` for every state); `/authsec/discovery/agents` defaults to live (`live=false` or `runtime_status=gone` for gone ones) and never lists a removed integration's mirror; `/agent-hygiene/findings` defaults to open findings not about an ended agent or a removed integration's key;
+  - actions: `/asks` defaults to open and step-up asks about current subjects (`state=all`); stops, fixes, leaked keys, suppressions and the approvals inbox leave out a removed integration's items (history states keep them);
+  - SecOps history: alerts (default and open states) and cases (open) leave out a removed account's; resolved alerts / closed cases / evidence keep them until the purge, never after; an alert of a purged integration is 404;
+  - exposures default to open and accepted (`status=all` for history); Cognito inventory, exposure scans, GuardDuty findings, backfills, join settings' flow-log groups, coverage heartbeats and rule evidence, the overview (cases, stops, exposures, heartbeats) and SOC metrics leave the removed account out;
+  - legacy `/authsec/discovery/aws/{identities,secrets,assume-edges,permissions,resources,workloads,usage,usage-summary,observations}` leave it out;
+  - AS-233: `/agent-runtime/findings` lists connector-less (model provider) findings again.
+- **Deleted in AWS (PV-5..PV-8).** A complete scan already deletes `cloud_*` rows not seen (`ReconcileGeneration`, gated on complete coverage) and the graph retires them (lifecycle events = Changes); partial scans retire nothing (D-89). Added:
+  - migration 430 (`cloud_resource.deleted_at`, `deleted_by_event`, partial index; block "purge-views (430-434)" at the end of `001_bootstrap.sql`): a successful Delete* on the stream marks the row and records `resource.deleted_in_aws`; a Create* clears it; inventory resources and the legacy list hide marked rows (`lifecycle=all` shows them);
+  - the event rescan follows EC2, ECS task definitions, instance profiles, OIDC/SAML providers, Cognito pools, KMS key deletion, SSM, SQS, SNS; a restart re-derives pending rescans from 24 h of stream evidence;
+  - an exposure whose bucket, pool or key is gone closes as `closed` / `subject_deleted`, not `fixed`;
+  - the W7 sweep retires an AWS agent whose every source AWS ended (`deleted_in_aws`, or `integration_removed`) with an `agent.retired` entry and no ask.
+- **Checks** (scratch Postgres 16 at 127.0.0.1:55250, database `secops_pv_it` from `001_bootstrap.sql`): `go build ./...`; `go vet` on services, repository, internal/igaread, controllers/platform, tests/integration; ratchet 70 (baseline 72); IGA isolation and migration hygiene pass. New `tests/integration/purge_views_test.go` (4 tests) pass; the touched suites pass (asks, identity, hygiene, alerts, cases, containment isolation, coverage, exposures incl. N3/B3, approvals inbox, A1/A2, L4, P2 connections/inventory/discovery contract, AWS onboarding/revoke, history). `TestExposures*` now read history with `status=all`. `services` unit tests: only the sqlite/cgo resource-server tests fail (environment, pre-existing).
+- **Open:** AS-234 residuals. Not rehearsed against a production dump; not run against live AWS.
+
+---
+## 2026-12-14 — Purge deletes every last bit (finishing f717864d)
+
+Branch `secops/purge-delete-all` from `origin/authsec-staging` @ fef18c51 (local, not pushed). Requirement 3 of `wt/PURGE-REQUIREMENT.md` (AS-231).
+
+- **What changed.** `POST /authsec/discovery/aws/connectors/:id/purge` (`services/integration_purge.go`) used to keep cases with notes, stops, fixes, leaked keys, label overrides, asks, pending changes, governance rows, the whole graph (retired, never deleted), history snapshots, the schedule and the `cloud_connector` row. It now re-runs the full archive (`archiveAWSIntegrationTx`, extracted from `ArchiveAWSIntegration`) and then, in ONE workspace transaction with `SET LOCAL authsec.connector_purge = 'on'`, deletes everything collected from or derived from the account, the connector row last. The answer lists `deleted` and `redacted` counts per table; `kept` is empty (`kept_why` names `audit_events`).
+- **IGA side** (`internal/igagraph/purge_connector.go`; SecOps code names no `iga_*` table): `PurgeConnector` hard-deletes graph objects no other live source supports (and what cascades: credentials, targets, classifications, owners, findings), support, relationships / assignments / access edges with evidence, lifecycle events, statement revisions, projection job/state, agent instances, IGA agents linked only to the account's discovered agents, the account's estate scope, history snapshots of its objects (days marked purged), and governance: controls with plans, deployments, artifacts, targets, postures, migrations, revalidations, acceptances, recovery approvals, temp grants, session revocations, IaC sources and changes, broker roles and sessions, routing proofs, findings and results, action/activity evidence, unreferenced documents and bundles, access policies whose resource was its object. Revisions stay: `iga_publication.scan_run_id` becomes NULL and manifests lose the account's partitions. `PurgeRecordsMentioning` deletes operations, idempotency answers, jobs, notices and history approvals that name the purged rows, and redacts `iga_gov_event` payloads to `{"purged": true, "connector_id": ...}`.
+- **SecOps side**: cases wholly the account's (with notes), evidence pins of its alerts and events in any case, asks (with events and externals), stops (steps, holds, release requests), fixes (steps), leaked keys (stops), alerts, detection state (identity, ARN, key), suppressions and automation identities naming the account, capability state of the connector or account scope, responder scopes (account; deleted agents), hygiene findings, pending changes and agent pending changes naming its rows, reviews overdue, W7 agents whose only source it was (`services/agent_identity_purge.go`; mixed agents lose only the account's aliases), discovered agents and their events, the collected model, schedule, bindings, stream, unreferenced policy documents; `agent_join_setting.flow_log_groups` loses its entries.
+- **Vault**: the discovery, enforcement and remediation ExternalIds are destroyed BEFORE the transaction (DECISION PD-2); a Vault failure answers 502 `secret_delete_failed` with nothing deleted.
+- **Migrations** 425 (formerly 400; `authsec.connector_purge` exceptions on the case-note, ask-event, activity and snapshot guards; a one-time redaction of an `iga_gov_event` payload) and 426 (formerly 401; `iga_publication.scan_run_id` nullable), appended to `001_bootstrap.sql` under `-- purge-delete (400-404)`.
+- **Registry**: `services.IntegrationPurgeRules` gives every table with a `connector_id` or a key chain to `cloud_connector` (and every other table that names the account) a rule. `TestIntegrationPurgeRegistryCoversConnectorTables` parses the migrations and fails on a new connector table without one; `TestIntegrationPurgeRulesAreImplemented` checks each delete/redact rule has a statement.
+- **Decisions** (header of `services/integration_purge.go`): PD-1 one transaction; PD-2 Vault first; PD-3 only `audit_events` keeps the record, the purge's governance entry carries the connector id and counts only; PD-4 revisions stay; PD-5 a mixed case, agent or graph object keeps the other source's part (and a mixed case its notes); PD-6 workspace aggregates (`iga_gov_metrics_hourly`, metric snapshots, produced exports, operator activity) stay.
+- **Tests**: `TestIntegrationPurgeDeletesEveryLastBit` (tests/integration; seeded directly, archive and purge through the production handler): no row of A in any `connector_id` table, every connector table in the registry, every non-connector row of A gone or redacted, B and the other workspace (same account) unchanged row for row, audit row written, ExternalIds destroyed, second purge 404, re-onboarding creates a fresh connector. Mutation-checked (dropping the detect-state and suppression steps fails it). Also closed the B9 guard's missing case for `agent_label_override_connector_fkey` (390).
+- **Commands**: `go build ./...`; `go vet ./services/ ./internal/igagraph/ ./controllers/... ./tests/integration/`; `GOFLAGS=-p=1 go test ./services/ -run TestIntegrationPurge`; `IGA_TEST_DSN=<secops_pd_it> go test ./tests/integration/ -run TestIntegrationPurgeDeletesEveryLastBit`; `TEST_DATABASE_URL=<secops_pd_it> go test ./tests/igagraph/ -run TestB9`; `scripts/check-tenant-exempt.sh` (70, baseline 72); `scripts/ci-iga-isolation-check.sh` (passed); parity: `pg_dump -s` of a fresh bootstrap equals the old bootstrap + 400 + 401; 400/401 re-apply on a fresh bootstrap cleanly.
+- **Next**: AS-232 residuals; merge with `secops/purge-removal-workers` (both touch `integration_lifecycle.go`: this branch only extracted `archiveAWSIntegrationTx` and moved the purge out).
+
+---
+
 ## 2026-12-10 — AS-229: staging's Go CI red on the N4 reservation route
 
 - `TestA4WriteRecoveryCoversEveryIGAWrite` (routes) failed on every authsec-staging push since N4 (`ecaa8a9a`): `POST /api/iga/v1/operations` is neither tiered nor a declared exception.

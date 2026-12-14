@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"gorm.io/gorm"
 )
 
 // Cloud discovery providers. One connector row per onboarded scope, and the
@@ -112,6 +113,15 @@ type CloudConnector struct {
 	// re-onboard clears both.
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	PurgedAt  *time.Time `json:"purged_at,omitempty"`
+	// ArchivedAt is when the removal's archive committed (migration 420):
+	// a revoked connector without it is still being removed. A re-onboard
+	// clears it.
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	// RemovalState is derived on every read (AfterFind): "" while the
+	// connector is not removed; "removing" when revoked and its archive has
+	// not committed (a repeat removal or the removal worker finishes it);
+	// "removed" when archived; "purged" when its data was purged.
+	RemovalState string `json:"removal_state,omitempty" gorm:"-"`
 
 	CreatedBy string    `json:"created_by" gorm:"not null;default:''"`
 	CreatedAt time.Time `json:"created_at"`
@@ -122,6 +132,33 @@ type CloudConnector struct {
 // but the name is a contract with the Azure and GCP connectors, which are not
 // built in this repository and are writing against `cloud_connector`.
 func (CloudConnector) TableName() string { return "cloud_connector" }
+
+// Removal states (CloudConnector.RemovalState).
+const (
+	CloudConnectorRemoving = "removing"
+	CloudConnectorRemoved  = "removed"
+	CloudConnectorPurged   = "purged"
+)
+
+// DeriveRemovalState sets RemovalState from the stored columns.
+func (c *CloudConnector) DeriveRemovalState() {
+	switch {
+	case c.Status != CloudConnectorRevoked:
+		c.RemovalState = ""
+	case c.PurgedAt != nil:
+		c.RemovalState = CloudConnectorPurged
+	case c.ArchivedAt == nil:
+		c.RemovalState = CloudConnectorRemoving
+	default:
+		c.RemovalState = CloudConnectorRemoved
+	}
+}
+
+// AfterFind derives RemovalState on every read.
+func (c *CloudConnector) AfterFind(*gorm.DB) error {
+	c.DeriveRemovalState()
+	return nil
+}
 
 // Per-surface coverage states, written into CloudConnector.Coverage.
 //

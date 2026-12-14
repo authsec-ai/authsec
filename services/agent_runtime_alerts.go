@@ -1464,6 +1464,14 @@ func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlert
 		q += ` AND state = ?`
 		args = append(args, f.State)
 	}
+	// DECISION PV-4: a removed integration's alerts are history. Only a
+	// read of resolved alerts lists them (until the purge deletes them);
+	// the default list and the open states never do.
+	if f.State == AgentAlertResolved {
+		q += ` AND ` + notPurgedConnectorSQL("agent_alert", "connector_id")
+	} else {
+		q += ` AND ` + notRemovedConnectorSQL("agent_alert", "connector_id")
+	}
 	if f.Severity != "" {
 		q += ` AND severity = ?`
 		args = append(args, f.Severity)
@@ -1529,7 +1537,10 @@ func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAl
 	var out *AgentAlertView
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		var rows []AgentAlert
-		if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ?`, ws, id).Scan(&rows).Error; err != nil {
+		// A purged integration's alert is gone (404); a removed one's stays
+		// readable as history (DECISION PV-4).
+		if err := tx.Raw(`SELECT `+agentAlertColumns+` FROM agent_alert WHERE workspace_id = ? AND id = ? AND `+
+			notPurgedConnectorSQL("agent_alert", "connector_id"), ws, id).Scan(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) == 0 {
@@ -1638,7 +1649,7 @@ func (s *AgentAlertService) transition(ctx context.Context, ws, id, actor uuid.U
 // the system actor).
 func transitionAgentAlertTx(tx *gorm.DB, ws, id uuid.UUID, actor agentCaseActor, to, outcome, reason string, now time.Time, extra map[string]any) (*AgentAlert, error) {
 	who := actor.user
-	if who == nil && (to != AgentAlertResolved || outcome != AgentAlertOutcomeNotRecorded) {
+	if who == nil && (to != AgentAlertResolved || (outcome != AgentAlertOutcomeNotRecorded && outcome != AgentAlertOutcomeIntegrationRemoved)) {
 		return nil, errors.New("an alert is acknowledged, reopened or classified by a person")
 	}
 	var rows []AgentAlert

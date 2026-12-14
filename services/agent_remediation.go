@@ -506,6 +506,9 @@ func (s *RemediationService) WithClock(now func() time.Time) *RemediationService
 	return s
 }
 
+// remediationEndedStates are the states a fix ends in.
+var remediationEndedStates = []string{"applied", "proven", "failed", "pr_merged", "pr_closed", "cancelled"}
+
 // RemediationFilter narrows GET /remediations.
 type RemediationFilter struct {
 	State, Kind string
@@ -532,6 +535,13 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 		if f.State != "" {
 			q += ` AND state = ?`
 			args = append(args, f.State)
+		}
+		// DECISION PV-3: a removed integration's fixes are history, listed
+		// only when an ended state is asked for.
+		if historyStatesOnly([]string{f.State}, remediationEndedStates...) {
+			q += ` AND ` + notPurgedConnectorSQL("agent_remediation", "connector_id")
+		} else {
+			q += ` AND ` + notRemovedConnectorSQL("agent_remediation", "connector_id")
 		}
 		if f.Kind != "" {
 			q += ` AND kind = ?`

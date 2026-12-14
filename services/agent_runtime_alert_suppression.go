@@ -405,6 +405,13 @@ func (s *AgentAlertService) ListSuppressions(ctx context.Context, ws uuid.UUID, 
 	now := s.now().UTC()
 	q := `SELECT ` + agentSuppressionColumns + ` FROM agent_alert_suppression WHERE workspace_id = ?`
 	args := []any{ws}
+	// DECISION PV-3: a suppression of an identity a removed integration
+	// collected is not current (proposed or active); ended, rejected and
+	// expired ones are history.
+	switch state {
+	case "", AgentSuppressionProposed, AgentSuppressionActive:
+		q += ` AND ` + suppressionCurrentSQL
+	}
 	switch state {
 	case "":
 	case AgentSuppressionActive:

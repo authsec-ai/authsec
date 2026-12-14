@@ -708,6 +708,13 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 		if len(states) > 0 {
 			q = q.Where("state IN ?", states)
 		}
+		// DECISION PV-3: a removed integration's stops are history, listed
+		// only when only ended states (released, failed, ended) are asked for.
+		if historyStatesOnly(states, agentcontain.StateReleased, agentcontain.StateFailed, agentcontain.StateEnded) {
+			q = q.Where(notPurgedConnectorSQL("agent_containment", "connector_id"))
+		} else {
+			q = q.Where(notRemovedConnectorSQL("agent_containment", "connector_id"))
+		}
 		if err := q.Order("created_at DESC, id").Limit(limit).Find(&rows).Error; err != nil {
 			return err
 		}
@@ -734,7 +741,7 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 func validContainState(s string) bool {
 	switch s {
 	case agentcontain.StatePreviewed, agentcontain.StateRequested, agentcontain.StateContaining, agentcontain.StateContained, agentcontain.StatePartial,
-		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased:
+		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased, agentcontain.StateEnded:
 		return true
 	}
 	return false

@@ -562,3 +562,36 @@ func RunBreakGlassReviewWorker(ctx context.Context, db *gorm.DB) {
 
 // ApprovalKindError is the error a route answers for an unknown kind (404).
 func ApprovalKindError() error { return govErr(http.StatusNotFound, "not_found", "Not found.", nil) }
+
+// pendingChangeCurrentSQL is true for a pending_change whose subject is
+// current (DECISION PV-3): its target_ref names no exposure, fix or AI-label
+// connector of a removed (or purged) integration.
+var pendingChangeCurrentSQL = `CASE split_part(pending_change.target_ref, ':', 1)
+	  WHEN 'exposure' THEN NOT EXISTS (SELECT 1 FROM exposure pe WHERE pe.workspace_id = pending_change.workspace_id
+	         AND pe.id::text = split_part(pending_change.target_ref, ':', 2) AND NOT ` + notRemovedConnectorSQL("pe", "connector_id") + `)
+	  WHEN 'agent_remediation' THEN NOT EXISTS (SELECT 1 FROM agent_remediation pr WHERE pr.workspace_id = pending_change.workspace_id
+	         AND pr.id::text = split_part(pending_change.target_ref, ':', 2) AND NOT ` + notRemovedConnectorSQL("pr", "connector_id") + `)
+	  WHEN 'ai_label' THEN ` + notRemovedConnectorTextSQL("pending_change", "split_part(pending_change.target_ref, ':', 2)") + `
+	  ELSE true END`
+
+// The inbox lists only requests about current subjects (DECISION PV-3): a
+// request about a removed integration's exposure, fix, identity, stop or
+// coverage, or about an ended agent, waits for no one (the removal
+// withdraws it; until then it is not shown). Break-glass reviews are
+// history of a change already applied and stay.
+func init() {
+	extra := map[string]string{
+		ApprovalKindPendingChange: pendingChangeCurrentSQL,
+		ApprovalKindSuppression:   suppressionCurrentSQL,
+		ApprovalKindCoverageDeclare: `NOT EXISTS (SELECT 1 FROM agent_capability_state cs WHERE cs.workspace_id = agent_capability_declaration.workspace_id
+		    AND cs.id = agent_capability_declaration.capability_state_id AND NOT ` + notRemovedConnectorSQL("cs", "connector_id") + `)`,
+		ApprovalKindAgentChange: notEndedAgentSQL("agent_pending_change", "subject_id"),
+		ApprovalKindContainmentRelease: `NOT EXISTS (SELECT 1 FROM agent_containment rct WHERE rct.workspace_id = agent_containment_release_request.workspace_id
+		    AND rct.id = agent_containment_release_request.containment_id AND NOT ` + notRemovedConnectorSQL("rct", "connector_id") + `)`,
+	}
+	for kind, cond := range extra {
+		spec := approvalKinds[kind]
+		spec.pending += "\n\t\t\t\t AND " + cond
+		approvalKinds[kind] = spec
+	}
+}

@@ -739,3 +739,18 @@ func (s *bfkSide) operation(set ...any) bfkRow {
 		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,
 		"state", "in_progress", "expires_at", time.Now().Add(time.Hour)}, set)
 }
+
+// labelOverride is an analyst's AI-label correction of one of the account's
+// identities (390): keyed by connector and ARN, decided_by is a plain uuid.
+func (s *bfkSide) labelOverride(set ...any) bfkRow {
+	return bfkRowOf("agent_label_override", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"identity_arn", "arn:aws:iam::" + s.acct + ":role/bfk-label-" + uuid.NewString()[:8], "label", "ai_workload",
+		"reason", "bfk", "decided_by", uuid.New()}, set)
+}
+
+// secretDeletion is a removed integration's Vault ExternalId still to delete
+// (420): kind and path only, never the secret.
+func (s *bfkSide) secretDeletion(set ...any) bfkRow {
+	return bfkRowOf("integration_secret_deletion", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"kind", "discovery_external_id", "secret_path", "kv/data/secret/workspaces/" + s.ws.String() + "/cloud-discovery/aws/" + s.acct + "/" + uuid.NewString()[:8]}, set)
+}

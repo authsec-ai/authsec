@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -422,10 +423,36 @@ func (ctl *CloudAWSController) ListConnectors(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	views := make([]awsConnectorView, 0, len(rows))
+	for i := range rows {
+		views = append(views, newAWSConnectorView(rows[i]))
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": rows,
-		"meta": gin.H{"as_of": time.Now().UTC(), "count": len(rows)},
+		"data": views,
+		"meta": gin.H{"as_of": time.Now().UTC(), "count": len(views)},
 	})
+}
+
+// awsConnectorView is a connector as the AWS connector routes answer it
+// (DECISION PV-1): State is the connector's RemovalState ("removing" until
+// the removal's archive commits, then "removed") for a revoked connector,
+// else its status; a removed one carries no coverage (nothing it read is
+// current) and PurgeAvailable. A purged connector is never answered (404,
+// and List leaves it out).
+type awsConnectorView struct {
+	models.CloudConnector
+	State          string `json:"state"`
+	PurgeAvailable bool   `json:"purge_available"`
+}
+
+func newAWSConnectorView(row models.CloudConnector) awsConnectorView {
+	row.DeriveRemovalState()
+	v := awsConnectorView{CloudConnector: row, State: row.Status}
+	if row.RemovalState != "" {
+		v.State, v.PurgeAvailable = row.RemovalState, row.RemovalState != models.CloudConnectorPurged
+		v.Coverage = json.RawMessage(`{}`)
+	}
+	return v
 }
 
 // GetConnector handles GET /authsec/discovery/aws/connectors/:id.
@@ -441,13 +468,16 @@ func (ctl *CloudAWSController) GetConnector(c *gin.Context) {
 		return
 	}
 	row, err := repositories.NewCloudConnectorRepository(ctl.db).Get(workspaceID, id)
+	if err == nil && row.RemovalState == models.CloudConnectorPurged {
+		err = repositories.ErrCloudConnectorNotFound // purged: gone (DECISION PV-1)
+	}
 	if err != nil {
 		status, body := mapAWSOnboardingError(err)
 		c.JSON(status, body)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": row,
+		"data": newAWSConnectorView(*row),
 		"meta": gin.H{"as_of": time.Now().UTC()},
 	})
 }
@@ -530,18 +560,24 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
+	// Revoking an already revoked connector changes nothing, so a repeat
+	// DELETE goes on to finish a removal whose archive did not commit (the
+	// connector reads "removing" until it does; the removal worker also
+	// finishes it).
 	if err := svc.RevokeConnector(workspaceID, id); err != nil {
 		status, body := mapAWSOnboardingError(err)
 		c.JSON(status, body)
 		return
 	}
+	// The archive closes everything as the system whoever removed it; the
+	// person, when one did, is named on the governance entry.
 	archive, aerr := services.ArchiveAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), svc.SecretStore())
 	if aerr != nil {
 		auditAdminMutation(c, workspaceID.String(), "revoke", "cloud_connector",
 			id.String(), http.StatusInternalServerError, nil, gin.H{"archive_error": aerr.Error()})
 		log.Printf("[integration] connector %s revoked; archiving failed: %v", id, aerr)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "The integration was removed and collection stopped, but archiving what it found failed. Remove it again to retry.",
+			"error": "Collection stopped, but closing what the integration found did not finish. It reads \"removing\" until it does; remove it again, or AuthSec finishes it within 15 minutes.",
 			"code":  "archive_failed",
 		})
 		return
@@ -565,9 +601,11 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 }
 
 // PurgeConnector handles POST /authsec/discovery/aws/connectors/:id/purge:
-// delete a REMOVED integration's collected data. The body names the account
+// delete EVERY row a REMOVED integration collected or derived, its Vault
+// secrets and the connector itself. The body names the account
 // id ({"confirm": "<account id>"}); the answer counts, per table, what was
-// deleted and what was kept and why. One audit event records the purge.
+// deleted and redacted. One audit event (connector id, account id, actor,
+// counts) records the purge: the only record of the account that stays.
 func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 	workspaceID, _, err := ctl.workspaceAndActor(c)
 	if err != nil {
@@ -589,7 +627,11 @@ func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 		})
 		return
 	}
-	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm)
+	var secrets services.SecretDeleter
+	if svc, serr := ctl.service(); serr == nil {
+		secrets = svc.SecretStore()
+	}
+	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm, secrets)
 	if err != nil {
 		var ge *services.GovError
 		switch {
@@ -604,7 +646,7 @@ func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 		return
 	}
 	auditAdminMutation(c, workspaceID.String(), "purge", "cloud_connector",
-		id.String(), http.StatusOK, nil, gin.H{"account_id": res.AccountID, "deleted": res.Deleted, "kept": res.Kept})
+		id.String(), http.StatusOK, nil, gin.H{"connector_id": res.ConnectorID, "account_id": res.AccountID, "deleted": res.Deleted, "redacted": res.Redacted, "secrets_deleted": res.SecretsDeleted})
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": res, "meta": gin.H{"as_of": time.Now().UTC()}})
 }
 

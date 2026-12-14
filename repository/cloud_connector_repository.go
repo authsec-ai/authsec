@@ -117,9 +117,10 @@ func (r *cloudConnectorRepository) Upsert(c *models.CloudConnector) (*models.Clo
 		"last_error_code": c.LastErrorCode,
 		// A re-onboard makes the integration live again: it is no longer
 		// removed, and what it collects from now on is not purged.
-		"revoked_at": c.RevokedAt,
-		"purged_at":  c.PurgedAt,
-		"updated_at": time.Now(),
+		"revoked_at":  c.RevokedAt,
+		"purged_at":   c.PurgedAt,
+		"archived_at": c.ArchivedAt,
+		"updated_at":  time.Now(),
 	}
 
 	err := r.db.Clauses(
@@ -167,8 +168,10 @@ func (r *cloudConnectorRepository) GetByScope(workspaceID uuid.UUID, provider, s
 	return &c, nil
 }
 
+// List is the workspace's connectors of provider (all when ""), never a
+// purged one: a purged integration is gone from every read (DECISION PV-1).
 func (r *cloudConnectorRepository) List(workspaceID uuid.UUID, provider string) ([]models.CloudConnector, error) {
-	q := r.db.Where("workspace_id = ?", workspaceID)
+	q := r.db.Where("workspace_id = ? AND purged_at IS NULL", workspaceID)
 	if provider != "" {
 		q = q.Where("provider = ?", provider)
 	}

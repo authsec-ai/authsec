@@ -458,7 +458,10 @@ func (s *AgentEvidenceService) List(ctx context.Context, ws uuid.UUID, f AgentEv
 	if limit > agentEvidenceMaxListLimit {
 		limit = agentEvidenceMaxListLimit
 	}
-	q := `SELECT ` + agentEvidenceColumns + ` FROM agent_evidence_event WHERE workspace_id = ?`
+	// History: a removed integration's evidence stays until the purge
+	// (DECISION PV-4); a purged one's is never listed.
+	q := `SELECT ` + agentEvidenceColumns + ` FROM agent_evidence_event WHERE workspace_id = ? AND ` +
+		notPurgedConnectorSQL("agent_evidence_event", "connector_id")
 	args := []any{ws}
 	if f.Principal != "" {
 		q += ` AND (principal = ? OR principal_detail = ?)`

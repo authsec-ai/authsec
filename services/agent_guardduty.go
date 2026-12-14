@@ -306,7 +306,10 @@ func ListGuardDutyFindings(ctx context.Context, db *gorm.DB, ws uuid.UUID, acces
 	if len(accessKeyID) > 128 {
 		return nil, GovBadParam("access_key_id", "access_key_id is too long.")
 	}
-	q := `SELECT ` + guardDutyColumns + ` FROM agent_guardduty_finding WHERE workspace_id = ?`
+	// DECISION PV-3: a removed integration's GuardDuty findings are not
+	// current (the purge deletes them).
+	q := `SELECT ` + guardDutyColumns + ` FROM agent_guardduty_finding WHERE workspace_id = ? AND ` +
+		notRemovedConnectorSQL("agent_guardduty_finding", "connector_id")
 	args := []any{ws}
 	if accessKeyID != "" {
 		q += ` AND access_key_id = ?`
