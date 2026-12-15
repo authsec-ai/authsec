@@ -122,7 +122,8 @@ const memberSelect = `
 	  FROM workspaces w
 	  JOIN users u ON u.id = w.owner_user_id AND u.workspace_id = w.id
 	 WHERE w.id = $1 AND u.deleted_at IS NULL AND COALESCE(u.active, false)
-	   AND NOT EXISTS (SELECT 1 FROM workspace_memberships m2 WHERE m2.workspace_id = $1 AND m2.user_id = u.id)`
+	   AND NOT EXISTS (SELECT 1 FROM workspace_memberships m2 WHERE m2.workspace_id = $1 AND m2.user_id = u.id) -- TENANT-EXEMPT: fragment of a scoped statement, bound to $1
+`
 
 func scanMember(rows *sql.Rows, me uuid.UUID) (ConsoleMember, error) {
 	var (

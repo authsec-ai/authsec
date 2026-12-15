@@ -90,11 +90,11 @@ func scanAdminUserRow(row interface{ Scan(...interface{}) error }) (models.Admin
 // members: a membership with a console role in any state but removed
 // (workspace_memberships is the authority, AS-251), or the owner of a
 // workspace from before memberships.
-const consoleMemberOfWorkspace = `(EXISTS (SELECT 1 FROM workspace_memberships cm
+const consoleMemberOfWorkspace = `(EXISTS (SELECT 1 FROM workspace_memberships cm -- TENANT-EXEMPT: fragment of scoped statements, bound to $1
 		        JOIN roles cr ON cr.id = cm.role_id AND cr.workspace_id = cm.workspace_id
 		        WHERE cm.workspace_id = $1 AND cm.user_id = u.id AND cm.status NOT IN ('removed', 'left')
 		          AND LOWER(cr.name) IN ('owner', 'admin'))
-		  OR (NOT EXISTS (SELECT 1 FROM workspace_memberships cm2 WHERE cm2.workspace_id = $1 AND cm2.user_id = u.id)
+		  OR (NOT EXISTS (SELECT 1 FROM workspace_memberships cm2 WHERE cm2.workspace_id = $1 AND cm2.user_id = u.id) -- TENANT-EXEMPT: bound to $1
 		      AND EXISTS (SELECT 1 FROM workspaces cw WHERE cw.id = u.workspace_id -- TENANT-EXEMPT: the tenant registry row of $1
 		                   AND (cw.owner_user_id = u.id OR (cw.owner_user_id IS NULL AND LOWER(cw.email) = LOWER(u.email))))))`
 

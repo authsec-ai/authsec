@@ -148,7 +148,7 @@ const invitationSelect = `
 	SELECT i.id, i.workspace_id, i.email, i.name, i.role, i.status, i.invited_by,
 	       COALESCE(iu.email, ''), COALESCE(iu.name, ''),
 	       i.created_at, i.expires_at, i.accepted_at, i.cancelled_at, i.accepted_user_id,
-	       EXISTS (SELECT 1 FROM users eu WHERE eu.workspace_id = i.workspace_id AND LOWER(eu.email) = i.email AND eu.deleted_at IS NULL),
+	       EXISTS (SELECT 1 FROM users eu WHERE eu.workspace_id = i.workspace_id AND LOWER(eu.email) = i.email AND eu.deleted_at IS NULL), -- TENANT-EXEMPT: bound to the invitation's workspace (i.workspace_id = $1)
 	       i.delivery_status, i.delivery_attempts, i.delivery_last_at, i.delivery_last_error
 	  FROM workspace_invitations i
 	  LEFT JOIN users iu ON iu.id = i.invited_by
