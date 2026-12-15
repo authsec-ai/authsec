@@ -195,8 +195,8 @@ func currentRevision(tx *gorm.DB, ws uuid.UUID) (*Revision, error) {
 		PublishedAt time.Time
 	}
 	// The graph is published for the CURRENT inventory only while a current
-	// AWS integration has a partition in it (a watermark is written with the
-	// publication of its run): with every account removed or purged the
+	// AWS integration has something in it -- a partition watermark (written
+	// with the publication of its run) or a publication of one of its runs: with every account removed or purged the
 	// revisions stay (DECISION PD-4) but nothing current is in them, so the
 	// read is not_published, never "As of <the removed account's last scan>"
 	// (REVIEW-pr124 P1 #8).
@@ -204,8 +204,11 @@ func currentRevision(tx *gorm.DB, ws uuid.UUID) (*Revision, error) {
 		WHERE workspace_id = ?
 		  AND EXISTS (SELECT 1 FROM cloud_connector c
 		               WHERE c.workspace_id = ? AND c.provider = 'aws' AND `+readscope.ConnectorSQL(readscope.CurrentInventory, "c")+`
-		                 AND EXISTS (SELECT 1 FROM iga_projection_state ps
-		                              WHERE ps.workspace_id = c.workspace_id AND ps.connector_id = c.id))
+		                 AND (EXISTS (SELECT 1 FROM iga_projection_state ps
+		                               WHERE ps.workspace_id = c.workspace_id AND ps.connector_id = c.id)
+		                      OR EXISTS (SELECT 1 FROM cloud_scan_run r
+		                                  JOIN iga_publication pp ON pp.workspace_id = r.workspace_id AND pp.scan_run_id = r.id
+		                                 WHERE r.workspace_id = c.workspace_id AND r.connector_id = c.id)))
 		ORDER BY rev DESC LIMIT 1`, ws, ws).Scan(&rows).Error; err != nil {
 		return nil, err
 	}

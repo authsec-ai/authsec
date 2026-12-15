@@ -54,7 +54,14 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 		"limit": float64(50), "next_cursor": nil, "total_known": true, "total": float64(5),
 		"rev": nil, "published_at": nil, "graph_state": "mixed",
 		"coverage": []any{map[string]any{"account_id": invCluster, "surface": "k8s_sweep", "state": "not_swept",
-			"affects": "no sweep has been received, so this cluster has no inventory yet"}}})
+			"affects": "no sweep has been received, so this cluster has no inventory yet"}},
+		// Inventory state (wt/CONTRACT-lifecycle.md §7.3): the fixture's AWS
+		// connector has no published scan.
+		"inventory_state": "waiting_first_scan", "as_of": nil,
+		"inventory": map[string]any{
+			"aws":   map[string]any{"inventory_state": "waiting_first_scan", "as_of": nil},
+			"azure": map[string]any{"inventory_state": "no_accounts", "as_of": nil},
+		}})
 
 	aws := invRow(t, rows, "billing-fn")
 	invWant(t, "aws workload", aws, map[string]any{

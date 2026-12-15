@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
@@ -105,9 +104,10 @@ func TestP2EvidenceOnlySupportingLinks(t *testing.T) {
 	}
 }
 
-// D-89: a claim collected by a REVOKED connector is from an account that is no
-// longer connected. Nothing in the lab revokes a connector, so the status is
-// set directly.
+// REVIEW-pr124 P1 #7 (replaces D-89 here): a claim collected by a REVOKED
+// (removing, removed, purging) connector is not current inventory -- 404,
+// like the objects it is about, and so is its coverage claim. Nothing in the lab revokes a connector, so the status is set
+// directly.
 func TestP2EvidenceRevokedConnector(t *testing.T) {
 	e := evidenceE4Lab(t, "p2-evidence-revoked")
 	claim := evidenceGrant(t, e.l, "PlainRole", "PlainRead", "PlainGet")
@@ -117,13 +117,11 @@ func TestP2EvidenceRevokedConnector(t *testing.T) {
 	if err := e.l.db.Exec(`UPDATE cloud_connector SET status = ? WHERE id = ?`, models.CloudConnectorRevoked, e.a.conn).Error; err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	lim := evidenceLim(evidenceGet(t, e.api, claim), "account_not_connected")
-	if lim == nil || !reflect.DeepEqual(evidenceStrings(lim["accounts"]), []string{accountA}) {
-		t.Fatalf("revoked connector's grant: account_not_connected = %v, want [%s]", lim, accountA)
+	if code, body := e.api.get("/evidence" + qs("claim", claim)); code != 404 {
+		t.Fatalf("revoked connector's grant = %d %v, want 404 (not current inventory)", code, body)
 	}
-	body := evidenceGet(t, e.api, "coverage:"+e.run.ID.String()+":"+models.SurfaceIAMRoles)
-	if evidenceLim(body, "account_not_connected") == nil {
-		t.Errorf("a revoked connector's coverage claim: limitations %v, want account_not_connected", evidenceCodes(body))
+	if code, body := e.api.get("/evidence" + qs("claim", "coverage:"+e.run.ID.String()+":"+models.SurfaceIAMRoles)); code != 404 {
+		t.Errorf("a revoked connector's coverage claim = %d %v, want 404", code, body)
 	}
 }
 
