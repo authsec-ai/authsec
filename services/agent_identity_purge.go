@@ -14,7 +14,11 @@ import (
 // connector's (COALESCE false). The purge's per-connector match; the removal
 // (agent_hygiene.go, aliasOfRemovedSQL) matches every removed integration.
 const agentOfConnectorSQL = `COALESCE(
-	   (x.source_table = 'iga_workload' AND w.provider = 'aws' AND position(@acct in w.source_key) > 0)
+	   (x.source_table = 'iga_workload' AND w.provider = 'aws' AND position(@acct in w.source_key) > 0
+	    -- a workload another source still supports is not this integration's
+	    -- alone (shared ownership: review of PR #124, P1 #9)
+	    AND NOT EXISTS (SELECT 1 FROM iga_object_support s WHERE s.workspace_id = w.workspace_id AND s.workload_id = w.id
+	                      AND s.state <> 'ended' AND (s.connector_id IS NULL OR s.connector_id::text <> @conn)))
 	OR (x.source_table = 'discovered_agents' AND d.source = 'aws' AND d.metadata->>'connector_id' = @conn)
 	OR (x.source_table = 'iga_agents'
 	    AND EXISTS (SELECT 1 FROM discovered_agent_iga_links l WHERE l.workspace_id = x.workspace_id

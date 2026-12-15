@@ -16,6 +16,12 @@ import (
 // map it to a 404 without importing GORM.
 var ErrCloudConnectorNotFound = errors.New("cloud connector not found")
 
+// ErrCloudConnectorNotReconnectable is Upsert's refusal to reactivate a row
+// that is being removed or purged (wt/CONTRACT-lifecycle.md: such a row is
+// never reactivated; the onboarding service answers the lifecycle's 409
+// before it gets here, and this is the backstop in the statement itself).
+var ErrCloudConnectorNotReconnectable = errors.New("cloud connector is being removed or purged; it cannot be reconnected")
+
 // CloudConnectorRepository provides workspace-scoped storage for onboarded
 // cloud scopes. Every method takes workspaceID and every query filters on it:
 // a connector is the address of a customer's cloud account, and a missing
@@ -123,17 +129,26 @@ func (r *cloudConnectorRepository) Upsert(c *models.CloudConnector) (*models.Clo
 		"updated_at":  time.Now(),
 	}
 
-	err := r.db.Clauses(
+	res := r.db.Clauses(
 		clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "workspace_id"}, {Name: "provider"}, {Name: "scope_id"},
 			},
+			// Never reactivate a row being removed (revoked, archive not
+			// committed) or purged (purge started, or an older purge's
+			// purged_at): the update is skipped and nothing is returned.
+			Where: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: `cloud_connector.purge_started_at IS NULL
+			    AND cloud_connector.purged_at IS NULL
+			    AND NOT (cloud_connector.status = 'revoked' AND cloud_connector.archived_at IS NULL)`}}},
 			DoUpdates: clause.Assignments(assignments),
 		},
 		clause.Returning{},
-	).Create(c).Error
-	if err != nil {
-		return nil, false, err
+	).Create(c)
+	if res.Error != nil {
+		return nil, false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, false, ErrCloudConnectorNotReconnectable
 	}
 	// RETURNING hands back the row that actually ended up in the table. Its id
 	// differs from the one we proposed exactly when the conflict clause updated
@@ -168,10 +183,11 @@ func (r *cloudConnectorRepository) GetByScope(workspaceID uuid.UUID, provider, s
 	return &c, nil
 }
 
-// List is the workspace's connectors of provider (all when ""), never a
-// purged one: a purged integration is gone from every read (DECISION PV-1).
+// List is the workspace's connectors of provider (all when ""). A purged
+// integration has no row; a purging one (purge started, or an older purge's
+// purged_at) is listed so its purge can be resumed (wt/CONTRACT-lifecycle.md).
 func (r *cloudConnectorRepository) List(workspaceID uuid.UUID, provider string) ([]models.CloudConnector, error) {
-	q := r.db.Where("workspace_id = ? AND purged_at IS NULL", workspaceID)
+	q := r.db.Where("workspace_id = ?", workspaceID)
 	if provider != "" {
 		q = q.Where("provider = ?", provider)
 	}

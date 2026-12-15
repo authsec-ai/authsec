@@ -353,7 +353,7 @@ func (u *purger) graph() error {
 		// detached from the purged account; the rest go.
 		{"iga_agent_instances_detached", `UPDATE iga_agent_instances i SET connector_id = NULL, cloud_identity_id = NULL
 			WHERE i.workspace_id = @ws AND i.connector_id = @conn
-			  AND NOT (i.agent_id = ANY(CAST(@iagents AS uuid[])) OR i.agent_ref = ANY(CAST(@agents AS uuid[])))
+			  AND NOT (COALESCE(i.agent_id = ANY(CAST(@iagents AS uuid[])), false) OR COALESCE(i.agent_ref = ANY(CAST(@agents AS uuid[])), false))
 			  AND ` + InstanceSupportedElsewhereSQL + ``},
 		{"iga_agent_instances", `DELETE FROM iga_agent_instances WHERE workspace_id = @ws
 			AND (connector_id = @conn OR agent_id = ANY(CAST(@iagents AS uuid[])) OR agent_ref = ANY(CAST(@agents AS uuid[])))`},

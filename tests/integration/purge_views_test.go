@@ -109,13 +109,21 @@ func TestPurgeViewsIntegrations(t *testing.T) {
 		rem.Graph.State != "not_applicable" || rem.Discovery.Ready || rem.ScopeSummary != "" || rem.Connection.RemovedAt == nil {
 		t.Fatalf("removed connector shows stale state: %+v", rem)
 	}
-	if _, ok := got[a.purged.String()]; ok {
-		t.Fatal("purged connector listed")
+	if rem.Lifecycle == nil || rem.Lifecycle.State != "removed" || rem.Lifecycle.Capabilities.Purge != "yes" {
+		t.Fatalf("removed connector lifecycle: %+v", rem.Lifecycle)
 	}
-	// A removal whose archive has not committed reads RemovalState
-	// "removing" (track R), still listed only for its purge.
+	// A row an older purge marked (purged_at) and left reads purging
+	// (wt/CONTRACT-lifecycle.md): listed, purge resumable, never connected.
+	if c, ok := got[a.purged.String()]; !ok || c.Connection.State != models.CloudConnectorPurging || !c.PurgeAvailable ||
+		c.Lifecycle == nil || c.Lifecycle.State != "purging" || c.Lifecycle.Capabilities.Purge != "retry" ||
+		c.Lifecycle.Capabilities.Reconnect != "no" || c.Lifecycle.Purge == nil || !c.Lifecycle.Purge.Historical {
+		t.Fatalf("historical purged connector: %+v", c)
+	}
+	// A removal whose archive has not committed reads "removing" (track R):
+	// purge waits for it (lifecycle purge "wait", purge_available false).
 	arExec(t, db, `UPDATE cloud_connector SET archived_at = NULL WHERE workspace_id = ? AND id = ?`, a.ws, a.removed)
-	if c := list(a.ws)[a.removed.String()]; c.Connection.State != models.CloudConnectorRemoving || !c.PurgeAvailable ||
+	if c := list(a.ws)[a.removed.String()]; c.Connection.State != models.CloudConnectorRemoving || c.PurgeAvailable ||
+		c.Lifecycle == nil || c.Lifecycle.Capabilities.Purge != "wait" ||
 		c.Scan.State != "never_run" || c.Coverage.State != "unknown" {
 		t.Fatalf("removing connector: %+v", c)
 	}
@@ -129,13 +137,8 @@ func TestPurgeViewsIntegrations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range rows {
-		if c.ID == a.purged {
-			t.Fatal("repository List returned the purged connector")
-		}
-	}
-	if len(rows) != 2 {
-		t.Fatalf("repository List: %d rows, want 2", len(rows))
+	if len(rows) != 3 {
+		t.Fatalf("repository List: %d rows, want 3 (live, removed, purging)", len(rows))
 	}
 }
 

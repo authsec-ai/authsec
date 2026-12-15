@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -410,6 +411,10 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 		var created bool
 		var err error
 		stored, created, err = repo.Upsert(connector)
+		if errors.Is(err, repositories.ErrCloudConnectorNotReconnectable) {
+			return govErr(http.StatusConflict, IntegrationCodePurgeIncomplete,
+				"The account's earlier integration is being removed or purged; it cannot be reconnected until that finishes.", nil)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to record the connector: %w", err)
 		}
