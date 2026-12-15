@@ -348,6 +348,13 @@ func (u *purger) graph() error {
 		{"iga_projection_state", `DELETE FROM iga_projection_state WHERE workspace_id = @ws
 			AND (connector_id = @conn OR last_run_id = ANY(CAST(@runs AS uuid[])))`},
 		{"iga_object_support", `DELETE FROM iga_object_support WHERE workspace_id = @ws AND connector_id = @conn`},
+		// An instance another live source still supports (its workload is
+		// still an active graph object, or its sighting is not gone) stays,
+		// detached from the purged account; the rest go.
+		{"iga_agent_instances_detached", `UPDATE iga_agent_instances i SET connector_id = NULL, cloud_identity_id = NULL
+			WHERE i.workspace_id = @ws AND i.connector_id = @conn
+			  AND NOT (i.agent_id = ANY(CAST(@iagents AS uuid[])) OR i.agent_ref = ANY(CAST(@agents AS uuid[])))
+			  AND ` + InstanceSupportedElsewhereSQL + ``},
 		{"iga_agent_instances", `DELETE FROM iga_agent_instances WHERE workspace_id = @ws
 			AND (connector_id = @conn OR agent_id = ANY(CAST(@iagents AS uuid[])) OR agent_ref = ANY(CAST(@agents AS uuid[])))`},
 		{"discovered_agent_iga_links", `DELETE FROM discovered_agent_iga_links WHERE workspace_id = @ws
@@ -383,6 +390,10 @@ func (u *purger) graph() error {
 		                   OR (e.value #>> '{}') = ANY(CAST(CAST(@runs AS uuid[]) AS text[])))`); err != nil {
 		return err
 	}
+	if n := u.out.Deleted["iga_agent_instances_detached"]; n > 0 {
+		u.out.Redacted["iga_agent_instances"] = n
+	}
+	delete(u.out.Deleted, "iga_agent_instances_detached")
 	u.out.Redacted["iga_publication"] = u.out.Deleted["iga_publication"] + u.out.Deleted["iga_publication_manifest"]
 	delete(u.out.Deleted, "iga_publication")
 	delete(u.out.Deleted, "iga_publication_manifest")
@@ -510,3 +521,14 @@ func uuidArray(ids []uuid.UUID) any {
 	}
 	return pq.Array(out)
 }
+
+// InstanceSupportedElsewhereSQL is the predicate "agent instance i is still
+// supported by a live source": its source row is a graph workload that is
+// still active (the removal retires a workload only its integration
+// supported), or a discovered-agent sighting that is not gone. Removal ends
+// the instances an integration alone supported; purge detaches the others.
+const InstanceSupportedElsewhereSQL = `(
+	(i.source_table = 'iga_workload' AND EXISTS (SELECT 1 FROM iga_workload w
+	   WHERE w.workspace_id = i.workspace_id AND w.id::text = i.source_id AND w.lifecycle = 'active'))
+	OR (i.source_table = 'discovered_agents' AND EXISTS (SELECT 1 FROM discovered_agents d
+	   WHERE d.workspace_id = i.workspace_id AND d.id::text = i.source_id AND d.runtime_status <> 'gone')))`

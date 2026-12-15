@@ -264,6 +264,9 @@ func archiveAWSIntegrationTx(tx *gorm.DB, ws, id uuid.UUID, c *removedAWSConnect
 	if out.Closed.AgentMirrorsGone, err = archiveAgentMirrors(tx, ws, id, c.ScopeID, now); err != nil {
 		return nil, err
 	}
+	if out.Closed.AgentInstancesEnded, err = archiveAgentInstances(tx, ws, id, graph); err != nil {
+		return nil, err
+	}
 	agents, err := archiveAgents(tx, ws, id, c.ScopeID, now, out)
 	if err != nil {
 		return nil, err

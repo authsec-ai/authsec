@@ -85,3 +85,21 @@ func IsLifecycleRefusal(err error) (*GovError, bool) {
 	}
 	return nil, false
 }
+
+// lifecycleRefusalTx is the lifecycle guard on the caller's workspace
+// transaction: connector id is read again there and action refused (the
+// lifecycle's 409) when its lifecycle does not allow it.
+func lifecycleRefusalTx(tx *gorm.DB, ws, id uuid.UUID, action integrationlifecycle.Action) error {
+	var c models.CloudConnector
+	res := tx.Where("workspace_id = ? AND id = ?", ws, id).Limit(1).Find(&c)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return repositories.ErrCloudConnectorNotFound
+	}
+	if ge := LifecycleRefusal(c.Lifecycle(false), action, id); ge != nil {
+		return ge
+	}
+	return nil
+}

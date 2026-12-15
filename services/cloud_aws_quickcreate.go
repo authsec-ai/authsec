@@ -1035,6 +1035,11 @@ func (s *AWSQuickCreateService) onboardWithRetry(
 			return connector, nil
 		}
 		now := s.now()
+		if ge, ok := IsLifecycleRefusal(err); ok {
+			// The account's earlier integration is being removed or purged:
+			// final, never retried, never reactivated (CONTRACT-lifecycle §4).
+			return nil, onbErr(ge.Code, "%s", ge.Message)
+		}
 		switch {
 		case errors.Is(err, ErrExternalIDNotIssued):
 			return nil, onbErr(AWSOnbCodeWrongWorkspace, "%v", err)

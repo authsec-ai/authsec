@@ -21,6 +21,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
@@ -362,6 +363,10 @@ func SetupRemediationBinding(ctx context.Context, db *gorm.DB, ws, connectorID, 
 	}
 	if conn.Provider != models.CloudProviderAWS || conn.ScopeKind != "account" {
 		return nil, GovBadParam("connector_id", "A remediation role is connected to an AWS account connector.")
+	}
+	// Only a live integration gets a remediation role (the lifecycle's 409).
+	if ge := LifecycleRefusal(conn.Lifecycle(false), integrationlifecycle.ActionSetup, conn.ID); ge != nil {
+		return nil, ge
 	}
 	path := RemediationExternalIDPath(ws, conn.ScopeID)
 	ext := ""

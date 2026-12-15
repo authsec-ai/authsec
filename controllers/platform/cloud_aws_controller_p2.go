@@ -16,6 +16,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/igaread"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
 	"github.com/authsec-ai/authsec/services"
@@ -262,6 +263,9 @@ type updateConnectorBody struct {
 func (ctl *CloudAWSController) UpdateConnector(c *gin.Context) {
 	ws, id, ok := ctl.p2Target(c)
 	if !ok {
+		return
+	}
+	if !ctl.p2LifecycleGuard(c, ws, id, integrationlifecycle.ActionSetup) {
 		return
 	}
 	var body updateConnectorBody

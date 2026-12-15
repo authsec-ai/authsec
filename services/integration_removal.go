@@ -82,6 +82,7 @@ func init() {
 // findings, exposures and bindings (IntegrationArchive).
 type IntegrationClosed struct {
 	AgentMirrorsGone         int `json:"agent_mirrors_gone"`
+	AgentInstancesEnded      int `json:"agent_instances_ended"`
 	HygieneFindingsResolved  int `json:"hygiene_findings_resolved"`
 	AlertsDetachedFromCases  int `json:"alerts_detached_from_cases"`
 	AsksWithdrawn            int `json:"asks_withdrawn"`
@@ -136,6 +137,25 @@ func archiveAgentMirrors(tx *gorm.DB, ws, id uuid.UUID, account string, now time
 		}
 	}
 	return len(rows), nil
+}
+
+// archiveAgentInstances ends (lifecycle retired) the agent instances the
+// integration alone supported (review of PR #124, P1 #9). Nothing else ever
+// ended an instance: RecordAgentInstance only sets it active, the archive
+// retired graph objects and W7 agents but left their instances active, and
+// a purge before 2026-12-15 kept the row (its identity nulled by the key),
+// so a purged account still showed an ACTIVE instance. An instance another
+// live source still supports (igagraph.InstanceSupportedElsewhereSQL: its
+// workload still an active graph object, or its sighting not gone) stays
+// active. Runs after archiveGraph and archiveAgentMirrors.
+func archiveAgentInstances(tx *gorm.DB, ws, id uuid.UUID, graph bool) (int, error) {
+	if !graph || !agentIdentityReady(tx) {
+		return 0, nil
+	}
+	res := tx.Exec(`UPDATE iga_agent_instances i SET lifecycle = 'retired'
+	                 WHERE i.workspace_id = ? AND i.connector_id = ? AND i.lifecycle = 'active'
+	                   AND NOT `+igagraph.InstanceSupportedElsewhereSQL, ws, id)
+	return int(res.RowsAffected), res.Error
 }
 
 // archiveHygiene resolves the open overdue-key findings of the connector's
@@ -459,8 +479,13 @@ func archiveCollection(tx *gorm.DB, ws, id uuid.UUID, why string, now time.Time,
 		{"agent_trail_backfill", `UPDATE agent_trail_backfill SET state = 'failed', last_error = ?, finished_at = ?, leased_until = NULL
 		                           WHERE workspace_id = ? AND connector_id = ? AND state IN ('queued', 'running')`,
 			[]any{clipReason(why, 2000), now, ws, id}, &out.BackfillsCancelled},
-		{"cloud_scan_run", `UPDATE cloud_scan_run SET status = 'abandoned', last_error = ?, lease_owner = '', lease_expires_at = NULL, updated_at = ?
-		                     WHERE workspace_id = ? AND connector_id = ? AND status = 'queued'`,
+		// Queued AND running runs: a running one's lease is fenced
+		// (lease_version moves on), so a scan still in flight when the
+		// integration is removed or purged publishes nothing -- its fenced
+		// writes answer lease lost (no late resurrection).
+		{"cloud_scan_run", `UPDATE cloud_scan_run SET status = 'abandoned', last_error = ?, lease_owner = '', lease_expires_at = NULL,
+		                            lease_version = lease_version + 1, updated_at = ?
+		                     WHERE workspace_id = ? AND connector_id = ? AND status IN ('queued', 'running')`,
 			[]any{clipReason(why, 2000), now, ws, id}, &out.ScanRunsAbandoned},
 		{"source_heartbeat", `DELETE FROM source_heartbeat WHERE workspace_id = ? AND connector_id = ?`,
 			[]any{ws, id}, &out.HeartbeatsRemoved},
