@@ -8,6 +8,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 )
 
 // Cloud discovery providers. One connector row per onboarded scope, and the
@@ -117,10 +119,21 @@ type CloudConnector struct {
 	// a revoked connector without it is still being removed. A re-onboard
 	// clears it.
 	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	// PurgeStartedAt is when a purge of the removed integration started
+	// (migration 435), committed before any secret is deleted: from then on
+	// the connector reads "purging" and connect, setup, scans and credential
+	// changes are refused until the purge deletes the row. A purge that
+	// stopped is resumed by a retry or by the removal worker.
+	// PurgeLastError / PurgeErrorCode say why the last attempt stopped.
+	PurgeStartedAt *time.Time `json:"purge_started_at,omitempty"`
+	PurgeLastError string     `json:"-" gorm:"column:purge_last_error;not null;default:''"`
+	PurgeErrorCode string     `json:"-" gorm:"column:purge_last_error_code;not null;default:''"`
 	// RemovalState is derived on every read (AfterFind): "" while the
 	// connector is not removed; "removing" when revoked and its archive has
 	// not committed (a repeat removal or the removal worker finishes it);
-	// "removed" when archived; "purged" when its data was purged.
+	// "removed" when archived; "purging" when a purge started, or an older
+	// purge (before 2026-12-15) set purged_at and left the row: a retry of
+	// the purge finishes it. A purged connector has no row.
 	RemovalState string `json:"removal_state,omitempty" gorm:"-"`
 
 	CreatedBy string    `json:"created_by" gorm:"not null;default:''"`
@@ -137,16 +150,16 @@ func (CloudConnector) TableName() string { return "cloud_connector" }
 const (
 	CloudConnectorRemoving = "removing"
 	CloudConnectorRemoved  = "removed"
-	CloudConnectorPurged   = "purged"
+	CloudConnectorPurging  = "purging"
 )
 
 // DeriveRemovalState sets RemovalState from the stored columns.
 func (c *CloudConnector) DeriveRemovalState() {
 	switch {
+	case c.PurgeStartedAt != nil || c.PurgedAt != nil:
+		c.RemovalState = CloudConnectorPurging
 	case c.Status != CloudConnectorRevoked:
 		c.RemovalState = ""
-	case c.PurgedAt != nil:
-		c.RemovalState = CloudConnectorPurged
 	case c.ArchivedAt == nil:
 		c.RemovalState = CloudConnectorRemoving
 	default:
@@ -158,6 +171,18 @@ func (c *CloudConnector) DeriveRemovalState() {
 func (c *CloudConnector) AfterFind(*gorm.DB) error {
 	c.DeriveRemovalState()
 	return nil
+}
+
+// Lifecycle is the connector's lifecycle and capabilities
+// (internal/integrationlifecycle: the one derivation). accessLost is the
+// /connections access-lost rule's answer for it (false when not computed: a
+// connector in status error reads access_lost by itself).
+func (c *CloudConnector) Lifecycle(accessLost bool) integrationlifecycle.Lifecycle {
+	return integrationlifecycle.Of(integrationlifecycle.Input{
+		Status: c.Status, RevokedAt: c.RevokedAt, ArchivedAt: c.ArchivedAt, PurgedAt: c.PurgedAt,
+		PurgeStartedAt: c.PurgeStartedAt, PurgeLastError: c.PurgeLastError, PurgeErrorCode: c.PurgeErrorCode,
+		AccessLost: accessLost,
+	})
 }
 
 // Per-surface coverage states, written into CloudConnector.Coverage.

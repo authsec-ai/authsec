@@ -19090,3 +19090,11 @@ ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_by_event text
 
 CREATE INDEX IF NOT EXISTS idx_cloud_resource_ws_deleted
     ON public.cloud_resource (workspace_id, native_id) WHERE deleted_at IS NOT NULL;
+
+-- lc-core (435-439)
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_started_at timestamptz;
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_last_error text NOT NULL DEFAULT '';
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_last_error_code text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cloud_connector_purging
+    ON public.cloud_connector (workspace_id, id) WHERE purge_started_at IS NOT NULL OR purged_at IS NOT NULL;

@@ -36,6 +36,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/k8sread"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -167,8 +168,14 @@ type Connection struct {
 	// connector connected before the start was recorded.
 	Monitoring *ConnectionMonitoring `json:"monitoring,omitempty"`
 	// PurgeAvailable is true on a removed AWS connector whose collected data
-	// can still be purged (POST /authsec/discovery/aws/connectors/:id/purge).
+	// can still be purged, or a purging one whose purge can be resumed (POST
+	// /authsec/discovery/aws/connectors/:id/purge). Compatibility:
+	// Lifecycle.Capabilities.Purge says the same.
 	PurgeAvailable bool `json:"purge_available"`
+	// Lifecycle is an AWS connection's lifecycle and capabilities, computed
+	// once (internal/integrationlifecycle; wt/CONTRACT-lifecycle.md). The
+	// console renders it; absent for other providers.
+	Lifecycle *integrationlifecycle.Lifecycle `json:"lifecycle,omitempty"`
 }
 
 // ConnectionMonitoring is an AWS connection's monitoring start. HistoryDays
@@ -417,13 +424,9 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 		if c.Provider == models.CloudProviderAzure && c.ScopeKind == models.CloudScopeSubscription {
 			continue
 		}
-		// A purged connector is gone from the console; a removed one is
-		// listed only as removed (DECISION PV-1). RemovalState is the one
-		// derivation of removing / removed / purged.
+		// A purged connector has no row; a removed one is listed only as
+		// removing / removed / purging (DECISION PV-1), with its lifecycle.
 		c.DeriveRemovalState()
-		if c.RemovalState == models.CloudConnectorPurged {
-			continue
-		}
 		if c.RemovalState != "" {
 			out = append(out, connRemovedCloud(c))
 			continue
@@ -450,6 +453,8 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			conn.Graph = connAWSGraph(c, run, pubOf[c.ID])
 			conn.Discovery = connAWSDiscovery(run, cov)
 			conn.Connection.RemovedAt, conn.Connection.PurgedAt = TS(c.RevokedAt), TS(c.PurgedAt)
+			l := c.Lifecycle(lost[c.ID] != nil)
+			conn.Lifecycle = &l
 			if attrs.MonitoringSince != nil {
 				conn.Monitoring = &ConnectionMonitoring{Since: TS(attrs.MonitoringSince), HistoryDays: attrs.HistoryDays,
 					HistoryFrom: TS(attrs.HistoryFrom)}
@@ -501,15 +506,20 @@ func connRemovedCloud(c *models.CloudConnector) Connection {
 		Coverage:   ConnectionCoverage{State: connCovUnknown, Gaps: []ConnectionGap{}},
 		Graph:      ConnectionGraph{State: connGraphNA},
 	}
-	if c.RemovalState == models.CloudConnectorRemoving {
+	switch c.RemovalState {
+	case models.CloudConnectorRemoving:
 		conn.Connection.State = connRemoving
+	case models.CloudConnectorPurging:
+		conn.Connection.State, conn.Connection.PurgedAt = models.CloudConnectorPurging, TS(c.PurgedAt)
 	}
 	switch c.Provider {
 	case models.CloudProviderAWS:
 		conn.Provider, conn.ScopeKind = ConnProviderAWS, connScopeAccount
 		conn.Name = nameOr(c.AWSAttrs().DisplayName, c.ScopeID)
-		conn.PurgeAvailable = true
-		conn.Capabilities = ConnectionCapabilities{Purge: true}
+		l := c.Lifecycle(false)
+		conn.Lifecycle = &l
+		conn.PurgeAvailable = l.PurgeAvailable()
+		conn.Capabilities = ConnectionCapabilities{Purge: conn.PurgeAvailable}
 	case models.CloudProviderAzure:
 		conn.Provider, conn.ScopeKind, conn.ScopeID = ConnProviderAzure, connScopeTenant, strings.ToLower(c.ScopeID)
 		conn.Name = nameOr(c.AzureTenantAttrs().TenantDisplayName, c.ScopeID)
