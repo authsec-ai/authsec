@@ -44,6 +44,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/igagraph"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
@@ -162,18 +163,26 @@ type SecretDeleter interface {
 
 // removedAWSConnector is the connector row the lifecycle reads.
 type removedAWSConnector struct {
-	ID        uuid.UUID  `gorm:"column:id"`
-	ScopeID   string     `gorm:"column:scope_id"`
-	Status    string     `gorm:"column:status"`
-	RevokedAt *time.Time `gorm:"column:revoked_at"`
-	PurgedAt  *time.Time `gorm:"column:purged_at"`
+	ID             uuid.UUID  `gorm:"column:id"`
+	ScopeID        string     `gorm:"column:scope_id"`
+	Status         string     `gorm:"column:status"`
+	RevokedAt      *time.Time `gorm:"column:revoked_at"`
+	ArchivedAt     *time.Time `gorm:"column:archived_at"`
+	PurgedAt       *time.Time `gorm:"column:purged_at"`
+	PurgeStartedAt *time.Time `gorm:"column:purge_started_at"`
+}
+
+// lifecycle is the row's lifecycle (internal/integrationlifecycle).
+func (c *removedAWSConnector) lifecycle() integrationlifecycle.Lifecycle {
+	return integrationlifecycle.Of(integrationlifecycle.Input{Status: c.Status, RevokedAt: c.RevokedAt,
+		ArchivedAt: c.ArchivedAt, PurgedAt: c.PurgedAt, PurgeStartedAt: c.PurgeStartedAt})
 }
 
 // loadRemovedAWSConnector reads an AWS connector of ws, refusing one that is
 // not removed (409) or not there (404, also another workspace's).
 func loadRemovedAWSConnector(tx *gorm.DB, ws, id uuid.UUID) (*removedAWSConnector, error) {
 	var rows []removedAWSConnector
-	if err := tx.Raw(`SELECT id, scope_id, status, revoked_at, purged_at FROM cloud_connector
+	if err := tx.Raw(`SELECT id, scope_id, status, revoked_at, archived_at, purged_at, purge_started_at FROM cloud_connector
 	                   WHERE workspace_id = ? AND id = ? AND provider = ? FOR UPDATE`, ws, id, models.CloudProviderAWS).
 		Scan(&rows).Error; err != nil {
 		return nil, err

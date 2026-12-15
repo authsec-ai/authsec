@@ -60,12 +60,39 @@ type PurgeResult struct {
 // It deletes no cloud_* row: the caller deletes the collected model after
 // this, when nothing here cites its runs or observations any more.
 func PurgeConnector(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (*PurgeResult, error) {
+	u := newPurger(tx, ws, in)
+	all, err := u.own()
+	if err != nil {
+		return nil, err
+	}
+	if err := u.snapshots(); err != nil {
+		return nil, err
+	}
+	gov, err := u.governance()
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, gov...)
+	if err := u.graph(); err != nil {
+		return nil, err
+	}
+	u.out.IDs = all
+	return u.out, nil
+}
+
+// newPurger binds the purge's parameters for one integration.
+func newPurger(tx *gorm.DB, ws uuid.UUID, in PurgeInput) *purger {
 	u := &purger{tx: tx, out: &PurgeResult{Deleted: map[string]int64{}, Redacted: map[string]int64{}}}
 	u.p = map[string]any{"ws": ws, "conn": in.ConnectorID, "acct": in.AccountID,
 		"agents": uuidArray(in.Agents), "dagents": uuidArray(in.DiscoveredAgents),
 		"scope": ScopeKey(models.CloudProviderAWS, "account", in.AccountID)}
+	return u
+}
 
-	// What is the integration's: its runs and the objects only it supports.
+// own binds what is the integration's -- its runs, the objects only it
+// supports (@n_<class>) and the iga_agents linked only to its discovered
+// agents (@iagents) -- and returns the object ids.
+func (u *purger) own() ([]uuid.UUID, error) {
 	runs, err := u.ids(`SELECT id FROM cloud_scan_run WHERE workspace_id = @ws AND connector_id = @conn`)
 	if err != nil {
 		return nil, err
@@ -100,21 +127,7 @@ func PurgeConnector(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (*PurgeResult, err
 		return nil, err
 	}
 	u.p["iagents"] = uuidArray(iagents)
-	all = append(all, iagents...)
-
-	if err := u.snapshots(); err != nil {
-		return nil, err
-	}
-	gov, err := u.governance()
-	if err != nil {
-		return nil, err
-	}
-	all = append(all, gov...)
-	if err := u.graph(); err != nil {
-		return nil, err
-	}
-	u.out.IDs = all
-	return u.out, nil
+	return append(all, iagents...), nil
 }
 
 // Node id parameters, by class.
