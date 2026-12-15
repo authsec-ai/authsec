@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/internal/k8sgraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
@@ -660,9 +661,7 @@ func (r *discoveryRepository) ListAgents(workspaceID uuid.UUID, f AgentFilter) (
 	// Never an agent a removed or purged cloud integration reported
 	// (DECISION PV-2): its mirror row stays until the purge, but it is not
 	// current.
-	// TENANT-EXEMPT: correlated on the agent row's own workspace_id; the statement is bound to workspace_id = ? above.
-	q = q.Where(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = discovered_agents.workspace_id
-		AND rc.id::text = discovered_agents.metadata->>'connector_id' AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL))`)
+	q = q.Where(readscope.RowTextSQL(readscope.CurrentInventory, "discovered_agents", "discovered_agents.metadata->>'connector_id'"))
 	if f.TenantID != "" {
 		q = q.Where("lower(metadata->>'tenant_id') = lower(?)", f.TenantID)
 	}
