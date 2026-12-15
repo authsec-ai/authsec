@@ -532,3 +532,15 @@ const InstanceSupportedElsewhereSQL = `(
 	   WHERE w.workspace_id = i.workspace_id AND w.id::text = i.source_id AND w.lifecycle = 'active'))
 	OR (i.source_table = 'discovered_agents' AND EXISTS (SELECT 1 FROM discovered_agents d
 	   WHERE d.workspace_id = i.workspace_id AND d.id::text = i.source_id AND d.runtime_status <> 'gone')))`
+
+// EndConnectorAgentInstances retires (lifecycle retired) the agent instances
+// of a removed integration that no other live source supports
+// (InstanceSupportedElsewhereSQL), on the caller's workspace transaction
+// (services/integration_removal.go archiveAgentInstances). It returns how
+// many it ended.
+func EndConnectorAgentInstances(tx *gorm.DB, ws, connectorID uuid.UUID) (int64, error) {
+	res := tx.Exec(`UPDATE iga_agent_instances i SET lifecycle = 'retired'
+		 WHERE i.workspace_id = ? AND i.connector_id = ? AND i.lifecycle = 'active'
+		   AND NOT `+InstanceSupportedElsewhereSQL, ws, connectorID)
+	return res.RowsAffected, res.Error
+}

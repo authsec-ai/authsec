@@ -152,10 +152,8 @@ func archiveAgentInstances(tx *gorm.DB, ws, id uuid.UUID, graph bool) (int, erro
 	if !graph || !agentIdentityReady(tx) {
 		return 0, nil
 	}
-	res := tx.Exec(`UPDATE iga_agent_instances i SET lifecycle = 'retired'
-	                 WHERE i.workspace_id = ? AND i.connector_id = ? AND i.lifecycle = 'active'
-	                   AND NOT `+igagraph.InstanceSupportedElsewhereSQL, ws, id)
-	return int(res.RowsAffected), res.Error
+	n, err := igagraph.EndConnectorAgentInstances(tx, ws, id)
+	return int(n), err
 }
 
 // archiveHygiene resolves the open overdue-key findings of the connector's

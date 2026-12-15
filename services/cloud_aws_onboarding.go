@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // AWS onboarding: connect a customer's AWS account read-only, prove the
@@ -431,8 +432,9 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 	if s.db != nil {
 		err = tenancy.InWorkspace(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
 			var rows []models.CloudConnector
-			if err := tx.Raw(`SELECT * FROM cloud_connector WHERE workspace_id = ? AND provider = ? AND scope_id = ? FOR UPDATE`,
-				workspaceID, models.CloudProviderAWS, identity.AccountID).Scan(&rows).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("workspace_id = ? AND provider = ? AND scope_id = ?", workspaceID, models.CloudProviderAWS, identity.AccountID).
+				Find(&rows).Error; err != nil {
 				return err
 			}
 			var cur *models.CloudConnector
