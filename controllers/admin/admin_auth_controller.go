@@ -13,8 +13,8 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
-	"github.com/authsec-ai/authsec/internal/lockout"
 	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	sharedmodels "github.com/authsec-ai/authsec/internal/sharedmodels"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -166,72 +166,58 @@ func (aac *AdminAuthController) AdminLogin(c *gin.Context) {
 	}
 	// ========== END ANTI-REPLAY VALIDATION ==========
 
-	// Get admin user by email - with optional workspace_domain filtering for tenant isolation
-	fmt.Printf("[AdminLogin] Searching for admin user with email: %s, workspace_domain: %s in MAIN DATABASE\n", input.Email, input.WorkspaceDomain)
-
-	var adminUser *models.AdminUser
-	var err error
-
+	// The workspace: the one the domain names (its own or a verified custom
+	// domain), else the workspace of the one eligible console account with
+	// this email (no domain: the first match, as before). The password step
+	// itself, its lockout and the eligibility rule are the shared operator
+	// sign-in (operatorauth, AS-250), the same as /uflow/login.
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+	var ws uuid.UUID
 	if input.WorkspaceDomain != "" {
-		// TENANT ISOLATION: When workspace_domain is provided, only find users belonging to that domain
-		adminUser, err = aac.adminUserRepo.GetAdminUserByEmailAndWorkspaceDomain(input.Email, input.WorkspaceDomain)
+		id, err := resolveWorkspaceIDByDomain(input.WorkspaceDomain)
+		if err != nil {
+			if config.AuditLogger != nil {
+				config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "workspace domain did not resolve")
+			}
+			monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials for this tenant", "code": "invalid_credentials",
+				"hint": "User not found. Ensure you are using the correct tenant domain."})
+			return
+		}
+		ws = id
 	} else {
-		// Global admin lookup (no tenant restriction) - for super admins
-		adminUser, err = aac.adminUserRepo.GetAdminUserByEmail(input.Email)
+		found, err := aac.adminUserRepo.GetAdminUserByEmail(input.Email)
+		if err != nil || found.WorkspaceID == nil {
+			if config.AuditLogger != nil {
+				config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "user not found in main database")
+			}
+			monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials", "code": "invalid_credentials",
+				"hint": "User not found. Ensure you are using the correct tenant domain."})
+			return
+		}
+		ws = *found.WorkspaceID
 	}
 
+	db := config.GetDatabase().DB
+	principal, _, err := operatorauth.PasswordSignIn(c.Request.Context(), db, adminPasswordGate(db), ws, input.Email, input.Password)
 	if err != nil {
-		// Audit: Failed login - user not found
-		fmt.Printf("[AdminLogin] User NOT FOUND in main database: email=%s, workspace_domain=%s, error=%v\n", input.Email, input.WorkspaceDomain, err)
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "user not found in main database")
+		reason := err.Error()
+		if r, ok := operatorauth.AsRefusal(err); ok {
+			reason = r.Code
 		}
+		if config.AuditLogger != nil {
+			config.AuditLogger.LogAuthentication(requestID, ws.String(), "admin", "", "admin_login", clientIP, userAgent, false, reason)
+		}
+		monitoring.RecordAuthFailure("admin", reason, "admin")
+		respondSignInRefusal(c, err)
+		return
+	}
+
+	adminUser, err := aac.adminUserRepo.GetAdminUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), ws), input.Email)
+	if err != nil || adminUser.ID != principal.UserID {
 		monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
-
-		errorMsg := "Invalid credentials"
-		if input.WorkspaceDomain != "" {
-			errorMsg = "Invalid credentials for this tenant"
-		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errorMsg, "hint": "User not found. Ensure you are using the correct tenant domain."})
-		return
-	}
-
-	// TENANT ISOLATION: Verify user's workspace_domain matches the requested workspace_domain
-	if input.WorkspaceDomain != "" && adminUser.WorkspaceDomain != "" && adminUser.WorkspaceDomain != input.WorkspaceDomain {
-		fmt.Printf("[AdminLogin] TENANT ISOLATION VIOLATION: user=%s belongs to domain=%s but tried to login to domain=%s\n",
-			adminUser.Email, adminUser.WorkspaceDomain, input.WorkspaceDomain)
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "tenant domain mismatch")
-		}
-		monitoring.RecordAuthFailure("admin", "workspace_domain_mismatch", "admin")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials for this tenant"})
-		return
-	}
-
-	// Check if admin user is active
-	if !adminUser.Active {
-		// Audit: Failed login - account disabled
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "account disabled")
-		}
-		monitoring.RecordAuthFailure("admin", "account_disabled", "admin")
-
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Account is disabled"})
-		return
-	}
-
-	// Account lockout (AS-034): counted in auth_lockouts with an atomic
-	// upsert, keyed by (workspace, email). The users.failed_login_attempts
-	// counter this replaces was never loaded by the lookup, so it never fired.
-	lockWS := uuid.Nil
-	if adminUser.WorkspaceID != nil {
-		lockWS = *adminUser.WorkspaceID
-	}
-	if lockout.Refuse(c, lockWS, lockout.AdminPassword, adminUser.Email) {
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "account locked")
-		}
-		monitoring.RecordAuthFailure("admin", "account_locked", "admin")
+		c.JSON(http.StatusUnauthorized, operatorauth.ErrInvalidCredentials.Body())
 		return
 	}
 
@@ -249,38 +235,10 @@ func (aac *AdminAuthController) AdminLogin(c *gin.Context) {
 		return
 	}
 
-	// Verify password
-	if !adminUser.CheckPassword(input.Password) {
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "invalid password")
-		}
-		monitoring.RecordAuthFailure("admin", "invalid_password", "admin")
-		if lockout.RecordFailure(c, lockWS, lockout.AdminPassword, adminUser.Email) {
-			return
-		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-	lockout.RecordSuccess(c, lockWS, lockout.AdminPassword, adminUser.Email)
-
 	// Update last login
 	if err := aac.adminUserRepo.UpdateLastLogin(adminUser.ID); err != nil {
 		// Log error but don't fail the login
 		fmt.Printf("Failed to update last login: %v\n", err)
-	}
-
-	// Check if temporary password has expired
-	if adminUser.TemporaryPassword && adminUser.TemporaryPasswordExpiresAt != nil {
-		if time.Now().After(*adminUser.TemporaryPasswordExpiresAt) {
-			// Audit: Failed login - temporary password expired
-			if config.AuditLogger != nil {
-				config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "temporary password expired")
-			}
-			monitoring.RecordAuthFailure("admin", "temporary_password_expired", "admin")
-
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Temporary password has expired. Please use forgot password to reset."})
-			return
-		}
 	}
 
 	// Determine MFA requirements

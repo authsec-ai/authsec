@@ -19098,3 +19098,54 @@ ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_last_error_cod
 
 CREATE INDEX IF NOT EXISTS idx_cloud_connector_purging
     ON public.cloud_connector (workspace_id, id) WHERE purge_started_at IS NOT NULL OR purged_at IS NOT NULL;
+-- multi-user workspace access (445-449)
+CREATE TABLE IF NOT EXISTS public.workspace_invitations (
+    id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id          uuid NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    email                 text NOT NULL,
+    name                  text NOT NULL DEFAULT '',
+    role                  text NOT NULL DEFAULT 'admin',
+    token_hash            text NOT NULL,
+    status                text NOT NULL DEFAULT 'pending',
+    invited_by            uuid,
+    expires_at            timestamptz NOT NULL,
+    accepted_at           timestamptz,
+    accepted_user_id      uuid,
+    cancelled_at          timestamptz,
+    cancelled_by          uuid,
+    delivery_status       text NOT NULL DEFAULT 'pending',
+    delivery_attempts     integer NOT NULL DEFAULT 0,
+    delivery_last_at      timestamptz,
+    delivery_last_error   text,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT workspace_invitations_role_chk CHECK (role IN ('admin')),
+    CONSTRAINT workspace_invitations_status_chk CHECK (status IN ('pending', 'accepted', 'cancelled')),
+    CONSTRAINT workspace_invitations_delivery_chk CHECK (delivery_status IN ('pending', 'sent', 'failed', 'not_configured')),
+    CONSTRAINT workspace_invitations_email_lower_chk CHECK (email = lower(email)),
+    CONSTRAINT workspace_invitations_workspace_id_id_key UNIQUE (workspace_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workspace_invitations_token_hash
+    ON public.workspace_invitations (token_hash);
+-- One open invitation per (workspace, email).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workspace_invitations_open_email
+    ON public.workspace_invitations (workspace_id, email) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_workspace_invitations_ws_created
+    ON public.workspace_invitations (workspace_id, created_at DESC);
+
+ALTER TABLE public.workspace_memberships DROP CONSTRAINT IF EXISTS workspace_memberships_status_chk;
+ALTER TABLE public.workspace_memberships ADD CONSTRAINT workspace_memberships_status_chk
+    CHECK (status IN ('active', 'invited', 'suspended', 'left', 'removed'));
+
+ALTER TABLE public.workspace_memberships ADD COLUMN IF NOT EXISTS sessions_revoked_before timestamptz;
+
+COMMENT ON COLUMN public.workspace_memberships.sessions_revoked_before IS
+    'Sessions of this member issued at or before this time are refused (suspend/remove); NULL = none.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.workspace_invitations');
+    END IF;
+END $$;

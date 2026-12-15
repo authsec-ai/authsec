@@ -140,7 +140,8 @@ func Test_Isolation_Invites(t *testing.T) {
 		"email": email, "username": "u" + emailSafeNonce(),
 	}, tok)
 	assertStatus(t, w, http.StatusCreated)
-	assertCount(t, 1, "users", "LOWER(email) = LOWER(?) AND workspace_id = ?", email, a.WS.WorkspaceID)
-	assertCount(t, 0, "users", "LOWER(email) = LOWER(?) AND workspace_id IS DISTINCT FROM ?", email, a.WS.WorkspaceID)
+	// It is an invitation now (AS-253): the account is made on acceptance.
+	assertCount(t, 1, "workspace_invitations", "email = LOWER(?) AND workspace_id = ?", email, a.WS.WorkspaceID)
+	assertCount(t, 0, "workspace_invitations", "email = LOWER(?) AND workspace_id IS DISTINCT FROM ?", email, a.WS.WorkspaceID)
 	_ = b
 }
