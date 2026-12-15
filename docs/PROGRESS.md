@@ -4,6 +4,21 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-15 — Multi-user workspace access (track mu-backend, AS-250..AS-254)
+
+Branch `fix/multiuser-login` (worktree `wt/mu-backend`) from `origin/authsec-staging` @ b6719cb6. Local only, nothing pushed. Requirement: `wt/REVIEW-multiuser-login.md` (Aditya, 2026-12-15); console contract: `wt/CONTRACT-members.md` (written first; the console track built `feat/members` from it).
+
+Done:
+- Sign-in (AS-250, AS-251): `internal/operatorauth` is the one eligibility rule and the shared password step of `/uflow/login` and `/uflow/auth/admin/login`. The creator-only check is gone; the account is resolved by the verified workspace (domain) + email and every identity in the answer, the login ticket, the fallback sign-in code and the audit is that person's. Eligibility (memberships are the authority; a creator without a membership row is kept) runs at both password steps, every admin-ticket MFA step (`RequireLoginSubject`), session issuance (`/uflow/login/webauthn-callback`) and per request. Refusals after a correct password are 403 with `not_a_console_member` / `membership_suspended` / `membership_removed` / `invitation_pending`.
+- Members (AS-252): `/authsec/uflow/admin/members` list/suspend/reactivate/remove on `services/workspace_members.go`; the v2 memberships PATCH/DELETE use the same service (DELETE now removes, no longer deletes the row). Suspend/remove set `workspace_memberships.sessions_revoked_before` (445) and void open login tickets; the per-request check refuses tokens with `iat` at or before it, so reactivation does not revive them. 409 `last_admin`, `workspace_owner`, `cannot_target_self` (suspend only; removing yourself is leaving). Approver checks and `services/iga_membership.go` ignore suspended/removed members.
+- Invitations (AS-253): migration 445 `workspace_invitations` (RLS, token hash only, one open invitation per email, delivery columns). Admin routes `/uflow/admin/invitations` (list/create/resend/cancel) and the legacy `/uflow/admin/invite*`; public `/uflow/auth/admin/invitations/validate|accept` (5/min per IP). Acceptance is one transaction (claim invitation, user, admin binding, membership) and answers with a login ticket into the normal MFA enrolment. No temporary passwords any more. `CreateAdminUser` (SCIM, directory sync) is atomic and makes the membership.
+
+Checks: `go build ./...`, `go vet` (changed packages and `-tags integration ./tests/integration/flows`); `go test ./middlewares ./utils ./routes ./internal/operatorauth`; `controllers/admin` unit tests: the non-DB ones pass, the DB-bound group/membership tests need a database at the package's defaults and fail the same way at b6719cb6. Integration (scratch Postgres 55250): the six `Test_MultiUser_*` journeys plus the login-ticket, lockout, session, switch, scoped-admin, isolation (users, invites, memberships), RLS and audit tests that cover the changed code. Gates: tenant ratchet 71 (baseline 72, left at 72), IGA isolation passed, migration hygiene passed, bootstrap parity (see the report).
+
+Next: AS-254 residuals; identity linking (review defect 8) is a separate design.
+
+---
+
 ## 2026-12-14 — Purge integration branch (R + V + P)
 
 Branch `secops/purge-integration` (worktree `wt/purge-merge`) from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Finishes Aditya's "AuthSec follows the account" (`wt/PURGE-REQUIREMENT.md`). The three track entries below are each track's own.
