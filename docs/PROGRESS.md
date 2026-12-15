@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-15 — Integration lifecycle core (track lc-core)
+
+Branch `fix/lifecycle-core` (worktree `wt/lc-core`) from `origin/authsec-staging` @ b6719cb6. Local only. Requirement: `wt/REVIEW-pr124-purge.md` (§13 matrix), `wt/BRIEF-COMMON-2026-12-15.md`. Contract for the console: `wt/CONTRACT-lifecycle.md`.
+
+- **Lifecycle contract (AS-240):** `internal/integrationlifecycle` derives state and capabilities once; on `/connections` (AWS rows, `lifecycle`), `/aws/connectors` and `/aws/connectors/:id` (`lifecycle`; `state` and `purge_available` kept). Guards on scan, verify, regions, schedule, event stream, enforcement and remediation setup, DELETE, purge, connect and Quick Create. A historical row with `purged_at` reads purging and is listed (repository `List` no longer hides it).
+- **Durable purge (AS-241):** migration 435 (`purge_started_at`, `purge_last_error`, `purge_last_error_code`), advisory lock, Vault fails closed (`secret_store_unavailable`), resumable after Vault or database failures, resumed by the removal worker (not historical rows), audit row in the purge transaction, discovery ExternalId per write, owed deletions serialised with reconnect, running scans fenced at removal.
+- **Reconnect and AWS writes (AS-242):** removed -> reconnected on the same id with the schedule on; removing/purging refused; after purge a new id. Access-policy deployments, grants, revocations and controls live in another managed account refuse the purge with details; the removed account's are in the receipt's `left_in_aws`.
+- **Historical purges (AS-243):** `cmd/purge-reconcile` dry run / `-execute`; `services.ListPurgingAWSConnectors`, `PurgeResidueOf`, `ReconcilePurge`.
+- **Agent instances (AS-244):** removal ends sole-source instances; purge detaches shared ones; the agent purge plan respects shared workloads.
+- **Checks:** `go build ./...`; `go vet` (touched packages, `-tags integration` tests); unit tests of `internal/integrationlifecycle`, `services` (purge/quick-create/schedule/onboard/registry), `controllers/platform`, `internal/igagraph`; integration `TestLifecycle*` (9), `TestIntegrationPurge*`, `TestIntegrationRemoval*`, `TestPurgeViews*`, `TestAWS*` on scratch 55250; ratchet 72/72; IGA isolation ok; migration check ok; bootstrap parity a==b==c==c2 with 435.
+- **Not done:** production reconciliation (operator, review §14.5); enforcement/remediation ExternalIds stay account-keyed (reconnect and binding setup are refused while purging, and owed deletions keep them while the connector is live); a `removed` integration still answers a repeat DELETE with 200 (idempotent, matrix says remove "no"); the read side (lc-reads) and the console (lc-console) are other tracks. lc-reads asks that `internal/readscope` history reads also exclude `cloud_connector.purge_started_at IS NOT NULL` (merge step).
+
 ## 2026-12-14 — Purge integration branch (R + V + P)
 
 Branch `secops/purge-integration` (worktree `wt/purge-merge`) from `origin/authsec-staging` @ fef18c51. Local only, nothing pushed. Finishes Aditya's "AuthSec follows the account" (`wt/PURGE-REQUIREMENT.md`). The three track entries below are each track's own.
