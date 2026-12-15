@@ -29,7 +29,7 @@ var (
 	contractMechanism     = contractEnum("sts_assume_role", "oidc_federation", "saml_federation", "eks_pod_identity") // D-43
 	contractExternalKind  = contractEnum("aws_account", "aws_principal", "aws_service", "oidc", "saml", "k8s_service_account")
 	contractClassifyValue = contractEnum("provider_native_agent", "classified_agent", "unclassified")
-	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "revoked")
+	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "access_lost")
 
 	// account is {id, label, connected} (§2.14.14); where the object may have
 	// no stated account the field is contractNullable(contractAccount).
@@ -62,6 +62,21 @@ var (
 		contractReq("state", contractSurfaceState),
 		contractReq("since", contractNullable(contractTime)),
 	))
+
+	// Inventory state and freshness (wt/CONTRACT-lifecycle.md §7.3).
+	contractInventoryState = contractEnum("no_accounts", "waiting_first_scan", "discovering", "ready", "incomplete")
+	contractIncomplete     = contractArr(contractObj(
+		contractReq("integration", contractNonEmpty),
+		contractReq("account_id", contractNonEmpty),
+		contractReq("label", contractNonEmpty),
+		contractReq("reason", contractEnum("waiting_first_scan", "discovering", "scan_incomplete", "access_lost")),
+		contractReq("as_of", contractNullable(contractTime)),
+	))
+	contractProviderInventory = contractObj(
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+	)
 
 	// A facet chip (§5.2): value, label, count.
 	contractFacetValue = contractObj(
@@ -96,6 +111,17 @@ var contractTotalsRule = contractFunc(func(path string, v any, errs *[]string) {
 	}
 })
 
+// contractFreshness is the inventory state every graph meta carries
+// (wt/CONTRACT-lifecycle.md §7.3).
+func contractFreshness() []contractField {
+	return []contractField{
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+		contractReq("inventory", contractMap(contractProviderInventory)),
+	}
+}
+
 // contractListMeta is the §5.2 list envelope's meta, plus a route's own
 // fields (D-27 kind/history_begins, D-77 the tab's subject).
 func contractListMeta(extra ...contractField) contractShape {
@@ -111,6 +137,7 @@ func contractListMeta(extra ...contractField) contractShape {
 		contractOpt("facets", contractMap(contractNullable(contractArr(contractFacetValue)))),
 		contractReq("coverage", contractArr(contractCoverageNote)),
 	)
+	base = contractExtend(base, contractFreshness()...)
 	return contractAll(contractExtend(base, extra...), contractTotalsRule)
 }
 
@@ -123,7 +150,7 @@ func contractDetailMeta(extra ...contractField) contractShape {
 		contractReq("published_at", contractNullable(contractTime)),
 		contractReq("graph_state", contractGraphState),
 		contractReq("capabilities", contractMap(contractBool)),
-	), extra...)
+	), append(contractFreshness(), extra...)...)
 }
 
 // contractList / contractDetail are the two §5.2 envelopes.

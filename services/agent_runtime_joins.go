@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -89,8 +90,7 @@ func loadJoinSettings(tx *gorm.DB, ws uuid.UUID) (AgentJoinSettings, error) {
 	// not shown, not collected, and dropped by the next save (DECISION PV-3).
 	if len(out.FlowLogGroups) > 0 {
 		var removed []uuid.UUID
-		if err := tx.Raw(`SELECT id FROM cloud_connector WHERE workspace_id = ? AND (status = ? OR purged_at IS NOT NULL)`,
-			ws, "revoked").Scan(&removed).Error; err != nil {
+		if err := tx.Raw(readscope.NotCurrentConnectorIDsSQL, ws).Scan(&removed).Error; err != nil {
 			return out, err
 		}
 		gone := make(map[uuid.UUID]bool, len(removed))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -187,7 +188,7 @@ func (r *cloudConnectorRepository) GetByScope(workspaceID uuid.UUID, provider, s
 // integration has no row; a purging one (purge started, or an older purge's
 // purged_at) is listed so its purge can be resumed (wt/CONTRACT-lifecycle.md).
 func (r *cloudConnectorRepository) List(workspaceID uuid.UUID, provider string) ([]models.CloudConnector, error) {
-	q := r.db.Where("workspace_id = ?", workspaceID)
+	q := r.db.Where("workspace_id = ?", workspaceID).Scopes(readscope.Connectors(readscope.IntegrationManagement))
 	if provider != "" {
 		q = q.Where("provider = ?", provider)
 	}

@@ -185,8 +185,8 @@ func workloadCoverageAffects(surface string) string {
 // coverage -- there is no current answer for a gap to bear on.
 func (q *Query) workloadNodeParts(workloadID uuid.UUID) ([]*workloadResolvedPart, error) {
 	var rows []PartitionPair
-	if err := q.DB().Raw(`SELECT connector_id, partition_key FROM iga_object_support
-	                       WHERE workspace_id = ? AND workload_id = ? AND state <> 'ended'
+	if err := q.DB().Raw(`SELECT connector_id, partition_key FROM iga_object_support s
+	                       WHERE workspace_id = ? AND workload_id = ? AND state <> 'ended' AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY connector_id, partition_key`, q.WS, workloadID).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -271,10 +271,11 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 	seen := map[key]bool{}
 	notes := []CoverageNote{}
 	add := func(conn uuid.UUID, gaps []surfaceGap) {
-		acct := ""
-		if c := accts.Connector(conn); c != nil {
-			acct = c.AccountID
+		c := accts.CurrentConnector(conn)
+		if c == nil {
+			return // a removed connector's partitions raise no note
 		}
+		acct := c.AccountID
 		for _, g := range gaps {
 			k := key{acct, g.surface}
 			if seen[k] {
@@ -286,13 +287,15 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 	}
 	revoked := map[uuid.UUID]bool{}
 	noteRevoked := func(conn uuid.UUID) {
-		if c := accts.Connector(conn); c != nil && c.Status == models.CloudConnectorRevoked && !revoked[conn] {
-			revoked[conn] = true
-			k := key{c.AccountID, "*"}
+		if revoked[conn] {
+			return
+		}
+		revoked[conn] = true
+		if n := accts.StaleNote(conn, "everything this account's connector collected"); n != nil {
+			k := key{n.AccountID, "*"}
 			if !seen[k] {
 				seen[k] = true
-				notes = append(notes, CoverageNote{AccountID: c.AccountID, Surface: "*",
-					State: models.CloudConnectorRevoked, Affects: "everything this account's connector collected"})
+				notes = append(notes, *n)
 			}
 		}
 	}

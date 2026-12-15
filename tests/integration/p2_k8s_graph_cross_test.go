@@ -269,7 +269,7 @@ var (
 			contractGraphEdge.check(path, v, errs)
 		}
 	})
-	contractMixedMeta = contractObj(
+	contractMixedMeta = contractExtend(contractObj(
 		contractReq("rev", contractInt),
 		contractReq("published_at", contractTime),
 		contractReq("graph_state", contractConst("mixed")),
@@ -284,7 +284,7 @@ var (
 			map[string]any{"code": "organizations_not_collected"},
 			map[string]any{"code": "k8s_observations_not_recorded"},
 		})),
-	)
+	), contractFreshness()...)
 	contractMixedGraph = contractDetail(contractObj(
 		contractReq("root", contractRef("workload", "identity", "external_principal", "statement", "resource")),
 		contractReq("nodes", contractArrMin(1, contractMixedNode)),

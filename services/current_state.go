@@ -16,35 +16,38 @@ package services
 // table the alias names): they compare the row's own workspace_id, so they
 // never widen a read beyond its workspace.
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/authsec-ai/authsec/internal/readscope"
+)
+
+// The connector predicates below are internal/readscope's, the one
+// definition of the read categories (REVIEW-pr124 P1 #7): current inventory
+// is a row of no integration or of a connected / access-lost one; a row of a
+// removing, removed, purging or purged one -- or whose connector row is gone
+// -- is not.
 
 // notRemovedConnectorSQL is true unless col (a uuid column of the row
-// aliased alias) names a removed (revoked) or purged cloud connector of the
-// row's workspace. A NULL col (a row of no connector: a model provider
-// finding, a gateway alert) is current.
+// aliased alias) names a cloud connector that is not current inventory. A
+// NULL col (a row of no connector: a model provider finding, a gateway
+// alert) is current.
 func notRemovedConnectorSQL(alias, col string) string {
-	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
-	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
-	   AND rc.id = %[1]s.%[2]s AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL))`, alias, col)
+	return readscope.RowSQL(readscope.CurrentInventory, alias, col)
 }
 
 // notRemovedConnectorTextSQL is notRemovedConnectorSQL for a text
 // expression (a jsonb field such as subject->>'connector_id'). An empty or
 // absent value is current.
 func notRemovedConnectorTextSQL(alias, expr string) string {
-	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
-	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
-	   AND rc.id::text = %[2]s AND (rc.status = 'revoked' OR rc.purged_at IS NOT NULL))`, alias, expr)
+	return readscope.RowTextSQL(readscope.CurrentInventory, alias, expr)
 }
 
-// notRemovedConnectorAnySQL is true unless the uuid[] column col names a
-// removed or purged connector (a row of several connectors is history once
-// any of them is removed only if all are: it stays while one is live).
+// notRemovedConnectorAnySQL is true unless the uuid[] column col names only
+// connectors that are not current (a row of several connectors stays while
+// one is current).
 func notRemovedConnectorAnySQL(alias, col string) string {
-	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
-	return fmt.Sprintf(`(cardinality(COALESCE(%[1]s.%[2]s, '{}')) = 0 OR EXISTS (SELECT 1 FROM cloud_connector rc
-	   WHERE rc.workspace_id = %[1]s.workspace_id AND rc.id = ANY(%[1]s.%[2]s)
-	     AND rc.status <> 'revoked' AND rc.purged_at IS NULL))`, alias, col)
+	return readscope.RowAnySQL(readscope.CurrentInventory, alias, col)
 }
 
 // notEndedAgentSQL is true unless col (a uuid column) names a W7 agent that
@@ -69,13 +72,11 @@ func caseCurrentSQL(alias, col string) string {
 	                      AND `+notRemovedConnectorSQL("cal", "connector_id")+`))`, alias, col)
 }
 
-// notPurgedConnectorSQL is true unless col names a purged connector: a
-// history read (a resolved alert, a closed case) keeps a removed
-// integration's items until the purge, never after it.
+// notPurgedConnectorSQL is true unless col names a purged connector (or one
+// whose row is gone): a history read (a resolved alert, a closed case) keeps
+// a removed integration's items until the purge, never after it.
 func notPurgedConnectorSQL(alias, col string) string {
-	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
-	return fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM cloud_connector rc WHERE rc.workspace_id = %[1]s.workspace_id
-	   AND rc.id = %[1]s.%[2]s AND rc.purged_at IS NOT NULL)`, alias, col)
+	return readscope.RowSQL(readscope.HistoricalInvestigation, alias, col)
 }
 
 // historyStatesOnly is true when a list names states and every one is an

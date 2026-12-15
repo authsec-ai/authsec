@@ -63,6 +63,7 @@ type ListMeta struct {
 	TotalAtLeast *int64                  `json:"total_at_least,omitempty"`
 	Facets       map[string][]FacetValue `json:"facets,omitempty"`
 	Coverage     []CoverageNote          `json:"coverage"`
+	InventoryFreshness
 }
 
 // NewListMeta starts a list meta from the snapshot's revision.
@@ -74,6 +75,7 @@ func NewListMeta(q *Query, limit int) ListMeta {
 
 // Stamp sets rev, published_at and graph_state from the snapshot.
 func (m *ListMeta) Stamp(q *Query) {
+	m.InventoryFreshness = q.freshnessMeta()
 	if q.Rev == nil {
 		m.Rev, m.PublishedAt, m.GraphState = nil, nil, GraphNotPublished
 		return
@@ -120,11 +122,12 @@ type DetailMeta struct {
 	PublishedAt  *time.Time     `json:"published_at"`
 	GraphState   string         `json:"graph_state"`
 	Capabilities map[string]any `json:"capabilities"`
+	InventoryFreshness
 }
 
 // NewDetailMeta stamps a detail meta from the snapshot.
 func NewDetailMeta(q *Query) DetailMeta {
-	d := DetailMeta{GraphState: GraphNotPublished, Capabilities: map[string]any{}}
+	d := DetailMeta{GraphState: GraphNotPublished, Capabilities: map[string]any{}, InventoryFreshness: q.freshnessMeta()}
 	if q.Rev != nil {
 		rev, at := q.Rev.Rev, PublicationTime(q.Rev.PublishedAt)
 		d.Rev, d.PublishedAt, d.GraphState = &rev, &at, GraphPublished

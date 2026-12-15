@@ -241,8 +241,8 @@ func TestP2S2PipelineAndCoverageUnavailableWhenOff(t *testing.T) {
 // D-56, D-89, D-92, D-82: with two accounts projected, BOTH are at the
 // revision the graph is at (the §5.3 example's "41" twice), while each run
 // carries the revision that published it; a failed run is shown with its
-// error and does not take the account out of the graph; a revoked connector is
-// listed as revoked; accounts come in label order; and the route takes no
+// error and does not take the account out of the graph; a revoked connector
+// has no line (REVIEW-pr124 P1 #7); accounts come in label order; and the route takes no
 // parameters -- a rev in particular is refused, since it reports live state.
 func TestP2S2PipelineAccountsAtTheCurrentRevision(t *testing.T) {
 	l := newP2Lab(t, "p2-s2-pipeline-revs", true)
@@ -276,17 +276,14 @@ func TestP2S2PipelineAccountsAtTheCurrentRevision(t *testing.T) {
 				x.acct.id, acc, x.rev)
 		}
 	}
-	accC := s2PipelineAccount(t, view, c)
-	if digs(accC, "state") != "revoked" || digs(accC, "connector_status") != models.CloudConnectorRevoked ||
-		dig(accC, "latest_run") != nil || dig(accC, "last_published_rev") != nil {
-		t.Fatalf("revoked, never-scanned connector = %v, want listed as revoked with nothing published", accC)
-	}
-	// Label order (D-92): acct-111122223333, acct-429418377036, acct-905418271234.
+	// REVIEW-pr124 P1 #7 (replaces D-89 here): a revoked (removed) connector
+	// is not current inventory and has no line.
+	// Label order (D-92): acct-429418377036, acct-905418271234.
 	var order []string
 	for _, acc := range digl(view, "accounts") {
 		order = append(order, digs(acc, "account_id"))
 	}
-	if !reflect.DeepEqual(order, []string{c.id, a.id, b.id}) {
+	if !reflect.DeepEqual(order, []string{a.id, b.id}) {
 		t.Fatalf("accounts in order %v, want by label", order)
 	}
 
