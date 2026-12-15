@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
@@ -85,8 +86,20 @@ func scanAdminUserRow(row interface{ Scan(...interface{}) error }) (models.Admin
 	return user, err
 }
 
-// ListAdminUsersInWorkspace returns the active admin users (holders of the
-// workspace's admin role) of the workspace carried by ctx, optionally
+// consoleMemberOfWorkspace filters u ($1's user) to the workspace's console
+// members: a membership with a console role in any state but removed
+// (workspace_memberships is the authority, AS-251), or the owner of a
+// workspace from before memberships.
+const consoleMemberOfWorkspace = `(EXISTS (SELECT 1 FROM workspace_memberships cm
+		        JOIN roles cr ON cr.id = cm.role_id AND cr.workspace_id = cm.workspace_id
+		        WHERE cm.workspace_id = $1 AND cm.user_id = u.id AND cm.status NOT IN ('removed', 'left')
+		          AND LOWER(cr.name) IN ('owner', 'admin'))
+		  OR (NOT EXISTS (SELECT 1 FROM workspace_memberships cm2 WHERE cm2.workspace_id = $1 AND cm2.user_id = u.id)
+		      AND EXISTS (SELECT 1 FROM workspaces cw WHERE cw.id = u.workspace_id -- TENANT-EXEMPT: the tenant registry row of $1
+		                   AND (cw.owner_user_id = u.id OR (cw.owner_user_id IS NULL AND LOWER(cw.email) = LOWER(u.email))))))`
+
+// ListAdminUsersInWorkspace returns the active console members of the
+// workspace carried by ctx, optionally
 // filtered by provider.
 func (aur *AdminUserRepository) ListAdminUsersInWorkspace(ctx context.Context, provider string) ([]models.AdminUser, error) {
 	args := []interface{}{}
@@ -97,10 +110,7 @@ func (aur *AdminUserRepository) ListAdminUsersInWorkspace(ctx context.Context, p
 	}
 	var users []models.AdminUser
 	err := queryScoped(ctx, aur.db.DB, `SELECT `+adminUserColumns+` FROM users u
-		WHERE u.workspace_id = $1 AND u.active = true AND EXISTS (SELECT 1 FROM role_bindings rb
-		        JOIN roles r ON r.id = rb.role_id AND r.workspace_id = rb.workspace_id
-		        WHERE rb.workspace_id = $1 AND rb.user_id = u.id
-		          AND LOWER(r.name) IN ('admin', 'administrator', 'super_admin'))`+providerFilter+`
+		WHERE u.workspace_id = $1 AND u.active = true AND `+consoleMemberOfWorkspace+providerFilter+`
 		ORDER BY u.created_at DESC`, args, func(rows *sql.Rows) error {
 		user, err := scanAdminUserRow(rows)
 		if err != nil {
@@ -117,14 +127,11 @@ func (aur *AdminUserRepository) ListAdminUsersInWorkspace(ctx context.Context, p
 
 // GetAdminUserInWorkspace returns the admin user with this id in the
 // workspace carried by ctx, active or not. A user of another workspace, or
-// one without the admin role here, is tenancy.ErrNotFound.
+// one who is not a console member here, is tenancy.ErrNotFound.
 func (aur *AdminUserRepository) GetAdminUserInWorkspace(ctx context.Context, id uuid.UUID) (*models.AdminUser, error) {
 	user, err := scanAdminUserRow(scanFunc(func(dest ...interface{}) error {
 		return tenancy.QueryRowContext(ctx, aur.db.DB, `SELECT `+adminUserColumns+` FROM users u
-		WHERE u.workspace_id = $1 AND u.id = $2 AND u.deleted_at IS NULL AND EXISTS (SELECT 1 FROM role_bindings rb
-		        JOIN roles r ON r.id = rb.role_id AND r.workspace_id = rb.workspace_id
-		        WHERE rb.workspace_id = $1 AND rb.user_id = u.id
-		          AND LOWER(r.name) IN ('admin', 'administrator', 'super_admin'))`,
+		WHERE u.workspace_id = $1 AND u.id = $2 AND u.deleted_at IS NULL AND `+consoleMemberOfWorkspace,
 			[]interface{}{id}, dest...)
 	}))
 	if errors.Is(err, tenancy.ErrNotFound) {
@@ -349,18 +356,8 @@ func (aur *AdminUserRepository) ResolveAdminForPasswordReset(email, workspaceDom
 	// the accounts this email has, to refuse an ambiguous reset.
 	var n int
 	if err := aur.db.QueryRow(`
-		SELECT COUNT(DISTINCT u.id)
-		  FROM users u
-		  JOIN role_bindings rb ON rb.user_id = u.id AND rb.workspace_id = u.workspace_id
-		  JOIN roles r ON r.id = rb.role_id
-		  JOIN workspace_memberships wm ON wm.user_id = u.id AND wm.workspace_id = u.workspace_id
-		  JOIN roles workspace_role ON workspace_role.id = wm.role_id
-		 WHERE LOWER(u.email) = LOWER($1)
-		   AND u.active = true
-		   AND u.deleted_at IS NULL
-		   AND LOWER(r.name) = 'admin'
-		   AND wm.status = 'active'
-		   AND LOWER(workspace_role.name) = 'admin'`, email).Scan(&n); err != nil {
+		SELECT COUNT(DISTINCT u.id)`+activeConsoleAdmin+`
+		   AND LOWER(u.email) = LOWER($1)`, email).Scan(&n); err != nil {
 		return nil, fmt.Errorf("failed to count admin accounts: %w", err)
 	}
 	switch n {
@@ -386,19 +383,13 @@ const adminLoginColumns = `
 			u.last_login, u.temporary_password, u.temporary_password_expires_at,
 			u.created_at, u.updated_at`
 
-// activeConsoleAdmin joins and filters u to active console admins: an admin
-// role binding and an active admin membership in the user's own workspace.
+// activeConsoleAdmin filters u to the accounts that may hold a console
+// session in their own workspace: operatorauth.EligibleUserSQL, the one rule
+// (AS-251). workspace_memberships is the authority; an admin role binding is
+// no longer required (role bindings decide OAuth resource access only).
 const activeConsoleAdmin = `
 		FROM users u
-		JOIN role_bindings rb ON u.id = rb.user_id
-		JOIN roles r ON rb.role_id = r.id
-		JOIN workspace_memberships wm ON wm.user_id = u.id AND wm.workspace_id = u.workspace_id
-		JOIN roles workspace_role ON workspace_role.id = wm.role_id
-		WHERE u.active = true
-		  AND u.deleted_at IS NULL
-		  AND LOWER(r.name) = 'admin'
-		  AND wm.status = 'active'
-		  AND LOWER(workspace_role.name) = 'admin'`
+		WHERE ` + operatorauth.EligibleUserSQL
 
 // GetAdminUserByEmail retrieves an active console admin by email
 // (case-insensitive): the first match across workspaces. It serves the
