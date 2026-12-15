@@ -92,8 +92,12 @@ func (aic *AdminInviteController) refID(c *gin.Context) (uuid.UUID, bool) {
 	}
 	raw := strings.TrimSpace(req.InvitationID)
 	if raw == "" {
-		// Temporary-password invitations are gone; their user ids name no
-		// invitation.
+		if strings.TrimSpace(req.UserID) != "" {
+			// Temporary-password invitations are gone: a user id names no
+			// invitation here.
+			c.JSON(http.StatusNotFound, services.ErrMemberNotFound.Body())
+			return uuid.Nil, false
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invitation_id is required", "code": "invalid_body"})
 		return uuid.Nil, false
 	}
@@ -155,11 +159,4 @@ func (aic *AdminInviteController) ListPendingInvites(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"invites": invites, "total": len(invites)})
-}
-
-func uuidOrEmpty(id *uuid.UUID) string {
-	if id == nil || *id == uuid.Nil {
-		return ""
-	}
-	return id.String()
 }

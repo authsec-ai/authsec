@@ -20,7 +20,8 @@ import (
 // workspace's member is simply not found (404).
 //
 // Rules:
-//   - nobody suspends or removes themselves (409 cannot_target_self);
+//   - nobody suspends themselves (409 cannot_target_self); removing
+//     yourself is leaving, under the rules below;
 //   - the workspace's creator is never suspended or removed (409 workspace_owner);
 //   - the last active administrator is never suspended, removed or demoted
 //     (409 last_admin);
@@ -109,7 +110,7 @@ func apiMemberStatus(s string) string {
 // none (membership_id NULL). $1 is the workspace.
 const memberSelect = `
 	SELECT m.id, m.user_id, COALESCE(u.email, ''), COALESCE(u.name, ''), COALESCE(LOWER(r.name), ''), m.status,
-	       COALESCE(w.owner_user_id = m.user_id, false), COALESCE(u.mfa_enabled, false), u.last_login, m.created_at, m.source
+	       COALESCE(w.owner_user_id = m.user_id OR (w.owner_user_id IS NULL AND u.workspace_id = w.id AND LOWER(w.email) = LOWER(u.email)), false), COALESCE(u.mfa_enabled, false), u.last_login, m.created_at, m.source
 	  FROM workspace_memberships m
 	  JOIN workspaces w ON w.id = m.workspace_id
 	  LEFT JOIN users u ON u.id = m.user_id
@@ -264,8 +265,10 @@ func (s *WorkspaceMembers) change(ctx context.Context, ws, actor, target uuid.UU
 			return err
 		}
 		if action != actionReactivate {
-			if target == actor {
-				return memberErr(http.StatusConflict, "cannot_target_self", "You cannot "+string(action)+" yourself.", nil)
+			// Removing yourself is leaving (still under the rules below);
+			// suspending yourself would only lock you out.
+			if target == actor && action == actionSuspend {
+				return memberErr(http.StatusConflict, "cannot_target_self", "You cannot suspend yourself.", nil)
 			}
 			if cur.IsOwner {
 				return memberErr(http.StatusConflict, "workspace_owner", "The workspace's creator cannot be suspended or removed.", nil)
