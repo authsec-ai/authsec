@@ -94,6 +94,8 @@ func SetupRoutes(
 
 	// Phase A: tenant memberships & end-user states
 	membershipController := adminCtrl.NewMembershipController()
+	// Settings -> Members and invitations (AS-252, AS-253).
+	membersController := adminCtrl.NewMembersController()
 
 	// Legacy / existing controllers
 	groupController := &adminCtrl.GroupController{}
@@ -859,6 +861,9 @@ func SetupRoutes(
 				adminAuth.POST("/forgot-password", adminAuthController.AdminForgotPassword)
 				adminAuth.POST("/forgot-password/verify-otp", adminAuthController.AdminVerifyOTP)
 				adminAuth.POST("/forgot-password/reset", adminAuthController.AdminResetPassword)
+				// Invitation links (public; the workspace is the invitation's).
+				adminAuth.POST("/invitations/validate", membersController.ValidateInvitation)
+				adminAuth.POST("/invitations/accept", membersController.AcceptInvitation)
 			}
 
 			// End-user authentication (strict rate limit: 10 req/min)
@@ -998,6 +1003,17 @@ func SetupRoutes(
 			admin.POST("/invite/cancel", adminInviteController.CancelInvite)
 			admin.POST("/invite/resend", adminInviteController.ResendInvite)
 			admin.GET("/invite/pending", adminInviteController.ListPendingInvites)
+
+			// Members and invitations (wt/CONTRACT-members.md). The workspace
+			// is the session's; another workspace's member is 404.
+			admin.GET("/members", membersController.ListMembers)
+			admin.POST("/members/:user_id/suspend", membersController.SuspendMember)
+			admin.POST("/members/:user_id/reactivate", membersController.ReactivateMember)
+			admin.DELETE("/members/:user_id", membersController.RemoveMember)
+			admin.GET("/invitations", membersController.ListInvitations)
+			admin.POST("/invitations", membersController.CreateInvitation)
+			admin.POST("/invitations/:id/resend", membersController.ResendInvitation)
+			admin.POST("/invitations/:id/cancel", membersController.CancelInvitation)
 
 			adminDomains := admin.Group("/tenants/:workspace_id/domains")
 			{

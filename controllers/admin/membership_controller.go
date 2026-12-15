@@ -337,10 +337,13 @@ func (mc *MembershipController) UpdateMembership(c *gin.Context) {
 		return
 	}
 
-	updates := map[string]interface{}{}
-	if req.Status != nil {
-		updates["status"] = *req.Status
+	if req.Status == nil && req.MembershipType == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
+		return
 	}
+	ws, _ := tenancy.Workspace(c)
+	members := services.NewWorkspaceMembers(config.GetDatabase().DB)
+	updates := map[string]interface{}{}
 	if req.MembershipType != nil {
 		mtype := strings.ToLower(strings.TrimSpace(*req.MembershipType))
 		roleID, err := mc.workspaceRoleID(db, mtype)
@@ -348,10 +351,29 @@ func (mc *MembershipController) UpdateMembership(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "workspace role not found", "detail": err.Error()})
 			return
 		}
+		// Demoting the last active administrator is refused (AS-252).
+		if err := members.CheckRoleChange(c.Request.Context(), ws, userID, mtype); err != nil {
+			respondMemberError(c, err)
+			return
+		}
 		updates["role_id"] = roleID
 	}
+	// A status change follows the Members rules (last admin, owner, self,
+	// sessions ended on suspend/remove): the same service as /admin/members.
+	if req.Status != nil {
+		actor := uuid.Nil
+		if a := actorUserID(c); a != nil {
+			actor = *a
+		}
+		if _, err := members.SetMembershipStatus(c.Request.Context(), ws, actor, userID, *req.Status); err != nil {
+			respondMemberError(c, err)
+			return
+		}
+	}
 	if len(updates) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
+		var row map[string]interface{}
+		_ = membershipQuery(db).Where("wm.user_id = ?", userID).Take(&row).Error
+		c.JSON(http.StatusOK, row)
 		return
 	}
 
@@ -373,7 +395,7 @@ func (mc *MembershipController) UpdateMembership(c *gin.Context) {
 }
 
 // DeleteMembership DELETE /v2/tenants/:workspace_id/memberships/:user_id
-// Hard-deletes the membership row. Use UpdateMembership(status=suspended) for a soft state change.
+// Removes the member (status removed, sessions ended), as DELETE /admin/members/:user_id.
 func (mc *MembershipController) DeleteMembership(c *gin.Context) {
 	if _, ok := parseWorkspaceID(c); !ok {
 		return
@@ -387,17 +409,19 @@ func (mc *MembershipController) DeleteMembership(c *gin.Context) {
 		return
 	}
 
-	res := db.Where("user_id = ?", userID).
-		Delete(&models.WorkspaceMembership{})
-	if res.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "delete failed", "detail": res.Error.Error()})
+	// Removing keeps the row (status removed): deleting it let the person's
+	// home-workspace sessions through the per-request check (AS-252).
+	_ = db
+	ws, _ := tenancy.Workspace(c)
+	actor := uuid.Nil
+	if a := actorUserID(c); a != nil {
+		actor = *a
+	}
+	if _, err := services.NewWorkspaceMembers(config.GetDatabase().DB).RemoveMember(c.Request.Context(), ws, actor, userID); err != nil {
+		respondMemberError(c, err)
 		return
 	}
-	if res.RowsAffected == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "membership not found"})
-		return
-	}
-	c.JSON(http.StatusNoContent, nil)
+	c.Status(http.StatusNoContent)
 }
 
 // ────────────────────────────────────────────────────────────────────
