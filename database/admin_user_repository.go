@@ -292,54 +292,55 @@ func (aur *AdminUserRepository) CreateAdminUser(ctx context.Context, user *model
 		user.UpdatedAt = now
 	}
 
-	// $1 is the context's workspace; row-level security checks the row.
-	err = insertScoped(ctx, aur.db.DB, `
+	// One row-level security transaction for the context's workspace: the
+	// user, the admin role binding and the active admin membership
+	// (workspace_memberships is the console's authority, AS-251) are written
+	// together or not at all. A failure of any of them used to be logged and
+	// the user left half-provisioned (AS-253).
+	err = tenancy.WithTx(ctx, aur.db.DB, ws, func(tx *sql.Tx) error {
+		// TENANT-EXEMPT: $1 is the transaction's workspace; row-level security checks the row.
+		if _, err := tx.ExecContext(ctx, `
 		INSERT INTO users (workspace_id, id, email, username, password_hash, name,
 			provider, active, temporary_password, temporary_password_expires_at,
 			created_at, updated_at, client_id, project_id, workspace_domain)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-		user.ID,
-		user.Email,
-		user.Username,
-		user.PasswordHash,
-		user.Name,
-		user.Provider,
-		user.Active,
-		user.TemporaryPassword,
-		user.TemporaryPasswordExpiresAt,
-		user.CreatedAt,
-		user.UpdatedAt,
-		user.ClientID,
-		user.ProjectID,
-		user.WorkspaceDomain,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create admin user: %w", err)
-	}
-
-	roleID, err := NewAdminSeedRepository(aur.db).EnsureAdminRoleAndPermissions(ctx)
-	if err != nil {
-		log.Printf("WARNING: Failed to ensure admin role for workspace %s: %v", ws, err)
-		log.Printf("WARNING: User created but without admin role - they will not be able to login via /admin/login")
-		return nil
-	}
-
-	// Use role_bindings (user_roles is deprecated)
-	result, err := tenancy.ExecContext(ctx, aur.db.DB, `INSERT INTO role_bindings (id, workspace_id, user_id, role_id, scope_type, scope_id, created_at, updated_at)
+			ws,
+			user.ID,
+			user.Email,
+			user.Username,
+			user.PasswordHash,
+			user.Name,
+			user.Provider,
+			user.Active,
+			user.TemporaryPassword,
+			user.TemporaryPasswordExpiresAt,
+			user.CreatedAt,
+			user.UpdatedAt,
+			user.ClientID,
+			user.ProjectID,
+			user.WorkspaceDomain,
+		); err != nil {
+			return fmt.Errorf("failed to create admin user: %w", err)
+		}
+		roleID, err := NewAdminSeedRepository(aur.db).EnsureAdminRoleAndPermissionsTx(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("failed to ensure the admin role: %w", err)
+		}
+		if _, err := tenancy.ExecContext(ctx, tx, `INSERT INTO role_bindings (id, workspace_id, user_id, role_id, scope_type, scope_id, created_at, updated_at)
 		SELECT $2, $1, $3, $4, NULL, NULL, NOW(), NOW() WHERE NOT EXISTS (
 			SELECT 1 FROM role_bindings WHERE workspace_id = $1 AND user_id = $3 AND role_id = $4 AND scope_type IS NULL
-		)
-	`, uuid.New(), user.ID, roleID)
-	if err != nil {
-		log.Printf("WARNING: Failed to assign admin role to user %s: %v", user.ID, err)
-		log.Printf("WARNING: User created but without admin role - they will not be able to login via /admin/login")
-	} else if n, _ := result.RowsAffected(); n == 0 {
-		log.Printf("WARNING: Admin role not assigned to user %s - admin role may already exist", user.ID)
-	} else {
-		log.Printf("INFO: Admin role successfully assigned to user %s", user.ID)
-	}
-
-	return nil
+		)`, uuid.New(), user.ID, roleID); err != nil {
+			return fmt.Errorf("failed to bind the admin role: %w", err)
+		}
+		if _, err := tenancy.ExecContext(ctx, tx, `INSERT INTO workspace_memberships (id, workspace_id, user_id, role_id, status, source, created_at, updated_at)
+		SELECT $2, $1, $3, $4, 'active', 'manual', NOW(), NOW() WHERE NOT EXISTS (
+			SELECT 1 FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $3
+		)`, uuid.New(), user.ID, roleID); err != nil {
+			return fmt.Errorf("failed to create the admin membership: %w", err)
+		}
+		return nil
+	})
+	return err
 }
 
 // ResolveAdminForPasswordReset finds the one admin account a pre-auth
