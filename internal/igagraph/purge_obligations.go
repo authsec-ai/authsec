@@ -1,8 +1,12 @@
 package igagraph
 
 import (
+	"fmt"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/models"
 )
 
 // AWSWrite is something AuthSec wrote into an AWS account for one of the
@@ -91,4 +95,38 @@ func PurgeAWSWrites(tx *gorm.DB, ws uuid.UUID, in PurgeInput) ([]AWSWrite, error
 	}
 	out = append(append(out, rev...), ctl...)
 	return out, nil
+}
+
+// PurgeOwnership counts, per node class, the graph objects of an integration
+// a purge would delete (Owned: only it supports them) and those it would
+// keep because another source still supports them (Shared). Read-only, for
+// the reconcile report (cmd/purge-reconcile).
+func PurgeOwnership(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (owned, shared map[string]int64, err error) {
+	u := newPurger(tx, ws, in)
+	if _, err := u.own(); err != nil {
+		return nil, nil, err
+	}
+	owned, shared = map[string]int64{}, map[string]int64{}
+	for _, class := range models.NodeClasses {
+		col, table := models.SupportColumn(class), models.NodeTable(class)
+		var n int64
+		if err := u.tx.Raw(`SELECT count(*) FROM unnest(CAST(@n_`+class+` AS uuid[]))`, u.p).Scan(&n).Error; err != nil {
+			return nil, nil, err
+		}
+		if n > 0 {
+			owned[table] = n
+		}
+		var m int64
+		if err := u.tx.Raw(fmt.Sprintf(`SELECT count(DISTINCT n.id) FROM %[1]s n
+			 WHERE n.workspace_id = @ws
+			   AND EXISTS (SELECT 1 FROM iga_object_support s WHERE s.workspace_id = n.workspace_id AND s.%[2]s = n.id AND s.connector_id = @conn)
+			   AND EXISTS (SELECT 1 FROM iga_object_support s WHERE s.workspace_id = n.workspace_id AND s.%[2]s = n.id
+			                  AND s.state <> 'ended' AND s.connector_id IS DISTINCT FROM @conn)`, table, col), u.p).Scan(&m).Error; err != nil {
+			return nil, nil, err
+		}
+		if m > 0 {
+			shared[table] = m
+		}
+	}
+	return owned, shared, nil
 }
