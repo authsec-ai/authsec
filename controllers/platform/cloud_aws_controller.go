@@ -14,6 +14,7 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/igaread"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/models"
@@ -355,8 +356,15 @@ func (ctl *CloudAWSController) CreateConnector(c *gin.Context) {
 		return
 	}
 
-	connector, created, err := svc.Onboard(c.Request.Context(), workspaceID, in, actor)
+	connector, transition, err := svc.OnboardWithTransition(c.Request.Context(), workspaceID, in, actor)
+	created := transition == services.AWSTransitionConnected
 	if err != nil {
+		// A connector being removed or purged is never reactivated
+		// (wt/CONTRACT-lifecycle.md section 4).
+		if ge, ok := services.IsLifecycleRefusal(err); ok {
+			c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code, "detail": ge.Detail})
+			return
+		}
 		// The client went away before the probe finished (browser fetch
 		// timeout, closed tab). Answering 400 here would log a misleading
 		// client error for a request AuthSec failed to finish in time; 499
@@ -381,13 +389,28 @@ func (ctl *CloudAWSController) CreateConnector(c *gin.Context) {
 	auditAdminMutation(c, workspaceID.String(), "onboard", "cloud_connector",
 		connector.ID.String(), status, nil, connector)
 
+	var reconnect any
+	if transition == services.AWSTransitionReconnected {
+		reconnect = gin.H{
+			"from_state":       "removed",
+			"schedule_enabled": true,
+			"history": "Monitoring restarts now. What the removal retired comes back only when the next scan sees it again; " +
+				"findings, exposures, alerts and cases the removal closed stay closed. The event stream and the enforcement " +
+				"and remediation roles stay revoked: set them up again.",
+		}
+	}
 	c.JSON(status, gin.H{
 		"success": true,
-		"message": awsOnboardMessage(created),
-		"data":    connector,
+		"message": awsOnboardMessageFor(transition),
+		"data":    newAWSConnectorView(*connector, false),
 		"meta": gin.H{
-			"as_of":    time.Now().UTC(),
-			"verified": connector.VerifiedAt,
+			// connected (a new connector), updated (same id, history and
+			// schedule kept) or reconnected (a removed one, same id, explicit
+			// recovery): wt/CONTRACT-lifecycle.md section 4.
+			"lifecycle_transition": transition,
+			"reconnect":            reconnect,
+			"as_of":                time.Now().UTC(),
+			"verified":             connector.VerifiedAt,
 			"note": "the connection is proven but nothing has been discovered yet; " +
 				"IAM identity discovery runs as a separate step",
 			// SecOps C1: whether scans are scheduled (daily for a new
@@ -401,9 +424,12 @@ func (ctl *CloudAWSController) CreateConnector(c *gin.Context) {
 	})
 }
 
-func awsOnboardMessage(created bool) string {
-	if created {
+func awsOnboardMessageFor(transition string) string {
+	switch transition {
+	case services.AWSTransitionConnected:
 		return "AWS account connected"
+	case services.AWSTransitionReconnected:
+		return "AWS account reconnected: the removed integration is watched again on the same connector"
 	}
 	// Re-onboarding an account already connected updates the same row. Say so,
 	// so an operator who expected a second connector is not left wondering.
@@ -423,9 +449,10 @@ func (ctl *CloudAWSController) ListConnectors(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	lost := ctl.accessLost(c)
 	views := make([]awsConnectorView, 0, len(rows))
 	for i := range rows {
-		views = append(views, newAWSConnectorView(rows[i]))
+		views = append(views, newAWSConnectorView(rows[i], lost[rows[i].ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": views,
@@ -434,25 +461,73 @@ func (ctl *CloudAWSController) ListConnectors(c *gin.Context) {
 }
 
 // awsConnectorView is a connector as the AWS connector routes answer it
-// (DECISION PV-1): State is the connector's RemovalState ("removing" until
-// the removal's archive commits, then "removed") for a revoked connector,
-// else its status; a removed one carries no coverage (nothing it read is
-// current) and PurgeAvailable. A purged connector is never answered (404,
-// and List leaves it out).
+// (DECISION PV-1): Lifecycle is its lifecycle and capabilities, computed
+// once (internal/integrationlifecycle; wt/CONTRACT-lifecycle.md). Kept for
+// compatibility: State is the connector's RemovalState ("removing",
+// "removed", "purging") for a removed connector, else its status, and
+// PurgeAvailable is Lifecycle's purge yes/retry. A removed one carries no
+// coverage (nothing it read is current). A purged connector has no row (404).
 type awsConnectorView struct {
 	models.CloudConnector
-	State          string `json:"state"`
-	PurgeAvailable bool   `json:"purge_available"`
+	State          string                         `json:"state"`
+	PurgeAvailable bool                           `json:"purge_available"`
+	Lifecycle      integrationlifecycle.Lifecycle `json:"lifecycle"`
 }
 
-func newAWSConnectorView(row models.CloudConnector) awsConnectorView {
+func newAWSConnectorView(row models.CloudConnector, accessLost bool) awsConnectorView {
 	row.DeriveRemovalState()
-	v := awsConnectorView{CloudConnector: row, State: row.Status}
+	l := services.IntegrationLifecycle(&row, accessLost)
+	v := awsConnectorView{CloudConnector: row, State: row.Status, Lifecycle: l, PurgeAvailable: l.PurgeAvailable()}
 	if row.RemovalState != "" {
-		v.State, v.PurgeAvailable = row.RemovalState, row.RemovalState != models.CloudConnectorPurged
+		v.State = row.RemovalState
 		v.Coverage = json.RawMessage(`{}`)
 	}
 	return v
+}
+
+// accessLost is the /connections access-lost rule for the workspace's AWS
+// connectors (best effort: a failed read leaves the status alone to decide).
+func (ctl *CloudAWSController) accessLost(c *gin.Context) map[uuid.UUID]bool {
+	lost, err := igaread.NewReader(ctl.db, nil).AWSAccessLost(c.Request.Context())
+	if err != nil {
+		return map[uuid.UUID]bool{}
+	}
+	return lost
+}
+
+// lifecycleGuard refuses action on connector id when its lifecycle does not
+// allow it (409 with the lifecycle's code, or 404), answering the request;
+// it reports whether the handler may go on.
+func (ctl *CloudAWSController) lifecycleGuard(c *gin.Context, ws, id uuid.UUID, action integrationlifecycle.Action) bool {
+	_, err := services.RequireAWSIntegration(c.Request.Context(), ctl.db, ws, id, action)
+	if err == nil {
+		return true
+	}
+	status, body := mapAWSOnboardingError(err)
+	c.JSON(status, body)
+	return false
+}
+
+// p2LifecycleGuard is lifecycleGuard in the section 5.2 error envelope.
+func (ctl *CloudAWSController) p2LifecycleGuard(c *gin.Context, ws, id uuid.UUID, action integrationlifecycle.Action) bool {
+	return lifecycleGuardP2(c, ctl.db, ws, id, action)
+}
+
+// lifecycleGuardP2 answers a lifecycle refusal in the section 5.2 envelope.
+func lifecycleGuardP2(c *gin.Context, db *gorm.DB, ws, id uuid.UUID, action integrationlifecycle.Action) bool {
+	_, err := services.RequireAWSIntegration(c.Request.Context(), db, ws, id, action)
+	var ge *services.GovError
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, repositories.ErrCloudConnectorNotFound):
+		awsP2Error(c, http.StatusNotFound, "not_found", "connector not found", nil)
+	case errors.As(err, &ge):
+		awsP2Error(c, ge.Status, ge.Code, ge.Message, gin.H(ge.Detail))
+	default:
+		awsP2Error(c, http.StatusInternalServerError, "internal_error", "the connector could not be read", nil)
+	}
+	return false
 }
 
 // GetConnector handles GET /authsec/discovery/aws/connectors/:id.
@@ -468,8 +543,8 @@ func (ctl *CloudAWSController) GetConnector(c *gin.Context) {
 		return
 	}
 	row, err := repositories.NewCloudConnectorRepository(ctl.db).Get(workspaceID, id)
-	if err == nil && row.RemovalState == models.CloudConnectorPurged {
-		err = repositories.ErrCloudConnectorNotFound // purged: gone (DECISION PV-1)
+	if err == nil && row.Provider != models.CloudProviderAWS {
+		err = repositories.ErrCloudConnectorNotFound
 	}
 	if err != nil {
 		status, body := mapAWSOnboardingError(err)
@@ -477,7 +552,7 @@ func (ctl *CloudAWSController) GetConnector(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": newAWSConnectorView(*row),
+		"data": newAWSConnectorView(*row, ctl.accessLost(c)[row.ID]),
 		"meta": gin.H{"as_of": time.Now().UTC()},
 	})
 }
@@ -497,6 +572,9 @@ func (ctl *CloudAWSController) VerifyConnector(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid connector id"})
+		return
+	}
+	if !ctl.lifecycleGuard(c, workspaceID, id, integrationlifecycle.ActionSetup) {
 		return
 	}
 	svc, err := ctl.service()
@@ -555,6 +633,14 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid connector id"})
 		return
 	}
+	// A purging integration is not removed again: its purge finishes it.
+	if row, gerr := repositories.NewCloudConnectorRepository(ctl.db).Get(workspaceID, id); gerr == nil &&
+		row.RemovalState == models.CloudConnectorPurging {
+		if ge := services.LifecycleRefusal(services.IntegrationLifecycle(row, false), integrationlifecycle.ActionSetup, id); ge != nil {
+			c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code, "detail": ge.Detail})
+			return
+		}
+	}
 	svc, err := ctl.service()
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
@@ -595,17 +681,19 @@ func (ctl *CloudAWSController) RevokeConnector(c *gin.Context) {
 				"deleting the CloudFormation stack is the customer's step. " +
 				"What this integration found is archived out of the screens, not deleted: " +
 				"the audit log keeps everything, and POST .../purge deletes the collected data. " +
-				"Re-onboarding the same account reactivates this same connector.",
+				"Reconnecting the same account before a purge reactivates this same connector; after a purge it is a new one.",
 		},
 	})
 }
 
 // PurgeConnector handles POST /authsec/discovery/aws/connectors/:id/purge:
 // delete EVERY row a REMOVED integration collected or derived, its Vault
-// secrets and the connector itself. The body names the account
-// id ({"confirm": "<account id>"}); the answer counts, per table, what was
-// deleted and redacted. One audit event (connector id, account id, actor,
-// counts) records the purge: the only record of the account that stays.
+// secrets and the connector itself; or resume a purge that stopped (state
+// purging, also one an older release left unfinished). The body names the
+// account id ({"confirm": "<account id>"}); the answer is the purge's
+// receipt (wt/CONTRACT-lifecycle.md section 3), which never depends on the
+// deleted row. The purge writes its own audit event (connector id, account
+// id, actor, counts) in its transaction: the only record that stays.
 func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 	workspaceID, _, err := ctl.workspaceAndActor(c)
 	if err != nil {
@@ -627,26 +715,36 @@ func (ctl *CloudAWSController) PurgeConnector(c *gin.Context) {
 		})
 		return
 	}
+	// No secret store (VAULT_ADDR/VAULT_TOKEN unset, or the client cannot be
+	// built): the purge decides. It refuses (503 secret_store_unavailable,
+	// state purging) while secrets of the integration are owed, and goes on
+	// when none is (a deployment that never had Vault). Never skipped.
 	var secrets services.SecretDeleter
 	if svc, serr := ctl.service(); serr == nil {
 		secrets = svc.SecretStore()
+	} else {
+		log.Printf("[integration] purge of connector %s: no secret store: %v", id, serr)
 	}
-	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, requestUserID(c), body.Confirm, secrets)
+	audit := services.AuditActor{RequestID: c.GetString("request_id"), Method: c.Request.Method, Path: c.Request.URL.Path,
+		ClientIP: c.ClientIP(), UserAgent: c.GetHeader("User-Agent")}
+	res, err := services.PurgeAWSIntegration(c.Request.Context(), ctl.db, workspaceID, id, services.IntegrationPurgeOptions{
+		Actor: requestUserID(c), Confirm: body.Confirm, Secrets: secrets, Audit: audit})
 	if err != nil {
 		var ge *services.GovError
 		switch {
 		case errors.Is(err, repositories.ErrCloudConnectorNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "connector not found", "code": "not_found"})
 		case errors.As(err, &ge):
-			c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code})
+			c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code, "detail": ge.Detail})
 		default:
 			log.Printf("[integration] purge of connector %s failed: %v", id, err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "The purge failed; nothing was deleted. Try again.", "code": "purge_failed"})
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error":  "The purge did not finish; it reads purging. Try again, or AuthSec finishes it within 15 minutes.",
+				"code":   services.IntegrationCodePurgeFailed,
+				"detail": gin.H{"connector_id": id}})
 		}
 		return
 	}
-	auditAdminMutation(c, workspaceID.String(), "purge", "cloud_connector",
-		id.String(), http.StatusOK, nil, gin.H{"connector_id": res.ConnectorID, "account_id": res.AccountID, "deleted": res.Deleted, "redacted": res.Redacted, "secrets_deleted": res.SecretsDeleted})
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": res, "meta": gin.H{"as_of": time.Now().UTC()}})
 }
 
@@ -705,10 +803,8 @@ func (ctl *CloudAWSController) ScanIAM(c *gin.Context) {
 		c.JSON(status, body)
 		return
 	}
-	if connector.Status == models.CloudConnectorRevoked {
-		c.JSON(http.StatusConflict, gin.H{
-			"error": "this connection was revoked; re-onboard the account before scanning",
-		})
+	if ge := services.LifecycleRefusal(services.IntegrationLifecycle(connector, false), integrationlifecycle.ActionScan, id); ge != nil {
+		c.JSON(ge.Status, gin.H{"error": ge.Message, "code": ge.Code, "detail": ge.Detail})
 		return
 	}
 
@@ -1236,7 +1332,11 @@ func (ctl *CloudAWSController) workspaceAndActor(c *gin.Context) (uuid.UUID, str
 // "AuthSec has no AWS credentials" is the opposite and must not be shown to a
 // customer as a mistake they made.
 func mapAWSOnboardingError(err error) (int, gin.H) {
+	var ge *services.GovError
 	switch {
+	case errors.As(err, &ge):
+		return ge.Status, gin.H{"error": ge.Message, "code": ge.Code, "detail": ge.Detail}
+
 	case errors.Is(err, repositories.ErrCloudConnectorNotFound):
 		return http.StatusNotFound, gin.H{"error": "connector not found"}
 

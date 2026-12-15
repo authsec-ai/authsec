@@ -82,6 +82,7 @@ func init() {
 // findings, exposures and bindings (IntegrationArchive).
 type IntegrationClosed struct {
 	AgentMirrorsGone         int `json:"agent_mirrors_gone"`
+	AgentInstancesEnded      int `json:"agent_instances_ended"`
 	HygieneFindingsResolved  int `json:"hygiene_findings_resolved"`
 	AlertsDetachedFromCases  int `json:"alerts_detached_from_cases"`
 	AsksWithdrawn            int `json:"asks_withdrawn"`
@@ -136,6 +137,23 @@ func archiveAgentMirrors(tx *gorm.DB, ws, id uuid.UUID, account string, now time
 		}
 	}
 	return len(rows), nil
+}
+
+// archiveAgentInstances ends (lifecycle retired) the agent instances the
+// integration alone supported (review of PR #124, P1 #9). Nothing else ever
+// ended an instance: RecordAgentInstance only sets it active, the archive
+// retired graph objects and W7 agents but left their instances active, and
+// a purge before 2026-12-15 kept the row (its identity nulled by the key),
+// so a purged account still showed an ACTIVE instance. An instance another
+// live source still supports (igagraph.InstanceSupportedElsewhereSQL: its
+// workload still an active graph object, or its sighting not gone) stays
+// active. Runs after archiveGraph and archiveAgentMirrors.
+func archiveAgentInstances(tx *gorm.DB, ws, id uuid.UUID, graph bool) (int, error) {
+	if !graph || !agentIdentityReady(tx) {
+		return 0, nil
+	}
+	n, err := igagraph.EndConnectorAgentInstances(tx, ws, id)
+	return int(n), err
 }
 
 // archiveHygiene resolves the open overdue-key findings of the connector's
@@ -459,8 +477,13 @@ func archiveCollection(tx *gorm.DB, ws, id uuid.UUID, why string, now time.Time,
 		{"agent_trail_backfill", `UPDATE agent_trail_backfill SET state = 'failed', last_error = ?, finished_at = ?, leased_until = NULL
 		                           WHERE workspace_id = ? AND connector_id = ? AND state IN ('queued', 'running')`,
 			[]any{clipReason(why, 2000), now, ws, id}, &out.BackfillsCancelled},
-		{"cloud_scan_run", `UPDATE cloud_scan_run SET status = 'abandoned', last_error = ?, lease_owner = '', lease_expires_at = NULL, updated_at = ?
-		                     WHERE workspace_id = ? AND connector_id = ? AND status = 'queued'`,
+		// Queued AND running runs: a running one's lease is fenced
+		// (lease_version moves on), so a scan still in flight when the
+		// integration is removed or purged publishes nothing -- its fenced
+		// writes answer lease lost (no late resurrection).
+		{"cloud_scan_run", `UPDATE cloud_scan_run SET status = 'abandoned', last_error = ?, lease_owner = '', lease_expires_at = NULL,
+		                            lease_version = lease_version + 1, updated_at = ?
+		                     WHERE workspace_id = ? AND connector_id = ? AND status IN ('queued', 'running')`,
 			[]any{clipReason(why, 2000), now, ws, id}, &out.ScanRunsAbandoned},
 		{"source_heartbeat", `DELETE FROM source_heartbeat WHERE workspace_id = ? AND connector_id = ?`,
 			[]any{ws, id}, &out.HeartbeatsRemoved},
@@ -511,6 +534,21 @@ func recordSecretDeletions(tx *gorm.DB, ws, id uuid.UUID, paths map[string]strin
 	return nil
 }
 
+// retireSecretPath records path (of connector id) as an owed deletion and
+// destroys it now (destroySecretDeletions: in-use paths are kept, failures
+// stay owed to the removal worker). Best effort: logged, never fatal.
+func retireSecretPath(ctx context.Context, db *gorm.DB, ws, id uuid.UUID, path, kind string, secrets SecretDeleter) {
+	if err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+		return recordSecretDeletions(tx, ws, id, map[string]string{path: kind})
+	}); err != nil {
+		log.Printf("[integration] connector %s: recording a secret to delete failed: %v", id, err)
+		return
+	}
+	if _, _, err := destroySecretDeletions(ctx, db, ws, &id, secrets); err != nil {
+		log.Printf("[integration] connector %s: deleting an old secret failed (retried by the removal worker): %v", id, err)
+	}
+}
+
 // secretDestroy removes a secret permanently when the store can (KV v2:
 // every version), else deletes it.
 func secretDestroy(s SecretDeleter, path string) error {
@@ -527,16 +565,18 @@ func secretDestroy(s SecretDeleter, path string) error {
 // how many were destroyed and how many are still owed.
 func destroySecretDeletions(ctx context.Context, db *gorm.DB, ws uuid.UUID, connector *uuid.UUID, secrets SecretDeleter) (int, int, error) {
 	type owed struct {
-		ID         uuid.UUID
-		SecretPath string
-		Attempts   int
+		ID          uuid.UUID
+		SecretPath  string
+		Kind        string
+		ConnectorID *uuid.UUID
+		Attempts    int
 	}
 	var rows []owed
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		if ok, err := agentCaseTableExists(tx, "integration_secret_deletion"); err != nil || !ok {
 			return err
 		}
-		q := `SELECT id, secret_path, attempts FROM integration_secret_deletion WHERE workspace_id = ? AND done_at IS NULL`
+		q := `SELECT id, secret_path, kind, connector_id, attempts FROM integration_secret_deletion WHERE workspace_id = ? AND done_at IS NULL`
 		args := []any{ws}
 		if connector != nil {
 			q += ` AND connector_id = ?`
@@ -551,24 +591,41 @@ func destroySecretDeletions(ctx context.Context, db *gorm.DB, ws uuid.UUID, conn
 	}
 	destroyed, owedLeft := 0, 0
 	for _, r := range rows {
-		var inUse bool
-		if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
-			return tx.Raw(`SELECT EXISTS (SELECT 1 FROM cloud_connector WHERE workspace_id = ? AND auth_ref = ? AND status <> 'revoked')
+		var (
+			inUse bool
+			derr  error
+		)
+		// One transaction per deletion, holding the owning connector's row
+		// FOR SHARE: a reconnect (which locks it FOR UPDATE) waits for the
+		// deletion in flight, and a deletion after a reconnect sees the
+		// connector live again and keeps what the live connection uses -- the
+		// path a live row names, and the account's enforcement and
+		// remediation ExternalIds (reused per account by design). Nothing a
+		// newer connection wrote can be deleted by an older cleanup.
+		err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+			live := false
+			if r.ConnectorID != nil {
+				var st []string
+				if err := tx.Raw(`SELECT status FROM cloud_connector WHERE workspace_id = ? AND id = ? FOR SHARE`, ws, *r.ConnectorID).
+					Scan(&st).Error; err != nil {
+					return err
+				}
+				live = len(st) == 1 && st[0] != models.CloudConnectorRevoked
+			}
+			if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM cloud_connector WHERE workspace_id = ? AND auth_ref = ? AND status <> 'revoked')
 			                   OR EXISTS (SELECT 1 FROM cloud_enforcement_binding WHERE workspace_id = ? AND auth_ref = ? AND state <> 'revoked')
 			                   OR EXISTS (SELECT 1 FROM cloud_remediation_binding WHERE workspace_id = ? AND auth_ref = ? AND state <> 'revoked')`,
-				ws, r.SecretPath, ws, r.SecretPath, ws, r.SecretPath).Scan(&inUse).Error
-		}); err != nil {
-			return destroyed, owedLeft, err
-		}
-		var derr error
-		switch {
-		case inUse:
-		case secrets == nil:
-			derr = errors.New("no secrets store configured")
-		default:
-			derr = secretDestroy(secrets, r.SecretPath)
-		}
-		err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+				ws, r.SecretPath, ws, r.SecretPath, ws, r.SecretPath).Scan(&inUse).Error; err != nil {
+				return err
+			}
+			inUse = inUse || (live && (r.Kind == secretKindEnforcement || r.Kind == secretKindRemediation))
+			switch {
+			case inUse:
+			case secrets == nil:
+				derr = errors.New("no secrets store configured")
+			default:
+				derr = secretDestroy(secrets, r.SecretPath)
+			}
 			switch {
 			case inUse:
 				return tx.Exec(`UPDATE integration_secret_deletion SET done_at = now(), done_reason = 'in_use' WHERE workspace_id = ? AND id = ?`,
@@ -604,19 +661,36 @@ const IntegrationRemovalInterval = 15 * time.Minute
 
 // FinishPendingRemovals archives ws's removed AWS connectors whose archive
 // never committed (archived_at NULL: a removal that failed half-way, or one
-// made before migration 420), as the system, then retries ws's owed secret
-// deletions. It returns how many removals it finished.
+// made before migration 420), as the system, resumes ws's purges that
+// started and stopped (purge_started_at set: a crash, a restart, a failed
+// Vault or database step), then retries ws's owed secret deletions. It
+// returns how many removals and purges it finished.
 func FinishPendingRemovals(ctx context.Context, db *gorm.DB, ws uuid.UUID, secrets SecretDeleter) (int, error) {
 	var ids []uuid.UUID
+	var purges []struct {
+		ID      uuid.UUID
+		ScopeID string
+	}
 	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		var ok bool
-		// TENANT-EXEMPT: Postgres catalog only, whether 420's column is there.
+		// TENANT-EXEMPT: Postgres catalog only, whether 435's column is there (420's comes before it).
 		if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
-		                   AND table_name = 'cloud_connector' AND column_name = 'archived_at')`).Scan(&ok).Error; err != nil || !ok {
+		                   AND table_name = 'cloud_connector' AND column_name = 'purge_started_at')`).Scan(&ok).Error; err != nil || !ok {
 			return err
 		}
-		return tx.Raw(`SELECT id FROM cloud_connector WHERE workspace_id = ? AND provider = ? AND status = ? AND archived_at IS NULL ORDER BY id`,
-			ws, models.CloudProviderAWS, models.CloudConnectorRevoked).Scan(&ids).Error
+		// A purging connector is not archived again: its purge archives and
+		// deletes it.
+		if err := tx.Raw(`SELECT id FROM cloud_connector WHERE workspace_id = ? AND provider = ? AND status = ? AND archived_at IS NULL
+		                    AND purge_started_at IS NULL AND purged_at IS NULL ORDER BY id`,
+			ws, models.CloudProviderAWS, models.CloudConnectorRevoked).Scan(&ids).Error; err != nil {
+			return err
+		}
+		// Purges that started and stopped (a crash, a restart, a failed
+		// step). A row an OLDER release marked purged (purged_at, no
+		// purge_started_at) is not resumed on its own: an operator finishes
+		// it (POST .../purge, or cmd/purge-reconcile after its dry run).
+		return tx.Raw(`SELECT id, scope_id FROM cloud_connector WHERE workspace_id = ? AND provider = ? AND purge_started_at IS NOT NULL ORDER BY id`,
+			ws, models.CloudProviderAWS).Scan(&purges).Error
 	}); err != nil {
 		return 0, err
 	}
@@ -630,6 +704,19 @@ func FinishPendingRemovals(ctx context.Context, db *gorm.DB, ws uuid.UUID, secre
 			continue
 		}
 		n++
+	}
+	for _, p := range purges {
+		_, err := PurgeAWSIntegration(ctx, db, ws, p.ID, IntegrationPurgeOptions{Confirm: p.ScopeID, Secrets: secrets})
+		var ge *GovError
+		switch {
+		case err == nil:
+			n++
+			log.Printf("[integration] workspace %s: finished the purge of connector %s", ws, p.ID)
+		case errors.As(err, &ge) && ge.Code == IntegrationCodePurgeInProgress:
+			// Another process runs it.
+		case first == nil:
+			first = fmt.Errorf("purge of connector %s: %w", p.ID, err)
+		}
 	}
 	if _, _, err := destroySecretDeletions(ctx, db, ws, nil, secrets); err != nil && first == nil {
 		first = err

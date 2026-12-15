@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -65,7 +66,8 @@ func (s *AgentRuntimeIngestService) Enable(ctx context.Context, ws, connectorID 
 			return err
 		}
 		if conn.Status == models.CloudConnectorRevoked {
-			return ErrAWSConnectorRevoked
+			// The lifecycle's 409 (integration_removing / _removed / _purging).
+			return lifecycleRefusalTx(tx, ws, connectorID, integrationlifecycle.ActionSetup)
 		}
 		secs := int64(AgentEventDefaultSilentAfter / time.Second)
 		if silentAfter != nil {
@@ -128,7 +130,8 @@ func (s *AgentRuntimeIngestService) Rotate(ctx context.Context, ws, connectorID 
 			return err
 		}
 		if conn.Status == models.CloudConnectorRevoked {
-			return ErrAWSConnectorRevoked
+			// The lifecycle's 409 (integration_removing / _removed / _purging).
+			return lifecycleRefusalTx(tx, ws, connectorID, integrationlifecycle.ActionSetup)
 		}
 		res := tx.Exec(`UPDATE agent_event_stream SET secret_hash = ?, secret_prefix = ?, rotated_at = now()
 			WHERE workspace_id = ? AND connector_id = ? AND revoked_at IS NULL`,

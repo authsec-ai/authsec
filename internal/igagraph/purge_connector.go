@@ -60,12 +60,39 @@ type PurgeResult struct {
 // It deletes no cloud_* row: the caller deletes the collected model after
 // this, when nothing here cites its runs or observations any more.
 func PurgeConnector(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (*PurgeResult, error) {
+	u := newPurger(tx, ws, in)
+	all, err := u.own()
+	if err != nil {
+		return nil, err
+	}
+	if err := u.snapshots(); err != nil {
+		return nil, err
+	}
+	gov, err := u.governance()
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, gov...)
+	if err := u.graph(); err != nil {
+		return nil, err
+	}
+	u.out.IDs = all
+	return u.out, nil
+}
+
+// newPurger binds the purge's parameters for one integration.
+func newPurger(tx *gorm.DB, ws uuid.UUID, in PurgeInput) *purger {
 	u := &purger{tx: tx, out: &PurgeResult{Deleted: map[string]int64{}, Redacted: map[string]int64{}}}
 	u.p = map[string]any{"ws": ws, "conn": in.ConnectorID, "acct": in.AccountID,
 		"agents": uuidArray(in.Agents), "dagents": uuidArray(in.DiscoveredAgents),
 		"scope": ScopeKey(models.CloudProviderAWS, "account", in.AccountID)}
+	return u
+}
 
-	// What is the integration's: its runs and the objects only it supports.
+// own binds what is the integration's -- its runs, the objects only it
+// supports (@n_<class>) and the iga_agents linked only to its discovered
+// agents (@iagents) -- and returns the object ids.
+func (u *purger) own() ([]uuid.UUID, error) {
 	runs, err := u.ids(`SELECT id FROM cloud_scan_run WHERE workspace_id = @ws AND connector_id = @conn`)
 	if err != nil {
 		return nil, err
@@ -100,21 +127,7 @@ func PurgeConnector(tx *gorm.DB, ws uuid.UUID, in PurgeInput) (*PurgeResult, err
 		return nil, err
 	}
 	u.p["iagents"] = uuidArray(iagents)
-	all = append(all, iagents...)
-
-	if err := u.snapshots(); err != nil {
-		return nil, err
-	}
-	gov, err := u.governance()
-	if err != nil {
-		return nil, err
-	}
-	all = append(all, gov...)
-	if err := u.graph(); err != nil {
-		return nil, err
-	}
-	u.out.IDs = all
-	return u.out, nil
+	return append(all, iagents...), nil
 }
 
 // Node id parameters, by class.
@@ -335,6 +348,13 @@ func (u *purger) graph() error {
 		{"iga_projection_state", `DELETE FROM iga_projection_state WHERE workspace_id = @ws
 			AND (connector_id = @conn OR last_run_id = ANY(CAST(@runs AS uuid[])))`},
 		{"iga_object_support", `DELETE FROM iga_object_support WHERE workspace_id = @ws AND connector_id = @conn`},
+		// An instance another live source still supports (its workload is
+		// still an active graph object, or its sighting is not gone) stays,
+		// detached from the purged account; the rest go.
+		{"iga_agent_instances_detached", `UPDATE iga_agent_instances i SET connector_id = NULL, cloud_identity_id = NULL
+			WHERE i.workspace_id = @ws AND i.connector_id = @conn
+			  AND NOT (COALESCE(i.agent_id = ANY(CAST(@iagents AS uuid[])), false) OR COALESCE(i.agent_ref = ANY(CAST(@agents AS uuid[])), false))
+			  AND ` + InstanceSupportedElsewhereSQL + ``},
 		{"iga_agent_instances", `DELETE FROM iga_agent_instances WHERE workspace_id = @ws
 			AND (connector_id = @conn OR agent_id = ANY(CAST(@iagents AS uuid[])) OR agent_ref = ANY(CAST(@agents AS uuid[])))`},
 		{"discovered_agent_iga_links", `DELETE FROM discovered_agent_iga_links WHERE workspace_id = @ws
@@ -370,6 +390,10 @@ func (u *purger) graph() error {
 		                   OR (e.value #>> '{}') = ANY(CAST(CAST(@runs AS uuid[]) AS text[])))`); err != nil {
 		return err
 	}
+	if n := u.out.Deleted["iga_agent_instances_detached"]; n > 0 {
+		u.out.Redacted["iga_agent_instances"] = n
+	}
+	delete(u.out.Deleted, "iga_agent_instances_detached")
 	u.out.Redacted["iga_publication"] = u.out.Deleted["iga_publication"] + u.out.Deleted["iga_publication_manifest"]
 	delete(u.out.Deleted, "iga_publication")
 	delete(u.out.Deleted, "iga_publication_manifest")
@@ -496,4 +520,27 @@ func uuidArray(ids []uuid.UUID) any {
 		out[i] = id.String()
 	}
 	return pq.Array(out)
+}
+
+// InstanceSupportedElsewhereSQL is the predicate "agent instance i is still
+// supported by a live source": its source row is a graph workload that is
+// still active (the removal retires a workload only its integration
+// supported), or a discovered-agent sighting that is not gone. Removal ends
+// the instances an integration alone supported; purge detaches the others.
+const InstanceSupportedElsewhereSQL = `(
+	(i.source_table = 'iga_workload' AND EXISTS (SELECT 1 FROM iga_workload w
+	   WHERE w.workspace_id = i.workspace_id AND w.id::text = i.source_id AND w.lifecycle = 'active'))
+	OR (i.source_table = 'discovered_agents' AND EXISTS (SELECT 1 FROM discovered_agents d
+	   WHERE d.workspace_id = i.workspace_id AND d.id::text = i.source_id AND d.runtime_status <> 'gone')))`
+
+// EndConnectorAgentInstances retires (lifecycle retired) the agent instances
+// of a removed integration that no other live source supports
+// (InstanceSupportedElsewhereSQL), on the caller's workspace transaction
+// (services/integration_removal.go archiveAgentInstances). It returns how
+// many it ended.
+func EndConnectorAgentInstances(tx *gorm.DB, ws, connectorID uuid.UUID) (int64, error) {
+	res := tx.Exec(`UPDATE iga_agent_instances i SET lifecycle = 'retired'
+		 WHERE i.workspace_id = ? AND i.connector_id = ? AND i.lifecycle = 'active'
+		   AND NOT `+InstanceSupportedElsewhereSQL, ws, connectorID)
+	return res.RowsAffected, res.Error
 }

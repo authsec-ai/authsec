@@ -24,6 +24,7 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsenforce"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
@@ -597,8 +598,9 @@ func (s *EnforcementBindingService) StartSession(
 	if err != nil {
 		return nil, err
 	}
-	if c.Status == models.CloudConnectorRevoked {
-		return nil, enfErr(http.StatusConflict, EnfCodeConnectorRevoked, "This AWS connection was revoked; reconnect the account first.", nil)
+	if ge := LifecycleRefusal(c.Lifecycle(false), integrationlifecycle.ActionSetup, c.ID); ge != nil {
+		// The integration lifecycle's 409 (integration_removing / _removed / _purging).
+		return nil, enfErr(http.StatusConflict, ge.Code, ge.Message, ge.Detail)
 	}
 	if s.principal == "" {
 		return nil, enfErr(http.StatusServiceUnavailable, EnfCodeNotConfigured,
@@ -977,8 +979,9 @@ func (s *EnforcementBindingService) BindManual(
 	if err != nil {
 		return nil, err
 	}
-	if c.Status == models.CloudConnectorRevoked {
-		return nil, enfErr(http.StatusConflict, EnfCodeConnectorRevoked, "This AWS connection was revoked; reconnect the account first.", nil)
+	if ge := LifecycleRefusal(c.Lifecycle(false), integrationlifecycle.ActionSetup, c.ID); ge != nil {
+		// The integration lifecycle's 409 (integration_removing / _removed / _purging).
+		return nil, enfErr(http.StatusConflict, ge.Code, ge.Message, ge.Detail)
 	}
 	if templateVersion == "" {
 		templateVersion = awsdiscovery.EnforcementTemplateVersion

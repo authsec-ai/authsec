@@ -256,6 +256,12 @@ services/agent_identity_purge.go
 # caller's workspace transaction (integration_lifecycle.go, tenancy.InWorkspace).
 internal/igagraph/retire_connector.go
 internal/igagraph/purge_connector.go
+# Lifecycle track lc-core (2026-12-15): the purge's AWS-write and ownership reads,
+# the reconcile report and the lifecycle guards: every statement on the caller's
+# workspace transaction or in tenancy.InWorkspace / InWorkspaceRead.
+internal/igagraph/purge_obligations.go
+services/integration_purge_reconcile.go
+services/integration_lifecycle_state.go
 # AI-label overrides (migration 390) and the history-mode floor: every
 # statement in tenancy.InWorkspace / InWorkspaceRead.
 services/agent_label_override.go

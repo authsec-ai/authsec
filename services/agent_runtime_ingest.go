@@ -26,6 +26,7 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
@@ -455,7 +456,8 @@ func (s *AgentRuntimeIngestService) EnableOrRotate(ctx context.Context, ws, conn
 			return err
 		}
 		if conn.Status == models.CloudConnectorRevoked {
-			return ErrAWSConnectorRevoked
+			// The lifecycle's 409 (integration_removing / _removed / _purging).
+			return lifecycleRefusalTx(tx, ws, connectorID, integrationlifecycle.ActionSetup)
 		}
 		existing, err := readStreamRow(tx, ws, connectorID)
 		if err != nil {

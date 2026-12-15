@@ -610,3 +610,47 @@ func (s *AWSScanScheduleService) DisableForConnector(ctx context.Context, ws, id
 		return s.sched.Disable(tx, ws, id, s.now())
 	})
 }
+
+// ReEnableScanSchedule turns a reconnected connector's schedule on again
+// (wt/CONTRACT-lifecycle.md §4): the removal turned it off, and a removed
+// integration reconnected is watched as before. A connector without a
+// schedule gets the default one. The interval and time chosen are kept; the
+// next run is one interval (plus the connector's jitter) from now. It
+// reports whether anything changed.
+func ReEnableScanSchedule(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, actor string) (bool, error) {
+	if db == nil {
+		return false, errors.New("no database")
+	}
+	repo := repositories.NewCloudScanScheduleRepository(db)
+	missing, changed := false, false
+	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+		cur, gerr := repo.GetForUpdate(tx, ws, connectorID)
+		if errors.Is(gerr, repositories.ErrCloudScanScheduleNotFound) {
+			missing = true
+			return nil
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if cur.Enabled && cur.PausedReason == "" {
+			return nil
+		}
+		now := time.Now()
+		interval := time.Duration(cur.IntervalMinutes) * time.Minute
+		if interval <= 0 {
+			interval = time.Duration(models.ScanScheduleDefaultIntervalMinutes) * time.Minute
+		}
+		due := now.Add(interval + scheduleJitter(connectorID, interval))
+		cur.Enabled, cur.PausedReason, cur.NextDueAt, cur.StreakSince, cur.UpdatedBy = true, "", &due, &now, connectActor
+		changed = true
+		return repo.Upsert(tx, cur)
+	})
+	if err != nil {
+		return false, err
+	}
+	if missing {
+		_, created, err := EnableDefaultScanSchedule(ctx, db, ws, connectorID, actor)
+		return created, err
+	}
+	return changed, nil
+}

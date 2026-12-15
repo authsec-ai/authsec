@@ -171,6 +171,8 @@ type InventoryPublication struct {
 	// Coverage: the graph lists' AWS notes for the accounts in scope, then one
 	// k8s_sweep note per Kubernetes cluster in scope. [] when there is none.
 	Coverage []InventoryCoverageNote `json:"coverage"`
+	// The inventory state and freshness of every provider (freshness.go).
+	InventoryFreshness
 }
 
 // InventoryCoverageNote is a CoverageNote, plus the sweep time a Kubernetes
@@ -378,7 +380,8 @@ func (c *inventoryClass) asOfLateral() string {
 	          LEFT JOIN iga_scan_runs gr ON gr.workspace_id = s2.workspace_id AND gr.id = s2.last_confirmed_scan_run_id
 	          LEFT JOIN cloud_scan_run cr ON cr.workspace_id = s2.workspace_id AND cr.id = s2.last_confirmed_run_id
 	         WHERE ` + c.alias + `.provider <> 'aws' AND s2.workspace_id = ` + c.alias + `.workspace_id
-	           AND s2.` + c.supportCol + ` = ` + c.alias + `.id AND s2.state <> 'ended') asof ON true`
+	           AND s2.` + c.supportCol + ` = ` + c.alias + `.id AND s2.state <> 'ended'
+	           AND ` + CurrentSourceSQL("s2") + `) asof ON true`
 }
 
 // attr is a provider_attrs text value, ” when absent or null.
@@ -453,7 +456,7 @@ func (c *inventoryClass) readable(ws uuid.UUID) listsFilter {
 	   AND NOT (` + a + `.provider = 'github' AND ` + a + `.source_key = '')
 	   AND EXISTS (SELECT 1 FROM iga_object_support s0
 	                WHERE s0.workspace_id = ` + a + `.workspace_id AND s0.` + c.supportCol + ` = ` + a + `.id
-	                  AND s0.state <> 'ended')`,
+	                  AND s0.state <> 'ended' AND ` + CurrentSourceSQL("s0") + `)`,
 		args: []any{ws, InventoryProviders}}
 }
 
@@ -867,7 +870,7 @@ const (
 // and the coverage notes. classes and filters are parallel: one entry for a
 // list, the three classes for the summary.
 func inventoryPublication(q *Query, accts *Accounts, req *inventoryRequest, classes []*inventoryClass, filters [][]listsFilter) (InventoryPublication, error) {
-	pub := InventoryPublication{Coverage: []InventoryCoverageNote{}}
+	pub := InventoryPublication{Coverage: []InventoryCoverageNote{}, InventoryFreshness: q.freshnessMeta()}
 	if q.Rev != nil {
 		rev, at := q.Rev.Rev, PublicationTime(q.Rev.PublishedAt)
 		pub.Rev, pub.PublishedAt = &rev, &at

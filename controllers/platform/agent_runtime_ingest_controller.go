@@ -165,7 +165,11 @@ func (ctl *AgentRuntimeIngestController) eventStreamTarget(c *gin.Context) (uuid
 }
 
 func eventStreamError(c *gin.Context, err error) {
+	var ge *services.GovError
 	switch {
+	case errors.As(err, &ge):
+		// The integration lifecycle's refusal (wt/CONTRACT-lifecycle.md §5).
+		awsP2Error(c, ge.Status, ge.Code, ge.Message, gin.H(ge.Detail))
 	case errors.Is(err, repositories.ErrCloudConnectorNotFound):
 		awsP2Error(c, http.StatusNotFound, "not_found", "connector not found", nil)
 	case errors.Is(err, services.ErrAgentEventStreamNotFound):
