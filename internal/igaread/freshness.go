@@ -27,7 +27,8 @@ package igaread
 //	  waiting_first_scan    none                        none, failed, abandoned
 //	  discovering           none                        queued, running, or
 //	                                                    published and projecting
-//	  access_lost           some                        connections_access.go
+//	  access_lost           some                        status error, or the
+//	                                                    rule of connections_access.go
 //	  scan_incomplete       some, coverage incomplete   -
 //	  ready                 some, coverage complete     -
 //
@@ -230,7 +231,7 @@ func (q *Query) providerInventory(provider string) (*ProviderInventory, error) {
 		}
 		entry.AsOf = T(at)
 		switch {
-		case lost[c.ID] != nil:
+		case lost[c.ID] != nil || c.Status == models.CloudConnectorError:
 			entry.Reason = InventoryReasonAccessLost
 		case !models.DecodeScanCoverage(reading.Coverage).Complete():
 			entry.Reason = InventoryReasonIncomplete

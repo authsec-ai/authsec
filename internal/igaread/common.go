@@ -127,15 +127,26 @@ func (a *Accounts) Current() []*ConnectorInfo {
 // purging or purged account gives none (its data is not shown at all).
 const CoverageAccessLost = "access_lost"
 
+// AccessLost reports whether a current connector's access is lost, as the
+// lifecycle reads it (wt/CONTRACT-lifecycle.md §1): status error, or the
+// access-lost rule of /connections (connections_access.go).
+func (a *Accounts) AccessLost(conn uuid.UUID) bool {
+	c := a.CurrentConnector(conn)
+	return c != nil && (c.Status == models.CloudConnectorError || a.lost[conn] != nil)
+}
+
 // StaleNote is the {account_id, "*", access_lost, affects} note of a current
 // connector whose access is lost, or nil.
 func (a *Accounts) StaleNote(conn uuid.UUID, affects string) *CoverageNote {
-	c := a.CurrentConnector(conn)
-	if c == nil || a.lost[conn] == nil || affects == "" {
+	if affects == "" || !a.AccessLost(conn) {
 		return nil
 	}
-	return &CoverageNote{AccountID: c.AccountID, Surface: "*", State: CoverageAccessLost,
-		Affects: affects + ": not refreshed since access was lost at " + a.lost[conn].Since.UTC().Format(time.RFC3339)}
+	c := a.byConnector[conn]
+	text := affects + ": not refreshed while access is lost"
+	if l := a.lost[conn]; l != nil {
+		text = affects + ": not refreshed since access was lost at " + l.Since.UTC().Format(time.RFC3339)
+	}
+	return &CoverageNote{AccountID: c.AccountID, Surface: "*", State: CoverageAccessLost, Affects: text}
 }
 
 // ConnectorForAccount returns the connector reading an account, or nil.
