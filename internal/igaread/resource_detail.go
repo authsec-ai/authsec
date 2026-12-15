@@ -556,7 +556,7 @@ func ResourceSourcesOf(q *Query, accts *Accounts, resourceID uuid.UUID) ([]Resou
 	}
 	if err := q.DB().Raw(`SELECT s.id, s.connector_id, s.state, s.first_seen_at, s.last_confirmed_at, s.ended_reason
 	                        FROM iga_object_support s
-	                       WHERE s.workspace_id = ? AND s.resource_id = ?
+	                       WHERE s.workspace_id = ? AND s.resource_id = ? AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY s.connector_id, s.first_seen_at, s.id`,
 		q.WS, resourceID).Scan(&rows).Error; err != nil {
 		return nil, err

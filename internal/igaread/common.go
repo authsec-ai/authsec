@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/igagraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -37,18 +38,31 @@ type ConnectorInfo struct {
 type Accounts struct {
 	byAccount   map[string]*ConnectorInfo
 	byConnector map[uuid.UUID]*ConnectorInfo
+	// lost: the current connectors whose access is lost (connections_access.go):
+	// their data is shown, labelled stale (§13 access_lost).
+	lost map[uuid.UUID]*accessLost
 }
 
-// LoadAccounts reads the workspace's AWS connectors. An account is CONNECTED
-// when a connector for it exists and is not revoked; its label is the
-// operator's display name, falling back to the account id.
+// LoadAccounts reads the workspace's AWS connectors that are not purged
+// (readscope.IntegrationManagement: a removed account's label still names
+// it on a history read). An account is CONNECTED when a connector for it is
+// current inventory (not removing, removed or purging); its label is the
+// operator's display name, falling back to the account id. Only current
+// connectors are ever reported on (Current, CurrentConnector, StaleNote): a
+// removed account raises no note, no chip and no freshness (REVIEW-pr124
+// P1 #7).
 func (q *Query) LoadAccounts() (*Accounts, error) {
 	var rows []models.CloudConnector
 	if err := q.tx.Where("workspace_id = ? AND provider = ?", q.WS, "aws").
+		Scopes(readscope.Connectors(readscope.IntegrationManagement)).
 		Order("created_at, id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	a := &Accounts{byAccount: map[string]*ConnectorInfo{}, byConnector: map[uuid.UUID]*ConnectorInfo{}}
+	lost, err := q.accessLost()
+	if err != nil {
+		return nil, err
+	}
+	a := &Accounts{byAccount: map[string]*ConnectorInfo{}, byConnector: map[uuid.UUID]*ConnectorInfo{}, lost: lost}
 	for i := range rows {
 		c := &rows[i]
 		attrs := c.AWSAttrs()
@@ -85,6 +99,44 @@ func (a *Accounts) Connected(accountID string) bool {
 
 // Connector returns a connector by id, or nil.
 func (a *Accounts) Connector(id uuid.UUID) *ConnectorInfo { return a.byConnector[id] }
+
+// CurrentConnector returns a connector by id when it is current inventory,
+// else nil: a removed connector's runs and partitions are never reported on.
+func (a *Accounts) CurrentConnector(id uuid.UUID) *ConnectorInfo {
+	if c := a.byConnector[id]; c != nil && readscope.Current(c.Status) {
+		return c
+	}
+	return nil
+}
+
+// Current returns the current-inventory connectors, in no particular order.
+func (a *Accounts) Current() []*ConnectorInfo {
+	out := make([]*ConnectorInfo, 0, len(a.byConnector))
+	for _, c := range a.byConnector {
+		if readscope.Current(c.Status) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// CoverageAccessLost is the state of the "*" coverage note of an account
+// whose access is lost: what is shown of it is its last reading, labelled
+// stale (§13: access_lost is current inventory, "stale, labelled"). It is
+// the ONLY account-wide note a current-inventory read gives; a removed,
+// purging or purged account gives none (its data is not shown at all).
+const CoverageAccessLost = "access_lost"
+
+// StaleNote is the {account_id, "*", access_lost, affects} note of a current
+// connector whose access is lost, or nil.
+func (a *Accounts) StaleNote(conn uuid.UUID, affects string) *CoverageNote {
+	c := a.CurrentConnector(conn)
+	if c == nil || a.lost[conn] == nil || affects == "" {
+		return nil
+	}
+	return &CoverageNote{AccountID: c.AccountID, Surface: "*", State: CoverageAccessLost,
+		Affects: affects + ": not refreshed since access was lost at " + a.lost[conn].Since.UTC().Format(time.RFC3339)}
+}
 
 // ConnectorForAccount returns the connector reading an account, or nil.
 func (a *Accounts) ConnectorForAccount(accountID string) *ConnectorInfo {

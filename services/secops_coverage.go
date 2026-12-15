@@ -12,6 +12,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -182,9 +183,9 @@ func readAWSSources(tx *gorm.DB, ws uuid.UUID, limit int) ([]awsSourceConnector,
 		Attrs     json.RawMessage
 	}
 	if err := tx.Raw(`SELECT id, scope_id AS account_id, status, attrs FROM cloud_connector
-	                   WHERE workspace_id = ? AND provider = ? AND status <> ?
+	                   WHERE workspace_id = ? AND provider = ? AND `+readscope.ConnectorSQL(readscope.CurrentInventory, "")+`
 	                   ORDER BY scope_id, id LIMIT ?`,
-		ws, models.CloudProviderAWS, models.CloudConnectorRevoked, limit+1).Scan(&rows).Error; err != nil {
+		ws, models.CloudProviderAWS, limit+1).Scan(&rows).Error; err != nil {
 		return nil, false, err
 	}
 	truncated := len(rows) > limit

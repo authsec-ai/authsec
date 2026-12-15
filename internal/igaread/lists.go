@@ -829,9 +829,10 @@ func listsRegionFacet(counts map[string]int64, _ *Accounts) []FacetValue {
 // chosen (or no filter) every account's notes stay, since an object with no
 // stated account may come from any of them. The resources list never narrows
 // by account (see listsResourceFilters): a reference's account is what its
-// ARN states, not who scanned it. A revoked account in scope adds
-// {account_id, surface: "*", state: "revoked"}: nothing of it is refreshed
-// any more (D-73, D-89).
+// ARN states, not who scanned it. A current account in scope whose access is
+// lost adds {account_id, surface: "*", state: "access_lost"}: nothing of it is
+// refreshed until access is restored. A removed account adds nothing (its
+// objects are not listed, REVIEW-pr124 P1 #7).
 func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]CoverageNote, error) {
 	var runs []struct {
 		ID          uuid.UUID
@@ -854,7 +855,9 @@ func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]Cov
 	decided := map[key]bool{}
 	notes := []CoverageNote{}
 	for _, run := range runs { // newest first
-		conn := accts.Connector(run.ConnectorID)
+		// A removed, purging or purged connector's runs are not current
+		// inventory: they raise no note (REVIEW-pr124 P1 #7).
+		conn := accts.CurrentConnector(run.ConnectorID)
 		if conn == nil || !inScope(conn.AccountID) {
 			continue
 		}
@@ -896,17 +899,15 @@ func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]Cov
 			}
 		}
 	}
-	seen := map[string]bool{}
-	for _, c := range accts.All() {
-		if seen[c.AccountID] || !inScope(c.AccountID) {
+	// The one account-wide note: a current account whose access is lost
+	// (its rows are its last reading). A removed account has no rows here and
+	// no note (REVIEW-pr124 P1 #7).
+	for _, c := range accts.Current() {
+		if !inScope(c.AccountID) {
 			continue
 		}
-		seen[c.AccountID] = true
-		// ConnectorForAccount prefers a live connector when the account was
-		// connected twice, so only a wholly revoked account is noted.
-		if live := accts.ConnectorForAccount(c.AccountID); live != nil && live.Status == models.CloudConnectorRevoked {
-			notes = append(notes, CoverageNote{AccountID: c.AccountID, Surface: "*",
-				State: models.CloudConnectorRevoked, Affects: listsRevokedAffects[list]})
+		if n := accts.StaleNote(c.ID, listsRevokedAffects[list]); n != nil {
+			notes = append(notes, *n)
 		}
 	}
 	sort.Slice(notes, func(i, j int) bool {
@@ -926,7 +927,8 @@ var listsClass = map[string]string{
 	listsRouteResources:  models.ObjectResource,
 }
 
-// listsRevokedAffects is what a revoked account's "*" note says, per list.
+// listsRevokedAffects is what an access-lost account's "*" note says, per
+// list.
 var listsRevokedAffects = map[string]string{
 	listsRouteWorkloads:  "all workloads of this account",
 	listsRouteIdentities: "all identities of this account",

@@ -12,6 +12,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/igagraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -229,8 +230,11 @@ func (q *Query) Coverage(accounts []string) ([]CoverageAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Current connectors only (readscope.CurrentInventory): a removed
+	// account's runs are not current coverage (REVIEW-pr124 P1 #7).
 	var connectors []models.CloudConnector
 	if err := tx.Where("workspace_id = ? AND provider = ?", q.WS, models.CloudProviderAWS).
+		Scopes(readscope.Connectors(readscope.CurrentInventory)).
 		Find(&connectors).Error; err != nil {
 		return nil, err
 	}
