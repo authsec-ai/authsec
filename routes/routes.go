@@ -304,6 +304,11 @@ func SetupRoutes(
 		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "up"})
 	})
 	{
+		authenticators := authsec.Group("/me/authenticators", middlewares.AuthMiddleware(), middlewares.RequireWorkspaceRole("owner", "admin"), middlewares.ValidateWorkspaceFromToken())
+		deviceHandler := handlers.NewTOTPHandler()
+		authenticators.GET("", deviceHandler.Authenticators)
+		authenticators.POST("/:action", deviceHandler.Authenticators)
+
 		workspaces := authsec.Group("/workspaces")
 		workspaces.Use(middlewares.AuthMiddleware())
 		{
