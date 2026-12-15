@@ -734,6 +734,15 @@ func (s *bfkSide) leakedKey(set ...any) bfkRow {
 		"created_by", uuid.New()}, set)
 }
 
+// labelOverride is an analyst's correction of one identity's AI label (390),
+// keyed by the identity's ARN and incarnation (not cloud_identity.id, so a
+// purge keeps it): its only graph reference is the connector.
+func (s *bfkSide) labelOverride(set ...any) bfkRow {
+	return bfkRowOf("agent_label_override", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"identity_arn", "arn:aws:iam::" + s.acct + ":role/" + bfkFresh("lo"), "label", "ai_workload",
+		"reason", "bfk", "decided_by", uuid.New()}, set)
+}
+
 func (s *bfkSide) operation(set ...any) bfkRow {
 	return bfkRowOf("iga_operation", []any{"workspace_id", s.ws, "actor", "bfk-actor", "idempotency_key", bfkFresh("op"),
 		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,

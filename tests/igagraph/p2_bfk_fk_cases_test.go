@@ -596,4 +596,11 @@ var bfkCases = []bfkCase{
 	{fk: "agent_leaked_key_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.leakedKey("identity_id", p.id("cuser"))
 	}},
+	// 390: an analyst's AI-label override names its account's connector. The
+	// identity is named by ARN and incarnation, not by a cloud_identity row
+	// (a purge and reconnect keep the decision), so that is its only graph
+	// reference; the workspace anchor is an agent_* table's, outside B9.
+	{fk: "agent_label_override_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.labelOverride("connector_id", p.conn)
+	}},
 }

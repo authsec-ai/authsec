@@ -4,6 +4,12 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-14 — AS-230: B9 case for 390's agent_label_override
+
+- staging's Go CI was red again after the A4 fix (AS-229): `TestB9ForeignKeyCatalogGuard` reported `agent_label_override_connector_fkey` (390, `fef18c51`) without a case. The A4 failure had hidden it (a later step).
+- Added `labelOverride` (`p2_bfk_fk_world_test.go`) and the case (`p2_bfk_fk_cases_test.go`), beside `agent_leaked_key_connector_fkey`: the connector is the table's only graph reference.
+- Checks against Postgres 16: `go test ./tests/igagraph/` passes (194 keys in scope, 179 cases).
+
 ## 2026-12-10 — AS-229: staging's Go CI red on the N4 reservation route
 
 - `TestA4WriteRecoveryCoversEveryIGAWrite` (routes) failed on every authsec-staging push since N4 (`ecaa8a9a`): `POST /api/iga/v1/operations` is neither tiered nor a declared exception.
