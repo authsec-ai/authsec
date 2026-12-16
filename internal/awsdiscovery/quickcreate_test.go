@@ -44,7 +44,8 @@ func TestTemplateCallbackResource(t *testing.T) {
 		"HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]",
 		"Type: Custom::AuthSecRegistration",
 		"Condition: HasCallback",
-		"DependsOn: AuthSecDiscoveryRole",
+		// The role is created first through the RoleArn !GetAtt below (the
+		// explicit DependsOn was dropped in 2026-12-18: cfn-lint W3005).
 		"ServiceToken: !Ref CallbackTopicArn",
 		"ServiceTimeout: 600",
 		"RoleArn: !GetAtt AuthSecDiscoveryRole.Arn",

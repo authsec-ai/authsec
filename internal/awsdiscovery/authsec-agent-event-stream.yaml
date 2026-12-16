@@ -90,6 +90,17 @@ Description: >-
 # queue and its alarm cost SQS requests and one CloudWatch alarm. Matching
 # AWS service events on the default bus is not charged.
 #
+# GUARDDUTY DETECTOR (optional, EnableGuardDutyDetector, template
+# 2026-12-18): 'true' creates a GuardDuty detector in THIS region, for an
+# account that has none there. Use it only where AuthSec's check found no
+# detector (the AuthSec integration stack sets it from that check, with your
+# consent): GuardDuty allows one detector per region and a second fails the
+# stack. Every optional protection plan is created DISABLED (GuardDuty turns
+# several on by default otherwise): only GuardDuty's foundational detection
+# runs (CloudTrail management events, VPC flow logs, DNS logs), which
+# GuardDuty charges for. Turn plans on yourself in GuardDuty. A detector this
+# stack created is deleted with the stack.
+#
 # DELIVERY FAILURES. EventBridge waits 5 seconds for AuthSec's answer and
 # retries a timeout and a 401, 407, 409, 429 or 5xx answer (AWS's API
 # destination documentation); AuthSec answers within that time and only
@@ -102,7 +113,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-17'
+    TemplateVersion: '2026-12-18'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -132,6 +143,16 @@ Metadata:
           - DeadLetterAlarmTopicArn
           - ForwardAllManagementEvents
           - ForwardGuardDutyFindings
+      - Label:
+          default: GuardDuty detector (charged by GuardDuty)
+        Parameters:
+          - EnableGuardDutyDetector
+      - Label:
+          default: Registration with AuthSec - filled in by AuthSec, do not change
+        Parameters:
+          - CallbackTopicArn
+          - RequestId
+          - RootStackId
 
 Parameters:
 
@@ -273,6 +294,46 @@ Parameters:
       GuardDuty enabled in the region. One API destination invocation per
       finding event.
 
+  EnableGuardDutyDetector:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' creates a GuardDuty detector in this region, with every optional
+      protection plan disabled, and forwards its findings to AuthSec. Only for
+      a region with no detector: GuardDuty allows one per region. GuardDuty
+      charges for the detector.
+
+  # Set only by AuthSec's launch link (template 2026-12-18): the stack reports
+  # the resources it made to AuthSec through this SNS topic. Empty (the
+  # default): no registration, nothing else changes.
+  CallbackTopicArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec's Launch link. Leave empty when deploying this
+      template by hand.
+    AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
+    ConstraintDescription: must be empty or the SNS topic ARN AuthSec provided.
+
+  RequestId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when this stack is part of the AuthSec integration
+      stack. Leave empty otherwise.
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be empty or the request id AuthSec provided.
+
+  RootStackId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by the AuthSec integration stack (its own stack id). Leave
+      empty otherwise.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+$'
+    ConstraintDescription: must be empty or a CloudFormation stack id.
+
 Conditions:
 
   CreateTrailCond: !Equals [!Ref CreateTrail, 'true']
@@ -285,7 +346,12 @@ Conditions:
   S3Cond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsS3, 'true']]
   HasAlarmTopic: !Not [!Equals [!Ref DeadLetterAlarmTopicArn, '']]
   ForwardAllCond: !Equals [!Ref ForwardAllManagementEvents, 'true']
-  GuardDutyCond: !Equals [!Ref ForwardGuardDutyFindings, 'true']
+  CreateDetectorCond: !Equals [!Ref EnableGuardDutyDetector, 'true']
+  # A detector this stack creates is always forwarded.
+  GuardDutyCond: !Or
+    - !Equals [!Ref ForwardGuardDutyFindings, 'true']
+    - !Condition CreateDetectorCond
+  HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]
 
 Resources:
 
@@ -716,10 +782,84 @@ Resources:
           DeadLetterConfig:
             Arn: !GetAtt AuthSecEventDeadLetterQueue.Arn
 
+  # -------------------------------------------------------------- GuardDuty
+
+  # Only where AuthSec's check found no detector and you consented
+  # (EnableGuardDutyDetector). Every optional feature is listed DISABLED:
+  # without the list GuardDuty enables several protection plans on creation.
+  # The names are the Features names of AWS::GuardDuty::Detector in the
+  # CloudFormation resource schema (2026-12-10): S3_DATA_EVENTS,
+  # EKS_AUDIT_LOGS, EBS_MALWARE_PROTECTION, RDS_LOGIN_EVENTS,
+  # LAMBDA_NETWORK_LOGS, RUNTIME_MONITORING (with its agent-management
+  # settings), AI_PROTECTION, AI_ANALYST. EKS_RUNTIME_MONITORING is
+  # deliberately absent: GuardDuty refuses a request naming it together with
+  # RUNTIME_MONITORING, which covers EKS too.
+  AuthSecGuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: CreateDetectorCond
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: DISABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: DISABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: DISABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: DISABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: DISABLED
+        - Name: RUNTIME_MONITORING
+          Status: DISABLED
+          AdditionalConfiguration:
+            - Name: EKS_ADDON_MANAGEMENT
+              Status: DISABLED
+            - Name: ECS_FARGATE_AGENT_MANAGEMENT
+              Status: DISABLED
+            - Name: EC2_AGENT_MANAGEMENT
+              Status: DISABLED
+        - Name: AI_PROTECTION
+          Status: DISABLED
+        - Name: AI_ANALYST
+          Status: DISABLED
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ----------------------------------------------------------- registration
+
+  # Reports what this stack made to AuthSec (template 2026-12-18), so AuthSec
+  # records it as its own and never mistakes setting it up for an attack. It
+  # creates nothing: CloudFormation publishes one message to AuthSec's SNS
+  # topic and waits for the answer. Only with CallbackTopicArn.
+  AuthSecEventStreamRegistration:
+    Type: Custom::AuthSecEventStreamRegistration
+    Condition: HasCallback
+    Properties:
+      ServiceToken: !Ref CallbackTopicArn
+      ServiceTimeout: 600
+      RequestId: !Ref RequestId
+      RootStackId: !Ref RootStackId
+      ConnectorId: !Ref ConnectorId
+      AccountId: !Ref 'AWS::AccountId'
+      TemplateVersion: '2026-12-18'
+      Regions: !Ref 'AWS::Region'
+      RuleArns: !GetAtt AuthSecEventRule.Arn
+      GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
+      ApiDestinationArns: !GetAtt AuthSecEventApiDestination.Arn
+      ConnectionArns: !GetAtt AuthSecEventConnection.Arn
+      InvokeRoleArns: !GetAtt AuthSecEventInvokeRole.Arn
+      TrailArn: !If [CreateTrailCond, !GetAtt AuthSecTrail.Arn, '']
+      DetectorId: !If [CreateDetectorCond, !Ref AuthSecGuardDutyDetector, '']
+
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-17'
+    Value: '2026-12-18'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn
@@ -737,3 +877,7 @@ Outputs:
     Condition: GuardDutyCond
     Description: The EventBridge rule forwarding GuardDuty findings to AuthSec.
     Value: !GetAtt AuthSecGuardDutyRule.Arn
+  DetectorId:
+    Condition: CreateDetectorCond
+    Description: The GuardDuty detector this stack created.
+    Value: !Ref AuthSecGuardDutyDetector

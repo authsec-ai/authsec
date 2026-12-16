@@ -45,6 +45,16 @@ Description: >-
 # the stream. Update this stack with MemberTemplateUrl pointing at the
 # 2026-12-17 region template to apply it to every region.
 #
+# VERSION 2026-12-18 (AWS unified onboarding). This stack is also the
+# monitoring part of the AuthSec integration stack, which sets CreateTrail
+# and EnableGuardDutyDetector from AuthSec's check of the account (made with
+# the discovery role it just created) and your consent. EnableGuardDutyDetector
+# creates ONE GuardDuty detector, here, with every optional protection plan
+# disabled; other regions keep whatever detector they have. With
+# CallbackTopicArn set, the stack reports what it made (the StackSet, its
+# roles, the trail, the detector) to AuthSec, so AuthSec recognises setting
+# it up as its own work.
+#
 # DELIVERY TIME. AuthSec measures how long events take to arrive, per region
 # (Coverage). This template promises no delivery time.
 #
@@ -55,7 +65,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-17'
+    TemplateVersion: '2026-12-18'
     Kind: agent-event-stream-stackset
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -88,6 +98,16 @@ Metadata:
           - ForwardGuardDutyFindings
           - InvocationRateLimit
           - MantleEventSource
+      - Label:
+          default: GuardDuty detector (created once, in this region; charged by GuardDuty)
+        Parameters:
+          - EnableGuardDutyDetector
+      - Label:
+          default: Registration with AuthSec - filled in by AuthSec, do not change
+        Parameters:
+          - CallbackTopicArn
+          - RequestId
+          - RootStackId
 
 Parameters:
 
@@ -204,12 +224,58 @@ Parameters:
     AllowedPattern: '^[a-z0-9.-]+\.amazonaws\.com$'
     Description: The eventSource of bedrock-mantle calls in CloudTrail (UNVERIFIED default).
 
+  EnableGuardDutyDetector:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' creates a GuardDuty detector HERE (the launch region only), with
+      every optional protection plan disabled, and forwards GuardDuty findings
+      of every region. Only when this region has no detector: GuardDuty allows
+      one per region. GuardDuty charges for the detector.
+
+  # Set only by AuthSec's launch link (template 2026-12-18): the stack reports
+  # the resources it made to AuthSec through this SNS topic. Empty (the
+  # default): no registration, nothing else changes.
+  CallbackTopicArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec's Launch link. Leave empty when deploying this
+      template by hand.
+    AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
+    ConstraintDescription: must be empty or the SNS topic ARN AuthSec provided.
+
+  RequestId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when this stack is part of the AuthSec integration
+      stack. Leave empty otherwise.
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be empty or the request id AuthSec provided.
+
+  RootStackId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by the AuthSec integration stack (its own stack id). Leave
+      empty otherwise.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+$'
+    ConstraintDescription: must be empty or a CloudFormation stack id.
+
 Conditions:
 
   CreateTrailCond: !Equals [!Ref CreateTrail, 'true']
   BedrockAgentsCond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsBedrockAgents, 'true']]
   AgentCoreCond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsAgentCore, 'true']]
   S3Cond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsS3, 'true']]
+  CreateDetectorCond: !Equals [!Ref EnableGuardDutyDetector, 'true']
+  # A detector this stack creates is always forwarded.
+  GuardDutyCond: !Or
+    - !Equals [!Ref ForwardGuardDutyFindings, 'true']
+    - !Condition CreateDetectorCond
+  HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]
 
 Resources:
 
@@ -613,7 +679,6 @@ Resources:
 
   AuthSecEventStreamStackSet:
     Type: AWS::CloudFormation::StackSet
-    DependsOn: AuthSecStreamRegionPlan
     Properties:
       StackSetName: !Sub 'AuthSecEventStream-${ConnectorId}'
       Description: AuthSec agent runtime event stream, one stack per region of this account
@@ -644,8 +709,10 @@ Resources:
           ParameterValue: 'false'
         - ParameterKey: ForwardAllManagementEvents
           ParameterValue: !Ref ForwardAllManagementEvents
+        # Forwarded when asked for, and whenever this stack creates the
+        # detector. Never a detector per region: the one is above.
         - ParameterKey: ForwardGuardDutyFindings
-          ParameterValue: !Ref ForwardGuardDutyFindings
+          ParameterValue: !If [GuardDutyCond, 'true', 'false']
         - ParameterKey: InvocationRateLimit
           ParameterValue: !Ref InvocationRateLimit
         - ParameterKey: MantleEventSource
@@ -661,10 +728,91 @@ Resources:
         - Key: authsec:connector
           Value: !Ref ConnectorId
 
+  # -------------------------------------------------------------- GuardDuty
+
+  # Only where AuthSec's check found no detector and you consented
+  # (EnableGuardDutyDetector). Every optional feature is listed DISABLED:
+  # without the list GuardDuty enables several protection plans on creation.
+  # The names are the Features names of AWS::GuardDuty::Detector in the
+  # CloudFormation resource schema (2026-12-10): S3_DATA_EVENTS,
+  # EKS_AUDIT_LOGS, EBS_MALWARE_PROTECTION, RDS_LOGIN_EVENTS,
+  # LAMBDA_NETWORK_LOGS, RUNTIME_MONITORING (with its agent-management
+  # settings), AI_PROTECTION, AI_ANALYST. EKS_RUNTIME_MONITORING is
+  # deliberately absent: GuardDuty refuses a request naming it together with
+  # RUNTIME_MONITORING, which covers EKS too.
+  AuthSecGuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: CreateDetectorCond
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: DISABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: DISABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: DISABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: DISABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: DISABLED
+        - Name: RUNTIME_MONITORING
+          Status: DISABLED
+          AdditionalConfiguration:
+            - Name: EKS_ADDON_MANAGEMENT
+              Status: DISABLED
+            - Name: ECS_FARGATE_AGENT_MANAGEMENT
+              Status: DISABLED
+            - Name: EC2_AGENT_MANAGEMENT
+              Status: DISABLED
+        - Name: AI_PROTECTION
+          Status: DISABLED
+        - Name: AI_ANALYST
+          Status: DISABLED
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ----------------------------------------------------------- registration
+
+  # Reports what this stack made to AuthSec (template 2026-12-18), so AuthSec
+  # records it as its own and never mistakes setting it up for an attack. It
+  # creates nothing: CloudFormation publishes one message to AuthSec's SNS
+  # topic and waits for the answer. Only with CallbackTopicArn. The rules,
+  # API destinations, connections and invoke roles live in the StackSet's
+  # region stacks; AuthSec reads them from there.
+  AuthSecEventStreamRegistration:
+    Type: Custom::AuthSecEventStreamRegistration
+    Condition: HasCallback
+    Properties:
+      ServiceToken: !Ref CallbackTopicArn
+      ServiceTimeout: 600
+      RequestId: !Ref RequestId
+      RootStackId: !Ref RootStackId
+      ConnectorId: !Ref ConnectorId
+      AccountId: !Ref 'AWS::AccountId'
+      TemplateVersion: '2026-12-18'
+      Regions: !GetAtt AuthSecStreamRegionPlan.Regions
+      StackSetId: !Ref AuthSecEventStreamStackSet
+      StackSetArn: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stackset/${AuthSecEventStreamStackSet}'
+      AdminRoleArn: !GetAtt AuthSecStackSetAdministrationRole.Arn
+      ExecutionRoleArn: !GetAtt AuthSecStackSetExecutionRole.Arn
+      RegionPlanRoleArn: !GetAtt AuthSecStreamRegionPlanRole.Arn
+      RuleArns: ''
+      GuardDutyRuleArns: ''
+      ApiDestinationArns: ''
+      ConnectionArns: ''
+      InvokeRoleArns: ''
+      TrailArn: !If [CreateTrailCond, !GetAtt AuthSecTrail.Arn, '']
+      DetectorId: !If [CreateDetectorCond, !Ref AuthSecGuardDutyDetector, '']
+
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-17'
+    Value: '2026-12-18'
   StackSetId:
     Description: The StackSet deploying the event stream to every region.
     Value: !Ref AuthSecEventStreamStackSet
@@ -675,3 +823,7 @@ Outputs:
     Condition: CreateTrailCond
     Description: The one trail this stack created.
     Value: !GetAtt AuthSecTrail.Arn
+  DetectorId:
+    Condition: CreateDetectorCond
+    Description: The GuardDuty detector this stack created (this region only).
+    Value: !Ref AuthSecGuardDutyDetector
