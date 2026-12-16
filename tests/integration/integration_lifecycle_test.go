@@ -13,6 +13,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -533,7 +534,7 @@ func TestLifecyclePurgeAccessPolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("purge after the policy ended: %v", err)
 	}
-	if len(res.LeftInAWS) != 0 || e.count(`SELECT count(*) FROM iga_gov_temp_grant WHERE id = ?`, grant) != 0 {
+	if len(lcWrites(res)) != 0 || e.count(`SELECT count(*) FROM iga_gov_temp_grant WHERE id = ?`, grant) != 0 {
 		t.Fatalf("ended deployment: left_in_aws=%v", res.LeftInAWS)
 	}
 
@@ -542,14 +543,57 @@ func TestLifecyclePurgeAccessPolicies(t *testing.T) {
 	cc := e.connector(acctC, true)
 	wc := e.lcWorkload(acctC, cc)
 	_, local := e.lcPolicy(wc, cc, acctC, "active")
+	// Connected through Quick Create: the stack that made the role is known.
+	stackARN := "arn:aws:cloudformation:eu-west-1:" + acctC + ":stack/AuthSec-Discovery-abcd1234/0f6c1a2e-0000-4000-8000-000000000001"
+	e.exec(`UPDATE cloud_connector SET attrs = attrs || jsonb_build_object('role_arn', ?::text, 'stack_id', ?::text,
+	        'regions', jsonb_build_array('eu-west-1')) WHERE workspace_id = ? AND id = ?`,
+		"arn:aws:iam::"+acctC+":role/AuthSecCloudDiscovery-abcd1234", stackARN, e.ws, cc)
 	res, err = e.purge(cc, acctC, nil)
 	if err != nil {
 		t.Fatalf("purge with a local policy: %v", err)
 	}
-	if len(res.LeftInAWS) != 1 || res.LeftInAWS[0].ID != local || res.LeftInAWS[0].AccountID != acctC ||
-		!strings.Contains(res.LeftInAWS[0].HowToRemove, acctC) || res.LeftInAWS[0].AWSPolicy == "" {
+	writes := lcWrites(res)
+	if len(writes) != 1 || writes[0].ID != local || writes[0].AccountID != acctC ||
+		!strings.Contains(writes[0].HowToRemove, acctC) || writes[0].AWSPolicy == "" ||
+		writes[0].Resource != "iam_policy" || !strings.HasPrefix(writes[0].ConsoleURL, "https://") {
 		t.Fatalf("left_in_aws = %+v", res.LeftInAWS)
 	}
+	// The setup the owner deployed is named too: the Quick Create stack, in
+	// its own region, with a link to it.
+	var stack *services.IntegrationLeftInAWS
+	for i := range res.LeftInAWS {
+		if res.LeftInAWS[i].AWSWrite == nil && res.LeftInAWS[i].Resource == "cloudformation_stack" {
+			stack = &res.LeftInAWS[i]
+		}
+	}
+	if stack == nil || stack.Name != "AuthSec-Discovery-abcd1234" || stack.Region != "eu-west-1" ||
+		!strings.HasPrefix(stack.ConsoleURL, "https://eu-west-1.console.aws.amazon.com/cloudformation/home?region=eu-west-1#/stacks/stackinfo?stackId=") ||
+		!strings.Contains(stack.HowToRemove, acctC) {
+		t.Fatalf("discovery stack not named in left_in_aws: %+v", res.LeftInAWS)
+	}
+	sb, _ := json.Marshal(stack)
+	if !strings.Contains(string(sb), `"kind":"discovery_stack"`) || !strings.Contains(string(sb), `"account_id":"`+acctC+`"`) {
+		t.Fatalf("setup item JSON: %s", sb)
+	}
+	// It is in the answer only: the audit row keeps how many, never what.
+	var payload string
+	if err := e.db.Raw(`SELECT COALESCE(new_values::text, '') FROM audit_events WHERE id = ?`, res.AuditEventID).Scan(&payload).Error; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(payload, "AuthSec-Discovery") || strings.Contains(payload, "console.aws") {
+		t.Fatalf("the audit row keeps what is left in AWS: %s", payload)
+	}
+}
+
+// lcWrites is the receipt's AuthSec writes (not the setup stacks and roles).
+func lcWrites(res *services.IntegrationPurge) []services.IntegrationLeftInAWS {
+	var out []services.IntegrationLeftInAWS
+	for _, l := range res.LeftInAWS {
+		if l.AWSWrite != nil {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // A purge an older release left (purged_at set, data behind): connect is

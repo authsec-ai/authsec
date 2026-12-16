@@ -692,7 +692,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		if UnauthenticatedCognitoCredentials(e) {
 			add(D2, SeverityHigh, api(e)+" for an unauthenticated identity")
 		}
-		if ChangesIAM(e) {
+		if ChangesIAM(e) && (x.OwnSetupWrite == nil || !x.OwnSetupWrite(e)) {
 			add(D3, SeverityHigh, api(e))
 		}
 		r.widenedD3()

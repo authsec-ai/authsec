@@ -841,6 +841,13 @@ type AWSConnectorAttrs struct {
 	// a secrets-store read to learn which role to assume.
 	RoleARN string `json:"role_arn,omitempty"`
 
+	// StackID is the CloudFormation stack (its ARN: region and name) that
+	// created RoleARN, as the Quick Create stack itself reported it. Empty for
+	// the manual role-ARN path and for connectors onboarded before it was
+	// recorded. Not secret. A purge names it so the account owner can delete
+	// it (AuthSec's discovery role cannot).
+	StackID string `json:"stack_id,omitempty"`
+
 	// Partition is aws | aws-us-gov | aws-cn, taken from the role ARN. It decides
 	// which endpoints and which managed-policy ARNs apply.
 	Partition string `json:"partition,omitempty"`

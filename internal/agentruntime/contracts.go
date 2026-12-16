@@ -129,6 +129,9 @@ const (
 	FactRoleName  = "role_name"  // iam role name in IAM write calls
 	FactUserName  = "user_name"  // iam userName in CreateAccessKey etc.
 	FactPolicyARN = "policy_arn" // iam Attach*Policy policyArn
+	// FactPolicyName is iam Put*Policy's inline policyName. Detection only
+	// (D3's own-setup check); not part of the evidence record.
+	FactPolicyName = "policy_name"
 	FactTrailName = "trail_name" // cloudtrail name
 	// FactLoggingEffect is what a CloudTrail configuration call's request
 	// does to logging (LoggingEffect*), set for UpdateTrail,
