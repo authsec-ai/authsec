@@ -45,6 +45,7 @@ var IntegrationPurgeRules = map[string]string{
 	"cloud_dns_cursor":                  "delete",
 	"cloud_enforcement_binding":         "delete: its Vault ExternalId first",
 	"cloud_remediation_binding":         "delete: its Vault ExternalId first",
+	"aws_managed_resource":              "delete: the provenance of AuthSec's own event-stream resources (451)",
 	"integration_secret_deletion":       "delete: the removal's owed Vault deletions (420), destroyed first",
 
 	// Agent runtime (SecOps).

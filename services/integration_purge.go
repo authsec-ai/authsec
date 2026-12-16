@@ -819,6 +819,8 @@ var secopsPurgeSteps = []purgeStep{
 	{"agent_ingest_secret", `DELETE FROM agent_ingest_secret WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_enforcement_binding", `DELETE FROM cloud_enforcement_binding WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"cloud_remediation_binding", `DELETE FROM cloud_remediation_binding WHERE workspace_id = @ws AND connector_id = @conn`},
+	// What AuthSec's own event-stream stacks created there (451, AS-260).
+	{"aws_managed_resource", `DELETE FROM aws_managed_resource WHERE workspace_id = @ws AND connector_id = @conn`},
 	// The removal's secret deletions (migration 420): every one is done by
 	// now -- the purge destroyed what was still owed before this
 	// transaction, or there is no vault (nothing to destroy).
