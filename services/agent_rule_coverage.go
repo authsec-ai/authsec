@@ -170,6 +170,11 @@ func streamSelectionSQL() (string, []any, bool) {
 		if b.CallerOnly {
 			p += ` AND COALESCE(body->>'invoked_by', '') = ''`
 		}
+		if b.ExcludeInvokers != nil {
+			// The pair's other half (CallerOnly) admits an unstated invokedBy.
+			p += ` AND COALESCE(body->>'invoked_by', '') <> '' AND body->>'invoked_by' NOT IN ?`
+			args = append(args, keys(b.ExcludeInvokers))
+		}
 		parts = append(parts, p+`)`)
 	}
 	return `(` + strings.Join(parts, ` OR `) + `)`, args, true
