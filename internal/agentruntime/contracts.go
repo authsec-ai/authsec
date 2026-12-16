@@ -132,7 +132,15 @@ const (
 	// FactPolicyName is iam Put*Policy's inline policyName. Detection only
 	// (D3's own-setup check); not part of the evidence record.
 	FactPolicyName = "policy_name"
-	FactTrailName = "trail_name" // cloudtrail name
+	// FactTrustPrincipals are the principals a CreateRole or
+	// UpdateAssumeRolePolicy trust document allows (TrustPrincipals),
+	// comma-joined; FactPolicyActions the actions an inline policy
+	// (Put*Policy) allows (PolicyActions), comma-joined. Detection only
+	// (AuthSec's own-provisioning check, AS-260); never part of the evidence
+	// record, and not cut at the record's 512 characters.
+	FactTrustPrincipals = "trust_principals"
+	FactPolicyActions   = "policy_actions"
+	FactTrailName       = "trail_name" // cloudtrail name
 	// FactLoggingEffect is what a CloudTrail configuration call's request
 	// does to logging (LoggingEffect*), set for UpdateTrail,
 	// PutEventSelectors and PutAdvancedEventSelectors when the request could

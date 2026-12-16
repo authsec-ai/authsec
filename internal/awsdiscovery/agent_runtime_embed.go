@@ -23,7 +23,12 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // launcher's region planner answers CloudFormation itself (it imported
 // cfnresponse on a combined line, which CloudFormation does not inject, so
 // every StackSet launch rolled back); the per-region stack is unchanged.
-const AgentEventStreamTemplateVersion = "2026-12-16"
+// 2026-12-17 (AS-270): the per-region rule no longer forwards events whose
+// userIdentity.invokedBy is apidestinations.events.amazonaws.com --
+// EventBridge's own reads of the connection's secret, made on every delivery,
+// which fed each delivery back into the stream. The StackSet launcher is
+// unchanged but for its version (it deploys the member by version).
+const AgentEventStreamTemplateVersion = "2026-12-17"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint

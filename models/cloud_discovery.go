@@ -921,6 +921,25 @@ type AWSConnectorAttrs struct {
 	// and MonitoringSince are imported as history: they build baselines and
 	// raise historical alerts. Nothing before it is read.
 	HistoryFrom *time.Time `json:"history_from,omitempty"`
+
+	// EventStreamTrails are the CloudTrail trails the connector's own event
+	// stream stacks created (CreateTrail=true; the stack's TrailArn output),
+	// with the S3 bucket each writes to. Recorded by the monitoring readiness
+	// read (AWS unified onboarding P1) and carried over every re-onboard: the
+	// bucket outlives the stack (DeletionPolicy Retain), so a purge names it
+	// as chargeable and never deleted by AuthSec. A trail AuthSec did not
+	// create is never recorded here.
+	EventStreamTrails []AWSEventStreamTrail `json:"event_stream_trails,omitempty"`
+}
+
+// AWSEventStreamTrail is one trail an event stream stack created.
+type AWSEventStreamTrail struct {
+	TrailARN   string    `json:"trail_arn"`
+	Bucket     string    `json:"bucket,omitempty"`
+	StackName  string    `json:"stack_name"`
+	StackID    string    `json:"stack_id,omitempty"`
+	Region     string    `json:"region"`
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 // AWSHistoryDayChoices are the legal HistoryDays: none, a day, a week, 30

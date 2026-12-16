@@ -53,7 +53,22 @@ type StackStatus struct {
 	StackName   string     `json:"stack_name,omitempty"`
 	StackStatus string     `json:"stack_status,omitempty"`
 	At          *time.Time `json:"at,omitempty"`
+	// StackID is the stack's ARN.
+	StackID string `json:"stack_id,omitempty"`
+	// Parameters are the stack's non-secret choices AuthSec reads
+	// (StackChoiceParameters: CreateTrail, ForwardGuardDutyFindings,
+	// ForwardAllManagementEvents); never EventSecret.
+	Parameters map[string]string `json:"parameters,omitempty"`
+	// Outputs are the stack's outputs (RuleArn, ApiDestinationArn,
+	// DeadLetterQueueUrl, TrailArn, GuardDutyRuleArn, ...).
+	Outputs map[string]string `json:"outputs,omitempty"`
+	// Launcher is the region's StackSet launcher stack of this connector, when
+	// there is one (it carries MemberTemplateUrl; it creates the trail).
+	Launcher *StackStatus `json:"launcher,omitempty"`
 }
+
+// StackChoiceParameters are the stack parameters a read keeps.
+var StackChoiceParameters = []string{"CreateTrail", "ForwardGuardDutyFindings", "ForwardAllManagementEvents"}
 
 // CloudFormationEndpoint is the regional endpoint (tests replace it).
 var CloudFormationEndpoint = func(region string) string {
@@ -69,12 +84,49 @@ type cfnParameter struct {
 	Value string `xml:"ParameterValue"`
 }
 
+type cfnOutput struct {
+	Key   string `xml:"OutputKey"`
+	Value string `xml:"OutputValue"`
+}
+
 type cfnStack struct {
+	StackID         string         `xml:"StackId"`
 	StackName       string         `xml:"StackName"`
 	StackStatus     string         `xml:"StackStatus"`
 	CreationTime    string         `xml:"CreationTime"`
 	LastUpdatedTime string         `xml:"LastUpdatedTime"`
 	Parameters      []cfnParameter `xml:"Parameters>member"`
+	Outputs         []cfnOutput    `xml:"Outputs>member"`
+}
+
+// statusOf is a stack's StackStatus with its kept parameters and outputs.
+func statusOf(region string, st cfnStack) StackStatus {
+	s := StackStatus{Region: region, State: StackStateFor(st.StackStatus), StackName: st.StackName, StackStatus: st.StackStatus,
+		StackID: st.StackID}
+	for _, ts := range []string{st.LastUpdatedTime, st.CreationTime} {
+		if t, err := time.Parse(time.RFC3339, ts); err == nil {
+			t = t.UTC()
+			s.At = &t
+			break
+		}
+	}
+	for _, p := range st.Parameters {
+		for _, k := range StackChoiceParameters {
+			if p.Key == k {
+				if s.Parameters == nil {
+					s.Parameters = map[string]string{}
+				}
+				s.Parameters[k] = strings.TrimSpace(p.Value)
+			}
+		}
+	}
+	for _, o := range st.Outputs {
+		if s.Outputs == nil {
+			s.Outputs = map[string]string{}
+		}
+		s.Outputs[o.Key] = o.Value
+	}
+	return s
 }
 
 type describeStacksResponse struct {
@@ -91,8 +143,8 @@ const describeStacksMaxPages = 20
 
 // DescribeEventStreamStack finds connectorID's event stream member stack in
 // region with cfg (the connector's discovery role).
-func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, connectorID string) (StackStatus, error) {
-	out := StackStatus{Region: region, State: StackNotFound}
+func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, connectorID string) (out StackStatus, err error) {
+	out = StackStatus{Region: region, State: StackNotFound}
 	if err := ValidateRegion(region); err != nil {
 		return out, err
 	}
@@ -104,6 +156,12 @@ func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, conne
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	token := ""
+	var launcher *StackStatus
+	defer func() {
+		if err == nil {
+			out.Launcher = launcher
+		}
+	}()
 	for page := 0; page < describeStacksMaxPages; page++ {
 		form := url.Values{"Action": {"DescribeStacks"}, "Version": {"2010-05-15"}}
 		if token != "" {
@@ -114,17 +172,17 @@ func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, conne
 			return out, err
 		}
 		for _, st := range resp.Stacks {
+			if isEventStreamLauncher(st, connectorID) {
+				l := statusOf(region, st)
+				if launcher == nil || stackRank(l.State) > stackRank(launcher.State) {
+					launcher = &l
+				}
+				continue
+			}
 			if !isEventStreamMember(st, connectorID) {
 				continue
 			}
-			s := StackStatus{Region: region, State: StackStateFor(st.StackStatus), StackName: st.StackName, StackStatus: st.StackStatus}
-			for _, ts := range []string{st.LastUpdatedTime, st.CreationTime} {
-				if t, err := time.Parse(time.RFC3339, ts); err == nil {
-					t = t.UTC()
-					s.At = &t
-					break
-				}
-			}
+			s := statusOf(region, st)
 			// The best state wins when a region somehow has two.
 			if stackRank(s.State) > stackRank(out.State) {
 				out = s
@@ -139,6 +197,21 @@ func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, conne
 }
 
 func describeStacksPage(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region, body string) (*describeStacksResponse, error) {
+	raw, err := cfnQuery(ctx, cfg, client, region, body, "DescribeStacks", ErrStackReadDenied)
+	if err != nil {
+		return nil, err
+	}
+	var out describeStacksResponse
+	if err := xml.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: unreadable answer: %v", region, err)
+	}
+	return &out, nil
+}
+
+// cfnQuery makes one CloudFormation Query API call (body is the form) signed
+// with cfg's credentials and returns the answer; an authorization refusal is
+// denied.
+func cfnQuery(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region, body, action string, denied error) ([]byte, error) {
 	creds, err := cfg.Credentials.Retrieve(ctx)
 	if err != nil {
 		return nil, err
@@ -165,18 +238,14 @@ func describeStacksPage(ctx context.Context, cfg aws.Config, client aws.HTTPClie
 		var e cfnErrorResponse
 		_ = xml.Unmarshal(raw, &e)
 		if e.Code == "AccessDenied" || e.Code == "AccessDeniedException" || e.Code == "UnauthorizedOperation" {
-			return nil, ErrStackReadDenied
+			return nil, denied
 		}
 		if e.Code == "" {
 			e.Code = res.Status
 		}
-		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: %s", region, e.Code)
+		return nil, fmt.Errorf("cloudformation %s in %s: %s", action, region, e.Code)
 	}
-	var out describeStacksResponse
-	if err := xml.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: unreadable answer: %v", region, err)
-	}
-	return &out, nil
+	return raw, nil
 }
 
 // isEventStreamMember: the stack's ConnectorId parameter is connectorID and
@@ -192,6 +261,21 @@ func isEventStreamMember(st cfnStack, connectorID string) bool {
 		}
 	}
 	return match && !launcher
+}
+
+// isEventStreamLauncher: the connector's StackSet launcher (ConnectorId is
+// connectorID and it carries MemberTemplateUrl).
+func isEventStreamLauncher(st cfnStack, connectorID string) bool {
+	match, launcher := false, false
+	for _, p := range st.Parameters {
+		switch p.Key {
+		case "ConnectorId":
+			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
+		case "MemberTemplateUrl":
+			launcher = true
+		}
+	}
+	return match && launcher
 }
 
 // StackStateFor maps a CloudFormation StackStatus to a setup state.

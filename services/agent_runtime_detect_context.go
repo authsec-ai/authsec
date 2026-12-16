@@ -128,6 +128,9 @@ type agentDetectEnv struct {
 	// principalID: the principal's unique id (AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ID,
 	// optional), what cross-account CloudTrail records name it by.
 	principalID string
+	// managed: the connector's resources AuthSec's own event-stream stacks
+	// created (aws_managed_resource, AS-260): ownProvisioning's provenance.
+	managed []awsManagedResource
 }
 
 // authsecAWSPrincipal is AuthSec's AWS principal ARN, its account and its
@@ -302,6 +305,9 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	}
 	x.DiscoveryAssume = env.discoveryAssume
 	x.OwnSetupWrite = env.ownSetupWrite
+	if len(env.managed) > 0 {
+		x.OwnProvisioning = env.ownProvisioning
+	}
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
 	if len(env.profileRoles) > 0 {
 		m := env.profileRoles
@@ -343,6 +349,10 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 				if ms := cc.AWSAttrs().MonitoringSince; ms != nil {
 					env.monitoringSince = ms.UTC()
 				}
+			}
+			var err error
+			if env.managed, err = loadAWSManagedResources(tx, ws, connectorID); err != nil {
+				return err
 			}
 		}
 		// AuthSec's own roles, by what is stable about them:

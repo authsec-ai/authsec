@@ -103,7 +103,18 @@ var CloudFormationTemplate string
 // setup reads whether its stack exists. SecurityAudit already grants it, so
 // PermissionsVersion does not move: a stack on 2026-11-27 is not outdated,
 // and a denied read reads "unknown" with the update as its remedy.
-const TemplateVersion = "2026-12-01"
+//
+// Bumped again (2026-12-17, AWS unified onboarding P1,
+// MonitoringReadsTemplateVersion): MonitoringReadiness grants the trail,
+// GuardDuty, organization, EventBridge, CloudWatch metric and stack-resource
+// reads the event stream's readiness needs. SecurityAudit grants most of
+// them, so PermissionsVersion does not move: a refused read is
+// insufficient_permissions with "update the discovery stack" as its action.
+const TemplateVersion = "2026-12-17"
+
+// MonitoringReadsTemplateVersion is the oldest template version that names
+// the monitoring readiness reads explicitly (MonitoringReadinessActions).
+const MonitoringReadsTemplateVersion = "2026-12-17"
 
 // StackStatusTemplateVersion is the oldest template version that names
 // cloudformation:DescribeStacks explicitly (StackStatusRead).

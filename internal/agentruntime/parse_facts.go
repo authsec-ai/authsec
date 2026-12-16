@@ -219,6 +219,17 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		if name == "CreateAccessKey" {
 			setFact(e, FactIssuedKeyID, nestedString(resp, "accessKey", "accessKeyId"))
 		}
+		// Detection only (AS-260): what a role's trust and an inline policy
+		// say, so AuthSec's own provisioning can be told from a lookalike.
+		if name == "CreateRole" || name == "UpdateAssumeRolePolicy" {
+			setLongFact(e, FactTrustPrincipals, strings.Join(TrustPrincipals(req["assumeRolePolicyDocument"]), ","))
+			if name == "UpdateAssumeRolePolicy" && e.RequestFacts[FactTrustPrincipals] == "" {
+				setLongFact(e, FactTrustPrincipals, strings.Join(TrustPrincipals(req["policyDocument"]), ","))
+			}
+		}
+		if name == "PutRolePolicy" || name == "PutUserPolicy" || name == "PutGroupPolicy" {
+			setLongFact(e, FactPolicyActions, strings.Join(PolicyActions(req["policyDocument"]), ","))
+		}
 	case "lambda.amazonaws.com":
 		if r := str("role"); r != "" {
 			setFact(e, FactPassedRole, r)

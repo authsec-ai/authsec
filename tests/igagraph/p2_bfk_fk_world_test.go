@@ -754,3 +754,13 @@ func (s *bfkSide) secretDeletion(set ...any) bfkRow {
 	return bfkRowOf("integration_secret_deletion", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
 		"kind", "discovery_external_id", "secret_path", "kv/data/secret/workspaces/" + s.ws.String() + "/cloud-discovery/aws/" + s.acct + "/" + uuid.NewString()[:8]}, set)
 }
+
+// managedResource is one resource AuthSec's own event-stream stack created
+// (451): kind, ARN and stack only.
+func (s *bfkSide) managedResource(set ...any) bfkRow {
+	return bfkRowOf("aws_managed_resource", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "kind", "event_invoke_role",
+		"physical_arn", "arn:aws:iam::" + s.acct + ":role/bfk-" + uuid.NewString()[:8],
+		"stack_id", "arn:aws:cloudformation:us-east-1:" + s.acct + ":stack/bfk/1", "logical_id", "AuthSecEventInvokeRole",
+		"stack_created_at", time.Now(), "source", "cloudformation:DescribeStackResources"}, set)
+}

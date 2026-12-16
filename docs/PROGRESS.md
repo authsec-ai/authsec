@@ -4,6 +4,35 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-16 — AuthSec's own AWS setup told by provenance (track p1-provenance, AS-260..AS-264)
+
+Branch `fix/aws-own-provenance` from `authsec-staging` @ 758f5701. Local only.
+
+- **Migration 451 `aws_managed_resource`:** one row per resource a connector's own event-stream stack reports (single-region, StackSet members, the launcher; DescribeStacks + DescribeStackResources through the discovery role), with the template's expected trust, inline policy name and actions (read from the embedded templates), stack creation and last-update times. RLS, composite connector key (B9 case), bootstrap mirror, purge rule.
+- **`ownProvisioning(e)`** (`services/aws_own_provisioning.go`) quiets D1, D3 (IAM and widened) and D4 only for: a recorded resource of this connector + the kind's expected action + CloudFormation inside the stack's window; or the account's EventBridge API destinations role reading the recorded connection's secret. `ownSetupWrite` (AS-256) is unchanged.
+- **Recording:** after each projected scan, and once per connector per 5 min (10 s) from the alert path when an event would alert on something named like AuthSec's setup with no provenance yet (the name only triggers the read).
+- **Existing incidents:** `ListAWSOwnSetupAlertsForReview` (read only).
+- Checks: build, vet (+integration tags), unit tests of agentruntime, detect, awsdiscovery, services (only the known cgo/sqlite failures), integration `TestAWSOwnProvenanceRecordedAndApplied` + `TestIntegrationPurgeDeletesEveryLastBit`, B9, ratchet 71/72, IGA isolation, migration hygiene, bootstrap parity.
+## 2026-12-16 — AWS readiness read from AWS (P1 track B, AS-265..AS-269)
+
+Branch `fix/aws-readiness-honest` from `authsec-staging` @ 758f5701. Local only. Contract for the console: `wt/CONTRACT-aws-readiness.md`.
+
+- **Discovery template 2026-12-17** (AS-267): statement `MonitoringReadiness` (cloudtrail GetEventSelectors/ListTrails/GetTrail, guardduty ListDetectors/GetDetector/GetAdministratorAccount, organizations DescribeOrganization, events DescribeRule/ListTargetsByRule/DescribeApiDestination/DescribeConnection, cloudwatch GetMetricData, cloudformation ListStackResources/DescribeStackResources). PermissionsVersion unchanged (SecurityAudit grants most).
+- **Readers** (`internal/awsdiscovery/monitoring_reads.go`): trails with shadow and organization trails, status and selectors once per trail; the connector's rules, targets, destination, connection; 24 h Invocations/FailedInvocations/InvocationsSentToDlq and the DLQ depth; GuardDuty detector, features, administrator. EventBridge, GuardDuty, CloudWatch and Organizations are SigV4 by hand (no new SDK modules). The stack read keeps choice parameters, outputs and the StackSet launcher.
+- **Readiness** (AS-265, AS-266): four new setup stages, `reason_code`/`action`, `setup.blocker`, events `blocked` until verified, `data.readiness` with the GuardDuty object. Cache 5 min per connector, `?refresh=` once a minute, refreshed after each projected scan; connect steps carry the cached read. No migration (455 not used).
+- **Deploy** (AS-268): opt-in CreateTrail / ForwardGuardDutyFindings links with consent fields and the existing stack to update. **Purge** (AS-269): created trail and retained bucket listed as chargeable.
+- Checks: build, vet (incl. tests/integration), awsdiscovery and services unit tests, integration TestP1EventStreamReadinessEndpoint, TestA4EventStreamEnableRotateSetup, the AWS connect and lifecycle purge tests on a scratch DB; ratchet, IGA isolation, migration check.
+- Next: publish the discovery template; P3 health endpoint and Complete setup (trail-only stack) reuse these readers.
+## 2026-12-17 — Event stream amplification, retries and case noise (P1 track D, AS-270..274)
+
+Branch `fix/event-stream-amplification` from `origin/authsec-staging` @ 758f5701. Local only. No migration.
+
+- **AS-270:** the event stream rule no longer forwards calls whose `userIdentity.invokedBy` is `apidestinations.events.amazonaws.com` (EventBridge reading the connection secret on every delivery, which fed each delivery back into the stream). Paired `$or` branches (exists:false / anything-but); the busy-source branches already required no invokedBy. KMS logs no Decrypt for these reads with the AWS owned key the connection uses; DescribeSecret and role assumption by the service carry the same invokedBy and are covered. Templates 2026-12-17 (region stack and StackSet launcher); the coverage selection parser reads the exclusion. Test: the pattern is evaluated on sample events by an EventBridge-semantics matcher; every branch must guard invokedBy; the pattern fits PutRule's 4096.
+- **AS-271/273/274:** the ingest answers within one 4 s budget (EventBridge waits 5 s); after-answer work is bounded; an in-flight retry waits instead of dispatching again; the limiter is per connector and region; per-connector metrics and a summary log line per minute.
+- **AS-272:** case correlation: service host name user agents tie weak; one tie per kind (identity + detection), to the most recent case; refused kinds are not suggested again.
+- Checks: build, vet; unit tests of awsdiscovery and services (ingest flow, correlation, coverage); integration on scratch DB: `TestAWSConnectStreamDeliveryGuardDutyAndIsolation`, `TestAgentCasesCluster*`, `TestC5Medium*`, `TestN3*`; gates in the track report.
+- **Publish (not done here):** `aws/agent-runtime/2026-12-17/authsec-agent-event-stream.yaml` and `authsec-agent-event-stream-stackset.yaml`; then update UberX's stack (3c2f4e87, us-east-1) to the 2026-12-17 region template, keeping EventSecret.
+
 ## 2026-12-16 — Purge clean-up in AWS, own-setup alerts
 
 Branch `fix/purge-aws-leftovers` from `origin/authsec-staging` @ 6bddeefa. Local only.

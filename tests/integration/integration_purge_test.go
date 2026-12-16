@@ -233,6 +233,10 @@ func seedIntegration(t *testing.T, db *gorm.DB, ws, user uuid.UUID, account stri
 	s.row("cloud_remediation_binding", map[string]any{"id": uuid.New(), "connector_id": c, "provider": "aws", "account_ref": account, "state": "pending",
 		"auth_ref": services.RemediationExternalIDPath(ws, account), "role_arn": "arn:aws:iam::" + account + ":role/rem"})
 	s.row("agent_event_stream", map[string]any{"connector_id": c, "secret_hash": hex})
+	s.row("aws_managed_resource", map[string]any{"id": uuid.New(), "connector_id": c, "account_id": account, "region": "us-east-1",
+		"kind": "event_invoke_role", "physical_arn": "arn:aws:iam::" + account + ":role/AuthSec-EventStream-" + n + "-AuthSecEventInvokeRole-x",
+		"stack_id": "arn:aws:cloudformation:us-east-1:" + account + ":stack/s-" + n + "/1", "logical_id": "AuthSecEventInvokeRole",
+		"stack_created_at": time.Now().UTC(), "source": "cloudformation:DescribeStackResources"})
 
 	// Agent runtime.
 	w.alert = s.row("agent_alert", map[string]any{"id": uuid.New(), "connector_id": c, "identity_id": w.identity, "detection": "D1",

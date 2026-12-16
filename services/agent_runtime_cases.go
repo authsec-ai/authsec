@@ -526,7 +526,9 @@ type agentCaseAlertRow struct {
 }
 
 func (r agentCaseAlertRow) signals() agentCaseSignals {
-	return agentCaseSignalsOf(r.IdentityID, r.WorkloadIDs, r.AccessKeyID, r.AccessKeyIDs, r.SessionKey, r.SourceIP, r.SourceIPs, r.UserAgent)
+	s := agentCaseSignalsOf(r.IdentityID, r.WorkloadIDs, r.AccessKeyID, r.AccessKeyIDs, r.SessionKey, r.SourceIP, r.SourceIPs, r.UserAgent)
+	s.detection = r.Detection
+	return s
 }
 
 // indicators are every indicator the alert carries (C5: identity, workloads,
@@ -855,6 +857,7 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		}
 	}
 	var matches []agentCaseCandidateMatch
+	var refused map[uuid.UUID]bool
 	if len(cands) > 0 {
 		ids := make([]uuid.UUID, 0, len(cands))
 		for _, c := range cands {
@@ -862,15 +865,18 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		}
 		var members []agentCaseMemberSignals
 		if err := tx.Raw(`SELECT ca.case_id, a.id AS alert_id, a.identity_id, a.workload_ids, a.access_key_id, a.access_key_ids,
-		                         a.session_key, a.source_ip, a.source_ips, a.user_agent
+		                         a.session_key, a.source_ip, a.source_ips, a.user_agent, a.detection
 		                    FROM agent_case_alert ca
 		                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 		                   WHERE ca.workspace_id = ? AND ca.case_id IN ?`, ws, ids).Scan(&members).Error; err != nil {
 			return uuid.Nil, err
 		}
 		matches = bestAgentCaseMatches(sig, cands, members)
+		if refused, err = agentCaseRefusedForKind(tx, ws, sig.identity, sig.detection, ids); err != nil {
+			return uuid.Nil, err
+		}
 	}
-	join, medium, weak := chooseAgentCaseMatch(matches)
+	join, medium, weak := chooseAgentCaseMatch(matches, refused)
 	success := AgentAlertOutcome(a.Detection, a.EvidenceResult) == AgentAlertClassSuccess
 	if join != nil && success && join.HasAttempt && !join.HasSuccess {
 		// A success joins the most recently active strong case that already

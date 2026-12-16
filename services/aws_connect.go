@@ -539,6 +539,52 @@ type EventStreamDeploy struct {
 	StackSet     EventStreamDeployOption `json:"stackset"`
 	SingleRegion EventStreamDeployOption `json:"single_region"`
 	Notes        []string                `json:"notes"`
+	// Choices are what the links were built with (GET ?create_trail=,
+	// ?forward_guardduty=; both off unless the console asks, after consent).
+	Choices EventStreamDeployChoices `json:"choices"`
+	// Trail and GuardDuty say whether the console should offer each choice,
+	// what it creates and costs, and how to apply it to an existing stack
+	// (AWS unified onboarding P1; wt/CONTRACT-aws-readiness.md §6).
+	Trail     EventStreamDeployOffer `json:"trail"`
+	GuardDuty EventStreamDeployOffer `json:"guardduty"`
+}
+
+// EventStreamDeployChoices are the opt-in parameters of the links.
+type EventStreamDeployChoices struct {
+	CreateTrail      bool `json:"create_trail"`
+	ForwardGuardDuty bool `json:"forward_guardduty"`
+}
+
+// EventStreamDeployOffer is one opt-in the console may offer.
+type EventStreamDeployOffer struct {
+	Offered    bool    `json:"offered"`
+	ReasonCode *string `json:"reason_code"`
+	Parameter  string  `json:"parameter"`
+	// Creates says what the trail choice creates (trail offer only).
+	Creates       *TrailCreation     `json:"creates,omitempty"`
+	Note          string             `json:"note,omitempty"`
+	ExistingStack *ExistingStackHint `json:"existing_stack"`
+}
+
+// TrailCreation is what CreateTrail=true creates, for the console's consent.
+type TrailCreation struct {
+	TrailName        string `json:"trail_name"`
+	MultiRegion      bool   `json:"multi_region"`
+	ManagementEvents string `json:"management_events"`
+	DataEvents       bool   `json:"data_events"`
+	Bucket           string `json:"bucket"`
+	BucketRetained   bool   `json:"bucket_retained"`
+	LogExpiryDays    int    `json:"log_expiry_days"`
+	Cost             string `json:"cost"`
+}
+
+// ExistingStackHint is the stack to UPDATE instead of launching a new one
+// (a second stack of the connector would collide on the rule name).
+type ExistingStackHint struct {
+	Name       string `json:"name"`
+	Region     string `json:"region"`
+	ConsoleURL string `json:"console_url"`
+	How        string `json:"how"`
 }
 
 // ErrLaunchRegion is a launch region the links cannot be built for.
@@ -592,10 +638,32 @@ func shortConnector(id uuid.UUID) string { return strings.ReplaceAll(id.String()
 // placeholder). Nothing secret is in it: the links carry only the endpoint,
 // the connector id and the member template URL.
 func BuildEventStreamDeploy(connectorID uuid.UUID, launchRegion, placeholder string) EventStreamDeploy {
+	return BuildEventStreamDeployWith(connectorID, launchRegion, placeholder, EventStreamDeployChoices{})
+}
+
+// setParam sets key in a parameter list (appending it when absent).
+func setParam(params []CFNParameter, key, value string) []CFNParameter {
+	for i := range params {
+		if params[i].ParameterKey == key {
+			params[i].ParameterValue = value
+			return params
+		}
+	}
+	return append(params, CFNParameter{ParameterKey: key, ParameterValue: value})
+}
+
+// BuildEventStreamDeployWith builds the deploy block with the console's
+// opt-in choices applied to both variants' parameters and links. The offers
+// (Trail, GuardDuty) are filled by WithDeployOffers.
+func BuildEventStreamDeployWith(connectorID uuid.UUID, launchRegion, placeholder string, choices EventStreamDeployChoices) EventStreamDeploy {
 	base := "/authsec/discovery/aws/connectors/" + connectorID.String() + "/event-stream/template?format=yaml&variant="
 	endpoint := AgentEventIngestURL()
 	short := shortConnector(connectorID)
 	d := EventStreamDeploy{
+		Choices: choices,
+		Trail:   EventStreamDeployOffer{Parameter: "CreateTrail", Creates: trailCreation(connectorID)},
+		GuardDuty: EventStreamDeployOffer{Parameter: "ForwardGuardDutyFindings",
+			Note: "Adds a second EventBridge rule forwarding this region's GuardDuty findings to AuthSec through the same destination (one invocation per finding). GuardDuty must be on in the region; GuardDuty's own charges apply. AuthSec does not turn GuardDuty on."},
 		LaunchRegion: launchRegion,
 		StackSet: EventStreamDeployOption{
 			Variant: awsdiscovery.EventStreamVariantStackSet, TemplateVersion: awsdiscovery.AgentEventStreamTemplateVersion,
@@ -616,6 +684,17 @@ func BuildEventStreamDeploy(connectorID uuid.UUID, launchRegion, placeholder str
 		member = cfg.EventStreamTemplateURLFor(awsdiscovery.EventStreamVariantRegion)
 	}
 	d.StackSet.Parameters = EventStreamStackSetParameters(endpoint, member, placeholder, connectorID)
+	opt := map[string]string{}
+	if choices.CreateTrail {
+		opt["CreateTrail"] = "true"
+	}
+	if choices.ForwardGuardDuty {
+		opt["ForwardGuardDutyFindings"] = "true"
+	}
+	for k, v := range opt {
+		d.StackSet.Parameters = setParam(d.StackSet.Parameters, k, v)
+		d.SingleRegion.Parameters = setParam(d.SingleRegion.Parameters, k, v)
+	}
 	ok, reason := eventStreamQuickCreateAvailable()
 	if !ok {
 		d.StackSet.Reason, d.SingleRegion.Reason = reason, reason
@@ -624,6 +703,9 @@ func BuildEventStreamDeploy(connectorID uuid.UUID, launchRegion, placeholder str
 	d.StackSet.TemplateURL = cfg.EventStreamTemplateURLFor(awsdiscovery.EventStreamVariantStackSet)
 	d.SingleRegion.TemplateURL = member
 	common := map[string]string{"EndpointUrl": endpoint, "ConnectorId": connectorID.String()}
+	for k, v := range opt {
+		common[k] = v
+	}
 	ssParams := map[string]string{"MemberTemplateUrl": member}
 	for k, v := range common {
 		ssParams[k] = v
@@ -639,6 +721,94 @@ func BuildEventStreamDeploy(connectorID uuid.UUID, launchRegion, placeholder str
 		d.SingleRegion.Reason = err.Error()
 	} else {
 		d.SingleRegion.QuickCreateURL, d.SingleRegion.Available = u, true
+	}
+	return d
+}
+
+// trailCreation is what CreateTrail=true creates (the templates' trail).
+func trailCreation(connectorID uuid.UUID) *TrailCreation {
+	return &TrailCreation{TrailName: "AuthSecAgentRuntime-" + connectorID.String(), MultiRegion: true,
+		ManagementEvents: "read_and_write", DataEvents: false,
+		Bucket:         "a new, encrypted, private S3 bucket for the trail's log files (they expire after 90 days)",
+		BucketRetained: true, LogExpiryDays: 90,
+		Cost: "CloudTrail does not charge for the first copy of management events in an account; a second trail logging them is charged. " +
+			"S3 storage and requests for the log files are charged. The bucket is kept (DeletionPolicy Retain) when the stack is deleted, " +
+			"and AuthSec never deletes it."}
+}
+
+// ErrTrailNotNeeded is create_trail=true while a compatible trail is
+// verified in every expected region (no duplicate trails, spec §6).
+var ErrTrailNotNeeded = errors.New("a CloudTrail trail already logs management events (read and write) in every region of this connector; AuthSec does not create a duplicate trail")
+
+// TrailNotNeeded reports whether a compatible trail is verified in every
+// expected region (create_trail=true is then refused).
+func TrailNotNeeded(r MonitoringReadiness) bool {
+	return r.Basis != basisNone && r.Components.CloudTrail.Status == CompReady && len(r.Components.CloudTrail.Regions) > 0
+}
+
+// WithDeployOffers fills the trail and GuardDuty offers from the readiness
+// and the stack reads (nil: not read). The trail is offered only when no
+// compatible trail is verified (missing, not covering a region, or not
+// verifiable); never when a trail exists but is stopped or leaves out
+// management events (the fix is to that trail). GuardDuty forwarding is
+// offered only when an enabled detector exists in the launch region and
+// nothing forwards its findings.
+func WithDeployOffers(d EventStreamDeploy, r MonitoringReadiness, stacks map[string]stackRead) EventStreamDeploy {
+	trail := r.Components.CloudTrail
+	switch {
+	case r.Basis == basisNone:
+		d.Trail.Offered, d.Trail.ReasonCode = true, setupStr(RRNotRead)
+	case trail.Status == CompReady:
+	default:
+		for _, reg := range trail.Regions {
+			if reg.ReasonCode == nil {
+				continue
+			}
+			code := *reg.ReasonCode
+			switch code {
+			case RRCloudTrailMissing, RRTrailNotCoveringRegion, RRInsufficientPermissions, RRReadFailed, RRNotRead:
+				if !d.Trail.Offered || code == RRCloudTrailMissing || code == RRTrailNotCoveringRegion {
+					d.Trail.ReasonCode = setupStr(code)
+				}
+				d.Trail.Offered = true
+			}
+		}
+	}
+	for _, g := range r.GuardDuty.Regions {
+		if g.Region == d.LaunchRegion && g.State == GDForwardingMissing && g.ReasonCode != nil && *g.ReasonCode == RRForwardingMissing {
+			d.GuardDuty.Offered, d.GuardDuty.ReasonCode = true, setupStr(RRForwardingMissing)
+		}
+	}
+	// The stack to update instead of launching: the StackSet launcher when
+	// there is one in the launch region (it creates the trail and passes
+	// ForwardGuardDutyFindings to every region), else the launch region's
+	// own stack.
+	if sr, ok := stacks[d.LaunchRegion]; ok && sr.Err == nil {
+		var st *awsdiscovery.StackStatus
+		switch {
+		case sr.Status.Launcher != nil && sr.Status.Launcher.State != awsdiscovery.StackNotFound:
+			st = sr.Status.Launcher
+		case sr.Status.State != awsdiscovery.StackNotFound:
+			s := sr.Status
+			st = &s
+		}
+		if st != nil {
+			console := awsConsoleStackSearch("aws", d.LaunchRegion, st.StackName)
+			if st.StackID != "" {
+				console = awsConsoleStack(partitionOfARN(st.StackID), d.LaunchRegion, st.StackID)
+			}
+			hint := func(param string) *ExistingStackHint {
+				return &ExistingStackHint{Name: st.StackName, Region: d.LaunchRegion, ConsoleURL: console,
+					How: "Update this stack (Update stack, use the current template): set " + param +
+						" to true and keep every other value, choosing \"Use existing value\" for EventSecret. Do not launch a second stack for this connector."}
+			}
+			if d.Trail.Offered {
+				d.Trail.ExistingStack = hint("CreateTrail")
+			}
+			if d.GuardDuty.Offered {
+				d.GuardDuty.ExistingStack = hint("ForwardGuardDutyFindings")
+			}
+		}
 	}
 	return d
 }
@@ -724,6 +894,9 @@ type AWSConnectSteps struct {
 		Step     string          `json:"step"`
 		Delivery *StreamDelivery `json:"delivery,omitempty"`
 		Reason   string          `json:"reason,omitempty"`
+		// Readiness is the monitoring readiness from the last AWS read
+		// (cached; never read here). AWS unified onboarding P1.
+		Readiness *ConnectReadiness `json:"readiness,omitempty"`
 	} `json:"event_stream"`
 }
 
@@ -766,7 +939,8 @@ func ConnectSteps(ctx context.Context, db *gorm.DB, ingest *AgentRuntimeIngestSe
 		out.EventStream.Reason = reason
 		return out
 	}
-	if v, err := ingest.Get(ctx, ws, connectorID); err == nil {
+	v, verr := ingest.Get(ctx, ws, connectorID)
+	if verr == nil {
 		out.EventStream.State = v.State
 	}
 	d, err := ingest.Delivery(ctx, ws, connectorID)
@@ -778,6 +952,13 @@ func ConnectSteps(ctx context.Context, db *gorm.DB, ingest *AgentRuntimeIngestSe
 	out.EventStream.Step = d.Step
 	if !d.Available {
 		out.EventStream.Reason = d.Reason
+	}
+	if verr == nil {
+		out.EventStream.Readiness = cachedConnectReadiness(ctx, ingest, ws, connectorID, v, d)
+		if b := out.EventStream.Readiness.Blocker; b != nil && out.EventStream.Reason == "" && b.Message != nil &&
+			out.EventStream.Step != StreamStepComplete {
+			out.EventStream.Reason = *b.Message
+		}
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,8 +67,17 @@ func (ctl *AgentRuntimeIngestController) WithService(svc *services.AgentRuntimeI
 
 // IngestAWSEvents handles POST /authsec/ingest/aws/events. The workspace and
 // connector come from the secret only; the body is never logged.
+//
+// AS-271: everything before the answer shares one budget under EventBridge's
+// 5 seconds (services.AgentEventRequestBudget); the rate limit is per
+// connector and region (the envelope's region, read after the body); every
+// answer is counted per connector (status and time).
 func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
-	ctx := c.Request.Context()
+	start := time.Now()
+	connector := ""
+	defer func() { ctl.svc.RecordIngest(connector, c.Writer.Status(), time.Since(start)) }()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), services.AgentEventRequestBudget)
+	defer cancel()
 	secret := strings.TrimSpace(c.GetHeader(services.AgentEventSecretHeader))
 	if secret == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing " + services.AgentEventSecretHeader})
@@ -83,11 +93,7 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unknown or revoked event secret"})
 		return
 	}
-	if !ctl.svc.Allow(p.ConnectorID) {
-		c.Header("Retry-After", "1")
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector"})
-		return
-	}
+	connector = p.ConnectorID.String()
 	if c.Request.ContentLength > services.AgentEventMaxRequestBytes {
 		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request larger than 1 MB"})
 		return
@@ -100,6 +106,11 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 			return
 		}
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read the request body"})
+		return
+	}
+	if !ctl.svc.AllowRegion(p.ConnectorID, services.AgentEventRegionOf(body)) {
+		c.Header("Retry-After", "1")
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector and region"})
 		return
 	}
 
@@ -293,6 +304,9 @@ type eventStreamRead struct {
 	// Setup: each connect stage's state, per region where a stage is
 	// regional (SPEC-authsec-iga-backend §5.4 item 5; additive).
 	Setup services.EventStreamSetup `json:"setup"`
+	// Readiness: what AWS says about trails, the rule, its destination,
+	// delivery and GuardDuty (AWS unified onboarding P1; additive).
+	Readiness services.MonitoringReadiness `json:"readiness"`
 }
 
 // GetEventStream handles GET .../aws/connectors/:id/event-stream: the
@@ -318,15 +332,30 @@ func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 		eventStreamError(c, err)
 		return
 	}
-	setup, err := ctl.svc.Setup(c.Request.Context(), ws, id, view, delivery)
+	choices := services.EventStreamDeployChoices{CreateTrail: queryTrue(c, "create_trail"), ForwardGuardDuty: queryTrue(c, "forward_guardduty")}
+	setup, readiness, stacks, err := ctl.svc.SetupAndReadiness(c.Request.Context(), ws, id, view, delivery, queryTrue(c, "refresh"))
 	if err != nil {
 		eventStreamError(c, err)
 		return
 	}
+	// No duplicate trails (spec §6): a link that creates one is refused while
+	// a compatible trail is verified in every expected region.
+	if choices.CreateTrail && services.TrailNotNeeded(readiness) {
+		awsP2Error(c, http.StatusUnprocessableEntity, "trail_not_needed", services.ErrTrailNotNeeded.Error(),
+			gin.H{"parameter": "create_trail"})
+		return
+	}
+	deploy := services.WithDeployOffers(services.BuildEventStreamDeployWith(id, launch, "", choices), readiness, stacks)
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": eventStreamRead{
-		AgentEventStreamView: view, Delivery: delivery, Deploy: services.BuildEventStreamDeploy(id, launch, ""),
-		Setup: setup,
+		AgentEventStreamView: view, Delivery: delivery, Deploy: deploy,
+		Setup: setup, Readiness: readiness,
 	}, "meta": gin.H{"as_of": time.Now().UTC()}})
+}
+
+// queryTrue reads a boolean query parameter ("true" or "1").
+func queryTrue(c *gin.Context, name string) bool {
+	v := strings.ToLower(strings.TrimSpace(c.Query(name)))
+	return v == "true" || v == "1"
 }
 
 // RevokeEventStream handles DELETE .../aws/connectors/:id/event-stream: the
