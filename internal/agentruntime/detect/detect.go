@@ -684,7 +684,9 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 			if d := declared(x.Automations, DeclSecretsSync, e); d != nil && resourceKey(e) != "" && !r.newResource {
 				d1Quiet = d
 			}
-			add(D1, sev, api(e))
+			if !x.ownProvisioning(e) {
+				add(D1, sev, api(e))
+			}
 		}
 		if CreatesCredentials(e) {
 			add(D2, SeverityHigh, api(e))
@@ -692,11 +694,11 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		if UnauthenticatedCognitoCredentials(e) {
 			add(D2, SeverityHigh, api(e)+" for an unauthenticated identity")
 		}
-		if ChangesIAM(e) && (x.OwnSetupWrite == nil || !x.OwnSetupWrite(e)) {
+		if ChangesIAM(e) && (x.OwnSetupWrite == nil || !x.OwnSetupWrite(e)) && !x.ownProvisioning(e) {
 			add(D3, SeverityHigh, api(e))
 		}
 		r.widenedD3()
-		if sev, ok := WeakensLogging(e); ok {
+		if sev, ok := WeakensLogging(e); ok && !x.ownProvisioning(e) {
 			add(D4, sev, api(e))
 		}
 		if e.IsModelCall() {

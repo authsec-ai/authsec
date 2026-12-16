@@ -37,6 +37,15 @@ type EvalContext struct {
 	// owner deploying the Quick Create, enforcement or remediation stack). It
 	// applies to D3 alone.
 	OwnSetupWrite func(agentruntime.Event) bool
+	// OwnProvisioning matches only an event that verified provenance shows is
+	// AuthSec's own event-stream stack building what it records for this
+	// connector (AS-260): the resource is recorded from the connector's own
+	// CloudFormation stacks, the action is in that resource's expected set
+	// (trust, policy name and actions, passed role, a logging change that
+	// keeps management events, EventBridge reading its connection's secret)
+	// and the event is inside the stack's create or update window. Never a
+	// name or a tag. It applies to D1, D3 (IAM and widened) and D4 alone.
+	OwnProvisioning func(agentruntime.Event) bool
 	// AI: the subject is labelled AI workload, suggested agent or agent.
 	AI bool
 	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).
@@ -72,6 +81,11 @@ type EvalContext struct {
 	// Automations are the workspace's active automation declarations
 	// (automation.go).
 	Automations []Automation
+}
+
+// ownProvisioning reports whether x says e is AuthSec's own provisioning.
+func (x EvalContext) ownProvisioning(e agentruntime.Event) bool {
+	return x.OwnProvisioning != nil && x.OwnProvisioning(e)
 }
 
 // Window is one key's, session's or identity's rule state (persisted as
@@ -602,6 +616,12 @@ func resourceKey(e agentruntime.Event) string {
 // the baseline without alerting (the alert sink's event age).
 func (r *ruleRun) widenedD3() {
 	e := r.e
+	// AuthSec's own stack passing the role it created for exactly that
+	// (the StackSet administration role, the region planner's role) teaches
+	// nothing either: a later pass of the same role outside the stack is new.
+	if r.x.ownProvisioning(e) {
+		return
+	}
 	var what []string
 	if e.EventSource == "lambda.amazonaws.com" {
 		switch {
