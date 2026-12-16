@@ -73,7 +73,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-27'
+    TemplateVersion: '2026-12-16'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -658,7 +658,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-11-27'
+    Value: '2026-12-16'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn

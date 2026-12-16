@@ -19,8 +19,11 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // templates (the per-region stack and the StackSet launcher). 2026-11-27
 // added the optional GuardDuty rule (ForwardGuardDutyFindings) and the
 // StackSet launcher (SecOps C1). A stack created from 2026-11-05 keeps
-// working: the new parameter defaults to 'false'.
-const AgentEventStreamTemplateVersion = "2026-11-27"
+// working: the new parameter defaults to 'false'. 2026-12-16: the StackSet
+// launcher's region planner answers CloudFormation itself (it imported
+// cfnresponse on a combined line, which CloudFormation does not inject, so
+// every StackSet launch rolled back); the per-region stack is unchanged.
+const AgentEventStreamTemplateVersion = "2026-12-16"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint
