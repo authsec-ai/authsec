@@ -16,7 +16,8 @@ func TestEventStreamStackKindIntegrationParent(t *testing.T) {
 	}
 	const conn = "0b6c7e5e-1111-4222-8333-944444444444"
 	parent := cfnStack{StackName: IntegrationStackName("ab12cd34"), Parameters: p(
-		"ConnectorId", conn, "TemplateBaseUrl", "https://t.s3.amazonaws.com", "RequestId", "x", "EnableMonitoring", "true")}
+		"ConnectorId", conn, "TemplateBaseUrl", "https://t.s3.amazonaws.com", "DiscoveryExternalId", "x", "RequestId", "x",
+		"EnableMonitoring", "true")}
 	launcher := cfnStack{StackName: "AuthSec-Integration-ab12cd34-Monitoring-1ABC", Parameters: p(
 		"ConnectorId", conn, "MemberTemplateUrl", "https://t.s3.amazonaws.com/aws/agent-runtime/v/authsec-agent-event-stream.yaml")}
 	member := cfnStack{StackName: "StackSet-AuthSecEventStream-" + conn + "-1", Parameters: p("ConnectorId", conn)}
@@ -42,15 +43,15 @@ func TestEventStreamStackKindIntegrationParent(t *testing.T) {
 	// The parameter that tells the parent apart is declared by the parent and
 	// by no child.
 	declared, _ := IntegrationTemplateParameters()
-	if _, ok := declared[IntegrationParamTemplateBaseUrl]; !ok {
-		t.Fatal("the parent must declare TemplateBaseUrl")
+	if _, ok := declared[IntegrationParamDiscoveryExternalId]; !ok {
+		t.Fatal("the parent must declare DiscoveryExternalId")
 	}
 	for name, tpl := range map[string]string{"discovery": CloudFormationTemplate, "region": AgentEventStreamTemplate,
 		"stackset": AgentEventStreamStackSetTemplate, "enforcement v2": EnforcementCloudFormationTemplateV2,
 		"remediation": RemediationCloudFormationTemplate} {
 		d, _ := scanTemplateParameters(tpl)
-		if _, ok := d[IntegrationParamTemplateBaseUrl]; ok {
-			t.Errorf("%s declares TemplateBaseUrl: its stacks would read as the integration stack", name)
+		if _, ok := d[IntegrationParamDiscoveryExternalId]; ok {
+			t.Errorf("%s declares DiscoveryExternalId: its stacks would read as the integration stack", name)
 		}
 	}
 }

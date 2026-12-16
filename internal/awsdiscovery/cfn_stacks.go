@@ -267,7 +267,8 @@ func isEventStreamLauncher(st cfnStack, connectorID string) bool {
 
 // eventStreamStackKind reads the parameters that tell AuthSec's stacks of a
 // connector apart: ConnectorId (match), MemberTemplateUrl (the launcher) and
-// TemplateBaseUrl (only the integration stack declares it).
+// DiscoveryExternalId (only the integration stack declares it; the core
+// track's isIntegrationParent reads the same parameter).
 func eventStreamStackKind(st cfnStack, connectorID string) (match, launcher, parent bool) {
 	for _, p := range st.Parameters {
 		switch p.Key {
@@ -275,7 +276,7 @@ func eventStreamStackKind(st cfnStack, connectorID string) (match, launcher, par
 			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
 		case "MemberTemplateUrl":
 			launcher = true
-		case IntegrationParamTemplateBaseUrl:
+		case IntegrationParamDiscoveryExternalId:
 			parent = true
 		}
 	}
