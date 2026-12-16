@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,8 +67,17 @@ func (ctl *AgentRuntimeIngestController) WithService(svc *services.AgentRuntimeI
 
 // IngestAWSEvents handles POST /authsec/ingest/aws/events. The workspace and
 // connector come from the secret only; the body is never logged.
+//
+// AS-271: everything before the answer shares one budget under EventBridge's
+// 5 seconds (services.AgentEventRequestBudget); the rate limit is per
+// connector and region (the envelope's region, read after the body); every
+// answer is counted per connector (status and time).
 func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
-	ctx := c.Request.Context()
+	start := time.Now()
+	connector := ""
+	defer func() { ctl.svc.RecordIngest(connector, c.Writer.Status(), time.Since(start)) }()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), services.AgentEventRequestBudget)
+	defer cancel()
 	secret := strings.TrimSpace(c.GetHeader(services.AgentEventSecretHeader))
 	if secret == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing " + services.AgentEventSecretHeader})
@@ -83,11 +93,7 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unknown or revoked event secret"})
 		return
 	}
-	if !ctl.svc.Allow(p.ConnectorID) {
-		c.Header("Retry-After", "1")
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector"})
-		return
-	}
+	connector = p.ConnectorID.String()
 	if c.Request.ContentLength > services.AgentEventMaxRequestBytes {
 		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request larger than 1 MB"})
 		return
@@ -100,6 +106,11 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 			return
 		}
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read the request body"})
+		return
+	}
+	if !ctl.svc.AllowRegion(p.ConnectorID, services.AgentEventRegionOf(body)) {
+		c.Header("Retry-After", "1")
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector and region"})
 		return
 	}
 
