@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-16 — AuthSec's own AWS setup told by provenance (track p1-provenance, AS-260..AS-264)
+
+Branch `fix/aws-own-provenance` from `authsec-staging` @ 758f5701. Local only.
+
+- **Migration 451 `aws_managed_resource`:** one row per resource a connector's own event-stream stack reports (single-region, StackSet members, the launcher; DescribeStacks + DescribeStackResources through the discovery role), with the template's expected trust, inline policy name and actions (read from the embedded templates), stack creation and last-update times. RLS, composite connector key (B9 case), bootstrap mirror, purge rule.
+- **`ownProvisioning(e)`** (`services/aws_own_provisioning.go`) quiets D1, D3 (IAM and widened) and D4 only for: a recorded resource of this connector + the kind's expected action + CloudFormation inside the stack's window; or the account's EventBridge API destinations role reading the recorded connection's secret. `ownSetupWrite` (AS-256) is unchanged.
+- **Recording:** after each projected scan, and once per connector per 5 min (10 s) from the alert path when an event would alert on something named like AuthSec's setup with no provenance yet (the name only triggers the read).
+- **Existing incidents:** `ListAWSOwnSetupAlertsForReview` (read only).
+- Checks: build, vet (+integration tags), unit tests of agentruntime, detect, awsdiscovery, services (only the known cgo/sqlite failures), integration `TestAWSOwnProvenanceRecordedAndApplied` + `TestIntegrationPurgeDeletesEveryLastBit`, B9, ratchet 71/72, IGA isolation, migration hygiene, bootstrap parity.
+
 ## 2026-12-16 — Purge clean-up in AWS, own-setup alerts
 
 Branch `fix/purge-aws-leftovers` from `origin/authsec-staging` @ 6bddeefa. Local only.
