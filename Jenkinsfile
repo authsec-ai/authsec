@@ -4,7 +4,7 @@
 //
 // It does what .github/workflows/deploy.yml does, from inside the cluster
 // (that workflow cannot reach this cluster):
-//   1. go vet + unit tests, in the Dockerfile's builder stage
+//   1. go vet + unit tests (cgo on), in the Dockerfile's builder stage
 //   2. build and push authsec:<full git sha>
 //   3. back up the prod database (pg_dump on the PostgreSQL volume)
 //   4. point deploy/prod-authsec at authsec:<sha>, wait for the rollout
@@ -67,12 +67,17 @@ pipeline {
 
         // The dind daemon cannot see the Jenkins workspace, so tests run in an
         // image of the Dockerfile's builder stage (Go toolchain + source).
+        // That stage sets CGO_ENABLED=0 for a static binary, but tests that use
+        // go-sqlite3 need cgo, so they run with cgo on and gcc added (GitHub
+        // CI's Ubuntu runner has both by default).
         stage('Test') {
             steps {
                 sh '''
                     set -e
                     docker build --platform linux/amd64 --target builder -t "authsec-test:$GIT_SHA" .
                     docker run --rm "authsec-test:$GIT_SHA" sh -ec '
+                        apk add --no-cache gcc musl-dev >/dev/null
+                        export CGO_ENABLED=1
                         go vet ./...
                         go test -short ./tests/unit/ ./internal/... ./models/...
                     '
