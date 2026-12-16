@@ -15,7 +15,10 @@ type Statement struct {
 	Action    []string
 	NotAction []string
 	Resource  []string
-	Condition map[string]map[string][]string
+	// NotResource: the statement applies to every resource but these
+	// (AuthSec's protections exclude its split-role path this way).
+	NotResource []string
+	Condition   map[string]map[string][]string
 }
 
 // Policy is a list of statements.
@@ -53,6 +56,12 @@ func PolicyFromDocument(doc any) (Policy, error) {
 		if st.Resource, err = stringList(sm["Resource"]); err != nil {
 			return Policy{}, fmt.Errorf("statement %q Resource: %w", st.Sid, err)
 		}
+		if st.NotResource, err = stringList(sm["NotResource"]); err != nil {
+			return Policy{}, fmt.Errorf("statement %q NotResource: %w", st.Sid, err)
+		}
+		if (len(st.Resource) > 0) == (len(st.NotResource) > 0) {
+			return Policy{}, fmt.Errorf("statement %q needs exactly one of Resource and NotResource", st.Sid)
+		}
 		if c, ok := sm["Condition"].(map[string]any); ok {
 			for op, kv := range c {
 				kvm, ok := kv.(map[string]any)
@@ -73,7 +82,7 @@ func PolicyFromDocument(doc any) (Policy, error) {
 		}
 		for k := range sm {
 			switch k {
-			case "Sid", "Effect", "Action", "NotAction", "Resource", "Condition":
+			case "Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition":
 			default:
 				return Policy{}, fmt.Errorf("statement %q has unsupported element %s", st.Sid, k)
 			}
@@ -157,7 +166,11 @@ func (st Statement) matches(r Request) bool {
 	if len(st.Action) == 0 && len(st.NotAction) == 0 {
 		return false
 	}
-	if !anyGlob(st.Resource, r.Resource, false) {
+	if len(st.NotResource) > 0 {
+		if anyGlob(st.NotResource, r.Resource, false) {
+			return false
+		}
+	} else if !anyGlob(st.Resource, r.Resource, false) {
 		return false
 	}
 	for op, kv := range st.Condition {
