@@ -397,10 +397,10 @@ func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Agent
 		return step
 	}
 	steps := []AgentCaseNextStep{}
-	closeStep := AgentCaseNextStep{Action: CaseStepCloseBenign, Label: "Close as expected (benign)", Available: open,
-		Detail: "Close the case with the outcome benign once you have confirmed the activity was expected."}
+	closeStep := AgentCaseNextStep{Action: CaseStepCloseBenign, Label: "Confirm expected activity", Available: open,
+		Detail: "Once the owner confirms the activity, select Close and choose ‘Real, but expected’."}
 	if harmless {
-		closeStep.Detail = "The reasons above say this is likely expected: close the case with the outcome benign."
+		closeStep.Detail = "Verify the evidence above before closing this case as benign."
 	}
 	steps = append(steps, reopen(closeStep, "record another outcome"))
 
@@ -410,8 +410,8 @@ func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Agent
 	steps = append(steps, reopen(agentCaseContainStep(ctx, contain, ws, v, scopeErr, where, conn), "contain a workload from it"))
 	steps = append(steps, reopen(agentCaseFixStep(ctx, db, ws, acct, where, conn), "plan a fix from it"))
 	steps = append(steps, reopen(agentCaseLeakedKeyStep(scopes, v), "start the leaked-key response from it"))
-	steps = append(steps, reopen(AgentCaseNextStep{Action: CaseStepAskSomeone, Label: "Ask someone", Available: true,
-		Detail: "Ask the identity's owner or a teammate whether this was expected; the question and its answer stay on the case."}, "ask a question"))
+	steps = append(steps, reopen(AgentCaseNextStep{Action: CaseStepAskSomeone, Label: "Ask a teammate", Available: true,
+		Detail: "Ask who approved the activity. The reply stays with this case."}, "ask a question"))
 	return steps
 }
 
@@ -492,7 +492,7 @@ func agentCaseEnableFromRefusals(codes, messages []string, where string) string 
 	if len(messages) > 0 {
 		return "This cannot be enabled: " + messages[0]
 	}
-	return "AuthSec offers no stop for what this case cites."
+	return "No eligible identity or key was found. Review the affected resource in AWS."
 }
 
 // agentCaseContainStep is "contain the workload": the containment preview's
@@ -513,7 +513,7 @@ func agentCaseContainStep(ctx context.Context, contain *AgentContain, ws uuid.UU
 		}
 	}
 	if identity == uuid.Nil {
-		step.HowToEnable = "No workload AuthSec inventories runs as the identities in this case; stop the identity or its key instead."
+		step.HowToEnable = "No known workload uses this identity. Check which service made the request."
 		return step
 	}
 	p, _, err := contain.preview(ctx, ws, identity.String(), nil, "", uuid.Nil)
@@ -555,11 +555,10 @@ func agentCaseFixStep(ctx context.Context, db *gorm.DB, ws uuid.UUID, acct, wher
 		return step
 	}
 	step.Available = true
-	step.Detail = "AuthSec prepares the change (remove the access this case used) for someone to apply in " + where +
-		"; to let AuthSec apply it itself, add the remediation role (Integrations → " + where + " → Fixes)."
+	step.Detail = "Review the proposed access change and apply it manually in " + where + "."
 	for _, a := range rd.Accounts {
 		if a.AccountID == acct && a.Ready {
-			step.Detail = "AuthSec applies the fix (remove the access this case used) with the remediation role in " + where + "."
+			step.Detail = "Review the proposed change before AuthSec applies it in " + where + "."
 		}
 	}
 	return step
@@ -584,7 +583,7 @@ func agentCaseLeakedKeyStep(scopes *StopScopes, v *AgentCaseView) AgentCaseNextS
 		}
 	}
 	if len(keys) == 0 {
-		step.HowToEnable = "The case cites no long-term access key (AKIA…) of an IAM user AuthSec inventories; the leaked-key response is about one such key."
+		step.HowToEnable = "This action requires a long-term access key linked to a known IAM user."
 		if len(v.Attribution.AccessKeys) > 0 && scopes == nil {
 			step.HowToEnable = "AuthSec could not read which keys the case cites; open the case's stop options."
 		}

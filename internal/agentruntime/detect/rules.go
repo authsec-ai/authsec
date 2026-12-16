@@ -29,6 +29,9 @@ import (
 
 // EvalContext is what the caller knows about the subject and the workspace.
 type EvalContext struct {
+	// DiscoveryAssume matches only the platform caller opening this connector's
+	// discovery role. It applies to R-XACCOUNT alone, before baseline learning.
+	DiscoveryAssume func(agentruntime.Event) bool
 	// AI: the subject is labelled AI workload, suggested agent or agent.
 	AI bool
 	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).
@@ -1161,6 +1164,9 @@ func callerAccount(e agentruntime.Event) string {
 // has no learning period. A call that shares a resource with another account
 // raises it every time.
 func (r *ruleRun) xAccount() {
+	if r.e.EventName == "AssumeRole" && r.e.EventSource == "sts.amazonaws.com" && r.x.DiscoveryAssume != nil && r.x.DiscoveryAssume(r.e) {
+		return
+	}
 	e := r.e
 	if !r.success || !r.self {
 		return
