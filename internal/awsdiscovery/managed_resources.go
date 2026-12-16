@@ -45,6 +45,10 @@ const (
 	ManagedEventConnection    = "event_connection"
 	ManagedAPIDestination     = "api_destination"
 	ManagedStackSet           = "stackset"
+	// ManagedGuardDutyDetector is a detector the unified onboarding's
+	// monitoring stack created (migration 452; recorded from the
+	// registration, never from a name or a tag).
+	ManagedGuardDutyDetector = "guardduty_detector"
 )
 
 // managedLogical maps the templates' logical ids to a kind and the resource
@@ -340,7 +344,7 @@ func DescribeEventStreamStacks(ctx context.Context, cfg aws.Config, region, conn
 				}
 			}
 			created, err := time.Parse(time.RFC3339, st.CreationTime)
-			if !match || st.StackID == "" || err != nil {
+			if !match || st.StackID == "" || err != nil || isIntegrationParent(st) {
 				continue
 			}
 			s := EventStreamStack{Region: region, StackID: st.StackID, StackName: st.StackName, StackStatus: st.StackStatus,

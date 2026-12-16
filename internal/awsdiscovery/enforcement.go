@@ -111,6 +111,10 @@ type EnforcementRegistrationProperties struct {
 	ExternalID      string `json:"ExternalId"`
 	AccountID       string `json:"AccountId"`
 	TemplateVersion string `json:"TemplateVersion"`
+	// RequestID and RootStackID: set by the unified onboarding's parent
+	// (contract §B.6); empty on a standalone enforcement stack.
+	RequestID   string `json:"RequestId"`
+	RootStackID string `json:"RootStackId"`
 }
 
 // EnforcementCFNRequest is a custom-resource request for the enforcement

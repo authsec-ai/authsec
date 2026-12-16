@@ -1766,6 +1766,17 @@ func SetupRoutes(
 			// because the link it returns connects an account. Reading one is not.
 			discovery.POST("/aws/onboarding/sessions", middlewares.Require("discovery", "admin"), cloudAWS.StartOnboardingSession)
 			discovery.GET("/aws/onboarding/sessions/:id", middlewares.Require("discovery", "read"), cloudAWS.GetOnboardingSession)
+			// AWS unified onboarding (wt/CONTRACT-aws-unified.md Part A): one
+			// durable request, one launch. Writes are admin (the link connects an
+			// account); reads are discovery:read, the launch link only for the
+			// person who created the request. Not a tiered surface.
+			awsReq := platformCtrl.NewAWSOnboardingRequestController()
+			discovery.POST("/aws/onboarding/requests", middlewares.Require("discovery", "admin"), awsReq.Create)
+			discovery.GET("/aws/onboarding/requests", middlewares.Require("discovery", "read"), awsReq.List)
+			discovery.GET("/aws/onboarding/requests/:id", middlewares.Require("discovery", "read"), awsReq.Get)
+			discovery.POST("/aws/onboarding/requests/:id/launch", middlewares.Require("discovery", "admin"), awsReq.Launch)
+			discovery.POST("/aws/onboarding/requests/:id/secret", middlewares.Require("discovery", "admin"), awsReq.RegenerateSecret)
+			discovery.POST("/aws/onboarding/requests/:id/cancel", middlewares.Require("discovery", "admin"), awsReq.Cancel)
 			discovery.POST("/aws/connectors", middlewares.Require("discovery", "admin"), cloudAWS.CreateConnector)
 			discovery.GET("/aws/connectors", middlewares.Require("discovery", "read"), cloudAWS.ListConnectors)
 			discovery.GET("/aws/connectors/:id", middlewares.Require("discovery", "read"), cloudAWS.GetConnector)

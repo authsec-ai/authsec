@@ -462,6 +462,13 @@ func main() {
 	// stack points at AuthSec's topics this worker must keep running: it is
 	// also what answers the Delete a stack sends when the customer removes it,
 	// and an unanswered Delete fails their stack deletion after 10 minutes.
+	// AWS unified onboarding (P2, wt/CONTRACT-aws-unified.md): the request
+	// service the routes, the callback worker and the reconcile job share.
+	// The reconcile job settles requests from the database and AWS
+	// (AUTHSEC_DISABLE_AWS_ONBOARDING_RECONCILE=true turns it off on a replica).
+	awsRequests := services.InstallAWSOnboardingRequests(config.DB)
+	go services.RunAWSOnboardingReconcileWorker(context.Background(), awsRequests)
+
 	if os.Getenv("AUTHSEC_DISABLE_AWS_CFN_CALLBACK_WORKER") != "true" {
 		cbCfg, cbErr := services.LoadAWSCallbackConfig()
 		vaultAddr, vaultToken := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN")
@@ -481,8 +488,12 @@ func main() {
 					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN"))
 				// The enforcement stack's Custom::AuthSecEnforcementRegistration
 				// (Phase 3, T3.09) reports through the same topics and queue.
+				// The unified onboarding's registrations (discovery bound to a
+				// request, event stream, remediation) and the enforcement
+				// binding matched by request.
+				qc.WithRequests(awsRequests)
 				qc.WithEnforcementHandler(services.NewEnforcementBindingService(config.DB, vc, cbCfg,
-					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN")))
+					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN")).WithRequestBinding(awsRequests.EnforcementBindingForRequest))
 				// Built inside the goroutine: it reads the queue's settings from
 				// SQS, and a slow or unreachable SQS must never delay boot.
 				go func() {

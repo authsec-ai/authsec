@@ -234,6 +234,37 @@ type AWSOnboardInput struct {
 	// StackID is the ARN of the stack that reported the role (Quick Create
 	// callback); never bound from a request body.
 	StackID string `json:"-"`
+
+	// The AWS unified onboarding (wt/CONTRACT-aws-unified.md §A.7, §B.3);
+	// never bound from a request body.
+	//
+	// PreferredID is the id a NEW connector is inserted with (the request's
+	// reserved connector id); an update keeps the existing row's id.
+	PreferredID uuid.UUID `json:"-"`
+	// RefuseExisting refuses an account that already has a connector in the
+	// workspace (any lifecycle state) with 409 account_already_connected,
+	// checked before AWS is called and again under the row's lock, so the
+	// reserved id can never silently change.
+	RefuseExisting bool `json:"-"`
+	// AfterWrite runs inside the transaction that wrote the connector (the
+	// event secret's promotion); an error rolls the connector back.
+	AfterWrite func(tx *gorm.DB, stored *models.CloudConnector) error `json:"-"`
+}
+
+// AWSOnbCodeAccountAlreadyConnected: the unified onboarding refuses an
+// account the workspace already has a connector for (contract §B.8).
+const AWSOnbCodeAccountAlreadyConnected = "account_already_connected"
+
+// The detail names the workspace's OWN connector of the account (the row was
+// read in this workspace), never another workspace's; none when unknown.
+func accountAlreadyConnectedErr(id uuid.UUID) *GovError {
+	var detail map[string]any
+	if id != uuid.Nil {
+		detail = map[string]any{"connector_id": id}
+	}
+	return govErr(http.StatusConflict, AWSOnbCodeAccountAlreadyConnected,
+		"This AWS account is already connected to this workspace; use Complete setup on its integration instead.",
+		detail)
 }
 
 // Onboard proves the connection and records it. Reports whether the connector
@@ -341,6 +372,9 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 		return nil, "", err
 	}
 	if existing != nil {
+		if in.RefuseExisting {
+			return nil, "", accountAlreadyConnectedErr(existing.ID)
+		}
 		if ge := LifecycleRefusal(existing.Lifecycle(false), integrationlifecycle.ActionReconnect, existing.ID); ge != nil {
 			return nil, "", ge
 		}
@@ -404,10 +438,16 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 	)
 	write := func(repo repositories.CloudConnectorRepository, cur *models.CloudConnector) error {
 		if cur != nil {
+			if in.RefuseExisting {
+				return accountAlreadyConnectedErr(cur.ID)
+			}
 			if ge := LifecycleRefusal(cur.Lifecycle(false), integrationlifecycle.ActionReconnect, cur.ID); ge != nil {
 				return ge
 			}
 			oldRef = cur.AuthRef
+		}
+		if cur == nil && in.PreferredID != uuid.Nil {
+			connector.ID = in.PreferredID
 		}
 		carryAWSMonitoringAttrs(&attrs, cur, roleARN, historyDays, now)
 		if err := connector.SetAWSAttrs(attrs); err != nil {
@@ -422,6 +462,9 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 		}
 		if err != nil {
 			return fmt.Errorf("failed to record the connector: %w", err)
+		}
+		if in.RefuseExisting && !created {
+			return accountAlreadyConnectedErr(stored.ID)
 		}
 		switch {
 		case created:
@@ -446,7 +489,13 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 				rows[0].DeriveRemovalState()
 				cur = &rows[0]
 			}
-			return write(repositories.NewCloudConnectorRepository(tx), cur)
+			if err := write(repositories.NewCloudConnectorRepository(tx), cur); err != nil {
+				return err
+			}
+			if in.AfterWrite != nil {
+				return in.AfterWrite(tx, stored)
+			}
+			return nil
 		})
 	} else {
 		err = write(s.repo, existing)

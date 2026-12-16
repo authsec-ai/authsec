@@ -152,6 +152,9 @@ type EnforcementBindingService struct {
 	// is processed under (nil: the process-wide gate, read per message).
 	policyGate    func() *PolicyGate
 	templateCheck func(ctx context.Context, templateURL string) error
+	// requestBinding finds (and creates) the binding of the unified
+	// onboarding request that issued an ExternalId (nil: none).
+	requestBinding func(ctx context.Context, accountID, externalID string) (*models.CloudEnforcementBinding, error)
 }
 
 // NewEnforcementBindingService builds the service against real AWS. cfg is
@@ -184,6 +187,14 @@ func (s *EnforcementBindingService) gate() *PolicyGate {
 		return s.policyGate()
 	}
 	return PolicyGateState()
+}
+
+// WithRequestBinding installs the unified onboarding's lookup: the binding
+// of the request that issued an enforcement ExternalId, created when absent
+// (AWSOnboardingRequestService.EnforcementBindingForRequest).
+func (s *EnforcementBindingService) WithRequestBinding(f func(ctx context.Context, accountID, externalID string) (*models.CloudEnforcementBinding, error)) *EnforcementBindingService {
+	s.requestBinding = f
+	return s
 }
 
 // WithAssumer swaps the AWS boundary (tests use a fake).
@@ -1469,6 +1480,15 @@ func (s *EnforcementBindingService) handleCreate(
 	b, err := s.findByExternalID(stack.AccountID, props.ExternalID)
 	if err != nil {
 		return transient("binding lookup: " + err.Error())
+	}
+	if b == nil && s.requestBinding != nil {
+		// The unified onboarding (contract §B.6): no binding yet, but an
+		// onboarding request of this account issued this ExternalId. Its
+		// binding is created (the request's reserved id, for the request's
+		// connector) and the flow below continues as for any pending binding.
+		if b, err = s.requestBinding(ctx, stack.AccountID, props.ExternalID); err != nil {
+			return transient("request binding: " + err.Error())
+		}
 	}
 	if b == nil {
 		return fail(AWSOnbCodeUnknownLink, "no binding for this account and ExternalId")
