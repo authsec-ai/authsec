@@ -31,21 +31,30 @@ const (
 	LeftInAWSEnforcementStack = "enforcement_stack"
 	LeftInAWSRemediationStack = "remediation_stack"
 	LeftInAWSEventStreamStack = "event_stream_stacks"
+	// The trail an event stream stack created (CreateTrail=true) and the S3
+	// bucket it writes to, which the stack retains when deleted (AWS
+	// unified onboarding P1). Chargeable; AuthSec never deletes either.
+	LeftInAWSCloudTrailTrail  = "cloudtrail_trail"
+	LeftInAWSCloudTrailBucket = "cloudtrail_bucket"
 )
 
 const (
-	leftResourceStack = "cloudformation_stack"
-	leftResourceRole  = "iam_role"
+	leftResourceStack  = "cloudformation_stack"
+	leftResourceRole   = "iam_role"
+	leftResourceTrail  = "cloudtrail_trail"
+	leftResourceBucket = "s3_bucket"
 )
 
 // leftSetupItem is a setup item: no AuthSec write, a kind of its own.
 type leftSetupItem struct {
 	Kind, Resource, Name, Region, ConsoleURL, HowToRemove, AccountID string
+	// Chargeable: AWS keeps charging for it until the owner deletes it.
+	Chargeable bool
 }
 
 func (i leftSetupItem) receipt() IntegrationLeftInAWS {
 	return IntegrationLeftInAWS{Resource: i.Resource, Name: i.Name, Region: i.Region, ConsoleURL: i.ConsoleURL,
-		HowToRemove: i.HowToRemove, setupKind: i.Kind, setupAccount: i.AccountID}
+		HowToRemove: i.HowToRemove, setupKind: i.Kind, setupAccount: i.AccountID, chargeable: i.Chargeable}
 }
 
 // awsSetupLeftovers lists the integration's setup stacks and roles (above),
@@ -156,11 +165,59 @@ func awsSetupLeftovers(tx *gorm.DB, ws, connectorID uuid.UUID, account string) (
 		}
 	}
 
+	items = append(items, eventStreamTrailLeftovers(a, account)...)
+
 	out := make([]IntegrationLeftInAWS, 0, len(items))
 	for _, i := range items {
 		out = append(out, i.receipt())
 	}
 	return out, nil
+}
+
+// eventStreamTrailLeftovers names the trails the connector's event stream
+// stacks created and their buckets, as recorded by the readiness read
+// (attrs event_stream_trails). A trail AuthSec did not create is never
+// recorded, so never listed.
+func eventStreamTrailLeftovers(a models.AWSConnectorAttrs, account string) []leftSetupItem {
+	var items []leftSetupItem
+	seenBucket := map[string]bool{}
+	for _, t := range a.EventStreamTrails {
+		region := regionOfARNField(t.TrailARN)
+		if region == "" {
+			region = t.Region
+		}
+		partition := partitionOfARN(t.TrailARN)
+		name := t.TrailARN
+		if i := strings.Index(name, ":trail/"); i >= 0 {
+			name = name[i+len(":trail/"):]
+		}
+		items = append(items, leftSetupItem{Kind: LeftInAWSCloudTrailTrail, Resource: leftResourceTrail, Name: name, Region: region,
+			AccountID: account, Chargeable: true,
+			ConsoleURL: awsConsoleHost(partition, region) + "/cloudtrail/home?region=" + url.QueryEscape(region) + "#/trails/" + url.PathEscape(t.TrailARN),
+			HowToRemove: fmt.Sprintf("In AWS account %s, the event stream stack %s created the CloudTrail trail %s. It is deleted with that stack; "+
+				"if you keep the stack, delete or keep the trail yourself. A second trail logging management events is charged by CloudTrail. "+
+				"AuthSec never deletes it.", account, t.StackName, name)})
+		if t.Bucket == "" || seenBucket[t.Bucket] {
+			continue
+		}
+		seenBucket[t.Bucket] = true
+		items = append(items, leftSetupItem{Kind: LeftInAWSCloudTrailBucket, Resource: leftResourceBucket, Name: t.Bucket, Region: region,
+			AccountID: account, Chargeable: true,
+			ConsoleURL: awsConsoleHost(partition, "") + "/s3/buckets/" + url.PathEscape(t.Bucket) + "?region=" + url.QueryEscape(region),
+			HowToRemove: fmt.Sprintf("In AWS account %s, the S3 bucket %s holds the trail's log files. The stack keeps it when deleted "+
+				"(DeletionPolicy Retain), so it stays, and S3 storage is charged, until you empty and delete it. AuthSec never deletes it.",
+				account, t.Bucket)})
+	}
+	return items
+}
+
+// regionOfARNField is an ARN's region field.
+func regionOfARNField(arn string) string {
+	p := strings.SplitN(arn, ":", 6)
+	if len(p) < 6 {
+		return ""
+	}
+	return p[3]
 }
 
 // stackOf is a stack ARN's region and name, and the ARN ("" each when the
@@ -254,6 +311,9 @@ func (l IntegrationLeftInAWS) MarshalJSON() ([]byte, error) {
 		}
 	} else {
 		m["kind"], m["account_id"] = l.setupKind, l.setupAccount
+	}
+	if l.chargeable {
+		m["chargeable"] = true
 	}
 	m["resource"], m["name"], m["console_url"], m["how_to_remove"] = l.Resource, l.Name, l.ConsoleURL, l.HowToRemove
 	if l.Region != "" {

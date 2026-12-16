@@ -131,6 +131,8 @@ type IntegrationLeftInAWS struct {
 	HowToRemove string `json:"how_to_remove"`
 	// setupKind / setupAccount: a setup item's kind and account (no write).
 	setupKind, setupAccount string
+	// chargeable: AWS keeps charging for it (a retained trail bucket).
+	chargeable bool
 }
 
 // IntegrationPurgeOptions are one purge request's inputs.

@@ -427,6 +427,9 @@ func (s *ProjectionService) completeAndInfer(ctx context.Context, job *models.IG
 	CloseCasesWithDeletedSubjectsAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID, job.ScanRunID)
 	// AS-260: what AuthSec's own event-stream stacks created, for detection.
 	RefreshAWSManagedResourcesAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
+	// AWS only (nothing for another provider): re-read the event stream's
+	// monitoring prerequisites in the background (P1 readiness).
+	RefreshMonitoringReadinessAfterScan(s.db, job.WorkspaceID, job.ConnectorID)
 	return nil
 }
 

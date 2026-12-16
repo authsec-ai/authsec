@@ -127,10 +127,11 @@ func TestA4EventStreamEnableRotateSetup(t *testing.T) {
 	// scan; nothing delivered yet.
 	code, body, _, _ = a4Call(t, e, http.MethodGet, a4StreamPath(a.conn, ""), tok, "", nil)
 	stages, _ := dig(body, "data", "setup", "stages").([]any)
-	if code != http.StatusOK || len(stages) != 5 {
+	if code != http.StatusOK || len(stages) != 9 {
 		t.Fatalf("GET setup: %d %v", code, dig(body, "data", "setup"))
 	}
-	want := []string{"role_verified", "first_scan", "graph_published", "stack_launched", "events_received"}
+	want := []string{"role_verified", "first_scan", "graph_published", "stack_launched", "trail_logging", "rule_ready",
+		"destination_ready", "delivery_healthy", "events_received"}
 	for i, s := range stages {
 		m := s.(map[string]any)
 		if m["stage"] != want[i] {
@@ -140,7 +141,9 @@ func TestA4EventStreamEnableRotateSetup(t *testing.T) {
 	if st := stages[1].(map[string]any); st["state"] != "done" || st["ref"] != a.run.String() {
 		t.Fatalf("first scan: %v", st)
 	}
-	if st := stages[4].(map[string]any); st["state"] != "pending" {
+	// Nothing read from AWS here (no probe): the prerequisites are not
+	// verified, so events are blocked, never "wait" (AWS unified onboarding P1).
+	if st := stages[8].(map[string]any); st["state"] != "blocked" || st["reason_code"] != "blocked_by_prerequisite" {
 		t.Fatalf("events before delivery: %v", st)
 	}
 	if code, _, _, _ := a4Call(t, e, http.MethodGet, a4StreamPath(a.conn, ""), tokB, "", nil); code != http.StatusNotFound {

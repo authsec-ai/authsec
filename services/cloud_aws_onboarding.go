@@ -505,6 +505,9 @@ func carryAWSMonitoringAttrs(attrs *models.AWSConnectorAttrs, existing *models.C
 	restart := true
 	if existing != nil {
 		prev := existing.AWSAttrs()
+		// The trails a stack made outlive any role change (their buckets are
+		// retained): always carried.
+		attrs.EventStreamTrails = prev.EventStreamTrails
 		for _, a := range prev.RoleARNHistory {
 			add(a)
 		}
