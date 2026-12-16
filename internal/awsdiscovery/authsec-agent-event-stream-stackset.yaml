@@ -544,6 +544,16 @@ Resources:
                   - secretsmanager:GetSecretValue
                   - secretsmanager:TagResource
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:events!connection/*'
+              # The first connection in an account makes EventBridge create
+              # its API destinations service-linked role, with the caller's
+              # permissions. Only that role, only for that service.
+              - Sid: EventBridgeServiceLinkedRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/apidestinations.events.amazonaws.com/AWSServiceRoleForAmazonEventBridgeApiDestinations'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName: apidestinations.events.amazonaws.com
               - Sid: InvokeRole
                 Effect: Allow
                 Action:
