@@ -425,6 +425,9 @@ func (s *ProjectionService) completeAndInfer(ctx context.Context, job *models.IG
 	}
 	RunAgentInferenceAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
 	CloseCasesWithDeletedSubjectsAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID, job.ScanRunID)
+	// AWS only (nothing for another provider): re-read the event stream's
+	// monitoring prerequisites in the background (P1 readiness).
+	RefreshMonitoringReadinessAfterScan(s.db, job.WorkspaceID, job.ConnectorID)
 	return nil
 }
 
