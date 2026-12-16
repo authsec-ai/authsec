@@ -4,6 +4,14 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-16 — Purge clean-up in AWS, own-setup alerts
+
+Branch `fix/purge-aws-leftovers` from `origin/authsec-staging` @ 6bddeefa. Local only.
+
+- **AS-255:** the purge answer lists the customer's AWS setup left behind (discovery stack or role, enforcement, remediation and event-stream stacks) beside AuthSec's policies, each with `resource`, `name`, `region`, `console_url` and `how_to_remove`. Nothing is stored: the audit row keeps the count. Quick Create records `attrs.stack_id`. Console (authsec-IGA `fix/purge-aws-cleanup-dialog`): "Finish the clean-up in AWS" dialog.
+- **AS-256:** D3 no longer fires on CloudFormation building AuthSec's own roles from its template.
+- Checks: build, vet, detection and services unit tests, purge/lifecycle/views/removal integration tests (scratch DB), ratchet 71/72, IGA isolation.
+
 ## 2026-12-15 — Integration lifecycle core (track lc-core)
 
 Branch `fix/lifecycle-core` (worktree `wt/lc-core`) from `origin/authsec-staging` @ b6719cb6. Local only. Requirement: `wt/REVIEW-pr124-purge.md` (§13 matrix), `wt/BRIEF-COMMON-2026-12-15.md`. Contract for the console: `wt/CONTRACT-lifecycle.md`.

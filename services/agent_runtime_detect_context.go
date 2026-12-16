@@ -211,6 +211,60 @@ func (env *agentDetectEnv) discoveryAssume(e agentruntime.Event) bool {
 	return ok && len(suffix) == 8 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
+// authsecTemplatePolicies are the inline policies AuthSec's role templates
+// (discovery, enforcement v1/v2, remediation) put on their own roles.
+var authsecTemplatePolicies = map[string]bool{
+	"AuthSecCloudDiscoveryAdditionalReads": true, "AuthSecCloudDiscoveryHardDenies": true,
+	"AuthSecEnforcementBoundaryWrites": true, "AuthSecSelfTestGrantsNothing": true, "AuthSecRemediationWrites": true,
+}
+
+// ownSetupWrite reports whether e is CloudFormation building one of the
+// connector's own AuthSec roles from AuthSec's template: the account owner
+// deploying the Quick Create, enforcement or remediation stack, which makes
+// the role (CreateRole), its template's inline policies (PutRolePolicy by
+// name) and its managed policies (SecurityAudit, or AuthSec's own under
+// /authsec/). Anything else on those roles -- a trust change, a policy of
+// another name, a call not made by CloudFormation, a role that is not this
+// integration's -- is D3 as before. The document is not compared: a stack
+// that rewrites a template policy under its own name is the owner's own
+// stack update of AuthSec's role.
+func (env *agentDetectEnv) ownSetupWrite(e agentruntime.Event) bool {
+	if env == nil || env.connectorAccount == "" || e.EventSource != "iam.amazonaws.com" || e.ErrorCode != "" ||
+		e.AuthorizationDenied || !strings.EqualFold(e.InvokedBy, "cloudformation.amazonaws.com") || e.AccountID != env.connectorAccount {
+		return false
+	}
+	if !env.ownRoleNamed(e.RequestFacts[agentruntime.FactRoleName]) {
+		return false
+	}
+	switch e.EventName {
+	case "CreateRole":
+		return true
+	case "PutRolePolicy":
+		return authsecTemplatePolicies[strings.TrimSpace(e.RequestFacts[agentruntime.FactPolicyName])]
+	case "AttachRolePolicy":
+		p := strings.TrimSpace(e.RequestFacts[agentruntime.FactPolicyARN])
+		return strings.HasSuffix(p, ":iam::aws:policy/SecurityAudit") ||
+			strings.Contains(p, ":iam::"+env.connectorAccount+":policy/authsec/")
+	}
+	return false
+}
+
+// ownRoleNamed reports whether name is one of the own roles in the
+// connector's account (own roles are kept by ARN; IAM writes name the role).
+func (env *agentDetectEnv) ownRoleNamed(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	acct := ":iam::" + env.connectorAccount + ":role/"
+	for arn := range env.ownRoles {
+		if strings.Contains(arn, acct) && strings.HasSuffix(arn, "/"+name) {
+			return true
+		}
+	}
+	return false
+}
+
 // learnOwnAssumes adds to the own roles every role the batch shows AuthSec's
 // principal assuming (assumedByAuthSec): the stable signal that survives a
 // reconnect onto a new role, a purge, and a role renamed by its stack.
@@ -247,6 +301,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 		return x
 	}
 	x.DiscoveryAssume = env.discoveryAssume
+	x.OwnSetupWrite = env.ownSetupWrite
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
 	if len(env.profileRoles) > 0 {
 		m := env.profileRoles

@@ -32,6 +32,11 @@ type EvalContext struct {
 	// DiscoveryAssume matches only the platform caller opening this connector's
 	// discovery role. It applies to R-XACCOUNT alone, before baseline learning.
 	DiscoveryAssume func(agentruntime.Event) bool
+	// OwnSetupWrite matches only CloudFormation building one of this
+	// connector's own AuthSec roles from AuthSec's template (the account
+	// owner deploying the Quick Create, enforcement or remediation stack). It
+	// applies to D3 alone.
+	OwnSetupWrite func(agentruntime.Event) bool
 	// AI: the subject is labelled AI workload, suggested agent or agent.
 	AI bool
 	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).

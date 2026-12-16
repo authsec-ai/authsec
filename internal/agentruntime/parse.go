@@ -85,6 +85,7 @@ var requestFactKeys = map[string]string{
 	"roleName":     FactRoleName,
 	"userName":     FactUserName,
 	"policyArn":    FactPolicyARN,
+	"policyName":   FactPolicyName,
 	"trailName":    FactTrailName,
 	"keyId":        FactKeyID,
 	"functionName": FactFunction,

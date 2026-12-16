@@ -231,6 +231,9 @@ type AWSOnboardInput struct {
 	// missing or malformed value is recorded as unknown, which every gate
 	// reads as older (awsdiscovery.GrantsResourcePolicyCollection).
 	StackTemplateVersion *string `json:"-"`
+	// StackID is the ARN of the stack that reported the role (Quick Create
+	// callback); never bound from a request body.
+	StackID string `json:"-"`
 }
 
 // Onboard proves the connection and records it. Reports whether the connector
@@ -385,6 +388,7 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 		Regions:         regions,
 		CallerARN:       identity.ARN,
 		TemplateVersion: recordedTemplateVersion(in.StackTemplateVersion),
+		StackID:         in.StackID,
 	}
 	if in.StackTemplateVersion != nil {
 		attrs.TemplateVersionSource = models.AWSTemplateVersionFromStack
@@ -505,6 +509,11 @@ func carryAWSMonitoringAttrs(attrs *models.AWSConnectorAttrs, existing *models.C
 			add(a)
 		}
 		add(prev.RoleARN)
+		// The same role again (a manual reconnect onto the Quick Create role):
+		// the stack that made it is still the one to name.
+		if attrs.StackID == "" && strings.EqualFold(prev.RoleARN, roleARN) {
+			attrs.StackID = prev.StackID
+		}
 		watched := existing.RevokedAt == nil && existing.PurgedAt == nil && existing.Status != models.CloudConnectorRevoked
 		if watched {
 			restart = false

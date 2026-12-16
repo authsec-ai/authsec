@@ -951,7 +951,7 @@ func (s *AWSQuickCreateService) handleCreate(
 	// 6-9. AssumeRole with the session's ExternalId, GetCallerIdentity, account
 	//      check, Vault write and upsert: all the existing Onboard().
 	lg.stage = "onboard"
-	connector, err := s.onboardWithRetry(ctx, sess, props.RoleArn, props.TemplateVersion, deadline)
+	connector, err := s.onboardWithRetry(ctx, sess, props.RoleArn, props.TemplateVersion, req.StackID, deadline)
 	if err != nil {
 		var oe *AWSOnbError
 		if !errors.As(err, &oe) {
@@ -1011,7 +1011,7 @@ func (s *AWSQuickCreateService) handleCreate(
 // starts only if a full awsOnboardingTimeout fits before the reserve, and its
 // context ends at the reserve regardless.
 func (s *AWSQuickCreateService) onboardWithRetry(
-	ctx context.Context, sess *AWSOnboardingSession, roleARN, stackTemplateVersion string, deadline time.Time,
+	ctx context.Context, sess *AWSOnboardingSession, roleARN, stackTemplateVersion, stackID string, deadline time.Time,
 ) (*models.CloudConnector, error) {
 	const baseDelay = 3 * time.Second
 	answerBy := deadline.Add(-awsAnswerReserve)
@@ -1020,7 +1020,7 @@ func (s *AWSQuickCreateService) onboardWithRetry(
 	// The version the STACK reported is what is recorded (review P2): an old
 	// stack must look old to every gate that reads it.
 	in := AWSOnboardInput{RoleARN: roleARN, ExternalID: sess.ExternalID, Regions: sess.Regions, HistoryDays: sess.HistoryDays,
-		StackTemplateVersion: &stackTemplateVersion}
+		StackTemplateVersion: &stackTemplateVersion, StackID: stackID}
 	for attempt := 1; ; attempt++ {
 		// !Before, not After: the wait below is capped at lastStart, so the loop
 		// lands exactly on it, where After is still false and the next wait

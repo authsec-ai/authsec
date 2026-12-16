@@ -114,8 +114,23 @@ type IntegrationPurge struct {
 // IntegrationLeftInAWS is one AWS write the purge leaves behind, and how the
 // account owner removes it.
 type IntegrationLeftInAWS struct {
-	igagraph.AWSWrite
+	// The AuthSec write (access policy, grant, revocation, enforcement
+	// control) when the item is one; nil for a setup stack or role.
+	*igagraph.AWSWrite
+	// Resource is what to delete: iam_policy, permissions_boundary,
+	// cloudformation_stack or iam_role.
+	Resource string `json:"resource"`
+	// Name is the stack, role or policy name; Region a stack's region ("" for
+	// IAM, which is global, and for a stack whose region AuthSec never
+	// learned).
+	Name   string `json:"name"`
+	Region string `json:"region,omitempty"`
+	// ConsoleURL opens it in the AWS console (the account owner signs in to
+	// the account first).
+	ConsoleURL  string `json:"console_url"`
 	HowToRemove string `json:"how_to_remove"`
+	// setupKind / setupAccount: a setup item's kind and account (no write).
+	setupKind, setupAccount string
 }
 
 // IntegrationPurgeOptions are one purge request's inputs.
@@ -395,7 +410,16 @@ func leftInAWS(writes []igagraph.AWSWrite) []IntegrationLeftInAWS {
 		default:
 			how = fmt.Sprintf("In AWS account %s, detach the AuthSec managed policy %s from role %s and delete the policy.", w.AccountID, what, w.RoleARN)
 		}
-		out = append(out, IntegrationLeftInAWS{AWSWrite: w, HowToRemove: how + " AuthSec no longer manages the account, so this is the account owner's step."})
+		w := w
+		resource, name, link := "iam_policy", w.AWSPolicy, awsConsoleIAMPolicy(w.AWSPolicy)
+		if w.Kind == igagraph.AWSWriteEnforcement {
+			resource = "permissions_boundary"
+		}
+		if w.AWSPolicy == "" {
+			name, link = roleNameOf(w.RoleARN), awsConsoleIAMRole(w.RoleARN)
+		}
+		out = append(out, IntegrationLeftInAWS{AWSWrite: &w, Resource: resource, Name: name, ConsoleURL: link,
+			HowToRemove: how + " AuthSec no longer manages the account, so this is the account owner's step."})
 	}
 	return out
 }
@@ -479,6 +503,15 @@ func purgeAWSIntegrationLocked(ctx context.Context, db *gorm.DB, ws, id uuid.UUI
 			}
 			out.LeftInAWS = leftInAWS(writes)
 		}
+		// The stacks and roles the account owner deployed for this
+		// integration: AuthSec's roles there can only read, so deleting them
+		// is the owner's step. Read before the rows that name them go; they
+		// are only ever in this answer, never stored.
+		setup, err := awsSetupLeftovers(tx, ws, id, c.ScopeID)
+		if err != nil {
+			return err
+		}
+		out.LeftInAWS = append(setup, out.LeftInAWS...)
 		if err := tx.Exec(connectorPurgeFlag).Error; err != nil {
 			return err
 		}
@@ -510,7 +543,7 @@ func purgeAWSIntegrationLocked(ctx context.Context, db *gorm.DB, ws, id uuid.UUI
 		}
 		out.AuditEventID, err = writeAuditEvent(tx, ws, a, "purge", "cloud_connector", id.String(), http.StatusOK, nil, map[string]any{
 			"connector_id": id, "account_id": c.ScopeID, "deleted": out.Deleted, "redacted": out.Redacted,
-			"secrets_deleted": out.SecretsDeleted, "left_in_aws": out.LeftInAWS,
+			"secrets_deleted": out.SecretsDeleted, "left_in_aws": len(out.LeftInAWS),
 		})
 		return err
 	})
