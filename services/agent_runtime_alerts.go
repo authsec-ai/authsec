@@ -687,6 +687,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	// event-stream setup, with no provenance recorded for it yet, refreshes
 	// the connector's provenance once (throttled, ten seconds) before it is
 	// judged. The name only triggers the read; provenance alone exempts.
+	// TENANT-EXEMPT: not a statement here: the refresh reads and writes in its own workspace transactions.
 	if connectorID != uuid.Nil && env.provenanceMiss(events) && refreshAWSManagedOnMiss(ctx, s.db, workspaceID, connectorID) {
 		if err := tenancy.InWorkspaceRead(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
 			var err error

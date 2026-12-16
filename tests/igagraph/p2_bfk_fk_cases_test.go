@@ -591,6 +591,11 @@ var bfkCases = []bfkCase{
 	{fk: "integration_secret_deletion_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.secretDeletion("connector_id", p.conn)
 	}},
+	// 451 (AS-260): the provenance of AuthSec's own event-stream resources
+	// names its connector.
+	{fk: "aws_managed_resource_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.managedResource("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.
