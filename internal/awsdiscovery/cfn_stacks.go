@@ -70,11 +70,18 @@ type cfnParameter struct {
 }
 
 type cfnStack struct {
+	StackID         string         `xml:"StackId"`
 	StackName       string         `xml:"StackName"`
 	StackStatus     string         `xml:"StackStatus"`
 	CreationTime    string         `xml:"CreationTime"`
 	LastUpdatedTime string         `xml:"LastUpdatedTime"`
 	Parameters      []cfnParameter `xml:"Parameters>member"`
+	Outputs         []cfnOutput    `xml:"Outputs>member"`
+}
+
+type cfnOutput struct {
+	Key   string `xml:"OutputKey"`
+	Value string `xml:"OutputValue"`
 }
 
 type describeStacksResponse struct {
@@ -139,6 +146,21 @@ func DescribeEventStreamStack(ctx context.Context, cfg aws.Config, region, conne
 }
 
 func describeStacksPage(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region, body string) (*describeStacksResponse, error) {
+	raw, err := cfnQuery(ctx, cfg, client, region, body, "DescribeStacks", ErrStackReadDenied)
+	if err != nil {
+		return nil, err
+	}
+	var out describeStacksResponse
+	if err := xml.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: unreadable answer: %v", region, err)
+	}
+	return &out, nil
+}
+
+// cfnQuery makes one CloudFormation Query API call (body is the form) signed
+// with cfg's credentials and returns the answer; an authorization refusal is
+// denied.
+func cfnQuery(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region, body, action string, denied error) ([]byte, error) {
 	creds, err := cfg.Credentials.Retrieve(ctx)
 	if err != nil {
 		return nil, err
@@ -165,18 +187,14 @@ func describeStacksPage(ctx context.Context, cfg aws.Config, client aws.HTTPClie
 		var e cfnErrorResponse
 		_ = xml.Unmarshal(raw, &e)
 		if e.Code == "AccessDenied" || e.Code == "AccessDeniedException" || e.Code == "UnauthorizedOperation" {
-			return nil, ErrStackReadDenied
+			return nil, denied
 		}
 		if e.Code == "" {
 			e.Code = res.Status
 		}
-		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: %s", region, e.Code)
+		return nil, fmt.Errorf("cloudformation %s in %s: %s", action, region, e.Code)
 	}
-	var out describeStacksResponse
-	if err := xml.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("cloudformation DescribeStacks in %s: unreadable answer: %v", region, err)
-	}
-	return &out, nil
+	return raw, nil
 }
 
 // isEventStreamMember: the stack's ConnectorId parameter is connectorID and
