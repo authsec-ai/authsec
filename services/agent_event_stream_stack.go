@@ -69,8 +69,14 @@ func InstallEventStreamStackProbe(db *gorm.DB) {
 		log.Printf("[event-stream] vault client: %v; stack_launched is read from deliveries only", err)
 		return
 	}
+	onboarding := NewAWSOnboardingService(db, vc)
 	if eventStreamStackProbe() == nil {
-		SetEventStreamStackProbe(&liveStackProbe{onboarding: NewAWSOnboardingService(db, vc), cache: map[string]cachedStack{}})
+		SetEventStreamStackProbe(&liveStackProbe{onboarding: onboarding, cache: map[string]cachedStack{}})
+	}
+	// AS-260: the same discovery role records the provenance of AuthSec's
+	// own event-stream resources (aws_managed_resource.go).
+	if awsManagedStackReader() == nil {
+		SetAWSManagedStackReader(&liveManagedStackReader{onboarding: onboarding})
 	}
 }
 

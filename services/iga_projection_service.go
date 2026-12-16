@@ -425,6 +425,8 @@ func (s *ProjectionService) completeAndInfer(ctx context.Context, job *models.IG
 	}
 	RunAgentInferenceAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
 	CloseCasesWithDeletedSubjectsAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID, job.ScanRunID)
+	// AS-260: what AuthSec's own event-stream stacks created, for detection.
+	RefreshAWSManagedResourcesAfterScan(ctx, s.db, job.WorkspaceID, job.ConnectorID)
 	return nil
 }
 

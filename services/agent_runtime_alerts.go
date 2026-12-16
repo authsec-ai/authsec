@@ -683,6 +683,19 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	// Roles this batch shows AuthSec's own principal assuming are AuthSec's
 	// (a reconnect's earlier role included), before anyone is judged own.
 	env.learnOwnAssumes(events)
+	// AS-260: an event that would alert on something named like AuthSec's
+	// event-stream setup, with no provenance recorded for it yet, refreshes
+	// the connector's provenance once (throttled, ten seconds) before it is
+	// judged. The name only triggers the read; provenance alone exempts.
+	if connectorID != uuid.Nil && env.provenanceMiss(events) && refreshAWSManagedOnMiss(ctx, s.db, workspaceID, connectorID) {
+		if err := tenancy.InWorkspaceRead(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
+			var err error
+			env.managed, err = loadAWSManagedResources(tx, workspaceID, connectorID)
+			return err
+		}); err != nil {
+			return fmt.Errorf("agent alerts: provenance: %w", err)
+		}
+	}
 	for i := range targets {
 		targets[i].own = len(targets[i].events) > 0 && env.isOwn(targets[i].events[0])
 	}
