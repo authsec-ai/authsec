@@ -19,6 +19,10 @@ import (
 // error code is listed. Every busy-source branch also requires the caller to
 // have made the call itself (no userIdentity.invokedBy); coverage only asks
 // about calls a principal makes, so that condition is kept but not tested.
+// Since 2026-12-17 (AS-270) the other branches come in pairs: one for calls
+// without invokedBy, one for every invokedBy but the API destination
+// service's (ExcludeInvokers), so EventBridge's own reads of the
+// connection's secret are never forwarded.
 
 // StreamBranch is one non-conditional branch of the forwarding pattern.
 type StreamBranch struct {
@@ -27,7 +31,16 @@ type StreamBranch struct {
 	WritesOnly bool            // readOnly: [false]
 	ErrorCodes map[string]bool // nil: any outcome
 	CallerOnly bool            // userIdentity.invokedBy must be absent
+	// ExcludeInvokers: userIdentity.invokedBy must be present and none of
+	// these (an anything-but filter; nil: no such filter).
+	ExcludeInvokers map[string]bool
 }
+
+// APIDestinationsInvoker is the userIdentity.invokedBy of the calls
+// EventBridge's API destination service makes itself (its reads of the
+// connection's secret on every delivery). The stream never forwards them
+// (AS-270).
+const APIDestinationsInvoker = "apidestinations.events.amazonaws.com"
 
 var (
 	streamSelectionOnce sync.Once
@@ -161,7 +174,7 @@ func parseStreamSelection(src string) ([]StreamBranch, error) {
 					}
 				}
 			case "userIdentity":
-				br.CallerOnly = nodeAt(val, "invokedBy") != nil
+				parseInvokedBy(&br, nodeAt(val, "invokedBy"))
 			}
 		}
 		if len(br.Sources) > 0 {
@@ -172,6 +185,32 @@ func parseStreamSelection(src string) ([]StreamBranch, error) {
 		return nil, errStreamPattern
 	}
 	return out, nil
+}
+
+// parseInvokedBy reads a branch's userIdentity.invokedBy filter: [{exists:
+// false}] (the caller itself) or [{anything-but: [...]}] (any AWS service
+// but those). Anything else is read as the caller-only filter, the narrower
+// reading.
+func parseInvokedBy(br *StreamBranch, n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	if n.Kind == yaml.SequenceNode {
+		for _, m := range n.Content {
+			if ab := nodeAt(m, "anything-but"); ab != nil {
+				br.ExcludeInvokers = map[string]bool{}
+				if ab.Kind == yaml.ScalarNode {
+					br.ExcludeInvokers[ab.Value] = true
+				} else {
+					for k := range scalarSet(ab) {
+						br.ExcludeInvokers[k] = true
+					}
+				}
+				return
+			}
+		}
+	}
+	br.CallerOnly = true
 }
 
 type streamPatternError struct{}

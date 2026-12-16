@@ -315,10 +315,21 @@ type AgentRuntimeIngestService struct {
 	dispatch        func(ctx context.Context, ws, connectorID uuid.UUID, events []agentruntime.Event) error
 	dispatchTimeout time.Duration
 
-	limitMu  sync.Mutex
-	limiters map[uuid.UUID]*rate.Limiter
-	rps      rate.Limit
-	burst    int
+	limitMu        sync.Mutex
+	limiters       map[uuid.UUID]*rate.Limiter
+	regionLimiters map[agentEventLimitKey]*rate.Limiter
+	regionCount    map[uuid.UUID]int
+	rps            rate.Limit
+	burst          int
+
+	// In-flight dispatches, the after-answer slots and the per-connector
+	// answer summary (agent_event_ingest_flow.go, AS-271).
+	inflightMu sync.Mutex
+	inflight   map[string]*agentEventInflight
+	afterOnce  sync.Once
+	afterSlots chan struct{}
+	statsMu    sync.Mutex
+	stats      map[string]*agentEventStatsWindow
 
 	purgeMu   sync.Mutex
 	lastPurge map[uuid.UUID]time.Time
@@ -349,6 +360,7 @@ func (s *AgentRuntimeIngestService) WithDispatch(f func(ctx context.Context, ws,
 func (s *AgentRuntimeIngestService) WithRateLimit(rps float64, burst int) *AgentRuntimeIngestService {
 	s.limitMu.Lock()
 	s.rps, s.burst, s.limiters = rate.Limit(rps), burst, map[uuid.UUID]*rate.Limiter{}
+	s.regionLimiters, s.regionCount = nil, nil
 	s.limitMu.Unlock()
 	return s
 }
@@ -373,8 +385,10 @@ func (s *AgentRuntimeIngestService) Available() (bool, string) {
 	return AgentRuntimeStatus(s.db)
 }
 
-// Allow takes one request from the connector's rate limit. false means 429:
-// EventBridge retries it.
+// Allow takes one request from the connector's rate limit, all regions in one
+// bucket. false means 429: EventBridge retries it. The ingest route uses
+// AllowRegion (one bucket per region, AS-271); Allow stays for callers that
+// cannot read a region.
 func (s *AgentRuntimeIngestService) Allow(connectorID uuid.UUID) bool {
 	s.limitMu.Lock()
 	l, ok := s.limiters[connectorID]
@@ -845,6 +859,37 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			res.Duplicates++
 		}
 	}
+	// A retry of a delivery still being dispatched in this process waits for
+	// that dispatch instead of dispatching its events again (AS-271).
+	mine, theirs, release := s.claimInflight(p.WorkspaceID, newIDs)
+	var outcome error
+	defer func() { release(outcome) }()
+	if len(theirs) > 0 {
+		keepE := newEvents[:0:0]
+		for _, e := range newEvents {
+			if mine[e.EventID] {
+				keepE = append(keepE, e)
+			} else {
+				res.Duplicates++
+			}
+		}
+		keepF := newFindings[:0:0]
+		for _, f := range newFindings {
+			if mine[f.EventID] {
+				keepF = append(keepF, f)
+			} else {
+				res.Duplicates++
+			}
+		}
+		newEvents, newFindings = keepE, keepF
+		newIDs = newIDs[:0:0]
+		for _, e := range newEvents {
+			newIDs = append(newIDs, e.EventID)
+		}
+		for _, f := range newFindings {
+			newIDs = append(newIDs, f.EventID)
+		}
+	}
 	res.Accepted = len(newEvents) + len(newFindings)
 	res.GuardDuty = len(newFindings)
 
@@ -852,19 +897,20 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 		// The GuardDuty consumer (the detection track's parser). Without one
 		// the findings are recorded as delivered and go no further.
 		if sink := guardDutySink(); sink != nil {
-			dctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
+			dctx, cancel := s.dispatchContext(ctx)
 			derr := sink(dctx, p.WorkspaceID, p.ConnectorID, newFindings)
 			cancel()
 			if derr != nil {
 				log.Printf("[agent-event-ingest] stage=guardduty workspace=%s connector=%s findings=%d outcome=failed err=%v",
 					p.WorkspaceID, p.ConnectorID, len(newFindings), derr)
+				outcome = ErrAgentEventDispatch
 				return res, ErrAgentEventDispatch
 			}
 		}
 	}
 
 	if len(newEvents) > 0 {
-		dctx, cancel := context.WithTimeout(ctx, s.dispatchTimeout)
+		dctx, cancel := s.dispatchContext(ctx)
 		// The evidence sink records the path (and the stream's heartbeat).
 		dctx = agentruntime.WithDelivery(dctx, agentruntime.Delivery{Kind: agentruntime.DeliveryAWSStream})
 		derr := s.dispatch(dctx, p.WorkspaceID, p.ConnectorID, newEvents)
@@ -874,24 +920,37 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			// and the retry dispatches them again.
 			log.Printf("[agent-event-ingest] stage=dispatch workspace=%s connector=%s events=%d outcome=failed err=%v",
 				p.WorkspaceID, p.ConnectorID, len(newEvents), derr)
+			outcome = ErrAgentEventDispatch
 			return res, ErrAgentEventDispatch
 		}
 		// A change to what a scan inventories asks for a scan of the
 		// connector (cloud_aws_event_rescan.go); it never blocks the delivery.
 		requestEventScan(p.WorkspaceID, p.ConnectorID, newEvents)
 		// A resource the account deleted leaves the current state now, not
-		// at the next scan (cloud_resource_deleted.go). Best effort: the
-		// delivery is already recorded, and the rescan follows.
-		// TENANT-EXEMPT: hands the base handle to MarkResourcesFromEvents, which opens its own workspace transaction (tenancy.InWorkspace).
-		if _, merr := MarkResourcesFromEvents(ctx, s.db, p.WorkspaceID, newEvents); merr != nil {
-			log.Printf("[agent-event-ingest] stage=resource_deleted workspace=%s connector=%s outcome=failed err=%v",
-				p.WorkspaceID, p.ConnectorID, merr)
+		// at the next scan (cloud_resource_deleted.go). Best effort, after
+		// the answer (AS-271): the delivery is already recorded, and the
+		// rescan follows.
+		events := newEvents
+		if !s.afterAnswer(func(actx context.Context) {
+			// TENANT-EXEMPT: hands the base handle to MarkResourcesFromEvents, which opens its own workspace transaction (tenancy.InWorkspace).
+			if _, merr := MarkResourcesFromEvents(actx, s.db, p.WorkspaceID, events); merr != nil {
+				log.Printf("[agent-event-ingest] stage=resource_deleted workspace=%s connector=%s outcome=failed err=%v",
+					p.WorkspaceID, p.ConnectorID, merr)
+			}
+		}) {
+			log.Printf("[agent-event-ingest] stage=resource_deleted workspace=%s connector=%s outcome=skipped reason=busy",
+				p.WorkspaceID, p.ConnectorID)
 		}
 	}
 	if len(newIDs) > 0 {
 		s.markDispatched(p, newIDs)
 	}
-	s.maybePurge(ctx, p.WorkspaceID)
+	// Ours are done (and marked); release them before waiting on others.
+	release(nil)
+	if err := waitInflight(ctx, theirs); err != nil {
+		return res, err
+	}
+	s.afterAnswer(func(actx context.Context) { s.maybePurge(actx, p.WorkspaceID) })
 	return res, nil
 }
 
@@ -899,7 +958,8 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 // fails the rows stay undispatched and a redelivery dispatches them again,
 // which the idempotent consumers absorb; the failure is logged.
 func (s *AgentRuntimeIngestService) markDispatched(p AgentEventPrincipal, ids []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Bounded so the answer still beats EventBridge's 5 seconds (AS-271).
+	ctx, cancel := context.WithTimeout(context.Background(), agentEventMarkReserve)
 	defer cancel()
 	err := tenancy.InWorkspace(ctx, s.db, p.WorkspaceID, func(tx *gorm.DB) error {
 		return tx.Exec(`UPDATE agent_event_seen SET dispatched_at = now()

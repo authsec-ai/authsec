@@ -39,6 +39,12 @@ Description: >-
 # it into the parameter in the CloudFormation console. The StackSet passes it
 # to every region's stack (also NoEcho there).
 #
+# VERSION 2026-12-17. The region stack's rule no longer forwards EventBridge's
+# own reads of the connection's secret (invokedBy
+# apidestinations.events.amazonaws.com), which fed every delivery back into
+# the stream. Update this stack with MemberTemplateUrl pointing at the
+# 2026-12-17 region template to apply it to every region.
+#
 # DELIVERY TIME. AuthSec measures how long events take to arrive, per region
 # (Coverage). This template promises no delivery time.
 #
@@ -49,7 +55,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-16'
+    TemplateVersion: '2026-12-17'
     Kind: agent-event-stream-stackset
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -658,7 +664,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-16'
+    Value: '2026-12-17'
   StackSetId:
     Description: The StackSet deploying the event stream to every region.
     Value: !Ref AuthSecEventStreamStackSet
