@@ -26,9 +26,18 @@ import (
 var RemediationCloudFormationTemplate string
 
 // RemediationTemplateVersion identifies the remediation permission set. It
-// must match the template's Metadata.AuthSec.TemplateVersion and its
-// TemplateVersion output (the template test checks both).
-const RemediationTemplateVersion = "2026-12-01"
+// must match the template's Metadata.AuthSec.TemplateVersion, its
+// TemplateVersion output and its registration's property (the template test
+// checks all three).
+//
+// 2026-12-18 (AWS unified onboarding): the optional
+// Custom::AuthSecRemediationRegistration (CallbackTopicArn, RequestId,
+// RootStackId), so the role is verified without pasting its ARN, and
+// ProtectAuthSecManagedPrincipals (roles and users tagged
+// authsec:managed-by=authsec, outside /authsec/split/: the event stream's
+// roles). The grants are those of 2026-12-01; the Description was shortened
+// under CloudFormation's 1024-byte limit (2026-12-01's was 1155).
+const RemediationTemplateVersion = "2026-12-18"
 
 // LeastPrivilegeTemplateVersion is the oldest remediation template that
 // cannot grant (SecOps review fix F3, docs/remediation-role.md): no inline
@@ -46,6 +55,13 @@ const LeastPrivilegeTemplateVersion = "2026-12-01"
 // PutBucketPublicAccessBlock). A binding on an older stack gets these fixes
 // as prepared changes.
 const ExposureFixTemplateVersion = "2026-11-27"
+
+// The remediation callback resource, as the template declares it (template
+// RemediationTemplateVersion; condition HasCallback).
+const (
+	RemediationRegistrationLogicalID    = "AuthSecRemediationRegistration"
+	RemediationRegistrationResourceType = "Custom::AuthSecRemediationRegistration"
+)
 
 // remediationTemplateFile is the published object name of the template.
 const remediationTemplateFile = "authsec-aws-remediation-role.yaml"

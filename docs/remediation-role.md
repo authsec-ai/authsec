@@ -1,7 +1,7 @@
 # AuthSec AWS remediation role: permissions
 
 Template `internal/awsdiscovery/authsec-aws-remediation-role.yaml`, version
-**2026-12-01** (SecOps review fix F3). This page is written for a customer's
+**2026-12-01** (SecOps review fix F3; 2026-12-18 adds the optional registration `Custom::AuthSecRemediationRegistration` and `ProtectAuthSecManagedPrincipals`, grants unchanged). This page is written for a customer's
 security review: every permission the role holds, the AuthSec writer that
 uses it, why, and the condition that limits it.
 
@@ -63,6 +63,7 @@ AuthSec's own principals (`ManagedBy=AuthSec`).
 | `ProtectAuthSecRolesByName` | `iam:*` on `role/AuthSecRemediation-*` (this role included), `AuthSecCloudDiscovery*`, `AuthSecEnforcement*`, `AuthSecStream*` | Self-protection that holds even if a tag is removed |
 | `ProtectServiceRoles` | `iam:*` on `role/aws-service-role/*`, `role/aws-reserved/*` | Service-linked and SSO roles |
 | `ProtectAuthSecPrincipals` | every IAM write above, when `aws:ResourceTag/ManagedBy = AuthSec` | A renamed discovery role, and AuthSec's other principals |
+| `ProtectAuthSecManagedPrincipals` (2026-12-18) | every IAM write above, when `aws:ResourceTag/authsec:managed-by = authsec`, on every resource except `role/authsec/split/*` | The event stream's invoke, StackSet and region-planner roles; a split role (an agent's own execution role) stays remediable |
 | `ProtectTaggedResources` | every write above, when `aws:ResourceTag/authsec:protected = true` | Your crown jewels: roles, users, secrets, pools, buckets |
 
 ## Before and after (template 2026-11-27 to 2026-12-01)
