@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-17 — Event stream amplification, retries and case noise (P1 track D, AS-270..274)
+
+Branch `fix/event-stream-amplification` from `origin/authsec-staging` @ 758f5701. Local only. No migration.
+
+- **AS-270:** the event stream rule no longer forwards calls whose `userIdentity.invokedBy` is `apidestinations.events.amazonaws.com` (EventBridge reading the connection secret on every delivery, which fed each delivery back into the stream). Paired `$or` branches (exists:false / anything-but); the busy-source branches already required no invokedBy. KMS logs no Decrypt for these reads with the AWS owned key the connection uses; DescribeSecret and role assumption by the service carry the same invokedBy and are covered. Templates 2026-12-17 (region stack and StackSet launcher); the coverage selection parser reads the exclusion. Test: the pattern is evaluated on sample events by an EventBridge-semantics matcher; every branch must guard invokedBy; the pattern fits PutRule's 4096.
+- **AS-271/273/274:** the ingest answers within one 4 s budget (EventBridge waits 5 s); after-answer work is bounded; an in-flight retry waits instead of dispatching again; the limiter is per connector and region; per-connector metrics and a summary log line per minute.
+- **AS-272:** case correlation: service host name user agents tie weak; one tie per kind (identity + detection), to the most recent case; refused kinds are not suggested again.
+- Checks: build, vet; unit tests of awsdiscovery and services (ingest flow, correlation, coverage); integration on scratch DB: `TestAWSConnectStreamDeliveryGuardDutyAndIsolation`, `TestAgentCasesCluster*`, `TestC5Medium*`, `TestN3*`; gates in the track report.
+- **Publish (not done here):** `aws/agent-runtime/2026-12-17/authsec-agent-event-stream.yaml` and `authsec-agent-event-stream-stackset.yaml`; then update UberX's stack (3c2f4e87, us-east-1) to the 2026-12-17 region template, keeping EventSecret.
+
 ## 2026-12-16 — Purge clean-up in AWS, own-setup alerts
 
 Branch `fix/purge-aws-leftovers` from `origin/authsec-staging` @ 6bddeefa. Local only.
