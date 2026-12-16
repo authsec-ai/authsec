@@ -1,0 +1,224 @@
+// AuthSec backend (github.com/authsec-ai/authsec): test, build, push and
+// deploy to authsec-prod-1. Place this file at the root of that repository as
+// `Jenkinsfile`.
+//
+// It does what .github/workflows/deploy.yml does, from inside the cluster
+// (that workflow cannot reach this cluster):
+//   1. go vet + unit tests, in the Dockerfile's builder stage
+//   2. build and push authsec:<full git sha>
+//   3. back up the prod database (pg_dump on the PostgreSQL volume)
+//   4. point deploy/prod-authsec at authsec:<sha>, wait for the rollout
+//   5. check that /authsec/uflow/version reports this commit
+//   6. move authsec:production to the verified image, so that a later
+//      `helm upgrade` from the diy chart (which uses :production) keeps it
+//   A crashed rollout or a failed version check rolls back to the image that
+//   was running. Migrations are NOT reverted; the backup is for that.
+//
+// Only the branch in DEPLOY_BRANCH deploys; other branches test and build.
+//
+// Jenkins runs in the same cluster (namespace jenkins) with a docker:dind
+// sidecar on the amd64 node: plain `docker build`, no emulation. The agent
+// has docker, kubectl, git and curl (no jq, helm or python, so none are used).
+//
+// Jenkins credentials:
+//   docker-creds   username + password for docker-repo-public.authnull.com
+//   k3s-config     secret file: the cluster's kubeconfig (k3s-authsec.yaml)
+//   apauthnull     GitHub credentials, set on the job's SCM (not used here)
+pipeline {
+    agent any
+    environment {
+        REGISTRY       = 'docker-repo-public.authnull.com'
+        IMAGE          = 'docker-repo-public.authnull.com/authsec'
+        REGISTRY_CREDS = credentials('docker-creds')
+        DOCKER_BUILDKIT = '1'
+        NAMESPACE      = 'authsec-prod'
+        DEPLOYMENT     = 'prod-authsec'
+        CONTAINER      = 'prod-authsec'
+        VERSION_URL    = 'https://prod.api.authsec.ai/authsec/uflow/version'
+        DEPLOY_BRANCH  = 'authsec-staging'
+        // Database the backend migrates (see the backup stage).
+        DB_NAMESPACE   = 'database-prod'
+        DB_POD         = 'postgresql-primary-0'
+    }
+    triggers {
+        githubPush()
+    }
+    options {
+        buildDiscarder logRotator(artifactNumToKeepStr: '10', numToKeepStr: '20')
+        disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('Prepare') {
+            steps {
+                script {
+                    env.GIT_SHA  = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.BUILT_AT = sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
+                    // Multibranch jobs set BRANCH_NAME; a plain pipeline job sets
+                    // GIT_BRANCH to origin/<branch>.
+                    env.BRANCH   = (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').replaceFirst('^origin/', '')
+                    env.DEPLOY   = (env.BRANCH == env.DEPLOY_BRANCH) ? 'true' : 'false'
+                    echo "Commit ${env.GIT_SHA} on '${env.BRANCH}' -> ${env.IMAGE}:${env.GIT_SHA} (deploy: ${env.DEPLOY})"
+                }
+                sh 'echo "$REGISTRY_CREDS_PSW" | docker login "$REGISTRY" -u "$REGISTRY_CREDS_USR" --password-stdin'
+            }
+        }
+
+        // The dind daemon cannot see the Jenkins workspace, so tests run in an
+        // image of the Dockerfile's builder stage (Go toolchain + source).
+        stage('Test') {
+            steps {
+                sh '''
+                    set -e
+                    docker build --platform linux/amd64 --target builder -t "authsec-test:$GIT_SHA" .
+                    docker run --rm "authsec-test:$GIT_SHA" sh -ec '
+                        go vet ./...
+                        go test -short ./tests/unit/ ./internal/... ./models/...
+                    '
+                '''
+            }
+        }
+
+        stage('Build and push') {
+            steps {
+                sh '''
+                    set -e
+                    docker build --platform linux/amd64 \
+                      --build-arg GIT_COMMIT="$GIT_SHA" \
+                      --build-arg GIT_BRANCH="$BRANCH" \
+                      --build-arg BUILT_AT="$BUILT_AT" \
+                      -t "$IMAGE:$GIT_SHA" .
+                    docker push "$IMAGE:$GIT_SHA"
+                '''
+            }
+        }
+
+        stage('Back up the database') {
+            when { environment name: 'DEPLOY', value: 'true' }
+            steps {
+                withCredentials([file(credentialsId: 'k3s-config', variable: 'KUBECONFIG')]) {
+                    // Into /bitnami/postgresql/authsec-release-backups on the
+                    // PostgreSQL volume; the newest 20 dumps are kept.
+                    sh '''
+                        set -e
+                        kubectl -n "$DB_NAMESPACE" exec "$DB_POD" -- \
+                          env AUTHSEC_RELEASE="$GIT_SHA-jenkins-$BUILD_NUMBER" sh -ec '
+                            umask 077
+                            backup_dir=/bitnami/postgresql/authsec-release-backups
+                            mkdir -p "$backup_dir"
+                            backup="$backup_dir/authprod-$AUTHSEC_RELEASE.dump"
+                            rm -f "$backup_dir"/*.partial
+                            export PGPASSWORD="$(cat "$POSTGRES_POSTGRES_PASSWORD_FILE")"
+                            db_kb=$(( $(psql -U postgres -d "$POSTGRES_DATABASE" -tAc "SELECT pg_database_size(current_database())") / 1024 ))
+                            free_kb=$(df -Pk "$backup_dir" | tail -1 | tr -s " " | cut -d " " -f 4)
+                            if [ "$free_kb" -lt "$db_kb" ]; then
+                              echo "Not enough space for a backup: ${free_kb} KiB free, database is ${db_kb} KiB." >&2
+                              exit 1
+                            fi
+                            pg_dump -U postgres -d "$POSTGRES_DATABASE" -Fc > "$backup.partial"
+                            test -s "$backup.partial"
+                            pg_restore --list "$backup.partial" > /dev/null
+                            mv "$backup.partial" "$backup"
+                            ls -la "$backup"
+                            ls -1t "$backup_dir"/authprod-*.dump | tail -n +21 | xargs -r rm -f
+                          '
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy and verify') {
+            when { environment name: 'DEPLOY', value: 'true' }
+            steps {
+                withCredentials([file(credentialsId: 'k3s-config', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        set -e
+                        # The image digest that is running now: the rollback target.
+                        PREV=$(kubectl -n "$NAMESPACE" get pods -l "app=$DEPLOYMENT" \
+                          -o jsonpath="{.items[0].status.containerStatuses[?(@.name==\\"$CONTAINER\\")].imageID}")
+                        echo "Running before this deploy: ${PREV:-<none>}"
+
+                        rollback() {
+                          if [ -z "$PREV" ]; then
+                            echo "No previous digest recorded; roll back by hand: kubectl -n $NAMESPACE rollout undo deploy/$DEPLOYMENT" >&2
+                            return
+                          fi
+                          echo "Rolling back to $PREV" >&2
+                          kubectl -n "$NAMESPACE" set image "deploy/$DEPLOYMENT" "$CONTAINER=$PREV"
+                          kubectl -n "$NAMESPACE" annotate "deploy/$DEPLOYMENT" --overwrite \
+                            kubernetes.io/change-cause="rollback from $GIT_SHA (jenkins #$BUILD_NUMBER)"
+                          kubectl -n "$NAMESPACE" rollout status "deploy/$DEPLOYMENT" --timeout=5m || true
+                          echo "Migrations from $GIT_SHA were NOT reverted; the backup is on the PostgreSQL volume." >&2
+                        }
+
+                        kubectl -n "$NAMESPACE" set image "deploy/$DEPLOYMENT" "$CONTAINER=$IMAGE:$GIT_SHA"
+                        kubectl -n "$NAMESPACE" annotate "deploy/$DEPLOYMENT" --overwrite \
+                          kubernetes.io/change-cause="deploy $GIT_SHA (jenkins #$BUILD_NUMBER)"
+
+                        if ! kubectl -n "$NAMESPACE" rollout status "deploy/$DEPLOYMENT" --timeout=20m; then
+                          restarts=$(kubectl -n "$NAMESPACE" get pods -l "app=$DEPLOYMENT" \
+                            -o jsonpath="{.items[*].status.containerStatuses[?(@.name==\\"$CONTAINER\\")].restartCount}" \
+                            | tr ' ' '\\n' | awk '{s+=$1} END {print s+0}')
+                          if [ "$restarts" -gt 0 ]; then
+                            echo "New pods restarted ($restarts restarts)." >&2
+                            rollback
+                          else
+                            echo "Rollout still in progress after 20 minutes with no crash: a migration may be running. NOT rolling back; check the pod logs." >&2
+                          fi
+                          exit 1
+                        fi
+
+                        # Wait up to 5 minutes for the public endpoint to report this commit.
+                        i=0
+                        while :; do
+                          got=$(curl -fsS --max-time 10 "$VERSION_URL" 2>/dev/null \
+                            | sed -n 's/.*"commit":"\\([0-9a-f]*\\)".*/\\1/p')
+                          [ "$got" = "$GIT_SHA" ] && break
+                          i=$((i + 1))
+                          if [ "$i" -ge 30 ]; then
+                            echo "$VERSION_URL reports '${got:-nothing}', expected $GIT_SHA." >&2
+                            rollback
+                            exit 1
+                          fi
+                          sleep 10
+                        done
+                        echo "Verified: $VERSION_URL reports $GIT_SHA"
+                    '''
+                }
+            }
+        }
+
+        stage('Promote :production') {
+            when { environment name: 'DEPLOY', value: 'true' }
+            steps {
+                sh '''
+                    set -e
+                    docker buildx imagetools create --tag "$IMAGE:production" "$IMAGE:$GIT_SHA"
+                    echo ":production now points at $GIT_SHA"
+                '''
+            }
+        }
+    }
+    post {
+        always {
+            sh '''
+                docker rmi "authsec-test:$GIT_SHA" "$IMAGE:$GIT_SHA" >/dev/null 2>&1 || true
+                docker image prune -f >/dev/null || true
+                docker logout "$REGISTRY" || true
+            '''
+        }
+        success {
+            script {
+                if (env.DEPLOY == 'true') {
+                    echo "Deployed ${env.IMAGE}:${env.GIT_SHA} to ${env.NAMESPACE}/${env.DEPLOYMENT}; :production promoted."
+                } else {
+                    echo "Built and pushed ${env.IMAGE}:${env.GIT_SHA} (branch '${env.BRANCH}' does not deploy)."
+                }
+            }
+        }
+        failure {
+            echo 'Failed. A failed test or build deploys nothing; a crashed rollout or failed version check was rolled back (migrations stay).'
+        }
+    }
+}
