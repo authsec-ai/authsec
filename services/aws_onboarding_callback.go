@@ -537,7 +537,7 @@ func (s *AWSOnboardingRequestService) discoveryDelete(ctx context.Context, a cfn
 	if connector != nil && s.onboarding != nil {
 		if err := s.onboarding.RevokeConnector(upd.WorkspaceID, *connector); err != nil {
 			log.Printf("[aws-req] ALERT request %s: revoking connector %s after rollback failed: %v", r.ID, *connector, err)
-		// TENANT-EXEMPT: not a statement here: the removal opens its own workspace transaction (tenancy.InWorkspace).
+			// TENANT-EXEMPT: not a statement here: the removal opens its own workspace transaction (tenancy.InWorkspace).
 		} else if _, err := ArchiveAWSIntegration(ctx, s.db, upd.WorkspaceID, *connector, upd.CreatorUserID, s.onboarding.SecretStore()); err != nil {
 			log.Printf("[aws-req] ALERT request %s: removing connector %s after rollback failed (the removal worker finishes it): %v", r.ID, *connector, err)
 		}

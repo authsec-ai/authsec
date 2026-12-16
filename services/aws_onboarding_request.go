@@ -692,6 +692,11 @@ func (s *AWSOnboardingRequestService) Create(ctx context.Context, ws uuid.UUID, 
 		}
 	}
 
+	if (in.Capabilities.Enforcement || in.Capabilities.Remediation) && who.UserID == "" {
+		// The bindings record the person who consented to the write roles.
+		return nil, reqErr(http.StatusUnprocessableEntity, "consent_requires_user",
+			"Enforcement and remediation are consented to by a signed-in person.", nil)
+	}
 	if in.Capabilities.Enforcement {
 		if ok, reason := s.enforcementOK(); !ok {
 			return nil, reqErr(http.StatusUnprocessableEntity, AWSReqCodeEnforcementUnavail,

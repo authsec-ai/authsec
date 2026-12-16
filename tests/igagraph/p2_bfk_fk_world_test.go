@@ -755,6 +755,16 @@ func (s *bfkSide) secretDeletion(set ...any) bfkRow {
 		"kind", "discovery_external_id", "secret_path", "kv/data/secret/workspaces/" + s.ws.String() + "/cloud-discovery/aws/" + s.acct + "/" + uuid.NewString()[:8]}, set)
 }
 
+// onboardingRequest is an AWS unified onboarding request (450): hashes and
+// Vault refs only, never a secret.
+func (s *bfkSide) onboardingRequest(set ...any) bfkRow {
+	return bfkRowOf("aws_onboarding_request", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"regions", "{us-east-1}", "deployment_region", "us-east-1", "suffix", "bfk12345", "stack_name", "AuthSec-Integration-bfk12345",
+		"reserved_connector_id", uuid.New(), "account_id", s.acct,
+		"external_id_ref", "kv/data/secret/workspaces/" + s.ws.String() + "/aws-onboarding/x",
+		"discovery_external_id_hash", "0000000000000000000000000000000000000000000000000000000000000000"}, set)
+}
+
 // managedResource is one resource AuthSec's own event-stream stack created
 // (451): kind, ARN and stack only.
 func (s *bfkSide) managedResource(set ...any) bfkRow {
