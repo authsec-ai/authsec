@@ -13,7 +13,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-BASE="${AUTHSEC_AWS_TEMPLATE_BASE_URL:-https://authsec-prod-templates-220171243705.s3.us-east-1.amazonaws.com}"
+BASE="${AUTHSEC_AWS_TEMPLATE_BASE_URL:-https://authsec-prod-templates-320558223856.s3.us-east-1.amazonaws.com}"
 DIR=internal/awsdiscovery
 
 # The version a Go constant names, e.g. version onboarding.go TemplateVersion.
