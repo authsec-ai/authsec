@@ -440,7 +440,12 @@ func agentCaseStopStep(scopes *StopScopes, err error, where string, conn *uuid.U
 		return step
 	}
 	if len(scopes.Options) == 0 && len(scopes.Unknown) > 0 {
-		step.HowToEnable = "AuthSec has no identity to stop: " + agentTitleQuote(agentTitleShortName(scopes.Unknown[0].PrincipalARN)) +
+		name := agentTitleShortName(scopes.Unknown[0].PrincipalARN)
+		if name == "" {
+			step.HowToEnable = "AuthSec could not match this caller to a managed identity. Check the source account before taking action."
+			return step
+		}
+		step.HowToEnable = "AuthSec has no identity to stop: " + agentTitleQuote(name) +
 			" is not in AuthSec's inventory. If it belongs to " + where + ", scan it (Integrations → " + where +
 			" → Scans); a principal of another account cannot be stopped from AuthSec."
 		return step

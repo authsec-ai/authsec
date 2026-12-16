@@ -781,3 +781,16 @@ func ConnectSteps(ctx context.Context, db *gorm.DB, ingest *AgentRuntimeIngestSe
 	}
 	return out
 }
+
+// AWSSetupOptions reports deployment capabilities before the operator starts
+// discovery. A choice never authorizes a write. Each optional stack still
+// requires the verified connector and its own consent and verification.
+type AWSSetupOptions struct {
+	EventBridge bool `json:"eventbridge"`
+	Enforcement bool `json:"enforcement"`
+}
+
+func AvailableAWSSetup() AWSSetupOptions {
+	events, _ := eventStreamQuickCreateAvailable()
+	return AWSSetupOptions{EventBridge: events, Enforcement: PolicyGateState().Available()}
+}

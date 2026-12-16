@@ -53,3 +53,11 @@ func TestN1TitlesClaimOnlyWhatTheEvidenceShows(t *testing.T) {
 		t.Errorf("agent title %q", got)
 	}
 }
+
+func TestCrossAccountCallerNamedOnce(t *testing.T) {
+	e := agentruntime.Event{PrincipalType: "AWSAccount", PrincipalID: "AIDAEXAMPLE", PrincipalAccountID: "111111111111", AccountID: "222222222222", EventSource: "sts.amazonaws.com", EventName: "AssumeRole", RequestFacts: map[string]string{agentruntime.FactRoleARN: "arn:aws:iam::222222222222:role/Example"}}
+	got := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Label: AgentAlertLabelUnresolved}, Finding: detect.Finding{Detection: detect.RXAccount}, Event: e})
+	if strings.Count(got, e.PrincipalAccountID) != 1 || !strings.Contains(got, "Example") {
+		t.Fatal(got)
+	}
+}
