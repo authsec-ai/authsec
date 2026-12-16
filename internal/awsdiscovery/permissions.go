@@ -224,6 +224,22 @@ func AdditionalPermissions() []Permission {
 			Redundant: true,
 		},
 		{
+			Surface: "monitoring-readiness",
+			Actions: MonitoringReadinessActions(),
+			Why: "Tells whether live delivery can work instead of assuming it " +
+				"(template 2026-12-17): which trails log management events in " +
+				"each region (status and event selectors; an organization " +
+				"trail's organization), whether GuardDuty has a detector (status, " +
+				"features, administrator account), the event stream's own " +
+				"EventBridge rule, target, API destination and connection states, " +
+				"the rule's invocation and failure counts and its dead-letter " +
+				"queue depth, and which resources the event stream stacks made. " +
+				"Settings and counters only: no log content, no finding body, no " +
+				"secret value, and nothing is changed. SecurityAudit grants most " +
+				"of these.",
+			Redundant: true,
+		},
+		{
 			Surface: "exposures",
 			Actions: append(CognitoReadActions(), S3PublicReadActions()...),
 			Why: "Finds open doors before any attack (template 2026-11-27): Cognito " +
@@ -233,6 +249,29 @@ func AdditionalPermissions() []Permission {
 				"effective. Settings only: no Cognito app client, user or S3 object " +
 				"is read.",
 		},
+	}
+}
+
+// MonitoringReadinessActions are the monitoring readiness reads (statement
+// MonitoringReadiness, template 2026-12-17). cloudformation:ListStackResources
+// and DescribeStackResources also serve the provenance of AuthSec's own
+// infrastructure (DESIGN-aws-unified-onboarding.md §8).
+func MonitoringReadinessActions() []string {
+	return []string{
+		"cloudtrail:GetEventSelectors",
+		"cloudtrail:ListTrails",
+		"cloudtrail:GetTrail",
+		"guardduty:ListDetectors",
+		"guardduty:GetDetector",
+		"guardduty:GetAdministratorAccount",
+		"organizations:DescribeOrganization",
+		"events:DescribeRule",
+		"events:ListTargetsByRule",
+		"events:DescribeApiDestination",
+		"events:DescribeConnection",
+		"cloudwatch:GetMetricData",
+		"cloudformation:ListStackResources",
+		"cloudformation:DescribeStackResources",
 	}
 }
 
