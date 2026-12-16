@@ -249,33 +249,37 @@ func cfnQuery(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region
 }
 
 // isEventStreamMember: the stack's ConnectorId parameter is connectorID and
-// it is not the StackSet launcher.
+// it is neither the StackSet launcher nor the AuthSec integration stack (the
+// parent carries ConnectorId too, without MemberTemplateUrl; its Monitoring
+// child is the launcher).
 func isEventStreamMember(st cfnStack, connectorID string) bool {
-	match, launcher := false, false
-	for _, p := range st.Parameters {
-		switch p.Key {
-		case "ConnectorId":
-			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
-		case "MemberTemplateUrl":
-			launcher = true
-		}
-	}
-	return match && !launcher
+	match, launcher, parent := eventStreamStackKind(st, connectorID)
+	return match && !launcher && !parent
 }
 
 // isEventStreamLauncher: the connector's StackSet launcher (ConnectorId is
-// connectorID and it carries MemberTemplateUrl).
+// connectorID and it carries MemberTemplateUrl), stand-alone or the
+// integration stack's Monitoring child.
 func isEventStreamLauncher(st cfnStack, connectorID string) bool {
-	match, launcher := false, false
+	match, launcher, parent := eventStreamStackKind(st, connectorID)
+	return match && launcher && !parent
+}
+
+// eventStreamStackKind reads the parameters that tell AuthSec's stacks of a
+// connector apart: ConnectorId (match), MemberTemplateUrl (the launcher) and
+// TemplateBaseUrl (only the integration stack declares it).
+func eventStreamStackKind(st cfnStack, connectorID string) (match, launcher, parent bool) {
 	for _, p := range st.Parameters {
 		switch p.Key {
 		case "ConnectorId":
 			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
 		case "MemberTemplateUrl":
 			launcher = true
+		case IntegrationParamTemplateBaseUrl:
+			parent = true
 		}
 	}
-	return match && launcher
+	return match, launcher, parent
 }
 
 // StackStateFor maps a CloudFormation StackStatus to a setup state.
