@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime/multipart"
+	"mime/quotedprintable"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -48,12 +51,7 @@ var ErrSMTPNotConfigured = errors.New("SMTP configuration is incomplete")
 // the relay accepted), and utils.buildEmailMessage delegates to it.
 func BuildEmail(from, to, subject, body, date, messageID string) []byte {
 	var sb strings.Builder
-	sb.WriteString("From: " + from + "\r\n")
-	sb.WriteString("To: " + to + "\r\n")
-	sb.WriteString("Subject: " + subject + "\r\n")
-	sb.WriteString("Date: " + date + "\r\n")
-	sb.WriteString("Message-ID: " + messageID + "\r\n")
-	sb.WriteString("MIME-Version: 1.0\r\n")
+	writeHeaders(&sb, from, to, subject, date, messageID)
 	sb.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
 	sb.WriteString("Content-Transfer-Encoding: 8bit\r\n")
 	sb.WriteString("\r\n")
@@ -111,4 +109,41 @@ func (s *SMTP) Send(_ context.Context, m Message) error {
 	msg := BuildEmail(cfg.FromHeader(), m.To, m.Subject, string(m.Body), EmailDate(now()), id)
 	auth := smtp.PlainAuth("", cfg.User, cfg.Password, cfg.Host)
 	return send(fmt.Sprintf("%s:%s", cfg.Host, cfg.Port), auth, cfg.User, []string{m.To}, msg)
+}
+
+func writeHeaders(sb *strings.Builder, from, to, subject, date, messageID string) {
+	sb.WriteString("From: " + from + "\r\n")
+	sb.WriteString("To: " + to + "\r\n")
+	sb.WriteString("Subject: " + subject + "\r\n")
+	sb.WriteString("Date: " + date + "\r\n")
+	sb.WriteString("Message-ID: " + messageID + "\r\n")
+	sb.WriteString("MIME-Version: 1.0\r\n")
+}
+
+// BuildAlternative gives text-only clients the same invitation as HTML clients.
+func BuildAlternative(from, to, subject, plain, html string) ([]byte, error) {
+	var sb strings.Builder
+	writeHeaders(&sb, from, to, subject, EmailDate(time.Now()), NewMessageID())
+	writer := multipart.NewWriter(&sb)
+	fmt.Fprintf(&sb, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", writer.Boundary())
+	for _, part := range []struct{ kind, body string }{{"text/plain", plain}, {"text/html", html}} {
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Type", part.kind+"; charset=UTF-8")
+		h.Set("Content-Transfer-Encoding", "quoted-printable")
+		w, err := writer.CreatePart(h)
+		if err != nil {
+			return nil, err
+		}
+		enc := quotedprintable.NewWriter(w)
+		if _, err = enc.Write([]byte(part.body)); err != nil {
+			return nil, err
+		}
+		if err = enc.Close(); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return []byte(sb.String()), nil
 }

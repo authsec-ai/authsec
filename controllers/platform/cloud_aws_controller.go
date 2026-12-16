@@ -151,7 +151,8 @@ func (ctl *CloudAWSController) GetOnboardingPackage(c *gin.Context) {
 			"additional_permissions":  awsdiscovery.AdditionalPermissions(),
 			"hard_denies":             awsdiscovery.HardDenies(),
 		},
-		"automatic": ctl.automaticBlock(),
+		"automatic":     ctl.automaticBlock(),
+		"setup_options": services.AvailableAWSSetup(),
 		"meta": gin.H{
 			"as_of": time.Now().UTC(),
 			"next":  "POST /authsec/discovery/aws/connectors with the stack's RoleArn output and this external_id",

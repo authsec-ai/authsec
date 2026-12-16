@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -265,7 +266,8 @@ func agentTitleActorOf(in agentTitleInput) agentTitleActor {
 			a.ident = append(a.ident, "has a console password")
 		}
 	}
-	if acct := agentTitlePrincipalAccount(e); acct != "" && e.AccountID != "" && acct != e.AccountID && a.kind != agentActorRoot {
+	if acct := agentTitlePrincipalAccount(e); acct != "" && e.AccountID != "" && acct != e.AccountID && a.kind != agentActorRoot &&
+		!slices.Contains(a.ident, "of account "+acct) {
 		a.ident = append(a.ident, "in account "+acct)
 	}
 	if f.Gone {

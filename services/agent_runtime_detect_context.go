@@ -97,7 +97,8 @@ func storedSubjectLabel(label string) string {
 
 // agentDetectEnv is what one batch's evaluation shares.
 type agentDetectEnv struct {
-	connectorAccount string
+	connectorAccount                string
+	discoveryRole, discoverySession string
 	// ownRoles are AuthSec's own roles (lower-cased ARNs); actuatorRoles the
 	// subset AuthSec writes with (enforcement, self-test, remediation). Every
 	// other own role -- the discovery roles and the roles learned from trust
@@ -190,6 +191,26 @@ func (env *agentDetectEnv) assumedByAuthSec(e agentruntime.Event) string {
 	return strings.TrimSpace(e.RequestFacts[agentruntime.FactRoleARN])
 }
 
+// discoveryAssume deliberately excludes learned and historical roles. CloudTrail
+// in the recipient account identifies the remote caller by its unique ID.
+// Session names are supplemental evidence only, never proof of identity.
+func (env *agentDetectEnv) discoveryAssume(e agentruntime.Event) bool {
+	if env == nil || env.discoveryRole == "" || env.connectorAccount == "" ||
+		env.principalAccount == "" || env.principalID == "" || e.PrincipalType != "AWSAccount" ||
+		e.PrincipalAccountID != env.principalAccount || principalIDOf(e.PrincipalID) != env.principalID ||
+		(e.PrincipalARN != "" && e.PrincipalARN != env.principalARN) ||
+		e.AccountID != env.connectorAccount || e.RequestFacts[agentruntime.FactTargetAccount] != env.connectorAccount ||
+		agentruntime.AccountOfARN(env.discoveryRole) != env.connectorAccount || env.assumedByAuthSec(e) != env.discoveryRole {
+		return false
+	}
+	session := e.RequestFacts[agentruntime.FactRoleSessionName]
+	if session != "" && session == env.discoverySession {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(session, "authsec-onboarding-")
+	return ok && len(suffix) == 8 && strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
 // learnOwnAssumes adds to the own roles every role the batch shows AuthSec's
 // principal assuming (assumedByAuthSec): the stable signal that survives a
 // reconnect onto a new role, a purge, and a role renamed by its stack.
@@ -225,6 +246,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	if env == nil {
 		return x
 	}
+	x.DiscoveryAssume = env.discoveryAssume
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
 	if len(env.profileRoles) > 0 {
 		m := env.profileRoles
@@ -262,6 +284,7 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 				// has one. An older connector has long finished its first
 				// read, so nothing it delivers now is history.
 				cc := models.CloudConnector{Attrs: conns[0].Attrs}
+				env.discoveryRole, env.discoverySession = cc.AWSAttrs().RoleARN, scanSessionName(connectorID)
 				if ms := cc.AWSAttrs().MonitoringSince; ms != nil {
 					env.monitoringSince = ms.UTC()
 				}
