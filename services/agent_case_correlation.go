@@ -87,6 +87,29 @@ import (
 //     rejected pair is never suggested again (UNIQUE in 286). Accepting moves
 //     the alert from the case it opened; a case the move leaves empty is
 //     closed as a duplicate of the accepting case by the operator.
+//
+// DECISIONS (AS-272, 2026-12-17). One connector's expected activity -- the
+// EventBridge service-linked role reading its connection secret, a new
+// session every time -- opened a case per alert and a clique of suggested
+// links among them:
+//   - D-272-1: a user-agent family that is an AWS service's host name
+//     ("apidestinations.events.amazonaws.com", what CloudTrail records when
+//     a service makes the call) ties two different credentials no more than
+//     "aws internal" does (N3-1's reason: every service-invoked session
+//     shares it). Between such alerts the tie is weak.
+//   - D-272-2: one kind, one tie. Among the candidate cases that already
+//     hold an alert of the new alert's own kind (same identity, same
+//     detection), the new case is suggested to (medium) or linked to (weak)
+//     the most recently active one only, never to each of them: N repeats
+//     of one kind make a chain of N-1 ties, not up to 5N. Candidates of
+//     other kinds keep C5-4's cap.
+//   - D-272-3: no repeats. A case an operator already refused a suggestion
+//     into for this kind (a rejected suggestion of an alert with the same
+//     identity and detection) is not suggested again for it.
+//   - Joining is unchanged: only a strong indicator (the same access key or
+//     complete session) joins; the same identity and detection alone is
+//     weak and never joins (C5). Repeats of one credential within the
+//     dedupe window are already one alert (C5-1), hence one case.
 
 // Join strengths (agent_case_alert.join_strength) and indicator strengths.
 const (
@@ -174,6 +197,7 @@ type agentCaseSignals struct {
 	session   string   // the complete "sess:" key, if any (keys cover "key:")
 	ips       []string
 	uaFamily  string
+	detection string // the alert's rule: with identity, its kind (D-272-2)
 }
 
 // credentialed reports whether the alert names a credential.
@@ -272,7 +296,7 @@ func matchAgentCaseSignals(a, m agentCaseSignals) AgentCaseMatch {
 				medium = append(medium, agentCaseIndIP+ip)
 			}
 		}
-		if a.uaFamily != "" && a.uaFamily == m.uaFamily && !(other && a.uaFamily == "aws internal") {
+		if a.uaFamily != "" && a.uaFamily == m.uaFamily && !(other && agentCaseServiceUA(a.uaFamily)) {
 			medium = append(medium, agentCaseIndUA+a.uaFamily)
 		}
 		if len(medium) > 0 {
@@ -303,6 +327,19 @@ func matchAgentCaseSignals(a, m agentCaseSignals) AgentCaseMatch {
 		return AgentCaseMatch{Strength: AgentCaseStrengthWeak, Matched: weak}
 	}
 	return AgentCaseMatch{}
+}
+
+// agentCaseServiceUA reports whether a user-agent family is what an AWS
+// service records as the caller's user agent when it makes the call itself:
+// "aws internal" or a service host name (D-272-1).
+func agentCaseServiceUA(f string) bool {
+	return f == "aws internal" || strings.HasSuffix(f, ".amazonaws.com") || strings.HasSuffix(f, ".amazonaws.com.cn")
+}
+
+// sameKind reports whether two alerts are of one kind: the same identity
+// and the same detection (D-272-2).
+func (s agentCaseSignals) sameKind(m agentCaseSignals) bool {
+	return s.identity != uuid.Nil && s.identity == m.identity && s.detection != "" && s.detection == m.detection
 }
 
 func agentCaseStrengthRank(s string) int {
@@ -382,7 +419,7 @@ func agentCaseMatchedWords(matched []string) string {
 func agentCaseManualTies(tx *gorm.DB, ws, caseID uuid.UUID, a agentCaseSignals, alertID uuid.UUID) ([]string, error) {
 	var members []agentCaseMemberSignals
 	if err := tx.Raw(`SELECT ca.case_id, a.id AS alert_id, a.identity_id, a.workload_ids, a.access_key_id, a.access_key_ids,
-	                         a.session_key, a.source_ip, a.source_ips, a.user_agent
+	                         a.session_key, a.source_ip, a.source_ips, a.user_agent, a.detection
 	                    FROM agent_case_alert ca
 	                    JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	                   WHERE ca.workspace_id = ? AND ca.case_id = ? AND ca.alert_id <> ?`, ws, caseID, alertID).Scan(&members).Error; err != nil {
@@ -407,16 +444,21 @@ type agentCaseMemberSignals struct {
 	SourceIP     string
 	SourceIPs    pq.StringArray `gorm:"type:text[]"`
 	UserAgent    string
+	Detection    string
 }
 
 func (m agentCaseMemberSignals) signals() agentCaseSignals {
-	return agentCaseSignalsOf(m.IdentityID, m.WorkloadIDs, m.AccessKeyID, m.AccessKeyIDs, m.SessionKey, m.SourceIP, m.SourceIPs, m.UserAgent)
+	s := agentCaseSignalsOf(m.IdentityID, m.WorkloadIDs, m.AccessKeyID, m.AccessKeyIDs, m.SessionKey, m.SourceIP, m.SourceIPs, m.UserAgent)
+	s.detection = m.Detection
+	return s
 }
 
 // agentCaseCandidateMatch is a candidate case with its best tie to the alert.
 type agentCaseCandidateMatch struct {
 	agentCaseCandidate
 	AgentCaseMatch
+	// SameKind: the case holds an alert of the new alert's kind (D-272-2).
+	SameKind bool
 }
 
 // bestAgentCaseMatches classifies each candidate (already ordered most
@@ -430,8 +472,11 @@ func bestAgentCaseMatches(a agentCaseSignals, cands []agentCaseCandidate, member
 	out := make([]agentCaseCandidateMatch, 0, len(cands))
 	for _, c := range cands {
 		best := AgentCaseMatch{}
+		same := false
 		for _, m := range byCase[c.ID] {
-			got := matchAgentCaseSignals(a, m.signals())
+			ms := m.signals()
+			same = same || a.sameKind(ms)
+			got := matchAgentCaseSignals(a, ms)
 			switch r, b := agentCaseStrengthRank(got.Strength), agentCaseStrengthRank(best.Strength); {
 			case r > b:
 				best = got
@@ -443,21 +488,38 @@ func bestAgentCaseMatches(a agentCaseSignals, cands []agentCaseCandidate, member
 			continue
 		}
 		best.Matched = agentCaseSet(best.Matched)
-		out = append(out, agentCaseCandidateMatch{agentCaseCandidate: c, AgentCaseMatch: best})
+		out = append(out, agentCaseCandidateMatch{agentCaseCandidate: c, AgentCaseMatch: best, SameKind: same})
 	}
 	return out
 }
 
 // chooseAgentCaseMatch picks the case an alert joins (DECISION C5-4): the
 // most recently active strong candidate. Without one, the medium candidates
-// the new case is suggested to and the weak ones it links to.
-func chooseAgentCaseMatch(ms []agentCaseCandidateMatch) (join *agentCaseCandidateMatch, medium, weak []agentCaseCandidateMatch) {
+// the new case is suggested to and the weak ones it links to: of the
+// candidates holding the alert's own kind, only the most recently active
+// (D-272-2); refused lists the cases an operator already refused this kind
+// into, which are not suggested again (D-272-3).
+func chooseAgentCaseMatch(ms []agentCaseCandidateMatch, refused map[uuid.UUID]bool) (join *agentCaseCandidateMatch, medium, weak []agentCaseCandidateMatch) {
 	for i := range ms {
 		if ms[i].Strength == AgentCaseStrengthStrong {
 			return &ms[i], nil, nil
 		}
 	}
+	// ms is ordered most recently active first, so the first of a kind wins.
+	kindTied := false
 	for _, m := range ms {
+		if m.Strength != AgentCaseStrengthMedium && m.Strength != AgentCaseStrengthWeak {
+			continue
+		}
+		if m.Strength == AgentCaseStrengthMedium && refused[m.ID] {
+			continue
+		}
+		if m.SameKind {
+			if kindTied {
+				continue
+			}
+			kindTied = true
+		}
 		switch {
 		case m.Strength == AgentCaseStrengthMedium && len(medium) < agentCaseWeakLinks:
 			medium = append(medium, m)
@@ -466,4 +528,25 @@ func chooseAgentCaseMatch(ms []agentCaseCandidateMatch) (join *agentCaseCandidat
 		}
 	}
 	return nil, medium, weak
+}
+
+// agentCaseRefusedForKind lists the cases among ids into which an operator
+// rejected a suggestion of an alert of this kind (identity and detection;
+// D-272-3).
+func agentCaseRefusedForKind(tx *gorm.DB, ws, identity uuid.UUID, detection string, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	out := map[uuid.UUID]bool{}
+	if identity == uuid.Nil || detection == "" || len(ids) == 0 {
+		return out, nil
+	}
+	var rows []uuid.UUID
+	if err := tx.Raw(`SELECT DISTINCT s.case_id FROM agent_case_suggestion s
+	                    JOIN agent_alert x ON x.workspace_id = s.workspace_id AND x.id = s.alert_id
+	                   WHERE s.workspace_id = ? AND s.state = 'rejected' AND s.case_id IN ?
+	                     AND x.identity_id = ? AND x.detection = ?`, ws, ids, identity, detection).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range rows {
+		out[id] = true
+	}
+	return out, nil
 }
