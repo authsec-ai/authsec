@@ -601,6 +601,10 @@ var bfkCases = []bfkCase{
 	{fk: "aws_onboarding_request_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.onboardingRequest("connector_id", p.conn)
 	}},
+	// 455 (P3 health, AS-291): a test-connection run names its connector.
+	{fk: "aws_connection_test_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.connectionTest("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.

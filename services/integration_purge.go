@@ -133,6 +133,9 @@ type IntegrationLeftInAWS struct {
 	setupKind, setupAccount string
 	// chargeable: AWS keeps charging for it (a retained trail bucket).
 	chargeable bool
+	// leftAsIs: the customer's own (a reused trail or detector, P3): listed
+	// so the person knows AuthSec used it, never to be deleted.
+	leftAsIs bool
 }
 
 // IntegrationPurgeOptions are one purge request's inputs.
@@ -827,6 +830,8 @@ var secopsPurgeSteps = []purgeStep{
 	// their account id and stack ids are the account's.
 	{"aws_onboarding_request", `DELETE FROM aws_onboarding_request WHERE workspace_id = @ws
 	   AND (connector_id = @conn OR reserved_connector_id = @conn)`},
+	// Its test-connection runs (455, P3 health).
+	{"aws_connection_test", `DELETE FROM aws_connection_test WHERE workspace_id = @ws AND connector_id = @conn`},
 	// The removal's secret deletions (migration 420): every one is done by
 	// now -- the purge destroyed what was still owed before this
 	// transaction, or there is no vault (nothing to destroy).

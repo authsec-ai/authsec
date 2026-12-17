@@ -1,0 +1,165 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  AuthSec CloudTrail trail - the one multi-region trail AuthSec's event stream
+  needs (management events, read and write), for an AWS integration that is
+  already connected and has no trail. It creates a trail and its S3 bucket
+  and nothing else: no role, no rule, no second event stream.
+
+# WHY: EventBridge forwards CloudTrail API events to AuthSec only while a
+# trail is actively logging management events in the region. AuthSec found
+# none covering this account's regions and you agreed to create one
+# ("Complete setup" in AuthSec). This is exactly the trail the AuthSec event
+# stream template creates with CreateTrail=true:
+#
+#   - multi-region, global service events, log file validation;
+#   - every management event, read and write; NO data events (S3 object,
+#     Lambda or Bedrock data events are charged per event by CloudTrail and
+#     are never turned on here);
+#   - an encrypted, private S3 bucket for the log files, which expire after
+#     90 days.
+#
+# COST: CloudTrail does not charge for the first copy of management events in
+# an account; S3 storage and requests for the log files are charged. The
+# bucket is KEPT (DeletionPolicy Retain) when this stack is deleted, so the
+# logs are never lost by accident: empty and delete it yourself when you no
+# longer need it. AuthSec never deletes it.
+#
+# NO DUPLICATES: the trail is named AuthSecAgentRuntime-<ConnectorId>, the
+# name the event stream template gives its trail. CloudFormation refuses a
+# second trail of the same name in the account, so this stack fails rather
+# than duplicate a trail an event stream stack already made. AuthSec offers
+# this stack only when no trail logs management events in the integration's
+# regions.
+#
+# PERMISSIONS: none for AuthSec. AuthSec only reads the trail with its
+# discovery role (cloudtrail:DescribeTrails, GetTrailStatus,
+# GetEventSelectors), as before.
+
+Metadata:
+  AuthSec:
+    TemplateVersion: '2026-12-19'
+    Kind: trail
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Filled in by AuthSec - do not change
+        Parameters:
+          - ConnectorId
+          - AuthSecComponent
+
+Parameters:
+  ConnectorId:
+    Type: String
+    Description: The AuthSec connector this account is connected as. Used in names and tags only.
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be the connector id shown in the AuthSec console.
+
+  # Tells AuthSec this stack is the trail component, not an event stream.
+  AuthSecComponent:
+    Type: String
+    Default: trail
+    AllowedValues: [trail]
+    Description: Which AuthSec component this stack is. Do not change.
+
+Resources:
+
+  AuthSecTrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTrailLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  AuthSecTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuthSecTrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuthSecTrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/AuthSecAgentRuntime-${ConnectorId}'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${AuthSecTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/AuthSecAgentRuntime-${ConnectorId}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AuthSecTrailBucket.Arn
+              - !Sub '${AuthSecTrailBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  AuthSecTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuthSecTrailBucketPolicy
+    Properties:
+      TrailName: !Sub 'AuthSecAgentRuntime-${ConnectorId}'
+      S3BucketName: !Ref AuthSecTrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      AdvancedEventSelectors:
+        # Every management event, read and write: what EventBridge forwards.
+        - Name: Management events
+          FieldSelectors:
+            - Field: eventCategory
+              Equals: [Management]
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+Outputs:
+  TemplateVersion:
+    Description: The AuthSec template version of this stack.
+    Value: '2026-12-19'
+  TrailArn:
+    Description: The trail this stack created.
+    Value: !GetAtt AuthSecTrail.Arn
+  BucketName:
+    Description: The S3 bucket holding the trail's log files (kept when this stack is deleted).
+    Value: !Ref AuthSecTrailBucket
+  Component:
+    Description: Which AuthSec component this stack is (AuthSec reads it to tell its stacks apart).
+    Value: !Ref AuthSecComponent

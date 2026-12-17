@@ -275,6 +275,10 @@ func (s *AgentRuntimeIngestService) RecordIngest(connector string, status int, t
 		w = &agentEventStatsWindow{start: now}
 		s.stats[connector] = w
 	}
+	if s.lastAttempt == nil {
+		s.lastAttempt = map[string]IngestAttempt{}
+	}
+	s.lastAttempt[connector] = IngestAttempt{At: now.UTC(), Status: status}
 	w.n++
 	switch status {
 	case http.StatusAccepted:
@@ -306,4 +310,21 @@ func (s *AgentRuntimeIngestService) RecordIngest(connector string, status int, t
 			connector, now.Sub(flush.start).Round(time.Second), flush.n, flush.c202, flush.c401, flush.c429, flush.c503,
 			flush.cOther, flush.slow, (flush.total / time.Duration(flush.n)).Milliseconds(), flush.max.Milliseconds())
 	}
+}
+
+// IngestAttempt is the last ingest answer a connector got on this replica.
+type IngestAttempt struct {
+	At     time.Time `json:"at"`
+	Status int       `json:"status"`
+}
+
+// LastIngestAttempt is the connector's last ingest answer on this replica
+// (nil when this replica has answered none).
+func (s *AgentRuntimeIngestService) LastIngestAttempt(connectorID string) *IngestAttempt {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	if a, ok := s.lastAttempt[connectorID]; ok {
+		return &a
+	}
+	return nil
 }

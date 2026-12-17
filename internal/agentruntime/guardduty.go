@@ -52,6 +52,11 @@ type GuardDutyFinding struct {
 	APIService  string
 	RemoteIP    string
 	RemoteOrgAS string
+	// Sample: GuardDuty generated the finding as a sample
+	// (service.additionalInfo.sample; "Generate sample findings"). A sample
+	// is stored and labelled TEST and never raises an alert (P3 health,
+	// wt/CONTRACT-aws-health.md §H.6).
+	Sample bool
 }
 
 type rawGuardDuty struct {
@@ -66,10 +71,11 @@ type rawGuardDuty struct {
 	UpdatedAt string          `json:"updatedAt"`
 	Resource  json.RawMessage `json:"resource"`
 	Service   *struct {
-		Archived       bool   `json:"archived"`
-		Count          int    `json:"count"`
-		EventFirstSeen string `json:"eventFirstSeen"`
-		EventLastSeen  string `json:"eventLastSeen"`
+		Archived       bool            `json:"archived"`
+		Count          int             `json:"count"`
+		AdditionalInfo json.RawMessage `json:"additionalInfo"`
+		EventFirstSeen string          `json:"eventFirstSeen"`
+		EventLastSeen  string          `json:"eventLastSeen"`
 		Action         *struct {
 			AwsAPICallAction *struct {
 				API             string `json:"api"`
@@ -161,6 +167,7 @@ func ParseGuardDutyFinding(raw []byte) (GuardDutyFinding, error) {
 	}
 	if s := r.Service; s != nil {
 		f.Archived, f.Count = s.Archived, s.Count
+		f.Sample = guardDutySample(s.AdditionalInfo)
 		f.FirstSeen, f.LastSeen = parseTimePtr(s.EventFirstSeen), parseTimePtr(s.EventLastSeen)
 		if a := s.Action; a != nil && a.AwsAPICallAction != nil {
 			c := a.AwsAPICallAction
@@ -188,6 +195,39 @@ func ParseGuardDutyFinding(raw []byte) (GuardDutyFinding, error) {
 		}
 	}
 	return f, nil
+}
+
+// guardDutySample reads service.additionalInfo's sample flag in the forms
+// GuardDuty uses: {"sample": true} (or "true"), and {"value":
+// "{\"sample\":true}", "type": "default"} (the value a JSON string).
+func guardDutySample(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var info map[string]json.RawMessage
+	if json.Unmarshal(raw, &info) != nil {
+		return false
+	}
+	if truthy(info["sample"]) {
+		return true
+	}
+	var value string
+	if v, ok := info["value"]; ok && json.Unmarshal(v, &value) == nil && value != "" {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal([]byte(value), &inner) == nil {
+			return truthy(inner["sample"])
+		}
+	}
+	return false
+}
+
+func truthy(v json.RawMessage) bool {
+	var b bool
+	if json.Unmarshal(v, &b) == nil {
+		return b
+	}
+	var s string
+	return json.Unmarshal(v, &s) == nil && strings.EqualFold(strings.TrimSpace(s), "true")
 }
 
 // SeenID is the finding's idempotency key: GuardDuty re-sends a finding

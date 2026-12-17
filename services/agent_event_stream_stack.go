@@ -78,6 +78,10 @@ func InstallEventStreamStackProbe(db *gorm.DB) {
 	if awsManagedStackReader() == nil {
 		SetAWSManagedStackReader(&liveManagedStackReader{onboarding: onboarding})
 	}
+	// P3 Complete setup: the region's stacks (component stacks, reconnect guard).
+	if awsComponentStackReader() == nil {
+		SetAWSComponentStackReader(&liveComponentStackReader{onboarding: onboarding})
+	}
 }
 
 type cachedStack struct {

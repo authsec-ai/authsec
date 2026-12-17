@@ -199,6 +199,7 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		// AWS unified onboarding (P2): available once migrations 450/452 verify
 		// and automatic onboarding is configured; no feature switch.
 		"aws_unified_onboarding": services.AWSUnifiedOnboardingCapabilities(),
+		"aws_health":             services.AWSHealthCapabilities(ctl.db()),
 		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
 		// SecOps A2: the unified coverage read (GET /coverage/sources) and

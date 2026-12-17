@@ -431,6 +431,7 @@ func main() {
 	services.InstallExposures(config.DB)
 	services.InstallEventStreamStackProbe(config.DB) // F4: stack_launched from cloudformation:DescribeStacks
 	services.InstallMonitoringProbe(config.DB)       // P1: trails, rule, destination, delivery and GuardDuty read from AWS
+	services.InstallConnectionTestProber(config.DB)  // P3: Test connection's end-to-end read (discovery role)
 	go services.RunExposureWorker(context.Background(), config.DB)
 	// SecOps cross-workstream hooks (secops_wiring.go): remediation and gateway
 	// hold asks (W4), gateway rule removal on retire (W6), case evidence pins (W1).

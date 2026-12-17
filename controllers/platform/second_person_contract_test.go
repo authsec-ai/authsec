@@ -121,6 +121,7 @@ var a4Accepted = map[string]struct {
 	"agent_evidence_controller.go":         {4, "mixed"},  // coverage declare (second); backfill x2, collector ingest (async)
 	"agent_gateway_pdp_controller.go":      {1, "async"},
 	"agent_runtime_ingest_controller.go":   {1, "async"},
+	"aws_health_controller.go":             {1, "async"}, // Test connection: completed by the stream ingest (P3 health)
 	"agent_runtime_provider_controller.go": {2, "async"},
 	"cloud_aws_controller.go":              {2, "async"},
 	"cloud_gcp_controller.go":              {2, "async"},

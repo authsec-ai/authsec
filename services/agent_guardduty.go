@@ -3,7 +3,10 @@ package services
 import (
 	"context"
 	"fmt"
+	"log"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,6 +73,58 @@ type GuardDutyFindingRow struct {
 	IdentityID         *uuid.UUID `json:"identity_id" gorm:"column:identity_id"`
 	AlertID            *uuid.UUID `json:"alert_id" gorm:"column:alert_id"`
 	ReceivedAt         time.Time  `json:"received_at" gorm:"column:received_at"`
+	// Sample: a GuardDuty sample finding (migration 456), shown with Label
+	// "TEST"; it raised no alert. Label is null for a real finding.
+	Sample bool    `json:"sample" gorm:"column:sample"`
+	Label  *string `json:"label" gorm:"-"`
+}
+
+// GuardDutyTestLabel labels a GuardDuty sample finding.
+const GuardDutyTestLabel = "TEST"
+
+// labelGuardDutyRows sets Label on sample rows.
+func labelGuardDutyRows(rows []GuardDutyFindingRow) {
+	for i := range rows {
+		if rows[i].Sample {
+			l := GuardDutyTestLabel
+			rows[i].Label = &l
+		}
+	}
+}
+
+var (
+	gdSampleMu sync.Mutex
+	gdSampleOK bool
+	gdSampleAt time.Time
+)
+
+// guardDutySampleColumn reports whether agent_guardduty_finding has the
+// sample column (migration 456). Cached once true, re-checked at most once
+// a minute until then.
+func guardDutySampleColumn(db *gorm.DB) bool {
+	gdSampleMu.Lock()
+	defer gdSampleMu.Unlock()
+	if gdSampleOK || (!gdSampleAt.IsZero() && time.Since(gdSampleAt) < time.Minute) {
+		return gdSampleOK
+	}
+	gdSampleAt = time.Now()
+	var n int64
+	// TENANT-EXEMPT: Postgres catalog (information_schema), a schema precondition check.
+	if err := db.Raw(`SELECT count(*) FROM information_schema.columns
+	                   WHERE table_schema = 'public' AND table_name = 'agent_guardduty_finding' AND column_name = 'sample'`).
+		Scan(&n).Error; err != nil {
+		return false
+	}
+	gdSampleOK = n > 0
+	return gdSampleOK
+}
+
+// guardDutyColumnsOf is guardDutyColumns plus sample when 456 is applied.
+func guardDutyColumnsOf(db *gorm.DB) string {
+	if guardDutySampleColumn(db) {
+		return guardDutyColumns + `, sample`
+	}
+	return guardDutyColumns
 }
 
 const guardDutyColumns = `id, connector_id, finding_id, finding_type, severity, severity_label, title, account_id, region,
@@ -187,6 +242,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 		return err
 	}
 	window := time.Duration(settings.DedupeWindowMinutes) * time.Minute
+	sampleCol := guardDutySampleColumn(db)
 	var conn *uuid.UUID
 	if connectorID != uuid.Nil {
 		conn = &connectorID
@@ -194,6 +250,12 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 	var first error
 	var newest time.Time
 	for _, f := range findings {
+		if f.Sample && !sampleCol {
+			// Without 456 a sample could only be stored as a real finding:
+			// it is dropped (never alerted on).
+			log.Printf("[guardduty] workspace=%s connector=%s sample finding dropped: migration 456 not applied", ws, connectorID)
+			continue
+		}
 		subj, e, err := guardDutySubject(ctx, db, ws, connectorID, f)
 		if err != nil {
 			if first == nil {
@@ -220,11 +282,15 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 				return nil // this update, or a newer one, is already stored
 			}
 			var rowIDs []uuid.UUID
+			sampleIns, sampleVal, sampleUpd := "", "", ""
+			if sampleCol {
+				sampleIns, sampleVal, sampleUpd = ", sample", ", "+strconv.FormatBool(f.Sample), ", sample = EXCLUDED.sample"
+			}
 			if err := tx.Raw(`INSERT INTO agent_guardduty_finding (workspace_id, connector_id, finding_id, finding_arn, finding_type,
 			        severity, severity_label, title, account_id, region, resource_type, access_key_id, principal_id, user_name,
 			        user_type, instance_id, instance_profile_arn, api, api_service, remote_ip, remote_org, finding_count, archived,
-			        aws_created_at, aws_updated_at, first_seen, last_seen, identity_id, received_at)
-			    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			        aws_created_at, aws_updated_at, first_seen, last_seen, identity_id, received_at`+sampleIns+`)
+			    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`+sampleVal+`)
 			    ON CONFLICT (workspace_id, finding_id) DO UPDATE SET finding_type = EXCLUDED.finding_type,
 			        severity = EXCLUDED.severity, severity_label = EXCLUDED.severity_label, title = EXCLUDED.title,
 			        access_key_id = EXCLUDED.access_key_id, principal_id = EXCLUDED.principal_id, user_name = EXCLUDED.user_name,
@@ -232,7 +298,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			        instance_profile_arn = EXCLUDED.instance_profile_arn, api = EXCLUDED.api, api_service = EXCLUDED.api_service,
 			        remote_ip = EXCLUDED.remote_ip, remote_org = EXCLUDED.remote_org, finding_count = EXCLUDED.finding_count,
 			        archived = EXCLUDED.archived, aws_updated_at = EXCLUDED.aws_updated_at, last_seen = EXCLUDED.last_seen,
-			        identity_id = EXCLUDED.identity_id, received_at = EXCLUDED.received_at
+			        identity_id = EXCLUDED.identity_id, received_at = EXCLUDED.received_at`+sampleUpd+`
 			    RETURNING id`,
 				ws, conn, f.ID, f.ARN, f.Type, f.Severity, f.SeverityLabel(), f.Title, truncate(f.AccountID, 32), truncate(f.Region, 64),
 				f.ResourceTyp, f.AccessKeyID, f.PrincipalID, f.UserName, f.UserType, f.InstanceID, f.InstanceProfileARN, f.API,
@@ -248,7 +314,10 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 				Ref: GuardDutyHeartbeatRef(connectorID)}, conn, &f.UpdatedAt, now); err != nil {
 				return err
 			}
-			if f.Archived || !settings.DetectConfig().Enabled(detect.RGuardDuty) {
+			// A GuardDuty sample (P3 health, §H.6) is delivery evidence only:
+			// stored and labelled TEST, never an alert, so never a case, a
+			// Slack or SIEM delivery, a containment or a remediation.
+			if f.Sample || f.Archived || !settings.DetectConfig().Enabled(detect.RGuardDuty) {
 				return nil
 			}
 			fd := detect.Finding{Detection: detect.RGuardDuty, Severity: f.SeverityLabel(), Detail: guardDutyDetail(f)}
@@ -308,7 +377,7 @@ func ListGuardDutyFindings(ctx context.Context, db *gorm.DB, ws uuid.UUID, acces
 	}
 	// DECISION PV-3: a removed integration's GuardDuty findings are not
 	// current (the purge deletes them).
-	q := `SELECT ` + guardDutyColumns + ` FROM agent_guardduty_finding WHERE workspace_id = ? AND ` +
+	q := `SELECT ` + guardDutyColumnsOf(db) + ` FROM agent_guardduty_finding WHERE workspace_id = ? AND ` +
 		notRemovedConnectorSQL("agent_guardduty_finding", "connector_id")
 	args := []any{ws}
 	if accessKeyID != "" {
@@ -326,6 +395,7 @@ func ListGuardDutyFindings(ctx context.Context, db *gorm.DB, ws uuid.UUID, acces
 	if rows == nil {
 		rows = []GuardDutyFindingRow{}
 	}
+	labelGuardDutyRows(rows)
 	return rows, nil
 }
 

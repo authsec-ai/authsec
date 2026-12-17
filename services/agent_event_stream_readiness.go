@@ -351,6 +351,10 @@ func (p *LiveMonitoringProbe) Read(ctx context.Context, ws, connectorID uuid.UUI
 			if err := recordEventStreamTrails(ctx, p.db, ws, connectorID, in.Stacks, snap, p.now()); err != nil {
 				log.Printf("[event-stream] record trails connector=%s: %v", connectorID, err)
 			}
+			// P3 (DECISION U-1): the customer's own trails and detectors, for the purge.
+			if err := recordReusedMonitoring(ctx, p.db, ws, connectorID, in.Stacks, snap, p.now()); err != nil {
+				log.Printf("[event-stream] record reused monitoring connector=%s: %v", connectorID, err)
+			}
 		}
 		return out, ""
 	}
@@ -837,6 +841,9 @@ type GuardDutyRegion struct {
 	} `json:"forwarding"`
 	LastFindingAt        *time.Time `json:"last_finding_at"`
 	FailedInvocations24h *float64   `json:"failed_invocations_24h"`
+	// LastFindingTest: the region's newest stored finding is a GuardDuty
+	// sample (labelled TEST; P3 health §H.6). Absent when none is stored.
+	LastFindingTest *bool `json:"last_finding_test,omitempty"`
 }
 
 // GuardDutyReadiness is the GuardDuty object (spec §7).
@@ -1451,6 +1458,7 @@ func (s *AgentRuntimeIngestService) SetupAndReadiness(ctx context.Context, ws, c
 	created := s.recordedTrails(ctx, ws, connectorID)
 	a := assessMonitoring(view, delivery, stacks, snap, created, AgentEventIngestURL(), s.now())
 	a.readiness.RefreshRefused = setupStr(refused)
+	s.annotateGuardDutyTests(ctx, ws, connectorID, &a.readiness)
 	setup := withMonitoringStages(base, view, delivery, a)
 	a.readiness.Next = readinessNext(setup)
 	return setup, a.readiness, stacks, nil
