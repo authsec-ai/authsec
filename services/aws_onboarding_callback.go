@@ -51,6 +51,7 @@ var awsReqReasons = map[string]string{
 	AWSOnbCodeAssumeDenied:            "AuthSec could not assume the role. Check the trust policy and ExternalId were not changed.",
 	AWSOnbCodeAuthSecUnavailable:      "AuthSec could not complete setup. Try again later.",
 	AWSOnbCodeAccountAlreadyConnected: "This AWS account is already connected to your AuthSec workspace. Use Complete setup on its integration instead.",
+	AWSOnbCodeOldStacksPresent:        "AuthSec stacks from an earlier connection are still in this account. Delete them (AuthSec lists them) and start again.",
 }
 
 func awsReqReason(code string, r *awsOnbRequest) string {
@@ -296,6 +297,9 @@ func (s *AWSOnboardingRequestService) discoveryCreate(ctx context.Context, env *
 				if code == AWSOnbCodeAccountAlreadyConnected {
 					action = "complete_setup"
 				}
+				if code == AWSOnbCodeOldStacksPresent {
+					action = "delete_old_stacks"
+				}
 				s.setCap(cur, CapDiscovery, CapFailed, code, action, awsReqReasons[code], nil)
 			}
 			return nil
@@ -418,6 +422,7 @@ func (s *AWSOnboardingRequestService) discoveryCreate(ctx context.Context, env *
 	in := AWSOnboardInput{RoleARN: props.RoleArn, ExternalID: props.ExternalID, Regions: []string(r.Regions),
 		HistoryDays: &historyDays, DisplayName: r.DisplayName, StackTemplateVersion: &tv, StackID: req.StackID,
 		PreferredID: r.ReservedConnectorID, RefuseExisting: true,
+		BeforeWrite: s.oldStacksGuard(r, req.StackID),
 		AfterWrite: func(tx *gorm.DB, stored *models.CloudConnector) error {
 			return s.promote(tx, r, stored, caps)
 		}}

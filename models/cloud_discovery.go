@@ -930,6 +930,42 @@ type AWSConnectorAttrs struct {
 	// as chargeable and never deleted by AuthSec. A trail AuthSec did not
 	// create is never recorded here.
 	EventStreamTrails []AWSEventStreamTrail `json:"event_stream_trails,omitempty"`
+	// ComponentStacks are Complete setup's trail-only and detector-only
+	// stacks of this connector (AWS unified onboarding P3, DECISION U-1),
+	// recorded from AuthSec's stack reads (never from a name or a tag) and
+	// carried over every re-onboard: a purge names them, their trail's
+	// retained bucket and the detector they made.
+	ComponentStacks []AWSComponentStack `json:"component_stacks,omitempty"`
+	// ReusedMonitoring are the trails and GuardDuty detectors AuthSec's
+	// monitoring reads found in the account that AuthSec did NOT create:
+	// a purge lists them as the customer's, left as they are. Never read as
+	// provenance (aws_managed_resource is the only source of "AuthSec's own").
+	ReusedMonitoring []AWSReusedMonitoring `json:"reused_monitoring,omitempty"`
+}
+
+// AWSComponentStack is one Complete setup stack (AuthSecComponent trail or
+// guardduty).
+type AWSComponentStack struct {
+	Component  string    `json:"component"`
+	StackName  string    `json:"stack_name"`
+	StackID    string    `json:"stack_id"`
+	Region     string    `json:"region"`
+	TrailARN   string    `json:"trail_arn,omitempty"`
+	Bucket     string    `json:"bucket,omitempty"`
+	DetectorID string    `json:"detector_id,omitempty"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// AWSReusedMonitoring is a trail (TrailARN) or detector (DetectorID) of the
+// customer's that AuthSec uses but did not create.
+type AWSReusedMonitoring struct {
+	Kind         string    `json:"kind"` // trail | guardduty_detector
+	TrailARN     string    `json:"trail_arn,omitempty"`
+	DetectorID   string    `json:"detector_id,omitempty"`
+	Region       string    `json:"region"`
+	Organization bool      `json:"organization,omitempty"` // an organization trail
+	OrgManaged   bool      `json:"org_managed,omitempty"`  // a detector a delegated administrator manages
+	RecordedAt   time.Time `json:"recorded_at"`
 }
 
 // AWSEventStreamTrail is one trail an event stream stack created.

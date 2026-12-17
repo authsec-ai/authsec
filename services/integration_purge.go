@@ -133,6 +133,9 @@ type IntegrationLeftInAWS struct {
 	setupKind, setupAccount string
 	// chargeable: AWS keeps charging for it (a retained trail bucket).
 	chargeable bool
+	// leftAsIs: the customer's own (a reused trail or detector, P3): listed
+	// so the person knows AuthSec used it, never to be deleted.
+	leftAsIs bool
 }
 
 // IntegrationPurgeOptions are one purge request's inputs.

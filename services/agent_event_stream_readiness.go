@@ -351,6 +351,10 @@ func (p *LiveMonitoringProbe) Read(ctx context.Context, ws, connectorID uuid.UUI
 			if err := recordEventStreamTrails(ctx, p.db, ws, connectorID, in.Stacks, snap, p.now()); err != nil {
 				log.Printf("[event-stream] record trails connector=%s: %v", connectorID, err)
 			}
+			// P3 (DECISION U-1): the customer's own trails and detectors, for the purge.
+			if err := recordReusedMonitoring(ctx, p.db, ws, connectorID, in.Stacks, snap, p.now()); err != nil {
+				log.Printf("[event-stream] record reused monitoring connector=%s: %v", connectorID, err)
+			}
 		}
 		return out, ""
 	}

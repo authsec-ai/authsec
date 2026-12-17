@@ -249,6 +249,11 @@ type AWSOnboardInput struct {
 	// AfterWrite runs inside the transaction that wrote the connector (the
 	// event secret's promotion); an error rolls the connector back.
 	AfterWrite func(tx *gorm.DB, stored *models.CloudConnector) error `json:"-"`
+	// BeforeWrite runs once the role is proven and before anything is
+	// written (the unified flow's reconnect guard, P3): config opens a
+	// session with the role being onboarded in a region. An error refuses
+	// the connection.
+	BeforeWrite func(ctx context.Context, accountID string, config func(region string) (aws.Config, error)) error `json:"-"`
 }
 
 // AWSOnbCodeAccountAlreadyConnected: the unified onboarding refuses an
@@ -377,6 +382,19 @@ func (s *AWSOnboardingService) OnboardWithTransition(
 		}
 		if ge := LifecycleRefusal(existing.Lifecycle(false), integrationlifecycle.ActionReconnect, existing.ID); ge != nil {
 			return nil, "", ge
+		}
+	}
+	if in.BeforeWrite != nil {
+		config := func(region string) (aws.Config, error) {
+			provider, ok := s.verifier.(awsdiscovery.ConfigProvider)
+			if !ok {
+				return aws.Config{}, errors.New("this AWS verifier cannot produce a session config")
+			}
+			return provider.Config(ctx, awsdiscovery.AssumeRequest{RoleARN: roleARN, ExternalID: externalID, Region: region,
+				SessionName: sessionName})
+		}
+		if err := in.BeforeWrite(ctx, identity.AccountID, config); err != nil {
+			return nil, "", err
 		}
 	}
 
@@ -557,6 +575,8 @@ func carryAWSMonitoringAttrs(attrs *models.AWSConnectorAttrs, existing *models.C
 		// The trails a stack made outlive any role change (their buckets are
 		// retained): always carried.
 		attrs.EventStreamTrails = prev.EventStreamTrails
+		// So do Complete setup's stacks and what AuthSec found reused (P3).
+		attrs.ComponentStacks, attrs.ReusedMonitoring = prev.ComponentStacks, prev.ReusedMonitoring
 		for _, a := range prev.RoleARNHistory {
 			add(a)
 		}

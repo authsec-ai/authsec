@@ -1799,6 +1799,12 @@ func SetupRoutes(
 			discovery.DELETE("/aws/connectors/:id/event-stream", middlewares.Require("discovery", "admin"), agentRuntimeIngest.RevokeEventStream)
 			discovery.GET("/aws/connectors/:id/event-stream/template", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetEventStreamTemplate)
 			discovery.GET("/aws/templates/model-access", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetModelAccessTemplate)
+			// Complete setup (AWS unified onboarding P3, wt/CONTRACT-aws-health.md
+			// Part U): the targeted stacks an existing integration is missing
+			// (trail-only, detector-only, event stream updates), keeping the
+			// connector, secret, bindings, scans and graph.
+			discovery.GET("/aws/connectors/:id/complete-setup", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetCompleteSetup)
+			discovery.POST("/aws/connectors/:id/complete-setup", middlewares.Require("discovery", "admin"), agentRuntimeIngest.PostCompleteSetup)
 			// Remove the integration (D-89 as revised 2026-12-08): the connector
 			// is revoked (collection stops) and what it discovered is ARCHIVED out
 			// of the screens -- graph retired as integration_removed, findings
