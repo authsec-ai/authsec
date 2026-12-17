@@ -276,3 +276,6 @@ services/agent_case_summary.go
 # tenancy.InWorkspace / InWorkspaceRead, or the caller's workspace transaction.
 services/integration_removal.go
 services/agent_ask_agent_answers.go
+services/aws_onboarding_request.go
+services/aws_onboarding_callback.go
+services/aws_onboarding_reconcile.go

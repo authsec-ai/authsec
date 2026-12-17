@@ -42,7 +42,8 @@ func KnownEnforcementTemplateVersionNow(v string) bool {
 
 // KnownEnforcementTemplateVersionsNow lists those versions.
 func KnownEnforcementTemplateVersionsNow() []string {
-	return []string{awsdiscovery.EnforcementTemplateVersion, awsdiscovery.EnforcementTemplateVersionV2}
+	return []string{awsdiscovery.EnforcementTemplateVersion, awsdiscovery.EnforcementTemplateVersionV2Initial,
+		awsdiscovery.EnforcementTemplateVersionV2}
 }
 
 // R2 binding refusals.

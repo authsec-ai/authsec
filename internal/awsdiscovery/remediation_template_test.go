@@ -27,10 +27,11 @@ func remediationTemplate(t *testing.T) map[string]any {
 }
 
 type remStatement struct {
-	Effect    string
-	Action    []string
-	Resource  []string
-	Condition map[string]map[string]string
+	Effect      string
+	Action      []string
+	Resource    []string
+	NotResource []string
+	Condition   map[string]map[string]string
 }
 
 const (
@@ -96,6 +97,12 @@ var remExpected = map[string]remStatement{
 			"sub:arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*"}},
 	"ProtectAuthSecPrincipals": {Effect: "Deny", Action: remWrites, Resource: []string{"*"},
 		Condition: map[string]map[string]string{"StringEquals": {"aws:ResourceTag/ManagedBy": "AuthSec"}}},
+	// Template 2026-12-18: the event stream's roles (tagged
+	// authsec:managed-by=authsec) too, except the split roles, which are an
+	// agent's own execution role.
+	"ProtectAuthSecManagedPrincipals": {Effect: "Deny", Action: remWrites,
+		NotResource: []string{"sub:arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authsec/split/*"},
+		Condition:   map[string]map[string]string{"StringEquals": {"aws:ResourceTag/authsec:managed-by": "authsec"}}},
 	"ProtectTaggedResources": {Effect: "Deny",
 		Action: append(append([]string{}, remWrites...), "secretsmanager:PutSecretValue", "secretsmanager:RotateSecret",
 			"cognito-idp:UpdateUserPool", "cognito-identity:UpdateIdentityPool", "s3:PutBucketPublicAccessBlock"),
@@ -123,7 +130,8 @@ func TestRemediationTemplatePermissionsExact(t *testing.T) {
 			continue
 		}
 		seen[sid] = true
-		got := remStatement{Effect: sv(m["Effect"]), Action: svList(m["Action"]), Resource: svList(m["Resource"])}
+		got := remStatement{Effect: sv(m["Effect"]), Action: svList(m["Action"]), Resource: svList(m["Resource"]),
+			NotResource: svList(m["NotResource"])}
 		if c, ok := m["Condition"].(map[string]any); ok {
 			got.Condition = map[string]map[string]string{}
 			for op, kv := range c {
@@ -234,6 +242,16 @@ func TestRemediationTemplateSimulated(t *testing.T) {
 			Resource: role("/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS")}, false, "ProtectServiceRoles"},
 		{"delete an inline policy of an AuthSec role (tag)", enforcetest.Request{Action: "iam:DeleteRolePolicy", Resource: role("/CustomDiscovery"),
 			Context: map[string]string{"aws:ResourceTag/ManagedBy": "AuthSec"}}, false, "ProtectAuthSecPrincipals"},
+		{"delete the event stream invoke role's policy (tag)", enforcetest.Request{Action: "iam:DeleteRolePolicy",
+			Resource: role("/AuthSec-Integration-ab12-Monitoring-X-AuthSecEventInvokeRole-Y"),
+			Context:  map[string]string{"aws:ResourceTag/authsec:managed-by": "authsec"}}, false, "ProtectAuthSecManagedPrincipals"},
+		{"detach a policy from the region planner's role (tag)", enforcetest.Request{Action: "iam:DetachRolePolicy",
+			Resource: role("/StackSet-AuthSecEventStream-x-AuthSecStreamRegionPlanRole-Y"),
+			Context: map[string]string{"aws:ResourceTag/authsec:managed-by": "authsec",
+				"iam:PolicyARN": pol("/S3FullAccessCustom")}}, false, "ProtectAuthSecManagedPrincipals"},
+		{"delete an inline policy of a split role (an agent's own)", enforcetest.Request{Action: "iam:DeleteRolePolicy",
+			Resource: role("/authsec/split/payments-agent"),
+			Context:  map[string]string{"aws:ResourceTag/authsec:managed-by": "authsec"}}, true, "DeleteInlinePolicies"},
 		{"delete an inline policy of a protected role", enforcetest.Request{Action: "iam:DeleteRolePolicy", Resource: role("/payments"),
 			Context: map[string]string{"aws:ResourceTag/authsec:protected": "true"}}, false, "ProtectTaggedResources"},
 		{"write an inline policy", enforcetest.Request{Action: "iam:PutRolePolicy", Resource: role("/agent-role")}, false, "NeverGrantPermissions"},
@@ -409,6 +427,43 @@ func TestRemediationTemplateCannotEscalate(t *testing.T) {
 	}
 }
 
+// Template 2026-12-18: the remediation registration reports the role to
+// AuthSec through the callback topic (Custom::AuthSecRemediationRegistration),
+// only when the launch link set CallbackTopicArn.
+func TestRemediationTemplateRegistration(t *testing.T) {
+	tpl := remediationTemplate(t)
+	if d := enforcetest.Dig(tpl, "Parameters", "CallbackTopicArn", "Default"); d != "" {
+		t.Errorf("CallbackTopicArn default %v, want '' (the manual flow)", d)
+	}
+	if d := enforcetest.Dig(tpl, "Parameters", "RequestId", "Default"); d != "" {
+		t.Errorf("RequestId default %v, want ''", d)
+	}
+	reg := enforcetest.Dig(tpl, "Resources", awsdiscovery.RemediationRegistrationLogicalID)
+	if enforcetest.Dig(reg, "Type") != awsdiscovery.RemediationRegistrationResourceType || enforcetest.Dig(reg, "Condition") != "HasCallback" {
+		t.Fatalf("registration %v", reg)
+	}
+	props, _ := enforcetest.Dig(reg, "Properties").(map[string]any)
+	want := map[string]string{
+		"ServiceToken": "ref:CallbackTopicArn", "RoleArn": "getatt:AuthSecRemediationRole.Arn",
+		"RetireDenyPolicyArn": "ref:AuthSecRetireDenyPolicy", "ExternalId": "ref:ExternalId", "NameSuffix": "ref:NameSuffix",
+		"AccountId": "ref:AWS::AccountId", "RequestId": "ref:RequestId", "RootStackId": "ref:RootStackId",
+		"TemplateVersion": awsdiscovery.RemediationTemplateVersion,
+	}
+	for k, v := range want {
+		if got := sv(props[k]); got != v {
+			t.Errorf("registration %s = %s, want %s", k, got, v)
+		}
+	}
+	for k := range props {
+		if _, ok := want[k]; !ok && k != "ServiceTimeout" {
+			t.Errorf("registration carries an unexpected property %s", k)
+		}
+	}
+	if enforcetest.Dig(tpl, "Conditions", "HasCallback") == nil {
+		t.Error("no HasCallback condition")
+	}
+}
+
 func TestRemediationQuickCreateURL(t *testing.T) {
 	const tplURL = "https://bucket.s3.us-east-1.amazonaws.com/aws/remediation/v/authsec-aws-remediation-role.yaml"
 	link, err := awsdiscovery.RemediationQuickCreateURL("us-east-1", tplURL, awsdiscovery.RemediationStackName("abc123"),
@@ -422,7 +477,7 @@ func TestRemediationQuickCreateURL(t *testing.T) {
 		t.Fatalf("link %s: %v", link, err)
 	}
 	if _, err := awsdiscovery.RemediationQuickCreateURL("us-east-1", tplURL, "AuthSec-Remediation-x",
-		map[string]string{"CallbackTopicArn": "x"}); err == nil {
+		map[string]string{"MemberTemplateUrl": "x"}); err == nil {
 		t.Error("an undeclared parameter was accepted")
 	}
 	if (awsdiscovery.CallbackConfig{TemplateBaseURL: "https://t.example"}).RemediationTemplateURL() !=

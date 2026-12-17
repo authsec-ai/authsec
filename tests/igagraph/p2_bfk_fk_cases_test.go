@@ -596,6 +596,11 @@ var bfkCases = []bfkCase{
 	{fk: "aws_managed_resource_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.managedResource("connector_id", p.conn)
 	}},
+	// 450 (P2 core, AS-275): an AWS unified onboarding request names the
+	// connector it created (SET NULL (connector_id) when the row is purged).
+	{fk: "aws_onboarding_request_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.onboardingRequest("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.

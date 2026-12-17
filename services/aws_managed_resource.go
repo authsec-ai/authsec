@@ -36,8 +36,14 @@ import (
    the alert is raised as before. Evidence is stored by its own sink either
    way. */
 
-// AWSManagedSourceDescribeStackResources is the only source of rows today.
+// AWSManagedSourceDescribeStackResources: rows read from a stack
+// (cloudformation:DescribeStackResources through the discovery role).
 const AWSManagedSourceDescribeStackResources = "cloudformation:DescribeStackResources"
+
+// AWSManagedSourceRegistration: rows the unified onboarding's
+// Custom::AuthSecEventStreamRegistration reported (migration 452); a stack
+// read of the same ARN replaces them with its exact window.
+const AWSManagedSourceRegistration = "registration"
 
 // AWSManagedStackReader reads a connector's event stream stacks and their
 // resources (the discovery role in production; a fake in tests).

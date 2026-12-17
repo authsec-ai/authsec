@@ -28,7 +28,16 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // EventBridge's own reads of the connection's secret, made on every delivery,
 // which fed each delivery back into the stream. The StackSet launcher is
 // unchanged but for its version (it deploys the member by version).
-const AgentEventStreamTemplateVersion = "2026-12-17"
+// 2026-12-18 (AWS unified onboarding): both templates take
+// EnableGuardDutyDetector (one detector, every optional protection plan
+// DISABLED; the launcher creates it in its own region only and never passes
+// it to the region stacks), forward GuardDuty findings whenever they create
+// the detector, and report what they made through the optional
+// Custom::AuthSecEventStreamRegistration (CallbackTopicArn, RequestId,
+// RootStackId). The launcher is the Monitoring child of the integration
+// stack. A stack from 2026-12-17 keeps working: every new parameter has a
+// default that changes nothing.
+const AgentEventStreamTemplateVersion = "2026-12-18"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint

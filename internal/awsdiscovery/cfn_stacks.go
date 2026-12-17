@@ -249,7 +249,8 @@ func cfnQuery(ctx context.Context, cfg aws.Config, client aws.HTTPClient, region
 }
 
 // isEventStreamMember: the stack's ConnectorId parameter is connectorID and
-// it is not the StackSet launcher.
+// it is not the StackSet launcher, nor the unified onboarding's parent stack
+// (which carries ConnectorId for its monitoring child; DESIGN §9).
 func isEventStreamMember(st cfnStack, connectorID string) bool {
 	match, launcher := false, false
 	for _, p := range st.Parameters {
@@ -260,22 +261,75 @@ func isEventStreamMember(st cfnStack, connectorID string) bool {
 			launcher = true
 		}
 	}
-	return match && !launcher
+	return match && !launcher && !isIntegrationParent(st)
+}
+
+// isIntegrationParent: the unified onboarding's parent stack, told apart by
+// its DiscoveryExternalId parameter (no event stream template declares it).
+func isIntegrationParent(st cfnStack) bool {
+	for _, p := range st.Parameters {
+		if p.Key == "DiscoveryExternalId" {
+			return true
+		}
+	}
+	return false
+}
+
+// DescribeStackByID reads one stack by its id (the unified onboarding's root
+// stack) with cfg (the connector's discovery role). StackNotFound when AWS
+// has no such stack.
+func DescribeStackByID(ctx context.Context, cfg aws.Config, region, stackID string) (StackStatus, error) {
+	out := StackStatus{Region: region, State: StackNotFound, StackID: stackID}
+	if err := ValidateRegion(region); err != nil {
+		return out, err
+	}
+	if cfg.Credentials == nil {
+		return out, errors.New("no AWS credentials")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	form := url.Values{"Action": {"DescribeStacks"}, "Version": {"2010-05-15"}, "StackName": {stackID}}
+	resp, err := describeStacksPage(ctx, cfg, client, region, form.Encode())
+	if err != nil {
+		if strings.Contains(err.Error(), "ValidationError") {
+			return out, nil // "Stack with id ... does not exist"
+		}
+		return out, err
+	}
+	for _, st := range resp.Stacks {
+		if st.StackID == stackID {
+			return statusOf(region, st), nil
+		}
+	}
+	return out, nil
 }
 
 // isEventStreamLauncher: the connector's StackSet launcher (ConnectorId is
-// connectorID and it carries MemberTemplateUrl).
+// connectorID and it carries MemberTemplateUrl), stand-alone or the
+// integration stack's Monitoring child.
 func isEventStreamLauncher(st cfnStack, connectorID string) bool {
-	match, launcher := false, false
+	match, launcher, parent := eventStreamStackKind(st, connectorID)
+	return match && launcher && !parent
+}
+
+// eventStreamStackKind reads the parameters that tell AuthSec's stacks of a
+// connector apart: ConnectorId (match), MemberTemplateUrl (the launcher) and
+// DiscoveryExternalId (only the integration stack declares it; the core
+// track's isIntegrationParent reads the same parameter).
+func eventStreamStackKind(st cfnStack, connectorID string) (match, launcher, parent bool) {
 	for _, p := range st.Parameters {
 		switch p.Key {
 		case "ConnectorId":
 			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
 		case "MemberTemplateUrl":
 			launcher = true
+		case IntegrationParamDiscoveryExternalId:
+			parent = true
 		}
 	}
-	return match && launcher
+	return match, launcher, parent
 }
 
 // StackStateFor maps a CloudFormation StackStatus to a setup state.

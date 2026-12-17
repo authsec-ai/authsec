@@ -110,7 +110,15 @@ var CloudFormationTemplate string
 // reads the event stream's readiness needs. SecurityAudit grants most of
 // them, so PermissionsVersion does not move: a refused read is
 // insufficient_permissions with "update the discovery stack" as its action.
-const TemplateVersion = "2026-12-17"
+//
+// Bumped again (2026-12-18, AWS unified onboarding): the registration carries
+// RequestId and RootStackId (parameters, default empty), and a request-bound
+// stack (callback and RequestId set) exposes AuthSec's answer Data as the
+// outputs TrailAction, GuardDutyAction, CreateTrail and
+// EnableGuardDutyDetector, which the integration stack hands to its
+// monitoring child. Role permissions are unchanged, so PermissionsVersion
+// does not move.
+const TemplateVersion = "2026-12-18"
 
 // MonitoringReadsTemplateVersion is the oldest template version that names
 // the monitoring readiness reads explicitly (MonitoringReadinessActions).
