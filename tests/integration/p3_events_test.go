@@ -338,6 +338,52 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 		return nil
 	}
 	writers := map[string]bool{"event": true, "appendEvent": true, "appendGovEvent": true}
+	// A helper may take the event name as a parameter and append it inside its
+	// own body: endAgentTx does, since the ending's action (retire, merge,
+	// transfer, not an agent) picks the event. Such a helper's calls are
+	// resolved at each call site's argument, where a person's action decided
+	// the name. helperEventArg is the argument a helper's event comes in at.
+	helperEventArg := map[string]int{}
+	for _, af := range parsed {
+		for _, d := range af.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			paramAt := map[string]int{}
+			if fd.Type.Params != nil {
+				i := 0
+				for _, f := range fd.Type.Params.List {
+					for _, n := range f.Names {
+						paramAt[n.Name] = i
+						i++
+					}
+				}
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				x, ok := n.(*ast.CallExpr)
+				if !ok || len(x.Args) < 3 {
+					return true
+				}
+				name := ""
+				switch f := x.Fun.(type) {
+				case *ast.Ident:
+					name = f.Name
+				case *ast.SelectorExpr:
+					name = f.Sel.Name
+				}
+				if !writers[name] {
+					return true
+				}
+				if id, ok := x.Args[2].(*ast.Ident); ok {
+					if p, ok := paramAt[id.Name]; ok {
+						helperEventArg[fd.Name.Name] = p
+					}
+				}
+				return true
+			})
+		}
+	}
 	for _, af := range parsed {
 		for _, d := range af.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -383,6 +429,11 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 					if writers[name] && len(x.Args) >= 3 {
 						for _, v := range valuesOf(x.Args[2], locals) {
 							add(v, where)
+						}
+					}
+					if p, ok := helperEventArg[name]; ok && p < len(x.Args) {
+						for _, v := range valuesOf(x.Args[p], locals) {
+							add(v, where+":"+name)
 						}
 					}
 				}
