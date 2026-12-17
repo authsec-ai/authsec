@@ -66,6 +66,9 @@ var managedLogical = map[string]struct{ kind, typ string }{
 	"AuthSecEventConnection":            {ManagedEventConnection, "AWS::Events::Connection"},
 	"AuthSecEventApiDestination":        {ManagedAPIDestination, "AWS::Events::ApiDestination"},
 	"AuthSecEventStreamStackSet":        {ManagedStackSet, "AWS::CloudFormation::StackSet"},
+	// The detector an event stream stack (2026-12-18) or Complete setup's
+	// detector-only stack (2026-12-19) created (P3, DECISION U-1).
+	"AuthSecGuardDutyDetector": {ManagedGuardDutyDetector, "AWS::GuardDuty::Detector"},
 }
 
 // ManagedKindOf is the kind of a stack resource, ok false when the logical
@@ -276,6 +279,8 @@ func ManagedPhysicalARN(kind, region, account, physicalID string) string {
 		return "arn:" + p + ":events:" + region + ":" + account + ":api-destination/" + physicalID
 	case ManagedStackSet:
 		return "arn:" + p + ":cloudformation:" + region + ":" + account + ":stackset/" + physicalID
+	case ManagedGuardDutyDetector:
+		return "arn:" + p + ":guardduty:" + region + ":" + account + ":detector/" + physicalID
 	}
 	return ""
 }

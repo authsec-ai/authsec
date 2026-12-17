@@ -33,6 +33,7 @@ enforcement=$(version enforcement.go EnforcementTemplateVersion)
 enforcement_v2=$(version enforcement.go EnforcementTemplateVersionV2)
 remediation=$(version remediation.go RemediationTemplateVersion)
 integration=$(version integration_template.go IntegrationTemplateVersion)
+components=$(version component_templates.go ComponentTemplateVersion)
 
 # path under the bucket : file in $DIR
 pairs=(
@@ -45,6 +46,9 @@ pairs=(
 	# The AuthSec integration stack (parent). Its nested stacks are the
 	# objects above, at the versions the parent's TemplateURLs name.
 	"aws/integration/$integration/authsec-aws-integration.yaml:authsec-aws-integration.yaml"
+	# Complete setup's component stacks (P3): trail-only and detector-only.
+	"aws/components/$components/authsec-aws-trail.yaml:authsec-aws-trail.yaml"
+	"aws/components/$components/authsec-aws-guardduty.yaml:authsec-aws-guardduty.yaml"
 )
 
 tmp=$(mktemp -d)
