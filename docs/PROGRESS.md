@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-17 — AWS Complete setup, purge leftovers, reconnect guard (P3 upgrade, AS-295..AS-299)
+
+Branch `feat/aws-complete-setup` from `secops/p2-merge`. Local only. Contract: `wt/CONTRACT-aws-health.md` Part U (written first). No migration.
+
+- **Complete setup** (`services/aws_complete_setup.go`, routes `GET`/`POST .../aws/connectors/:id/complete-setup`): a plan of `actions` (needed for what the integration has) and `optional` (capabilities it may add), `nothing_to_do`, `undecided`, the stacks read. Decided from P1 readiness and the stack reads; chargeable stacks need consent on POST (409 `trail_not_needed` / `detector_not_needed` when not offered). Audited (`aws_complete_setup_links`).
+- **Templates 2026-12-19**: `authsec-aws-trail.yaml` (the event stream's trail, bucket and bucket policy, same trail name so a duplicate collides) and `authsec-aws-guardduty.yaml` (one detector, every optional feature DISABLED), published at `aws/components/2026-12-19/`; `AuthSecComponent` keeps them out of `isEventStreamMember`; listed in `check-published-templates.sh`.
+- **Provenance (DECISION U-1)**: by stack read; `AuthSecGuardDutyDetector` mapped to `guardduty_detector`; component stacks and the customer's reused trails/detectors recorded in connector attrs.
+- **Purge leftovers**: parent stack, trail/detector stacks, trail bucket, created vs reused detectors.
+- **Reconnect guard**: `old_stacks_present` at the discovery callback (Onboard `BeforeWrite`), fail-safe.
+- Checks: build, vet, `go test ./internal/awsdiscovery/` (with cfn-lint 1.63.0 over every template), services/routes/controllers unit tests (only the pre-existing sqlite/cgo failures), ratchet 72, IGA isolation. No schema change (no migration, parity and B9 untouched).
+- Next: publish the two templates; P4 AWS rehearsal (AS-299).
+
 ## 2026-12-17 — AWS unified onboarding core (P2 core, AS-275..AS-284)
 
 Branch `feat/aws-unified-core` from `secops/p1-merge`. Local only. Contract: `wt/CONTRACT-aws-unified.md` (written first; templates asks T-1..T-5 answered; console addition: `error.detail.connector_id` on `account_already_connected`).
