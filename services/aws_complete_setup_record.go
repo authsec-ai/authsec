@@ -114,6 +114,7 @@ func recordComponentStacks(ctx context.Context, db *gorm.DB, ws, connectorID uui
 			if err != nil {
 				return err
 			}
+			// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 			if err := tx.Exec(`UPDATE cloud_connector
 			                      SET attrs = jsonb_set(COALESCE(attrs, '{}'::jsonb), '{component_stacks}', ?::jsonb, true)
 			                    WHERE workspace_id = ? AND id = ? AND provider = ?`,
@@ -126,6 +127,7 @@ func recordComponentStacks(ctx context.Context, db *gorm.DB, ws, connectorID uui
 			if err != nil {
 				return err
 			}
+			// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 			if err := tx.Exec(`UPDATE cloud_connector
 			                      SET attrs = jsonb_set(COALESCE(attrs, '{}'::jsonb), '{event_stream_trails}', ?::jsonb, true)
 			                    WHERE workspace_id = ? AND id = ? AND provider = ?`,
@@ -258,6 +260,7 @@ func recordReusedMonitoring(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		if err != nil {
 			return err
 		}
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		return tx.Exec(`UPDATE cloud_connector
 		                   SET attrs = jsonb_set(COALESCE(attrs, '{}'::jsonb), '{reused_monitoring}', ?::jsonb, true)
 		                 WHERE workspace_id = ? AND id = ? AND provider = ?`,

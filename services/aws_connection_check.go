@@ -400,6 +400,7 @@ func (s *AgentRuntimeIngestService) StartConnectionTest(ctx context.Context, ws,
 		if err := expireConnTests(tx, ws, connectorID, now); err != nil {
 			return err
 		}
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		return tx.Exec(`INSERT INTO aws_connection_test (id, workspace_id, connector_id, created_by, status, session_name, event_name,
 		                  deadline_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
 			row.ID, ws, connectorID, row.CreatedBy, row.SessionName, row.EventName, row.DeadlineAt, now, now).Error
@@ -446,6 +447,7 @@ func (s *AgentRuntimeIngestService) StartConnectionTest(ctx context.Context, ws,
 		}
 	}
 	err = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		q := `UPDATE aws_connection_test SET destination_check = ?::jsonb, role_arn = ?, aws_request_id = ?, generated_at = ?, updated_at = now()`
 		args := []any{string(dcJSON), truncate(roleARN, 2048), truncate(requestID, 128), genAt}
 		if code != "" {
@@ -464,6 +466,7 @@ func (s *AgentRuntimeIngestService) StartConnectionTest(ctx context.Context, ws,
 
 // expireConnTests times out the connector's running tests past their deadline.
 func expireConnTests(tx *gorm.DB, ws, connectorID uuid.UUID, now time.Time) error {
+	// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 	return tx.Exec(`UPDATE aws_connection_test SET status = 'timed_out', finished_at = ?, updated_at = ?,
 	                  error_code = 'not_received',
 	                  error_message = CASE WHEN received_at IS NULL
@@ -476,6 +479,7 @@ func expireConnTests(tx *gorm.DB, ws, connectorID uuid.UUID, now time.Time) erro
 func (s *AgentRuntimeIngestService) runningConnTest(ctx context.Context, ws, connectorID uuid.UUID) (uuid.UUID, error) {
 	var ids []uuid.UUID
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		return tx.Raw(`SELECT id FROM aws_connection_test WHERE workspace_id = ? AND connector_id = ? AND status = 'running' LIMIT 1`,
 			ws, connectorID).Scan(&ids).Error
 	})
@@ -502,6 +506,7 @@ func (s *AgentRuntimeIngestService) ConnectionTest(ctx context.Context, ws, conn
 		if err := expireConnTests(tx, ws, connectorID, now); err != nil {
 			return err
 		}
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		return tx.Raw(`SELECT `+connTestCols+` FROM aws_connection_test WHERE workspace_id = ? AND connector_id = ? AND id = ?`,
 			ws, connectorID, testID).Scan(&rows).Error
 	})
@@ -527,6 +532,7 @@ func (s *AgentRuntimeIngestService) ConnectionTest(ctx context.Context, ws, conn
 		}
 		r.LookupCheckedAt = &now
 		_ = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+			// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 			return tx.Exec(`UPDATE aws_connection_test SET lookup_checked_at = ?, recorded_at = COALESCE(recorded_at, ?),
 			                  recorded_event_id = CASE WHEN recorded_event_id = '' THEN ? ELSE recorded_event_id END, updated_at = now()
 			                WHERE workspace_id = ? AND id = ?`, now, recAt, r.RecordedEventID, ws, r.ID).Error
@@ -563,6 +569,7 @@ func (s *AgentRuntimeIngestService) recentConnTests(ctx context.Context, ws, con
 		if err := expireConnTests(tx, ws, connectorID, now); err != nil {
 			return err
 		}
+		// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 		return tx.Raw(`SELECT `+connTestCols+` FROM aws_connection_test WHERE workspace_id = ? AND connector_id = ?
 		               ORDER BY created_at DESC, id DESC LIMIT ?`, ws, connectorID, limit).Scan(&rows).Error
 	})
@@ -601,6 +608,7 @@ func (s *AgentRuntimeIngestService) markConnectionTests(ctx context.Context, ws,
 	now := s.now().UTC()
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		for _, e := range cand {
+			// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 			q := `UPDATE aws_connection_test SET received_at = COALESCE(received_at, ?),
 			        received_event_id = CASE WHEN received_event_id = '' THEN ? ELSE received_event_id END,
 			        received_region = CASE WHEN received_region = '' THEN ? ELSE received_region END, updated_at = ?`

@@ -317,6 +317,7 @@ func (s *AgentRuntimeIngestService) guardDutyFacts(tx *gorm.DB, ws, connectorID 
 		AWSUpdatedAt time.Time
 		Sample       bool
 	}
+	// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 	if err := tx.Raw(`SELECT DISTINCT ON (region) region, finding_type, aws_updated_at, `+sampleCol+` AS sample
 	                    FROM agent_guardduty_finding WHERE workspace_id = ? AND connector_id = ?
 	                   ORDER BY region, aws_updated_at DESC`, ws, connectorID).Scan(&rows).Error; err != nil {
@@ -327,6 +328,7 @@ func (s *AgentRuntimeIngestService) guardDutyFacts(tx *gorm.DB, ws, connectorID 
 		f.gdLast[r.Region] = HealthLastFinding{At: r.AWSUpdatedAt.UTC(), Type: r.FindingType, Test: r.Sample}
 	}
 	var real []int
+	// TENANT-EXEMPT: runs inside the caller's tenancy.InWorkspace/InWorkspaceRead transaction (RLS, app.workspace_id set); workspace_id and connector bound.
 	if err := tx.Raw(`SELECT 1 FROM agent_guardduty_finding WHERE workspace_id = ? AND connector_id = ? AND NOT `+sampleCol+` LIMIT 1`,
 		ws, connectorID).Scan(&real).Error; err != nil {
 		return err
