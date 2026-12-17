@@ -837,6 +837,9 @@ type GuardDutyRegion struct {
 	} `json:"forwarding"`
 	LastFindingAt        *time.Time `json:"last_finding_at"`
 	FailedInvocations24h *float64   `json:"failed_invocations_24h"`
+	// LastFindingTest: the region's newest stored finding is a GuardDuty
+	// sample (labelled TEST; P3 health §H.6). Absent when none is stored.
+	LastFindingTest *bool `json:"last_finding_test,omitempty"`
 }
 
 // GuardDutyReadiness is the GuardDuty object (spec §7).
@@ -1451,6 +1454,7 @@ func (s *AgentRuntimeIngestService) SetupAndReadiness(ctx context.Context, ws, c
 	created := s.recordedTrails(ctx, ws, connectorID)
 	a := assessMonitoring(view, delivery, stacks, snap, created, AgentEventIngestURL(), s.now())
 	a.readiness.RefreshRefused = setupStr(refused)
+	s.annotateGuardDutyTests(ctx, ws, connectorID, &a.readiness)
 	setup := withMonitoringStages(base, view, delivery, a)
 	a.readiness.Next = readinessNext(setup)
 	return setup, a.readiness, stacks, nil

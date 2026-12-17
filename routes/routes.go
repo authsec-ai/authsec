@@ -1799,6 +1799,12 @@ func SetupRoutes(
 			discovery.DELETE("/aws/connectors/:id/event-stream", middlewares.Require("discovery", "admin"), agentRuntimeIngest.RevokeEventStream)
 			discovery.GET("/aws/connectors/:id/event-stream/template", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetEventStreamTemplate)
 			discovery.GET("/aws/templates/model-access", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetModelAccessTemplate)
+			// Integration health and Test connection (P3 health,
+			// wt/CONTRACT-aws-health.md Part H). Not a tiered surface.
+			discovery.GET("/aws/connectors/:id/health", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetAWSHealth)
+			discovery.POST("/aws/connectors/:id/health/test", middlewares.Require("discovery", "admin"), agentRuntimeIngest.StartAWSConnectionTest)
+			discovery.GET("/aws/connectors/:id/health/test", middlewares.Require("discovery", "read"), agentRuntimeIngest.ListAWSConnectionTests)
+			discovery.GET("/aws/connectors/:id/health/test/:tid", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetAWSConnectionTest)
 			// Remove the integration (D-89 as revised 2026-12-08): the connector
 			// is revoked (collection stops) and what it discovered is ARCHIVED out
 			// of the screens -- graph retired as integration_removed, findings

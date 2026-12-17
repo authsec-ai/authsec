@@ -765,6 +765,12 @@ func (s *bfkSide) onboardingRequest(set ...any) bfkRow {
 		"discovery_external_id_hash", "0000000000000000000000000000000000000000000000000000000000000000"}, set)
 }
 
+// connectionTest is one test-connection run (455): identifiers only.
+func (s *bfkSide) connectionTest(set ...any) bfkRow {
+	return bfkRowOf("aws_connection_test", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"session_name", "authsec-test-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8], "deadline_at", time.Now().Add(15 * time.Minute)}, set)
+}
+
 // managedResource is one resource AuthSec's own event-stream stack created
 // (451): kind, ARN and stack only.
 func (s *bfkSide) managedResource(set ...any) bfkRow {

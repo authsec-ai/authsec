@@ -280,7 +280,7 @@ func GetAccessKey(ctx context.Context, db *gorm.DB, ws uuid.UUID, key string, da
 			Scan(&d.Alerts).Error; err != nil {
 			return err
 		}
-		if err := tx.Raw(`SELECT `+guardDutyColumns+` FROM agent_guardduty_finding WHERE workspace_id = ? AND access_key_id = ?
+		if err := tx.Raw(`SELECT `+guardDutyColumnsOf(tx)+` FROM agent_guardduty_finding WHERE workspace_id = ? AND access_key_id = ?
 		                   ORDER BY aws_updated_at DESC LIMIT 50`, ws, key).Scan(&d.GuardDuty).Error; err != nil {
 			return err
 		}
@@ -293,6 +293,7 @@ func GetAccessKey(ctx context.Context, db *gorm.DB, ws uuid.UUID, key string, da
 		if d.GuardDuty == nil {
 			d.GuardDuty = []GuardDutyFindingRow{}
 		}
+		labelGuardDutyRows(d.GuardDuty)
 		if len(rows) == 0 && len(d.Alerts) == 0 && len(d.GuardDuty) == 0 {
 			return GovNotFound()
 		}

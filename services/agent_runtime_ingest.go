@@ -330,6 +330,9 @@ type AgentRuntimeIngestService struct {
 	afterSlots chan struct{}
 	statsMu    sync.Mutex
 	stats      map[string]*agentEventStatsWindow
+	// lastAttempt: the last ingest answer per connector on this replica
+	// (P3 health diagnostics: status and time, never a payload).
+	lastAttempt map[string]IngestAttempt
 
 	purgeMu   sync.Mutex
 	lastPurge map[uuid.UUID]time.Time
@@ -910,6 +913,9 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 	}
 
 	if len(newEvents) > 0 {
+		// A test connection's event (P3 health): received now, processed
+		// once the sinks returned (aws_connection_test.go).
+		s.markConnectionTests(ctx, p.WorkspaceID, p.ConnectorID, newEvents, false)
 		dctx, cancel := s.dispatchContext(ctx)
 		// The evidence sink records the path (and the stream's heartbeat).
 		dctx = agentruntime.WithDelivery(dctx, agentruntime.Delivery{Kind: agentruntime.DeliveryAWSStream})
@@ -923,6 +929,7 @@ func (s *AgentRuntimeIngestService) Ingest(ctx context.Context, p AgentEventPrin
 			outcome = ErrAgentEventDispatch
 			return res, ErrAgentEventDispatch
 		}
+		s.markConnectionTests(ctx, p.WorkspaceID, p.ConnectorID, newEvents, true)
 		// A change to what a scan inventories asks for a scan of the
 		// connector (cloud_aws_event_rescan.go); it never blocks the delivery.
 		requestEventScan(p.WorkspaceID, p.ConnectorID, newEvents)
