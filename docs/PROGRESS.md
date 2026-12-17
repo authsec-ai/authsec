@@ -14,6 +14,16 @@ Branch `feat/aws-unified-core` from `secops/p1-merge`. Local only. Contract: `wt
 - **Reconcile** (`services/aws_onboarding_reconcile.go`), started in `cmd/main.go` (`AUTHSEC_DISABLE_AWS_ONBOARDING_RECONCILE`).
 - Checks: build, vet (+ `-tags integration`), unit tests of awsdiscovery, services, routes; integration `TestAWSUnifiedOnboarding*` (5) and the affected enforcement, onboarding, purge, P1 readiness and provenance tests on scratch Postgres; ratchet 72, IGA isolation, migration hygiene, bootstrap parity.
 - Next: merge with the templates branch (delete `integration_core_shim.go`, AS-283); real AWS rehearsal (AS-284); P3 health and Complete setup.
+## 2026-12-16 — AWS unified onboarding P2: templates (track p2-templates, AS-285..AS-289)
+
+Branch `feat/aws-unified-templates` from `secops/p1-merge`. Local only. Built to `wt/CONTRACT-aws-unified.md` Part B (Templates asks T-1..T-5, answered by core).
+
+- **Parent `authsec-aws-integration.yaml` 2026-12-18** (`IntegrationTemplateVersion`, embed, `IntegrationQuickCreateURL`, published at `aws/integration/2026-12-18/`): nested Discovery, Monitoring (StackSet launcher), Enforcement (v2), Remediation; every child DependsOn Discovery; consent checked on both sides; EventSecret the only NoEcho value; ParameterGroups and labels for the AWS page; outputs the root ids and the child outputs.
+- **Discovery 2026-12-18:** `RequestId`/`RootStackId` on the registration; outputs `TrailAction`, `GuardDutyAction`, `CreateTrail`, `EnableGuardDutyDetector` for a request-bound stack (defaults otherwise). Permissions unchanged.
+- **Event stream 2026-12-18:** `EnableGuardDutyDetector` (one detector, every optional feature DISABLED), `Custom::AuthSecEventStreamRegistration`, forwarding whenever the detector is created.
+- **Enforcement v2 and remediation 2026-12-18:** protections for `authsec:managed-by=authsec` and `AuthSecStream*`; remediation registration; remediation Description under 1024 bytes; 2026-10-13 stays v2.
+- Checks: build; vet (services, awsdiscovery, awsenforce, tests/integration with tags); unit tests awsdiscovery, awsenforce, awsremediate, agentcontain, services (only the known cgo/sqlite failures); cfn-lint 1.63.0 on every template via `TestAllTemplatesCfnLint`; integration `TestP3Enf*`, `TestAWSConnect*`, `TestP3Access*`, `*Contain*` (37 passed) on a scratch DB (dropped); tenant ratchet 72; IGA isolation passed. No migration.
+- Next: publish the six objects (report), core merge (delete core's `integration_core_shim.go`; keep one `isEventStreamMember`), P4 AWS rehearsal (AS-289).
 
 ## 2026-12-16 — AuthSec's own AWS setup told by provenance (track p1-provenance, AS-260..AS-264)
 

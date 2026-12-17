@@ -1,26 +1,20 @@
 AWSTemplateFormatVersion: '2010-09-09'
 
 Description: >-
-  AuthSec remediation - a SEPARATE, customer-consented stack that lets AuthSec
-  carry out a remediation a person in AuthSec requested and a second person
-  approved. The role can only TAKE ACCESS AWAY: detach a policy, delete an
-  inline policy, deactivate an access key, attach this stack's own deny-all
-  policy to a retired agent's identity, start a Secrets Manager rotation you
-  configured, turn Cognito self sign-up or guest identities off, and turn S3
-  Block Public Access on for one bucket. It creates a new access key only for
-  a user you tagged authsec:key-rotation=true and hands it over only through a
-  secret you tagged authsec:key-handover=true. It can never write a policy
-  document, create a policy or a role, pass a role, read a secret value, or
-  touch service-linked roles, AWS reserved roles, AuthSec's own roles or
-  anything tagged authsec:protected=true. A change that would write a policy
-  document (rewrite one statement, restore a snapshot) is a prepared change or
-  a pull request a person runs. Without this stack AuthSec only prepares
-  changes; deleting it removes AuthSec's ability to remediate. The permission
-  table is in docs/remediation-role.md.
-
+  AuthSec remediation - a separate, customer-consented stack that lets AuthSec
+  carry out a remediation one person requested and a second approved. The role
+  can only TAKE ACCESS AWAY: detach a policy, delete an inline policy,
+  deactivate an access key, attach this stack's own deny-all policy, start a
+  Secrets Manager rotation you configured, turn Cognito self sign-up or guest
+  identities off, and turn S3 Block Public Access on for one bucket. It creates
+  an access key only for a user tagged authsec:key-rotation=true. It never
+  writes a policy document, creates a role, passes a role, reads a secret
+  value, or touches service-linked, AWS reserved or AuthSec roles or anything
+  tagged authsec:protected=true. Without this stack AuthSec only prepares
+  changes. See docs/remediation-role.md.
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-01'
+    TemplateVersion: '2026-12-18'
     Kind: remediation
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -30,6 +24,9 @@ Metadata:
           - AuthSecPrincipalArn
           - ExternalId
           - NameSuffix
+          - CallbackTopicArn
+          - RequestId
+          - RootStackId
 
 Parameters:
 
@@ -63,6 +60,43 @@ Parameters:
       (/authsec/remediation/AuthSecRetireDenyAll-<suffix>).
     AllowedPattern: '^[a-z0-9]{1,16}$'
     ConstraintDescription: must be the suffix shown in the AuthSec console.
+
+  # Set only by AuthSec's launch link (template 2026-12-18). When present, the
+  # stack reports the remediation role to AuthSec, which verifies it, so
+  # nothing is pasted back. Empty (the default) is the manual flow: no
+  # callback resource is created and the RoleArn output is pasted instead.
+  CallbackTopicArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec's Launch link. Leave empty when deploying this
+      template by hand.
+    AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
+    ConstraintDescription: must be empty or the SNS topic ARN AuthSec provided.
+
+  # Set by the AuthSec integration stack: the AuthSec onboarding request this
+  # stack belongs to. Empty for a stack launched on its own.
+  RequestId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when this stack is part of the AuthSec integration
+      stack. Leave empty when deploying this template by hand.
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be empty or the request id AuthSec provided.
+
+  RootStackId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by the AuthSec integration stack (its own stack id). Leave
+      empty when deploying this template by hand.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+$'
+    ConstraintDescription: must be empty or a CloudFormation stack id.
+
+Conditions:
+
+  HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]
 
 Resources:
 
@@ -382,6 +416,29 @@ Resources:
                   StringEquals:
                     aws:ResourceTag/ManagedBy: AuthSec
 
+              # Never a role or user an AuthSec stack created for its own
+              # plumbing (template 2026-12-18): the event stream's invoke
+              # role, the StackSet roles and the region planner's role carry
+              # authsec:managed-by=authsec. Split roles under /authsec/split/
+              # carry the same tag but are an agent's own execution role, so a
+              # grant can still be removed from them.
+              - Sid: ProtectAuthSecManagedPrincipals
+                Effect: Deny
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:AttachUserPolicy
+                  - iam:DetachRolePolicy
+                  - iam:DetachUserPolicy
+                  - iam:DeleteRolePolicy
+                  - iam:DeleteUserPolicy
+                  - iam:CreateAccessKey
+                  - iam:UpdateAccessKey
+                  - iam:DeleteAccessKey
+                NotResource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authsec/split/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/authsec:managed-by: authsec
+
               # Never anything you have tagged authsec:protected=true: roles,
               # users, secrets, user and identity pools, and buckets (where
               # the service evaluates resource tags).
@@ -413,12 +470,32 @@ Resources:
         - Key: Purpose
           Value: remediation
 
+  # Reports the remediation role to AuthSec (template 2026-12-18), so the
+  # customer pastes nothing. It creates nothing in this account: AuthSec
+  # answers SUCCESS only after it has assumed the role with the ExternalId
+  # and read the account back; FAILED rolls the stack back.
+  AuthSecRemediationRegistration:
+    Type: Custom::AuthSecRemediationRegistration
+    Condition: HasCallback
+    Properties:
+      ServiceToken: !Ref CallbackTopicArn
+      ServiceTimeout: 600
+      RoleArn: !GetAtt AuthSecRemediationRole.Arn
+      RetireDenyPolicyArn: !Ref AuthSecRetireDenyPolicy
+      ExternalId: !Ref ExternalId
+      NameSuffix: !Ref NameSuffix
+      AccountId: !Ref 'AWS::AccountId'
+      RequestId: !Ref RequestId
+      RootStackId: !Ref RootStackId
+      TemplateVersion: '2026-12-18'
+
 Outputs:
 
   RoleArn:
     Description: >-
-      Paste this back into the AuthSec console (Remediation > Setup). Not
-      secret.
+      When deploying by hand, paste this back into the AuthSec console
+      (Remediation > Setup). Not needed when the stack was launched from
+      AuthSec. Not secret.
     Value: !GetAtt AuthSecRemediationRole.Arn
 
   RetireDenyPolicyArn:
@@ -433,4 +510,4 @@ Outputs:
 
   TemplateVersion:
     Description: Identifies which remediation permission set this stack granted.
-    Value: '2026-12-01'
+    Value: '2026-12-18'

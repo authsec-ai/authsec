@@ -32,6 +32,7 @@ stream=$(version agent_runtime_embed.go AgentEventStreamTemplateVersion)
 enforcement=$(version enforcement.go EnforcementTemplateVersion)
 enforcement_v2=$(version enforcement.go EnforcementTemplateVersionV2)
 remediation=$(version remediation.go RemediationTemplateVersion)
+integration=$(version integration_template.go IntegrationTemplateVersion)
 
 # path under the bucket : file in $DIR
 pairs=(
@@ -41,6 +42,9 @@ pairs=(
 	"aws/enforcement/$enforcement/authsec-aws-enforcement-role.yaml:authsec-aws-enforcement-role.yaml"
 	"aws/enforcement/$enforcement_v2/authsec-aws-enforcement-role-v2.yaml:authsec-aws-enforcement-role-v2.yaml"
 	"aws/remediation/$remediation/authsec-aws-remediation-role.yaml:authsec-aws-remediation-role.yaml"
+	# The AuthSec integration stack (parent). Its nested stacks are the
+	# objects above, at the versions the parent's TemplateURLs name.
+	"aws/integration/$integration/authsec-aws-integration.yaml:authsec-aws-integration.yaml"
 )
 
 tmp=$(mktemp -d)

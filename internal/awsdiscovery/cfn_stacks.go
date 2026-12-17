@@ -307,18 +307,29 @@ func DescribeStackByID(ctx context.Context, cfg aws.Config, region, stackID stri
 }
 
 // isEventStreamLauncher: the connector's StackSet launcher (ConnectorId is
-// connectorID and it carries MemberTemplateUrl).
+// connectorID and it carries MemberTemplateUrl), stand-alone or the
+// integration stack's Monitoring child.
 func isEventStreamLauncher(st cfnStack, connectorID string) bool {
-	match, launcher := false, false
+	match, launcher, parent := eventStreamStackKind(st, connectorID)
+	return match && launcher && !parent
+}
+
+// eventStreamStackKind reads the parameters that tell AuthSec's stacks of a
+// connector apart: ConnectorId (match), MemberTemplateUrl (the launcher) and
+// DiscoveryExternalId (only the integration stack declares it; the core
+// track's isIntegrationParent reads the same parameter).
+func eventStreamStackKind(st cfnStack, connectorID string) (match, launcher, parent bool) {
 	for _, p := range st.Parameters {
 		switch p.Key {
 		case "ConnectorId":
 			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
 		case "MemberTemplateUrl":
 			launcher = true
+		case IntegrationParamDiscoveryExternalId:
+			parent = true
 		}
 	}
-	return match && launcher
+	return match, launcher, parent
 }
 
 // StackStateFor maps a CloudFormation StackStatus to a setup state.

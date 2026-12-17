@@ -1,0 +1,510 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  AuthSec integration - connects this AWS account to AuthSec in one launch.
+  It creates AuthSec's read-only discovery role first, and only once AuthSec
+  has verified it, the parts you chose in AuthSec: live activity monitoring
+  (EventBridge, a CloudTrail trail and a GuardDuty detector only if missing
+  and you agreed), policy enforcement and automated remediation, each as a
+  nested stack with its own least-privilege role. Every value is filled in by
+  AuthSec except EventSecret: paste the event secret AuthSec showed you (it
+  starts with aev_) when live monitoring is on.
+
+# HOW IT WORKS (AWS unified onboarding, template 2026-12-18)
+#   1. Discovery (nested stack): the read-only role AuthSecCloudDiscovery-
+#      <NameSuffix>, and a registration that reports it to AuthSec. AuthSec
+#      assumes the role with the ExternalId, reads the account back, and only
+#      then answers SUCCESS. With that role it also reads whether a CloudTrail
+#      trail logs management events and whether GuardDuty has a detector in
+#      this region, and answers with its decisions (CreateTrail,
+#      EnableGuardDutyDetector): AuthSec never inspects the account before you
+#      launch, and no administrator permission is used for it.
+#   2. Every other nested stack DependsOn Discovery, so nothing below exists,
+#      and no event can be sent, before AuthSec has verified the account.
+#   3. Monitoring (nested stack, EnableMonitoring): the event stream StackSet
+#      launcher, deployed to MonitoringRegions. A trail is created only if
+#      AuthSec found none AND CreateTrailIfMissing is 'true'; a GuardDuty
+#      detector only in THIS region, only if there is none AND
+#      ForwardGuardDuty and EnableGuardDutyIfMissing are both 'true', with
+#      every optional protection plan disabled.
+#   4. Enforcement and Remediation (nested stacks, EnableEnforcement and
+#      EnableRemediation): AuthSec's separate writer roles, each verified by
+#      AuthSec through its own registration.
+#
+# A FAILED registration rolls the whole stack back. Deleting this stack
+# deletes every nested stack; a trail bucket it created is kept (it holds
+# your logs) and stays chargeable.
+#
+# CAPABILITIES: CAPABILITY_IAM and CAPABILITY_NAMED_IAM (named roles), and
+# CAPABILITY_AUTO_EXPAND, which the CloudFormation console asks for a stack
+# with nested stacks.
+#
+# NO TAGS ON THE NESTED STACKS: CloudFormation copies a stack's tags to every
+# resource in it, and the enforcement self-test role must not carry AuthSec's
+# management tags (AuthSec's own writer roles never touch a role that does).
+
+Metadata:
+  AuthSec:
+    TemplateVersion: '2026-12-18'
+    Kind: integration
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Paste the event secret (only when live monitoring is on)
+        Parameters:
+          - EventSecret
+      - Label:
+          default: What AuthSec sets up - chosen in AuthSec, do not change
+        Parameters:
+          - EnableMonitoring
+          - MonitoringRegions
+          - CreateTrailIfMissing
+          - ForwardGuardDuty
+          - EnableGuardDutyIfMissing
+          - EnableEnforcement
+          - EnableRemediation
+          - HistoryDays
+      - Label:
+          default: Connection details - filled in by AuthSec, do not change
+        Parameters:
+          - AuthSecPrincipalArn
+          - CallbackTopicArn
+          - TemplateBaseUrl
+          - RequestId
+          - ConnectorId
+          - NameSuffix
+          - DiscoveryExternalId
+          - EnforcementExternalId
+          - EnforcementNameSuffix
+          - RemediationExternalId
+          - RemediationNameSuffix
+          - EndpointUrl
+    ParameterLabels:
+      EventSecret:
+        default: Event secret (paste it from AuthSec; starts with aev_)
+      EnableMonitoring:
+        default: Live activity monitoring
+      MonitoringRegions:
+        default: Monitored regions
+      CreateTrailIfMissing:
+        default: Create a CloudTrail trail if none exists
+      ForwardGuardDuty:
+        default: Forward GuardDuty findings
+      EnableGuardDutyIfMissing:
+        default: Turn GuardDuty on in this region if it is off
+      EnableEnforcement:
+        default: Policy enforcement
+      EnableRemediation:
+        default: Automated remediation
+      HistoryDays:
+        default: Activity history (days)
+      AuthSecPrincipalArn:
+        default: AuthSec principal
+      CallbackTopicArn:
+        default: AuthSec registration topic
+      TemplateBaseUrl:
+        default: AuthSec template location
+      RequestId:
+        default: AuthSec request
+      ConnectorId:
+        default: AuthSec connection id
+      NameSuffix:
+        default: Name suffix
+      DiscoveryExternalId:
+        default: Discovery ExternalId
+      EnforcementExternalId:
+        default: Enforcement ExternalId
+      EnforcementNameSuffix:
+        default: Enforcement name suffix
+      RemediationExternalId:
+        default: Remediation ExternalId
+      RemediationNameSuffix:
+        default: Remediation name suffix
+      EndpointUrl:
+        default: AuthSec event endpoint
+
+Parameters:
+
+  # The ONLY value the customer types. NoEcho, and never part of the launch
+  # link: Quick Create ignores NoEcho values, and AuthSec never puts a secret
+  # in a URL.
+  EventSecret:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >-
+      Paste the event secret AuthSec showed you when you chose live
+      monitoring (it starts with aev_; use the copy button in AuthSec). Leave
+      empty only when live monitoring is off. It is shown once in AuthSec; if
+      you lost it, regenerate it there first.
+    AllowedPattern: '^(aev_[A-Za-z0-9_-]{43})?$'
+    ConstraintDescription: must be the aev_ event secret AuthSec showed you, pasted whole.
+
+  EnableMonitoring:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Chosen in AuthSec. 'true' streams this account's CloudTrail events to
+      AuthSec through EventBridge (an EventBridge rule, API destination and
+      dead-letter queue per monitored region).
+
+  MonitoringRegions:
+    Type: String
+    Default: ''
+    Description: >-
+      Chosen in AuthSec. The regions monitored, comma separated (this region
+      is always included). Empty: every region enabled in this account.
+    AllowedPattern: '^$|^[a-z]{2}(-[a-z]+)+-[0-9]+(,[a-z]{2}(-[a-z]+)+-[0-9]+)*$'
+    ConstraintDescription: must be a comma separated list of AWS regions.
+
+  CreateTrailIfMissing:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Your consent, given in AuthSec. 'true' lets this stack create ONE
+      multi-region CloudTrail trail (management events only, and an S3 bucket
+      for it) when AuthSec finds no trail. An existing trail is always
+      reused; a second trail is never created.
+
+  ForwardGuardDuty:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Chosen in AuthSec. 'true' forwards GuardDuty findings of the monitored
+      regions to AuthSec.
+
+  EnableGuardDutyIfMissing:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Your consent, given in AuthSec. 'true' lets this stack create a
+      GuardDuty detector in THIS region when AuthSec finds none, with every
+      optional protection plan disabled. GuardDuty charges for it.
+
+  EnableEnforcement:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Chosen in AuthSec. 'true' creates AuthSec's enforcement role, which can
+      only manage AuthSec-owned policies under /authsec/.
+
+  EnableRemediation:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Chosen in AuthSec. 'true' creates AuthSec's remediation role, which can
+      only take access away, and only after two people in AuthSec approved.
+
+  HistoryDays:
+    Type: String
+    Default: '90'
+    AllowedValues: ['0', '1', '7', '30', '90']
+    Description: >-
+      Chosen in AuthSec: how many days of earlier activity AuthSec reads.
+      Informational here; AuthSec applies its own record of your choice.
+
+  AuthSecPrincipalArn:
+    Type: String
+    Description: >-
+      Filled in by AuthSec. The AuthSec AWS principal allowed to assume
+      AuthSec's roles, each only with its own ExternalId.
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:iam::\d{12}:(root|user\/.+|role\/.+)$'
+    ConstraintDescription: must be an IAM principal ARN.
+
+  CallbackTopicArn:
+    Type: String
+    Description: >-
+      Filled in by AuthSec. The SNS topic every part of this stack reports to,
+      so AuthSec can verify it and you paste nothing back.
+    AllowedPattern: '^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
+    ConstraintDescription: must be the SNS topic ARN AuthSec provided.
+
+  TemplateBaseUrl:
+    Type: String
+    Description: >-
+      Filled in by AuthSec. Where AuthSec publishes the nested templates (an
+      https S3 URL; each nested template is at a fixed, versioned path).
+    AllowedPattern: '^https://[A-Za-z0-9.-]*s3[A-Za-z0-9.-]*\.amazonaws\.com(/[A-Za-z0-9._~-]+)*$'
+    ConstraintDescription: must be the https S3 URL AuthSec provided, without a trailing slash.
+
+  RequestId:
+    Type: String
+    Description: Filled in by AuthSec. The AuthSec onboarding request this stack belongs to.
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be the request id AuthSec provided.
+
+  ConnectorId:
+    Type: String
+    Description: Filled in by AuthSec. The AuthSec connection this account becomes; used in names and tags only.
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be the connection id AuthSec provided.
+
+  NameSuffix:
+    Type: String
+    Description: >-
+      Filled in by AuthSec. Names the discovery role
+      (AuthSecCloudDiscovery-<suffix>) and matches this stack's name.
+    AllowedPattern: '^[a-z0-9]{8}$'
+    ConstraintDescription: must be the suffix AuthSec provided.
+
+  # Not NoEcho (as in every AuthSec template): Quick Create ignores NoEcho
+  # values, and an ExternalId is readable in the role's trust policy anyway.
+  # It guards against a confused deputy; it is not a secret.
+  DiscoveryExternalId:
+    Type: String
+    Description: Filled in by AuthSec. The ExternalId of the discovery role.
+    MinLength: 32
+    MaxLength: 1224
+    AllowedPattern: '^[\w+=,.@:\/-]+$'
+    ConstraintDescription: must be the ExternalId AuthSec provided.
+
+  EnforcementExternalId:
+    Type: String
+    Default: ''
+    Description: Filled in by AuthSec when enforcement is chosen. The ExternalId of the enforcement role (never the discovery one).
+    MaxLength: 1224
+    AllowedPattern: '^$|^[\w+=,.@:\/-]{32,}$'
+    ConstraintDescription: must be empty or the ExternalId AuthSec provided.
+
+  EnforcementNameSuffix:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when enforcement is chosen. Names the enforcement
+      role (AuthSecEnforcement-<suffix>) and its self-test role.
+    AllowedPattern: '^$|^[a-z0-9]{1,16}$'
+    ConstraintDescription: must be empty or the suffix AuthSec provided.
+
+  RemediationExternalId:
+    Type: String
+    Default: ''
+    Description: Filled in by AuthSec when remediation is chosen. The ExternalId of the remediation role (never another one).
+    MaxLength: 1224
+    AllowedPattern: '^$|^[\w+=,.@:\/-]{32,}$'
+    ConstraintDescription: must be empty or the ExternalId AuthSec provided.
+
+  RemediationNameSuffix:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when remediation is chosen. Names the remediation
+      role (AuthSecRemediation-<suffix>) and its deny-all policy.
+    AllowedPattern: '^$|^[a-z0-9]{1,16}$'
+    ConstraintDescription: must be empty or the suffix AuthSec provided.
+
+  EndpointUrl:
+    Type: String
+    Default: ''
+    Description: Filled in by AuthSec when live monitoring is chosen. AuthSec's event endpoint.
+    AllowedPattern: '^$|^https://[^\s]+/authsec/ingest/aws/events$'
+    ConstraintDescription: must be empty or the https endpoint AuthSec provided.
+
+# Checked by CloudFormation before anything is created.
+Rules:
+
+  MonitoringNeedsTheEventSecret:
+    RuleCondition: !Equals [!Ref EnableMonitoring, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref EventSecret, '']]
+        AssertDescription: >-
+          Live monitoring is on: paste the event secret AuthSec showed you
+          (starts with aev_) into EventSecret.
+      - Assert: !Not [!Equals [!Ref EndpointUrl, '']]
+        AssertDescription: Live monitoring needs EndpointUrl; launch this stack from AuthSec.
+
+  GuardDutyDetectorNeedsForwarding:
+    RuleCondition: !Equals [!Ref EnableGuardDutyIfMissing, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref ForwardGuardDuty, 'true']
+        AssertDescription: A GuardDuty detector is created only together with forwarding its findings.
+
+  EnforcementNeedsItsIds:
+    RuleCondition: !Equals [!Ref EnableEnforcement, 'true']
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref EnforcementExternalId, '']]
+          - !Not [!Equals [!Ref EnforcementNameSuffix, '']]
+        AssertDescription: Enforcement needs its ExternalId and name suffix; launch this stack from AuthSec.
+
+  RemediationNeedsItsIds:
+    RuleCondition: !Equals [!Ref EnableRemediation, 'true']
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref RemediationExternalId, '']]
+          - !Not [!Equals [!Ref RemediationNameSuffix, '']]
+        AssertDescription: Remediation needs its ExternalId and name suffix; launch this stack from AuthSec.
+
+Conditions:
+
+  MonitoringCond: !Equals [!Ref EnableMonitoring, 'true']
+  EnforcementCond: !Equals [!Ref EnableEnforcement, 'true']
+  RemediationCond: !Equals [!Ref EnableRemediation, 'true']
+  # Consent is checked here as well as by AuthSec, which already applies it
+  # to its decisions: a trail or a detector is created only when both agree.
+  TrailConsentCond: !Equals [!Ref CreateTrailIfMissing, 'true']
+  DetectorConsentCond: !And
+    - !Equals [!Ref ForwardGuardDuty, 'true']
+    - !Equals [!Ref EnableGuardDutyIfMissing, 'true']
+
+Resources:
+
+  # Always, and first. Its registration answers only after AuthSec has proven
+  # the role, and carries AuthSec's CloudTrail and GuardDuty decisions.
+  Discovery:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/2026-12-18/authsec-aws-discovery-role.yaml'
+      Parameters:
+        AuthSecPrincipalArn: !Ref AuthSecPrincipalArn
+        ExternalId: !Ref DiscoveryExternalId
+        CallbackTopicArn: !Ref CallbackTopicArn
+        RoleName: !Sub 'AuthSecCloudDiscovery-${NameSuffix}'
+        RequestId: !Ref RequestId
+        RootStackId: !Ref 'AWS::StackId'
+
+  # Live monitoring: the event stream StackSet launcher, for the monitored
+  # regions. CloudFormation Conditions cannot read an attribute, so the
+  # trail and detector decisions arrive as ready 'true'/'false' parameters
+  # that the nested stack's own Conditions read.
+  Monitoring:
+    Type: AWS::CloudFormation::Stack
+    Condition: MonitoringCond
+    # Explicit although the !GetAtt below implies it: the order is the
+    # security property (no event stream before the account is verified),
+    # so it does not rest on an attribute read inside an !If.
+    DependsOn: Discovery
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3005
+    Properties:
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-18/authsec-agent-event-stream-stackset.yaml'
+      Parameters:
+        EndpointUrl: !Ref EndpointUrl
+        EventSecret: !Ref EventSecret
+        ConnectorId: !Ref ConnectorId
+        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-18/authsec-agent-event-stream.yaml'
+        Regions: !Ref MonitoringRegions
+        CreateTrail: !If [TrailConsentCond, !GetAtt Discovery.Outputs.CreateTrail, 'false']
+        EnableGuardDutyDetector: !If [DetectorConsentCond, !GetAtt Discovery.Outputs.EnableGuardDutyDetector, 'false']
+        ForwardGuardDutyFindings: !Ref ForwardGuardDuty
+        CallbackTopicArn: !Ref CallbackTopicArn
+        RequestId: !Ref RequestId
+        RootStackId: !Ref 'AWS::StackId'
+
+  Enforcement:
+    Type: AWS::CloudFormation::Stack
+    Condition: EnforcementCond
+    DependsOn: Discovery
+    Properties:
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/enforcement/2026-12-18/authsec-aws-enforcement-role-v2.yaml'
+      Parameters:
+        AuthSecPrincipalArn: !Ref AuthSecPrincipalArn
+        ExternalId: !Ref EnforcementExternalId
+        CallbackTopicArn: !Ref CallbackTopicArn
+        NameSuffix: !Ref EnforcementNameSuffix
+        RequestId: !Ref RequestId
+        RootStackId: !Ref 'AWS::StackId'
+
+  Remediation:
+    Type: AWS::CloudFormation::Stack
+    Condition: RemediationCond
+    DependsOn: Discovery
+    Properties:
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/remediation/2026-12-18/authsec-aws-remediation-role.yaml'
+      Parameters:
+        AuthSecPrincipalArn: !Ref AuthSecPrincipalArn
+        ExternalId: !Ref RemediationExternalId
+        CallbackTopicArn: !Ref CallbackTopicArn
+        NameSuffix: !Ref RemediationNameSuffix
+        RequestId: !Ref RequestId
+        RootStackId: !Ref 'AWS::StackId'
+
+Outputs:
+
+  TemplateVersion:
+    Description: The AuthSec template version of this stack.
+    Value: '2026-12-18'
+
+  RootStackId:
+    Description: This stack's id, as AuthSec records it.
+    Value: !Ref 'AWS::StackId'
+
+  RequestId:
+    Description: The AuthSec onboarding request.
+    Value: !Ref RequestId
+
+  ConnectorId:
+    Description: The AuthSec connection this account is.
+    Value: !Ref ConnectorId
+
+  AccountId:
+    Description: The AWS account connected.
+    Value: !Ref 'AWS::AccountId'
+
+  HistoryDays:
+    Description: The activity history chosen in AuthSec (informational).
+    Value: !Ref HistoryDays
+
+  DiscoveryStackId:
+    Description: The discovery nested stack.
+    Value: !Ref Discovery
+
+  DiscoveryRoleArn:
+    Description: AuthSec's read-only discovery role. Not secret.
+    Value: !GetAtt Discovery.Outputs.RoleArn
+
+  TrailAction:
+    Description: AuthSec's CloudTrail decision (create, reuse or none).
+    Value: !GetAtt Discovery.Outputs.TrailAction
+
+  GuardDutyAction:
+    Description: AuthSec's GuardDuty decision for this region (enable, reuse, org_managed or none).
+    Value: !GetAtt Discovery.Outputs.GuardDutyAction
+
+  MonitoringStackId:
+    Condition: MonitoringCond
+    Description: The live monitoring nested stack.
+    Value: !Ref Monitoring
+
+  MonitoringStackSetId:
+    Condition: MonitoringCond
+    Description: The StackSet deploying the event stream to the monitored regions.
+    Value: !GetAtt Monitoring.Outputs.StackSetId
+
+  MonitoringRegionsDeployed:
+    Condition: MonitoringCond
+    Description: The regions the event stream is deployed to.
+    Value: !GetAtt Monitoring.Outputs.Regions
+
+  EnforcementStackId:
+    Condition: EnforcementCond
+    Description: The enforcement nested stack.
+    Value: !Ref Enforcement
+
+  EnforcementRoleArn:
+    Condition: EnforcementCond
+    Description: AuthSec's enforcement role. Not secret.
+    Value: !GetAtt Enforcement.Outputs.RoleArn
+
+  EnforcementSelfTestRoleArn:
+    Condition: EnforcementCond
+    Description: The inert role AuthSec's enforcement self-test acts on.
+    Value: !GetAtt Enforcement.Outputs.SelfTestRoleArn
+
+  RemediationStackId:
+    Condition: RemediationCond
+    Description: The remediation nested stack.
+    Value: !Ref Remediation
+
+  RemediationRoleArn:
+    Condition: RemediationCond
+    Description: AuthSec's remediation role. Not secret.
+    Value: !GetAtt Remediation.Outputs.RoleArn
