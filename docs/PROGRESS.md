@@ -14,6 +14,17 @@ Branch `feat/aws-health-test` from `secops/p2-merge`. Local only. Contract: `wt/
 - Ingest: `markConnectionTests` before and after dispatch (only for candidate events, best effort); `RecordIngest` keeps the last answer per connector (diagnostics).
 - Checks (scratch Postgres 16 at 127.0.0.1:55250, DBs `p3h_*`, dropped): `go build ./...`; `go vet` services, controllers/platform, internal/agentruntime, routes, cmd, tests/integration, tests/igagraph; unit `internal/agentruntime/...`, `controllers/platform` (the new 202 classified async), `routes`, `services -run TestIntegrationPurge|TestP1|TestGuardDuty`; integration `TestP3AWS*`, `TestP3GuardDutySampleFindingIsATest`, plus `TestP1*`, `TestC4GuardDuty*`, `TestAWSConnect*`, `TestIntegrationPurge*`, `TestAWSUnified*`, `TestAWSOwn*`; `tests/igagraph -run TestB9` (new key `aws_connection_test_connector_fkey`); bootstrap parity `BASE_REF=758f5701` passed (a == b == c == c2); ratchet 72 (baseline 72); IGA isolation passed; migration hygiene passed. No template changed (no publish step).
 - Not done: AWS rehearsal (AS-294); residuals AS-293.
+## 2026-12-17 — AWS Complete setup, purge leftovers, reconnect guard (P3 upgrade, AS-295..AS-299)
+
+Branch `feat/aws-complete-setup` from `secops/p2-merge`. Local only. Contract: `wt/CONTRACT-aws-health.md` Part U (written first). No migration.
+
+- **Complete setup** (`services/aws_complete_setup.go`, routes `GET`/`POST .../aws/connectors/:id/complete-setup`): a plan of `actions` (needed for what the integration has) and `optional` (capabilities it may add), `nothing_to_do`, `undecided`, the stacks read. Decided from P1 readiness and the stack reads; chargeable stacks need consent on POST (409 `trail_not_needed` / `detector_not_needed` when not offered). Audited (`aws_complete_setup_links`).
+- **Templates 2026-12-19**: `authsec-aws-trail.yaml` (the event stream's trail, bucket and bucket policy, same trail name so a duplicate collides) and `authsec-aws-guardduty.yaml` (one detector, every optional feature DISABLED), published at `aws/components/2026-12-19/`; `AuthSecComponent` keeps them out of `isEventStreamMember`; listed in `check-published-templates.sh`.
+- **Provenance (DECISION U-1)**: by stack read; `AuthSecGuardDutyDetector` mapped to `guardduty_detector`; component stacks and the customer's reused trails/detectors recorded in connector attrs.
+- **Purge leftovers**: parent stack, trail/detector stacks, trail bucket, created vs reused detectors.
+- **Reconnect guard**: `old_stacks_present` at the discovery callback (Onboard `BeforeWrite`), fail-safe.
+- Checks: build, vet, `go test ./internal/awsdiscovery/` (with cfn-lint 1.63.0 over every template), services/routes/controllers unit tests (only the pre-existing sqlite/cgo failures), ratchet 72, IGA isolation. No schema change (no migration, parity and B9 untouched).
+- Next: publish the two templates; P4 AWS rehearsal (AS-299).
 
 ## 2026-12-17 — AWS unified onboarding core (P2 core, AS-275..AS-284)
 

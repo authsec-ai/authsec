@@ -93,6 +93,8 @@ type cfnStack struct {
 	StackID         string         `xml:"StackId"`
 	StackName       string         `xml:"StackName"`
 	StackStatus     string         `xml:"StackStatus"`
+	RootID          string         `xml:"RootId"`
+	ParentID        string         `xml:"ParentId"`
 	CreationTime    string         `xml:"CreationTime"`
 	LastUpdatedTime string         `xml:"LastUpdatedTime"`
 	Parameters      []cfnParameter `xml:"Parameters>member"`
@@ -259,6 +261,10 @@ func isEventStreamMember(st cfnStack, connectorID string) bool {
 			match = strings.EqualFold(strings.TrimSpace(p.Value), connectorID)
 		case "MemberTemplateUrl":
 			launcher = true
+		case ComponentParam:
+			// Complete setup's trail-only / detector-only stack (P3):
+			// AuthSec's, never the event stream.
+			return false
 		}
 	}
 	return match && !launcher && !isIntegrationParent(st)

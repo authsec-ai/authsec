@@ -1104,6 +1104,12 @@ func runOnboardWithRetry(
 			oe.Detail = ge.Detail
 			return nil, oe
 		}
+		// A refusal decided by the caller's BeforeWrite (the unified flow's
+		// reconnect guard, P3): final, never retried.
+		var refused *AWSOnbError
+		if errors.As(err, &refused) {
+			return nil, refused
+		}
 		switch {
 		case errors.Is(err, ErrExternalIDNotIssued):
 			return nil, onbErr(AWSOnbCodeWrongWorkspace, "%v", err)
