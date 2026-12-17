@@ -1,0 +1,56 @@
+name: Checks on authsec-staging
+
+# Vet, migration hygiene, the IGA isolation check, the published-template check
+# and unit tests on every push to authsec-staging. pr-checks runs only on pull
+# requests, so a direct push to this branch is checked here.
+#
+# This workflow builds and deploys nothing. Jenkins builds, deploys and
+# verifies this branch from the Jenkinsfile at the repository root, inside the
+# cluster; GitHub's runners cannot reach the cluster. Do not add an image build
+# here: it would push authsec:<sha> over the image Jenkins built and verified
+# under the same tag, and production pulls that tag again on every restart.
+
+on:
+  push:
+    branches:
+      - authsec-staging
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-source:
+    name: Tests and hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Configure private module access
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
+
+      - run: go mod download
+      - run: go vet ./...
+      - name: Migration hygiene
+        run: ./scripts/ci-migration-check.sh
+      - name: IGA isolation
+        run: ./scripts/ci-iga-isolation-check.sh
+      # A template changed in code must be published before the build that
+      # links customers to it goes out (the enforcement v2 file drifted for a
+      # month). Read-only; it prints the upload command on failure.
+      - name: Published CloudFormation templates match the build
+        run: ./scripts/check-published-templates.sh
+      - name: Unit tests
+        run: go test -short ./tests/unit/ ./internal/... ./models/... ./services/... ./controllers/...

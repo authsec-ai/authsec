@@ -57,7 +57,7 @@ Tenant isolation is a **security property**, not a feature. A cross-tenant data 
 
 Sibling repos: `../mt-plugin` (the extracted DB-per-tenant service, no longer used) and `../sharedmodels` (legacy structs).
 
-⚠️ `deploy.yml` in both repos deploys to production **on push to `authsec-staging`**. Work on feature branches and never push without explicit approval.
+⚠️ A push to `authsec-staging` deploys to production: Jenkins runs the root `Jenkinsfile` (the GitHub workflow on that branch only runs checks). Work on feature branches and never push without explicit approval.
 
 ### How to run
 Verified on 2026-10-06. Details and error output are in `docs/AUDIT.md` §3.
