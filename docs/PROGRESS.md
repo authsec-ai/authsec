@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-17 — AWS integration health and Test connection (P3 health, AS-290..AS-294)
+
+Branch `feat/aws-health-test` from `secops/p2-merge`. Local only. Contract: `wt/CONTRACT-aws-health.md` Part H (written first).
+
+- **Health** `GET /authsec/discovery/aws/connectors/:id/health` (`discovery:read`, not tiered): seven components with status, reason, impact, action, action_target; `overall`, `next`, `request` (P2's stored capability state), `last_test`, diagnostics. Built only from P1's `SetupAndReadiness` (same cache and refresh limit), P2's request row and the binding views (DECISION P3H-5).
+- **Test connection** `POST/GET .../health/test[/:tid]` (migration 455 `aws_connection_test`, RLS, purge rule, B9 case): synthetic destination check + end-to-end `iam:GetAccountSummary` in session `authsec-test-<8 hex>` matched by the stream ingest (session, event name, discovery role); no worker (timeout on read, LookupEvents at most once a minute while read). DECISIONS P3H-1..4 in `services/aws_connection_check.go`.
+- **GuardDuty samples** (migration 456): stored with `sample = true`, labelled TEST, no alert/case/delivery/containment/remediation; readiness `last_finding_test`, health `test_findings_only`.
+- Ingest: `markConnectionTests` before and after dispatch (only for candidate events, best effort); `RecordIngest` keeps the last answer per connector (diagnostics).
+- Checks (scratch Postgres 16 at 127.0.0.1:55250, DBs `p3h_*`, dropped): `go build ./...`; `go vet` services, controllers/platform, internal/agentruntime, routes, cmd, tests/integration, tests/igagraph; unit `internal/agentruntime/...`, `controllers/platform` (the new 202 classified async), `routes`, `services -run TestIntegrationPurge|TestP1|TestGuardDuty`; integration `TestP3AWS*`, `TestP3GuardDutySampleFindingIsATest`, plus `TestP1*`, `TestC4GuardDuty*`, `TestAWSConnect*`, `TestIntegrationPurge*`, `TestAWSUnified*`, `TestAWSOwn*`; `tests/igagraph -run TestB9` (new key `aws_connection_test_connector_fkey`); bootstrap parity `BASE_REF=758f5701` passed (a == b == c == c2); ratchet 72 (baseline 72); IGA isolation passed; migration hygiene passed. No template changed (no publish step).
+- Not done: AWS rehearsal (AS-294); residuals AS-293.
+
 ## 2026-12-17 — AWS unified onboarding core (P2 core, AS-275..AS-284)
 
 Branch `feat/aws-unified-core` from `secops/p1-merge`. Local only. Contract: `wt/CONTRACT-aws-unified.md` (written first; templates asks T-1..T-5 answered; console addition: `error.detail.connector_id` on `account_already_connected`).
