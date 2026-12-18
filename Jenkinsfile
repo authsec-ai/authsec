@@ -1,9 +1,7 @@
 // AuthSec backend (github.com/authsec-ai/authsec): test, build, push and
-// deploy to authsec-prod-1. Place this file at the root of that repository as
-// `Jenkinsfile`.
-//
-// It does what .github/workflows/deploy.yml does, from inside the cluster
-// (that workflow cannot reach this cluster):
+// deploy to authsec-prod-1. This is the only pipeline that builds or deploys
+// the backend; .github/workflows/staging-checks.yml only runs checks (GitHub's
+// runners cannot reach this cluster).
 //   1. go vet + unit tests (cgo on), in the Dockerfile's builder stage
 //   2. build and push authsec:<full git sha>
 //   3. back up the prod database (pg_dump on the PostgreSQL volume)
@@ -19,10 +17,15 @@
 // Jenkins runs in the same cluster (namespace jenkins) with a docker:dind
 // sidecar on the amd64 node: plain `docker build`, no emulation. The agent
 // has docker, kubectl, git and curl (no jq, helm or python, so none are used).
+// Builds of other jobs (the console, open-agent-identity) run at the same time
+// on the same controller and dind daemon, so each build keeps its registry
+// login in its own DOCKER_CONFIG (see Prepare).
 //
 // Jenkins credentials:
 //   docker-creds   username + password for docker-repo-public.authnull.com
-//   k3s-config     secret file: the cluster's kubeconfig (k3s-authsec.yaml)
+//   k3s-config     secret file: a kubeconfig for the jenkins-deployer
+//                  ServiceAccount (deploy/jenkins-deployer-rbac.yaml, minted by
+//                  scripts/make-deployer-kubeconfig.sh); this file needs no more
 //   apauthnull     GitHub credentials, set on the job's SCM (not used here)
 pipeline {
     agent any
@@ -59,9 +62,18 @@ pipeline {
                     // GIT_BRANCH to origin/<branch>.
                     env.BRANCH   = (env.BRANCH_NAME ?: env.GIT_BRANCH ?: '').replaceFirst('^origin/', '')
                     env.DEPLOY   = (env.BRANCH == env.DEPLOY_BRANCH) ? 'true' : 'false'
+                    // This build's own registry login. With the shared
+                    // ~/.docker/config.json, another job's `docker logout` signed
+                    // this build out mid-push ("unauthorized") or before the
+                    // :production promote (401). Removed again in post.
+                    env.DOCKER_CONFIG = "${env.WORKSPACE}@tmp/docker-config-${env.BUILD_NUMBER}"
                     echo "Commit ${env.GIT_SHA} on '${env.BRANCH}' -> ${env.IMAGE}:${env.GIT_SHA} (deploy: ${env.DEPLOY})"
                 }
-                sh 'echo "$REGISTRY_CREDS_PSW" | docker login "$REGISTRY" -u "$REGISTRY_CREDS_USR" --password-stdin'
+                sh '''
+                    set -e
+                    (umask 077 && mkdir -p "$DOCKER_CONFIG")
+                    echo "$REGISTRY_CREDS_PSW" | docker login "$REGISTRY" -u "$REGISTRY_CREDS_USR" --password-stdin
+                '''
             }
         }
 
@@ -79,7 +91,7 @@ pipeline {
                         apk add --no-cache gcc musl-dev >/dev/null
                         export CGO_ENABLED=1
                         go vet ./...
-                        go test -short ./tests/unit/ ./internal/... ./models/...
+                        go test -short ./tests/unit/ ./internal/... ./models/... ./services/... ./controllers/...
                     '
                 '''
             }
@@ -210,7 +222,8 @@ pipeline {
             sh '''
                 docker rmi "authsec-test:$GIT_SHA" "$IMAGE:$GIT_SHA" >/dev/null 2>&1 || true
                 docker image prune -f >/dev/null || true
-                docker logout "$REGISTRY" || true
+                # This build's login only (unset if Prepare failed before it).
+                if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf "$DOCKER_CONFIG"; fi
             '''
         }
         success {
