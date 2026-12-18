@@ -111,7 +111,10 @@ func TestARGraphDecoration(t *testing.T) {
 		home.ws, ha.roleARN("SupportBotRole")).Row().Scan(&cloudRole); err != nil {
 		t.Fatalf("cloud identity: %v", err)
 	}
-	last := time.Date(2026, 11, 4, 9, 30, 0, 0, time.UTC)
+	// Inside the label's window (the last AgentRuntimeWindowDays days): a
+	// fixed date would age out and the identity would read as a possible AI
+	// workload (lab review 2026-12-11: old calls no longer label for good).
+	last := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
 	attrs, _ := json.Marshal(agentruntime.ModelCallUsage{Calls: 12, Denied: 2, LastCallAt: &last,
 		Models:        map[string]int{"anthropic.claude-3-haiku": 10, "amazon.titan-text": 2},
 		OtherServices: map[string]int{"s3.amazonaws.com": 3}})
@@ -149,7 +152,7 @@ func TestARGraphDecoration(t *testing.T) {
 			t.Fatalf("%s carries no agent_runtime: %v", ref, nodes[ref])
 		}
 		if digs(ar, "label") != "suggested_agent" || num(ar, "model_calls", "calls") != 12 || num(ar, "model_calls", "denied") != 2 ||
-			digs(ar, "model_calls", "last_call_at") != "2026-11-04T09:30:00Z" ||
+			digs(ar, "model_calls", "last_call_at") != last.Format(time.RFC3339) ||
 			digs(ar, "model_calls", "models", 0, "model") != "anthropic.claude-3-haiku" || num(ar, "model_calls", "models", 0, "calls") != 10 ||
 			len(digl(ar, "model_calls", "models")) != 2 {
 			t.Errorf("%s agent_runtime = %s, want suggested_agent with 12 calls, 2 refused, claude first", ref, contractJSON(ar))

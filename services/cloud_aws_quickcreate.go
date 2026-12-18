@@ -124,6 +124,7 @@ const (
 const (
 	AWSOnbCodeNotConfigured      = "aws_onb_not_configured"
 	AWSOnbCodeInvalidRegions     = "aws_onb_invalid_regions"
+	AWSOnbCodeInvalidHistory     = "aws_onb_invalid_history"
 	AWSOnbCodeStoreUnavailable   = "aws_onb_session_store_unavailable"
 	AWSOnbCodeTemplateMissing    = "aws_onb_template_missing"
 	AWSOnbCodeUnknownLink        = "aws_onb_unknown_link"
@@ -156,6 +157,9 @@ var awsOnbReasons = map[string]string{
 type AWSOnbError struct {
 	Code    string
 	Message string
+	// Detail is what the caller may show to act on it (the unified
+	// onboarding's account_already_connected: the workspace's own connector).
+	Detail map[string]any
 }
 
 func (e *AWSOnbError) Error() string { return e.Message }
@@ -189,14 +193,18 @@ type AWSOnboardingSession struct {
 	// CreatorUserID is the signed-in user who started the launch (CreatedBy
 	// may be a workspace-level client id). Empty for sessions started before
 	// it was recorded.
-	CreatorUserID    string   `json:"creator_user_id,omitempty"`
-	ExternalID       string   `json:"external_id"`
-	Regions          []string `json:"regions"`
-	DeploymentRegion string   `json:"deployment_region"`
-	Suffix           string   `json:"suffix"`
-	StackName        string   `json:"stack_name"`
-	RoleName         string   `json:"role_name"`
-	QuickCreateURL   string   `json:"quick_create_url"`
+	CreatorUserID string   `json:"creator_user_id,omitempty"`
+	ExternalID    string   `json:"external_id"`
+	Regions       []string `json:"regions"`
+	// HistoryDays is the past activity to import when the stack reports back
+	// (AWSOnboardInput.HistoryDays). Absent on sessions started before it
+	// was recorded: the default then.
+	HistoryDays      *int   `json:"history_days,omitempty"`
+	DeploymentRegion string `json:"deployment_region"`
+	Suffix           string `json:"suffix"`
+	StackName        string `json:"stack_name"`
+	RoleName         string `json:"role_name"`
+	QuickCreateURL   string `json:"quick_create_url"`
 
 	Status  string `json:"status"`
 	Code    string `json:"code,omitempty"`
@@ -230,6 +238,7 @@ type AWSOnboardingSessionView struct {
 	Message           string                    `json:"message,omitempty"`
 	ExternalID        string                    `json:"external_id"`
 	Regions           []string                  `json:"regions"`
+	HistoryDays       *int                      `json:"history_days,omitempty"`
 	DeploymentRegion  string                    `json:"deployment_region"`
 	StackName         string                    `json:"stack_name"`
 	RoleName          string                    `json:"role_name"`
@@ -258,7 +267,7 @@ func (s *AWSOnboardingSession) StartedBy(userID, actor string) bool {
 func (s *AWSOnboardingSession) View() AWSOnboardingSessionView {
 	return AWSOnboardingSessionView{
 		ID: s.ID, Status: s.Status, Code: s.Code, Message: s.Message,
-		ExternalID: s.ExternalID, Regions: s.Regions, DeploymentRegion: s.DeploymentRegion,
+		ExternalID: s.ExternalID, Regions: s.Regions, HistoryDays: s.HistoryDays, DeploymentRegion: s.DeploymentRegion,
 		StackName: s.StackName, RoleName: s.RoleName, QuickCreateURL: s.QuickCreateURL,
 		AccountID: s.AccountID, RoleARN: s.RoleARN, PreviousRoleARN: s.PreviousRoleARN,
 		ConnectorID: s.ConnectorID, RegionStatus: s.RegionStatus,
@@ -333,6 +342,19 @@ type AWSQuickCreateService struct {
 	// enforcement handles Custom::AuthSecEnforcementRegistration messages
 	// (T3.09). Nil: they are rejected, as any unknown resource is.
 	enforcement EnforcementCallbackHandler
+
+	// requests handles the AWS unified onboarding's registrations: a
+	// request-bound discovery registration, the event stream and the
+	// remediation registrations (aws_onboarding_callback.go). Nil: the new
+	// resource types are rejected and every discovery registration takes the
+	// session path, as before.
+	requests *AWSOnboardingRequestService
+}
+
+// WithRequests routes the unified onboarding's registrations to r.
+func (s *AWSQuickCreateService) WithRequests(r *AWSOnboardingRequestService) *AWSQuickCreateService {
+	s.requests = r
+	return s
 }
 
 // EnforcementCallbackHandler handles an enforcement registration message that
@@ -431,15 +453,21 @@ func newSuffix() (string, error) {
 func (s *AWSQuickCreateService) StartSession(
 	ctx context.Context, workspaceID uuid.UUID, actor string, regions []string, deploymentRegion string,
 ) (*AWSOnboardingSession, error) {
-	return s.StartSessionFor(ctx, workspaceID, actor, "", regions, deploymentRegion)
+	return s.StartSessionFor(ctx, workspaceID, actor, "", regions, deploymentRegion, models.AWSHistoryDaysDefault)
 }
 
 // StartSessionFor is StartSession that also records the signed-in user who
-// started it. actor can be a workspace-level client id shared by every user,
-// so the per-user id is what decides who may see the launch link again.
+// started it and the past activity to import (historyDays, one of
+// models.AWSHistoryDayChoices). actor can be a workspace-level client id
+// shared by every user, so the per-user id is what decides who may see the
+// launch link again.
 func (s *AWSQuickCreateService) StartSessionFor(
 	ctx context.Context, workspaceID uuid.UUID, actor, creatorUserID string, regions []string, deploymentRegion string,
+	historyDays int,
 ) (*AWSOnboardingSession, error) {
+	if !models.ValidAWSHistoryDays(historyDays) {
+		return nil, onbErr(AWSOnbCodeInvalidHistory, "history_days must be 0, 1, 7, 30 or 90")
+	}
 	if !s.cfg.Enabled() || s.principal == "" {
 		return nil, onbErr(AWSOnbCodeNotConfigured, "automatic AWS onboarding is not configured on this deployment")
 	}
@@ -519,7 +547,7 @@ func (s *AWSQuickCreateService) StartSessionFor(
 	topic, _ := s.cfg.TopicFor(dr)
 	sess := &AWSOnboardingSession{
 		ID: uuid.New(), WorkspaceID: workspaceID, CreatedBy: actor, CreatorUserID: creatorUserID, ExternalID: externalID,
-		Regions: regs, DeploymentRegion: dr, Suffix: suffix,
+		Regions: regs, HistoryDays: &historyDays, DeploymentRegion: dr, Suffix: suffix,
 		StackName: awsOnbStackName(suffix), RoleName: awsOnbRoleName(suffix),
 		Status: AWSOnbPending,
 	}
@@ -663,6 +691,19 @@ func (s *AWSQuickCreateService) HandleCallbackDelivery(ctx context.Context, body
 	// The enforcement stack's registration (T3.09) arrives through the same
 	// topics and queue; it is told apart by its resource type and logical id
 	// and handled by the enforcement binding service.
+	// The unified onboarding's new registrations (wt/CONTRACT-aws-unified.md
+	// §B.5, §B.7). Without the request service they are refused like any
+	// unknown resource.
+	if awsdiscovery.IsEventStreamRegistration(env.Message) || awsdiscovery.IsRemediationRegistration(env.Message) {
+		if s.requests != nil {
+			if awsdiscovery.IsEventStreamRegistration(env.Message) {
+				return s.requests.HandleEventStreamCallback(ctx, env, lastChance)
+			}
+			return s.requests.HandleRemediationCallback(ctx, env, lastChance)
+		}
+		lg.emit(CallbackReject.String(), "", "unified onboarding registration, but no request handler is configured")
+		return CallbackReject
+	}
 	if awsdiscovery.IsEnforcementRegistration(env.Message) {
 		if s.enforcement != nil {
 			return s.enforcement.HandleEnforcementCallback(ctx, env, lastChance)
@@ -701,6 +742,12 @@ func (s *AWSQuickCreateService) HandleCallbackDelivery(ctx context.Context, body
 		return CallbackReject
 	}
 
+	// A discovery registration of the unified onboarding's parent (RequestId
+	// set, or an ExternalId a request issued) is the request's.
+	if s.requests != nil && s.requests.OwnsDiscovery(ctx, req.ResourceProperties) {
+		return s.requests.HandleDiscoveryCallback(ctx, env, req, stack, target, lastChance)
+	}
+
 	deadline := env.Timestamp.Add(awsCallbackDeadline)
 	switch req.RequestType {
 	case awsdiscovery.CFNRequestDelete, awsdiscovery.CFNRequestUpdate:
@@ -719,7 +766,12 @@ func (s *AWSQuickCreateService) HandleCallbackDelivery(ctx context.Context, body
 		if physical == "" {
 			physical = "authsec-unregistered-" + shortHash(req.StackID)
 		}
-		out, _ := s.deliver(ctx, target, awsdiscovery.NewCFNResponse(req, awsdiscovery.CFNStatusSuccess, "", physical))
+		resp := awsdiscovery.NewCFNResponse(req, awsdiscovery.CFNStatusSuccess, "", physical)
+		if req.RequestType == awsdiscovery.CFNRequestUpdate {
+			// A newer discovery template's outputs read these (contract T-1).
+			resp.Data = awsdiscovery.SessionFlowData()
+		}
+		out, _ := s.deliver(ctx, target, resp)
 		lg.emit(out.String(), "", msg)
 		return out
 	}
@@ -832,7 +884,12 @@ func (s *AWSQuickCreateService) handleCreate(
 	// the presigned URL refused the answer so the console can warn that the
 	// stack is about to roll back.
 	answer := func(status, reason string) CallbackOutcome {
-		out, rejected := s.deliver(ctx, target, awsdiscovery.NewCFNResponse(req, status, reason, physical))
+		resp := awsdiscovery.NewCFNResponse(req, status, reason, physical)
+		if status == awsdiscovery.CFNStatusSuccess {
+			// A newer discovery template's outputs read these (contract T-1).
+			resp.Data = awsdiscovery.SessionFlowData()
+		}
+		out, rejected := s.deliver(ctx, target, resp)
 		// Past the attempt cap nothing is written, not even this flag: those
 		// messages are not the customer's stack.
 		if rejected && sess.Attempts <= awsCallbackMaxAttempts {
@@ -939,7 +996,7 @@ func (s *AWSQuickCreateService) handleCreate(
 	// 6-9. AssumeRole with the session's ExternalId, GetCallerIdentity, account
 	//      check, Vault write and upsert: all the existing Onboard().
 	lg.stage = "onboard"
-	connector, err := s.onboardWithRetry(ctx, sess, props.RoleArn, props.TemplateVersion, deadline)
+	connector, err := s.onboardWithRetry(ctx, sess, props.RoleArn, props.TemplateVersion, req.StackID, deadline)
 	if err != nil {
 		var oe *AWSOnbError
 		if !errors.As(err, &oe) {
@@ -999,30 +1056,60 @@ func (s *AWSQuickCreateService) handleCreate(
 // starts only if a full awsOnboardingTimeout fits before the reserve, and its
 // context ends at the reserve regardless.
 func (s *AWSQuickCreateService) onboardWithRetry(
-	ctx context.Context, sess *AWSOnboardingSession, roleARN, stackTemplateVersion string, deadline time.Time,
+	ctx context.Context, sess *AWSOnboardingSession, roleARN, stackTemplateVersion, stackID string, deadline time.Time,
+) (*models.CloudConnector, error) {
+	// The version the STACK reported is what is recorded (review P2): an old
+	// stack must look old to every gate that reads it.
+	in := AWSOnboardInput{RoleARN: roleARN, ExternalID: sess.ExternalID, Regions: sess.Regions, HistoryDays: sess.HistoryDays,
+		StackTemplateVersion: &stackTemplateVersion, StackID: stackID}
+	return runOnboardWithRetry(ctx, s.onboard, s.now, s.sleep, sess.WorkspaceID, sess.CreatedBy, in,
+		"session="+sess.ID.String()+" ref="+sess.ref(), deadline)
+}
+
+// runOnboardWithRetry is onboardWithRetry for any caller (the Quick Create
+// session and the unified onboarding request): the budgets above, the same
+// final answers.
+func runOnboardWithRetry(
+	ctx context.Context,
+	onboard func(ctx context.Context, ws uuid.UUID, in AWSOnboardInput, actor string) (*models.CloudConnector, bool, error),
+	now func() time.Time, sleep func(ctx context.Context, d time.Duration) error,
+	ws uuid.UUID, actor string, in AWSOnboardInput, logRef string, deadline time.Time,
 ) (*models.CloudConnector, error) {
 	const baseDelay = 3 * time.Second
 	answerBy := deadline.Add(-awsAnswerReserve)
 	lastStart := answerBy.Add(-awsOnboardingTimeout)
-	start := s.now()
-	// The version the STACK reported is what is recorded (review P2): an old
-	// stack must look old to every gate that reads it.
-	in := AWSOnboardInput{RoleARN: roleARN, ExternalID: sess.ExternalID, Regions: sess.Regions,
-		StackTemplateVersion: &stackTemplateVersion}
+	start := now()
 	for attempt := 1; ; attempt++ {
 		// !Before, not After: the wait below is capped at lastStart, so the loop
 		// lands exactly on it, where After is still false and the next wait
-		// would be zero — a spin.
-		if attempt > 1 && !s.now().Before(lastStart) {
+		// would be zero -- a spin.
+		if attempt > 1 && !now().Before(lastStart) {
 			return nil, onbErr(AWSOnbCodeAuthSecUnavailable, "no time left for another attempt before the deadline")
 		}
 		actx, cancel := context.WithDeadline(ctx, answerBy)
-		connector, _, err := s.onboard(actx, sess.WorkspaceID, in, sess.CreatedBy)
+		connector, _, err := onboard(actx, ws, in, actor)
 		cancel()
 		if err == nil {
 			return connector, nil
 		}
-		now := s.now()
+		t := now()
+		if ge, ok := IsLifecycleRefusal(err); ok {
+			// The account's earlier integration is being removed or purged:
+			// final, never retried, never reactivated (CONTRACT-lifecycle §4).
+			return nil, onbErr(ge.Code, "%s", ge.Message)
+		}
+		var ge *GovError
+		if errors.As(err, &ge) && ge.Code == AWSOnbCodeAccountAlreadyConnected {
+			oe := onbErr(ge.Code, "%s", ge.Message)
+			oe.Detail = ge.Detail
+			return nil, oe
+		}
+		// A refusal decided by the caller's BeforeWrite (the unified flow's
+		// reconnect guard, P3): final, never retried.
+		var refused *AWSOnbError
+		if errors.As(err, &refused) {
+			return nil, refused
+		}
 		switch {
 		case errors.Is(err, ErrExternalIDNotIssued):
 			return nil, onbErr(AWSOnbCodeWrongWorkspace, "%v", err)
@@ -1033,34 +1120,31 @@ func (s *AWSQuickCreateService) onboardWithRetry(
 			return nil, onbErr(AWSOnbCodeAccountMismatch, "%v", err)
 		case isAuthSecCredentialError(err):
 			// classify() files these under ErrNotAssumable, but they mean
-			// AuthSec's OWN credentials are bad or expired — nothing the
+			// AuthSec's OWN credentials are bad or expired -- nothing the
 			// customer's trust policy can fix.
-			if now.Sub(start) >= awsAuthSecErrorBudget {
+			if t.Sub(start) >= awsAuthSecErrorBudget {
 				return nil, onbErr(AWSOnbCodeAuthSecUnavailable, "%v", err)
 			}
 		case errors.Is(err, awsdiscovery.ErrNotAssumable):
-			if now.Sub(start) >= awsIAMPropagationBudget {
+			if t.Sub(start) >= awsIAMPropagationBudget {
 				return nil, onbErr(AWSOnbCodeAssumeDenied, "%v", err)
 			}
 		case errors.Is(err, awsdiscovery.ErrThrottled), errors.Is(err, ErrAWSProbeTimeout),
 			errors.Is(err, context.DeadlineExceeded):
 			// Heals by itself; the lastStart check above ends it in time.
 		default:
-			if now.Sub(start) >= awsAuthSecErrorBudget {
+			if t.Sub(start) >= awsAuthSecErrorBudget {
 				return nil, onbErr(AWSOnbCodeAuthSecUnavailable, "%v", err)
 			}
 		}
-		log.Printf("[aws-onb] stage=onboard outcome=retry session=%s ref=%s attempt=%d err=%v",
-			sess.ID, sess.ref(), attempt, err)
+		log.Printf("[aws-onb] stage=onboard outcome=retry %s attempt=%d err=%v", logRef, attempt, err)
 		wait := retryBackoff(baseDelay, attempt)
 		// Never sleep past the last moment an attempt may start; with nothing
-		// left, the check at the top of the loop ends it. A non-positive wait
-		// returns at once, and the loop cannot spin: the next iteration either
-		// starts a real attempt or returns.
-		if left := lastStart.Sub(now); wait > left {
+		// left, the check at the top of the loop ends it.
+		if left := lastStart.Sub(t); wait > left {
 			wait = left
 		}
-		if err := s.sleep(ctx, wait); err != nil {
+		if err := sleep(ctx, wait); err != nil {
 			return nil, onbErr(AWSOnbCodeAuthSecUnavailable, "%v", err)
 		}
 	}

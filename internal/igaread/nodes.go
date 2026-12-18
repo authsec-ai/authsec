@@ -21,6 +21,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/igagraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -55,10 +56,25 @@ func mustSupportColumn(column string) {
 // route. nodeAlias is the node table's alias; column its support column. The
 // (workspace_id, <column>) prefix of the uq_iga_os_* indexes serves it. No bind
 // variables.
+//
+// Only support from a CURRENT source counts (CurrentSourceSQL): an object
+// that only a removed, purging or purged integration supported is not a graph
+// row of the current inventory -- not listed, not counted, not in a facet, and
+// 404 on its detail routes -- while one another live integration also
+// supports stays, as that integration's (REVIEW-pr124 P1 #7).
 func SupportedSQL(nodeAlias, column string) string {
 	mustSupportColumn(column)
 	return `EXISTS (SELECT 1 FROM iga_object_support s0
-	         WHERE s0.workspace_id = ` + nodeAlias + `.workspace_id AND s0.` + column + ` = ` + nodeAlias + `.id)`
+	         WHERE s0.workspace_id = ` + nodeAlias + `.workspace_id AND s0.` + column + ` = ` + nodeAlias + `.id
+	           AND ` + CurrentSourceSQL("s0") + `)`
+}
+
+// CurrentSourceSQL is true when the row aliased alias (a support row, a claim,
+// a partition watermark: anything with a connector_id) came from a current
+// source -- no cloud connector (Kubernetes, GitHub) or a connected or
+// access-lost one. internal/readscope's current inventory, the one definition.
+func CurrentSourceSQL(alias string) string {
+	return readscope.RowSQL(readscope.CurrentInventory, alias, "connector_id")
 }
 
 // SupportLateral is the LEFT JOIN LATERAL that derives a node's D-1 state and
@@ -80,7 +96,8 @@ func SupportLateral(nodeAlias, column string) string {
 	                    ELSE 'ended' END AS state,
 	               max(s.last_confirmed_at) AS last_confirmed_at
 	          FROM iga_object_support s
-	         WHERE s.workspace_id = ` + nodeAlias + `.workspace_id AND s.` + column + ` = ` + nodeAlias + `.id) sup ON true`
+	         WHERE s.workspace_id = ` + nodeAlias + `.workspace_id AND s.` + column + ` = ` + nodeAlias + `.id
+	           AND ` + CurrentSourceSQL("s") + `) sup ON true`
 }
 
 // CountCap bounds every per-row count (D-17): {value, exact: true} at or under

@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
-	"github.com/authsec-ai/authsec/internal/lockout"
 	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	sharedmodels "github.com/authsec-ai/authsec/internal/sharedmodels"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -165,72 +166,58 @@ func (aac *AdminAuthController) AdminLogin(c *gin.Context) {
 	}
 	// ========== END ANTI-REPLAY VALIDATION ==========
 
-	// Get admin user by email - with optional workspace_domain filtering for tenant isolation
-	fmt.Printf("[AdminLogin] Searching for admin user with email: %s, workspace_domain: %s in MAIN DATABASE\n", input.Email, input.WorkspaceDomain)
-
-	var adminUser *models.AdminUser
-	var err error
-
+	// The workspace: the one the domain names (its own or a verified custom
+	// domain), else the workspace of the one eligible console account with
+	// this email (no domain: the first match, as before). The password step
+	// itself, its lockout and the eligibility rule are the shared operator
+	// sign-in (operatorauth, AS-250), the same as /uflow/login.
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+	var ws uuid.UUID
 	if input.WorkspaceDomain != "" {
-		// TENANT ISOLATION: When workspace_domain is provided, only find users belonging to that domain
-		adminUser, err = aac.adminUserRepo.GetAdminUserByEmailAndWorkspaceDomain(input.Email, input.WorkspaceDomain)
+		id, err := resolveWorkspaceIDByDomain(input.WorkspaceDomain)
+		if err != nil {
+			if config.AuditLogger != nil {
+				config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "workspace domain did not resolve")
+			}
+			monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials for this tenant", "code": "invalid_credentials",
+				"hint": "User not found. Ensure you are using the correct tenant domain."})
+			return
+		}
+		ws = id
 	} else {
-		// Global admin lookup (no tenant restriction) - for super admins
-		adminUser, err = aac.adminUserRepo.GetAdminUserByEmail(input.Email)
+		found, err := aac.adminUserRepo.GetAdminUserByEmail(input.Email)
+		if err != nil || found.WorkspaceID == nil {
+			if config.AuditLogger != nil {
+				config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "user not found in main database")
+			}
+			monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials", "code": "invalid_credentials",
+				"hint": "User not found. Ensure you are using the correct tenant domain."})
+			return
+		}
+		ws = *found.WorkspaceID
 	}
 
+	db := config.GetDatabase().DB
+	principal, _, err := operatorauth.PasswordSignIn(c.Request.Context(), db, adminPasswordGate(db), ws, input.Email, input.Password)
 	if err != nil {
-		// Audit: Failed login - user not found
-		fmt.Printf("[AdminLogin] User NOT FOUND in main database: email=%s, workspace_domain=%s, error=%v\n", input.Email, input.WorkspaceDomain, err)
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, "", "admin", "", "admin_login", clientIP, userAgent, false, "user not found in main database")
+		reason := err.Error()
+		if r, ok := operatorauth.AsRefusal(err); ok {
+			reason = r.Code
 		}
+		if config.AuditLogger != nil {
+			config.AuditLogger.LogAuthentication(requestID, ws.String(), "admin", "", "admin_login", clientIP, userAgent, false, reason)
+		}
+		monitoring.RecordAuthFailure("admin", reason, "admin")
+		respondSignInRefusal(c, err)
+		return
+	}
+
+	adminUser, err := aac.adminUserRepo.GetAdminUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), ws), input.Email)
+	if err != nil || adminUser.ID != principal.UserID {
 		monitoring.RecordAuthFailure("admin", "user_not_found", "admin")
-
-		errorMsg := "Invalid credentials"
-		if input.WorkspaceDomain != "" {
-			errorMsg = "Invalid credentials for this tenant"
-		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errorMsg, "hint": "User not found. Ensure you are using the correct tenant domain."})
-		return
-	}
-
-	// TENANT ISOLATION: Verify user's workspace_domain matches the requested workspace_domain
-	if input.WorkspaceDomain != "" && adminUser.WorkspaceDomain != "" && adminUser.WorkspaceDomain != input.WorkspaceDomain {
-		fmt.Printf("[AdminLogin] TENANT ISOLATION VIOLATION: user=%s belongs to domain=%s but tried to login to domain=%s\n",
-			adminUser.Email, adminUser.WorkspaceDomain, input.WorkspaceDomain)
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "tenant domain mismatch")
-		}
-		monitoring.RecordAuthFailure("admin", "workspace_domain_mismatch", "admin")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials for this tenant"})
-		return
-	}
-
-	// Check if admin user is active
-	if !adminUser.Active {
-		// Audit: Failed login - account disabled
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "account disabled")
-		}
-		monitoring.RecordAuthFailure("admin", "account_disabled", "admin")
-
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Account is disabled"})
-		return
-	}
-
-	// Account lockout (AS-034): counted in auth_lockouts with an atomic
-	// upsert, keyed by (workspace, email). The users.failed_login_attempts
-	// counter this replaces was never loaded by the lookup, so it never fired.
-	lockWS := uuid.Nil
-	if adminUser.WorkspaceID != nil {
-		lockWS = *adminUser.WorkspaceID
-	}
-	if lockout.Refuse(c, lockWS, lockout.AdminPassword, adminUser.Email) {
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "account locked")
-		}
-		monitoring.RecordAuthFailure("admin", "account_locked", "admin")
+		c.JSON(http.StatusUnauthorized, operatorauth.ErrInvalidCredentials.Body())
 		return
 	}
 
@@ -248,38 +235,10 @@ func (aac *AdminAuthController) AdminLogin(c *gin.Context) {
 		return
 	}
 
-	// Verify password
-	if !adminUser.CheckPassword(input.Password) {
-		if config.AuditLogger != nil {
-			config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "invalid password")
-		}
-		monitoring.RecordAuthFailure("admin", "invalid_password", "admin")
-		if lockout.RecordFailure(c, lockWS, lockout.AdminPassword, adminUser.Email) {
-			return
-		}
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-	lockout.RecordSuccess(c, lockWS, lockout.AdminPassword, adminUser.Email)
-
 	// Update last login
 	if err := aac.adminUserRepo.UpdateLastLogin(adminUser.ID); err != nil {
 		// Log error but don't fail the login
 		fmt.Printf("Failed to update last login: %v\n", err)
-	}
-
-	// Check if temporary password has expired
-	if adminUser.TemporaryPassword && adminUser.TemporaryPasswordExpiresAt != nil {
-		if time.Now().After(*adminUser.TemporaryPasswordExpiresAt) {
-			// Audit: Failed login - temporary password expired
-			if config.AuditLogger != nil {
-				config.AuditLogger.LogAuthentication(requestID, auditWorkspaceID(adminUser.WorkspaceID), "admin", adminUser.ID.String(), "admin_login", clientIP, userAgent, false, "temporary password expired")
-			}
-			monitoring.RecordAuthFailure("admin", "temporary_password_expired", "admin")
-
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Temporary password has expired. Please use forgot password to reset."})
-			return
-		}
 	}
 
 	// Determine MFA requirements
@@ -475,6 +434,10 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 
 	// Check if tenant domain already exists
 	workspaceDomain := fmt.Sprintf("%s.%s", strings.ToLower(input.WorkspaceDomain), config.AppConfig.WorkspaceDomainSuffix)
+	// A system address (api, login, the console's label...) is refused (F4).
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) {
+		return
+	}
 	db := config.GetDatabase()
 	var count int
 	// TENANT-EXEMPT: pre-auth sign-up; workspace_domain is unique across the tenant registry.
@@ -492,43 +455,24 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 	// Check if pending registration already exists
 	existingPending, err := aac.pendingRepo.GetPendingRegistration(input.Email)
 	if err == nil && existingPending != nil {
-		// Regenerate OTP for existing pending registration
-		otp, err := utils.GenerateOTP()
+		// Send the pending sign-up's code again (or a new one if it is about
+		// to expire).
+		entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 		if err != nil {
-			log.Printf("Failed to generate OTP: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-			return
-		}
-
-		// Delete existing OTPs
-		if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email); err != nil {
-			log.Printf("Warning - failed to delete old OTPs: %v", err)
-		}
-
-		// Create new OTP entry
-		otpEntry := models.OTPEntry{
-			Email:     input.Email,
-			OTP:       otp,
-			Purpose:   database.OTPPurposeWorkspaceSignup,
-			ExpiresAt: time.Now().Add(30 * time.Minute),
-			Verified:  false,
-		}
-
-		if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-			log.Printf("Failed to create OTP: %v", err)
+			log.Printf("Failed to issue OTP: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 			return
 		}
 
 		// Send OTP via email — fire-and-forget. OTP persisted, response returns now.
-		go func(addr, code string) {
-			if err := utils.SendOTPEmail(addr, code); err != nil {
+		go func(addr, code string, expiresAt time.Time) {
+			if err := utils.SendOTPEmail(addr, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 				log.Printf("WARN: Failed to send OTP email to %s: %v", addr, err)
 			}
-		}(input.Email, otp)
+		}(input.Email, entry.OTP, entry.ExpiresAt)
 
 		c.JSON(http.StatusOK, gin.H{
-			"message": "OTP regenerated and sent to your email",
+			"message": "OTP sent to your email",
 			"email":   input.Email,
 		})
 		return
@@ -569,35 +513,19 @@ func (aac *AdminAuthController) AdminRegister(c *gin.Context) {
 		return
 	}
 
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("Failed to generate OTP: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("Failed to create OTP: %v", err)
+		log.Printf("Failed to issue OTP: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
 
 	// Send OTP via email — fire-and-forget. OTP already persisted.
-	go func(addr, code string) {
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+	go func(addr, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(addr, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: Failed to send OTP email to %s: %v", addr, err)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message": "Admin registration initiated. Please check your email for OTP to complete registration.",
@@ -654,41 +582,19 @@ func (aac *AdminAuthController) AdminForgotPassword(c *gin.Context) {
 	//     return
 	// }
 
-	// ✅ Generate OTP
-	otp, err := utils.GenerateOTP()
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-		return
-	}
-
-	// ✅ Delete existing OTPs
-	if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email); err != nil {
-		log.Printf("AdminForgotPassword: failed to delete existing OTPs for %s: %v", input.Email, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-		return
-	}
-
-	// ✅ Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeAdminPasswordReset,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("AdminForgotPassword: failed to persist OTP for %s: %v", input.Email, err)
+		log.Printf("AdminForgotPassword: failed to issue OTP for %s: %v", input.Email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
 		return
 	}
 
 	// Send OTP email — fire-and-forget. OTP is persisted in DB; user can resend if needed.
-	go func(addr, code string) {
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+	go func(addr, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(addr, code, utils.AdminPasswordResetCode, expiresAt); err != nil {
 			log.Printf("WARN: AdminForgotPassword: failed to send OTP email to %s: %v", addr, err)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	log.Printf("AdminForgotPassword: OTP dispatched (async) for %s", input.Email)
 
@@ -858,6 +764,13 @@ func (aac *AdminAuthController) AdminCompleteRegistration(c *gin.Context) {
 
 	// Phase 6: tenants table dropped. Workspace creation moved below; project FKs now
 	// reference workspaces(id). We must create the workspace first so projects FK is valid.
+	// A pending registration made before a name was reserved is refused
+	// here too (F4): nothing is created.
+	if err := config.CheckWorkspaceDomain(pendingReg.WorkspaceDomain); err != nil {
+		tx.Rollback()
+		shared.RespondReservedWorkspaceName(c, err)
+		return
+	}
 	workspaceSlug := strings.SplitN(pendingReg.WorkspaceDomain, ".", 2)[0]
 	workspaceName := strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName))
 	if workspaceName == "" {
@@ -1033,6 +946,9 @@ func (aac *AdminAuthController) AdminCompleteRegistration(c *gin.Context) {
 			log.Printf("WARN: Failed to save secret to vault for workspace %s: %v", workspaceID, err)
 		}
 	}(pendingReg.WorkspaceID.String())
+
+	// The Playground (PLAYGROUND_ENABLED) is ready on first login; best effort.
+	services.EnsurePlaygroundAfterSignup(pendingReg.WorkspaceID)
 
 	log.Printf("Admin registration completed for email: %s", input.Email)
 
@@ -1233,6 +1149,9 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	if !strings.HasSuffix(workspaceDomain, config.AppConfig.WorkspaceDomainSuffix) {
 		workspaceDomain = fmt.Sprintf("%s.%s", workspaceDomain, config.AppConfig.WorkspaceDomainSuffix)
 	}
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) { // F4
+		return
+	}
 
 	// Check if admin user already exists
 	existingUser, err := aac.adminUserRepo.GetAdminUserByEmail(input.Email)
@@ -1316,30 +1235,11 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 		}
 	}
 
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	// The code to email: the live one again if a sign-up for this email is
+	// already waiting on it, else a new one.
+	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("ERROR: Failed to generate OTP: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Delete old OTPs for this email
-	if err := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, input.Email); err != nil {
-		log.Printf("WARN: Failed to delete old OTPs: %v", err)
-	}
-
-	// Create OTP entry
-	otpEntry := models.OTPEntry{
-		Email:     input.Email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("ERROR: Failed to create OTP: %v", err)
+		log.Printf("ERROR: Failed to issue OTP: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
@@ -1348,13 +1248,13 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	// OTP is already persisted in the DB so the user-facing response can return
 	// immediately. Failures are logged but don't fail the request — the user
 	// will hit "resend OTP" if email doesn't arrive.
-	go func(email, code string) {
-		if err := utils.SendOTPEmail(email, code); err != nil {
+	go func(email, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(email, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: Failed to send OTP email to %s: %v", email, err)
 		} else {
 			log.Printf("INFO: OTP email sent successfully to: %s", email)
 		}
-	}(input.Email, otp)
+	}(input.Email, entry.OTP, entry.ExpiresAt)
 
 	log.Printf("INFO: Bootstrap initiated for: %s, tenant: %s", input.Email, workspaceDomain)
 
@@ -1366,20 +1266,21 @@ func (aac *AdminAuthController) AdminBootstrap(c *gin.Context) {
 	})
 }
 
-// AdminResendOTP regenerates and emails a fresh OTP for an in-flight admin
-// signup (i.e. there's a pending_registrations row for this email). This
-// powers the "Resend code" button on the OTP verification screen.
+// AdminResendOTP emails the code of an in-flight admin signup again (i.e.
+// there's a pending_registrations row for this email): the live code, or a new
+// one when the live code is about to expire (database.OTPRepository.IssueOTP).
+// This powers the "Resend code" button on the OTP verification screen.
 //
 // Why this exists separately from AdminBootstrap:
 //   - AdminBootstrap binds required password + workspace_domain (it's the
 //     ground-truth signup path). The UI on the verify screen no longer has
 //     those — it just has the email — so reusing bootstrap there would 400.
 //   - Resend is intentionally narrower: it does NOT create/update pending
-//     state, only generates a new OTP row and emails it. Anti-abuse via the
-//     existing strict-auth rate-limit middleware in routes.
+//     state, only emails the code. Anti-abuse via the existing strict-auth
+//     rate-limit middleware in routes.
 //
 // @Summary Resend admin signup OTP
-// @Description Regenerates and emails a fresh OTP for an in-flight admin signup. Returns 404 if there's no pending registration for this email.
+// @Description Emails the code of an in-flight admin signup again (a new one only when the live code is about to expire). Returns 404 if there's no pending registration for this email.
 // @Tags Admin Authentication
 // @Accept json
 // @Produce json
@@ -1417,44 +1318,28 @@ func (aac *AdminAuthController) AdminResendOTP(c *gin.Context) {
 		return
 	}
 
-	otp, err := utils.GenerateOTP()
+	// Resend the live code, so an earlier email that arrives late still holds
+	// a working one; a new code only when the live one is about to expire.
+	entry, reused, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("ERROR: AdminResendOTP generate OTP failed: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate OTP"})
-		return
-	}
-
-	// Replace any prior OTP for this email — only the latest is valid.
-	if delErr := aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeWorkspaceSignup}, email); delErr != nil {
-		log.Printf("WARN: AdminResendOTP failed to delete old OTPs for %s: %v", email, delErr)
-	}
-
-	otpEntry := models.OTPEntry{
-		Email:     email,
-		OTP:       otp,
-		Purpose:   database.OTPPurposeWorkspaceSignup,
-		ExpiresAt: time.Now().Add(30 * time.Minute),
-		Verified:  false,
-	}
-	if err := aac.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("ERROR: AdminResendOTP failed to create OTP for %s: %v", email, err)
+		log.Printf("ERROR: AdminResendOTP failed to issue OTP for %s: %v", email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create OTP"})
 		return
 	}
 
 	// Fire-and-forget mail send — same pattern as AdminBootstrap.
-	go func(em, code string) {
-		if err := utils.SendOTPEmail(em, code); err != nil {
+	go func(em, code string, expiresAt time.Time) {
+		if err := utils.SendOTPEmail(em, code, utils.WorkspaceSignupCode, expiresAt); err != nil {
 			log.Printf("WARN: AdminResendOTP email send failed for %s: %v", em, err)
 		} else {
 			log.Printf("INFO: AdminResendOTP email sent successfully to: %s", em)
 		}
-	}(email, otp)
+	}(email, entry.OTP, entry.ExpiresAt)
 
-	log.Printf("INFO: AdminResendOTP OTP regenerated for: %s", email)
+	log.Printf("INFO: AdminResendOTP code sent for: %s (reused=%t)", email, reused)
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
-		"message": "A new OTP has been sent. Please check your email.",
+		"message": "The code has been sent again. Please check your email.",
 	})
 }
 

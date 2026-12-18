@@ -29,7 +29,15 @@ const (
 	// names a model provider (env var names, layers, readable model-key
 	// secrets). The weakest label: agent > suggested_agent > ai_workload >
 	// possible_ai_workload > "". Never suggested as an agent from names.
+	// Also the label of an identity whose model calls are outside the time
+	// window, or look like a person's (console sign-in, a human role used
+	// from outside AWS only): the label's reasons say which.
 	LabelPossibleAIWorkload = "possible_ai_workload"
+	// LabelNotAIWorkload: an analyst said the identity is not an AI workload
+	// (agent_label_override). Shown by the AI-workloads list so the decision
+	// can be seen and undone; to every other reader the identity has no AI
+	// label ("").
+	LabelNotAIWorkload = "not_ai_workload"
 )
 
 // Event is one CloudTrail record, normalised. Produced by the LookupEvents
@@ -88,6 +96,9 @@ type Event struct {
 	WebIDProvider string
 	// VPCEndpointID is vpcEndpointId: the call came through a VPC endpoint.
 	VPCEndpointID string
+	// FromConsole is userIdentity.sessionCredentialFromConsole: the call was
+	// signed with the credentials of an AWS console sign-in (a person).
+	FromConsole bool
 
 	ErrorCode    string
 	ErrorMessage string
@@ -118,10 +129,26 @@ const (
 	FactRoleName  = "role_name"  // iam role name in IAM write calls
 	FactUserName  = "user_name"  // iam userName in CreateAccessKey etc.
 	FactPolicyARN = "policy_arn" // iam Attach*Policy policyArn
-	FactTrailName = "trail_name" // cloudtrail name
-	FactKeyID     = "key_id"     // kms keyId
-	FactFunction  = "function"   // lambda functionName
-	FactBucket    = "bucket"     // s3 bucketName
+	// FactPolicyName is iam Put*Policy's inline policyName. Detection only
+	// (D3's own-setup check); not part of the evidence record.
+	FactPolicyName = "policy_name"
+	// FactTrustPrincipals are the principals a CreateRole or
+	// UpdateAssumeRolePolicy trust document allows (TrustPrincipals),
+	// comma-joined; FactPolicyActions the actions an inline policy
+	// (Put*Policy) allows (PolicyActions), comma-joined. Detection only
+	// (AuthSec's own-provisioning check, AS-260); never part of the evidence
+	// record, and not cut at the record's 512 characters.
+	FactTrustPrincipals = "trust_principals"
+	FactPolicyActions   = "policy_actions"
+	FactTrailName       = "trail_name" // cloudtrail name
+	// FactLoggingEffect is what a CloudTrail configuration call's request
+	// does to logging (LoggingEffect*), set for UpdateTrail,
+	// PutEventSelectors and PutAdvancedEventSelectors when the request could
+	// be read; absent otherwise (D4 then keeps its severity).
+	FactLoggingEffect = "logging_effect"
+	FactKeyID         = "key_id"   // kms keyId
+	FactFunction      = "function" // lambda functionName
+	FactBucket        = "bucket"   // s3 bucketName
 	// FactWithDecryption is ssm's requestParameters.withDecryption, stored
 	// as "true" or "false"; absent when the record does not state it.
 	FactWithDecryption = "with_decryption"
@@ -272,6 +299,12 @@ type ModelCallUsage struct {
 	// same windows (event source -> successful calls): the "acted on other
 	// resources" evidence of a suggested agent (§5.3).
 	OtherServices map[string]int `json:"other_services"`
+	// Human signals among the model calls counted above (succeeded or
+	// refused): Interactive were signed with a console sign-in's credentials
+	// (Event.FromConsole); OffAWS came from an address outside AWS (a laptop,
+	// an office network). A workload in AWS makes neither.
+	Interactive int `json:"interactive,omitempty"`
+	OffAWS      int `json:"off_aws,omitempty"`
 
 	// Live evidence (the "agent_runtime_live" sink): model calls seen on the
 	// event stream (or a poll's dispatch) AFTER the scan's exact coverage of
@@ -289,6 +322,10 @@ type ModelCallUsage struct {
 	// LiveRegions is each region's latest live call: the counters are
 	// cleared only once the scan covers every one of them.
 	LiveRegions map[string]time.Time `json:"live_regions,omitempty"`
+	// LiveInteractive / LiveOffAWS: the human signals among the live calls
+	// (cleared with them).
+	LiveInteractive int `json:"live_interactive,omitempty"`
+	LiveOffAWS      int `json:"live_off_aws,omitempty"`
 }
 
 // Usage keys in cloud_usage.
@@ -309,6 +346,12 @@ type Subject struct {
 	// SharedRole: more than one workload runs as the identity.
 	SharedRole bool
 	Name       string // display name for alerts
+	// DormantAI: no AI label, because every model call on record is older
+	// than the label's window, but the identity was an AI workload on
+	// evidence (and no analyst said otherwise). The AI-only detections still
+	// run for it: a dormant AI identity calling a model again is what they
+	// are for, and a call they miss is learned into the baseline for good.
+	DormantAI bool
 }
 
 // SubjectResolver resolves an event's attribution to a Subject. Implemented

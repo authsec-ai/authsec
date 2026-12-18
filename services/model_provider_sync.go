@@ -483,7 +483,8 @@ func attributeKey(keyName, projectName string, names []attributionName) []ModelP
 func loadAttributionNames(tx *gorm.DB, ws uuid.UUID) ([]attributionName, error) {
 	var conns []arConnector
 	if err := tx.Table("cloud_connector").Select("id, scope_id, attrs").
-		Where("workspace_id = ? AND provider = ?", ws, models.CloudProviderAWS).Scan(&conns).Error; err != nil {
+		Where("workspace_id = ? AND provider = ? AND status <> ?", ws, models.CloudProviderAWS, models.CloudConnectorRevoked).
+		Scan(&conns).Error; err != nil {
 		return nil, fmt.Errorf("read connectors: %w", err)
 	}
 	var out []attributionName

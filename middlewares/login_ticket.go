@@ -11,9 +11,11 @@ import (
 
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	"github.com/authsec-ai/authsec/internal/sessiontoken"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 // LoginSubject is who a request on the MFA surface is allowed to act for.
@@ -24,6 +26,8 @@ type LoginSubject struct {
 	// Ticket is the raw login ticket when the subject came from one; empty for
 	// a Bearer session.
 	Ticket string
+	// Realm is the ticket's realm (empty for a Bearer session).
+	Realm string
 }
 
 const loginSubjectKey = "login_subject"
@@ -63,6 +67,15 @@ func RequireLoginSubject(realm string, markMFA bool) gin.HandlerFunc {
 				"error": "request does not match the signed-in user (" + field + ")",
 			})
 			return
+		}
+
+		// A console sign-in stays bound to an eligible operator through every
+		// MFA step: suspending or removing the person between the password and
+		// the second factor stops the sign-in here (AS-250).
+		if subject.Ticket != "" && subject.Realm == logintickets.RealmAdmin {
+			if !operatorStillEligible(c, subject) {
+				return
+			}
 		}
 
 		c.Set(loginSubjectKey, subject)
@@ -139,6 +152,7 @@ func resolveLoginSubject(c *gin.Context, realm string) (*LoginSubject, error) {
 		UserID:      t.UserID.String(),
 		Email:       t.Email,
 		Ticket:      value,
+		Realm:       t.Realm,
 	}, nil
 }
 
@@ -215,4 +229,30 @@ func peekBody(c *gin.Context) ([]byte, error) {
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Set("_login_peeked_body", body)
 	return body, nil
+}
+
+// operatorStillEligible re-checks a console ticket's subject with the shared
+// eligibility rule and answers the refusal itself.
+func operatorStillEligible(c *gin.Context, s *LoginSubject) bool {
+	ws, err1 := uuid.Parse(s.WorkspaceID)
+	uid, err2 := uuid.Parse(s.UserID)
+	if err1 != nil || err2 != nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid login ticket"})
+		return false
+	}
+	conn := config.GetDatabase()
+	if conn == nil || conn.DB == nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return false
+	}
+	if _, err := operatorauth.Check(c.Request.Context(), conn.DB, ws, uid); err != nil {
+		if r, ok := operatorauth.AsRefusal(err); ok {
+			c.AbortWithStatusJSON(r.Status, r.Body())
+			return false
+		}
+		log.Printf("login ticket: eligibility check failed: %v", err)
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "sign-in check failed"})
+		return false
+	}
+	return true
 }

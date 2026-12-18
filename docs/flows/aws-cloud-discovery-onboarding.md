@@ -412,6 +412,12 @@ identical either way.
 non-reached surface is a floor — how many we read before being stopped — not a
 total.
 
+## AuthSec's own event-stream resources (provenance, AS-260..AS-264)
+
+What AuthSec's own event-stream stacks create in the account (the invoke role, the StackSet roles, the region planner, the trail, the connection) is recorded in `aws_managed_resource` from CloudFormation itself: `DescribeStacks` finds the connector's stacks by their `ConnectorId` parameter and `DescribeStackResources` lists their resources. It is refreshed after each scan and, at most once per connector every five minutes, when an alert would fire on something named like AuthSec's setup that is not recorded yet. Detection then stays quiet on exactly AuthSec's own setup calls (`services/aws_own_provisioning.go`); anything else on the same resources alerts as before.
+
+**Incidents raised before provenance existed** (for example UberX's D3 on the invoke role and its D1 on the connection secret) are listed, read only, by `services.ListAWSOwnSetupAlertsForReview(ctx, db, workspace, connector)`: the connector's D1, D3 and D4 alerts whose stored evidence names a recorded AuthSec resource (a role by name or as a passed role, the trail, or EventBridge's API destinations role reading a secret). A person checks each one and resolves it with the outcome `benign`. Nothing rewrites or deletes an alert or its evidence. The list is empty until the connector's provenance has been recorded (its next scan).
+
 ## How this is tested
 
 | What | Where | Needs |

@@ -615,6 +615,13 @@ func (m *discoveryManager) ReconcileManifest(workspaceID uuid.UUID, in ManifestI
 	if !containsString(models.ValidDiscoverySourceKinds(), in.Source) {
 		return nil, fmt.Errorf("unknown discovery source %q", in.Source)
 	}
+	if in.Source == models.DiscoverySourceK8sNode {
+		// A node sees only its own processes: absence from one node's report
+		// says nothing about the others, and MarkAbsent scopes by cluster and
+		// namespace, not by node.
+		return nil, errors.New("k8s_node sources send no manifests: a node sees only its own " +
+			"processes, so its report cannot prove an agent absent")
+	}
 	if strings.TrimSpace(in.ClusterName) == "" {
 		// Absence is only meaningful within one cluster. Without a cluster name the
 		// diff would span every cluster in the workspace and retire agents in
@@ -833,8 +840,12 @@ func (m *discoveryManager) ReportSighting(workspaceID uuid.UUID, reportedBy stri
 	}
 
 	if in.DiscoverySourceID != nil {
-		if _, err := m.repo.GetSource(workspaceID, *in.DiscoverySourceID); err != nil {
+		src, err := m.repo.GetSource(workspaceID, *in.DiscoverySourceID)
+		if err != nil {
 			return nil, false, fmt.Errorf("unknown discovery_source_id for this workspace: %w", err)
+		}
+		if err := checkNodeSourceKind(src.Kind, in.Source); err != nil {
+			return nil, false, err
 		}
 	}
 
@@ -1228,4 +1239,18 @@ func marshalDiscoveryConfig(m map[string]interface{}) (json.RawMessage, error) {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	return b, nil
+}
+
+// checkNodeSourceKind keeps the node-process channel apart from every other:
+// a k8s_node sighting belongs to a k8s_node connector, and a k8s_node
+// connector reports only k8s_node sightings. Otherwise a node report sent
+// under the webhook connector's credential would be attributed to (and could
+// be enforced through) the webhook's connector. Other kinds keep today's
+// behaviour: the connector must only be in the workspace.
+func checkNodeSourceKind(sourceKind, sightingSource string) error {
+	if (sourceKind == models.DiscoverySourceK8sNode || sightingSource == models.DiscoverySourceK8sNode) &&
+		sourceKind != sightingSource {
+		return fmt.Errorf("a %s sighting cannot be reported under a %s connector", sightingSource, sourceKind)
+	}
+	return nil
 }

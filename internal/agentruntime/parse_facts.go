@@ -2,7 +2,6 @@ package agentruntime
 
 import (
 	"encoding/json"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -108,6 +107,14 @@ var sharingCalls = map[string]map[string]bool{
 	"backup.amazonaws.com":         {"PutBackupVaultAccessPolicy": true},
 }
 
+// EC2PassRoleCalls are the EC2 calls that attach an instance profile to an
+// instance -- at launch, or to a running instance -- and so use iam:PassRole
+// on the profile's role.
+var EC2PassRoleCalls = map[string]bool{
+	"RunInstances": true, "RequestSpotInstances": true,
+	"AssociateIamInstanceProfile": true, "ReplaceIamInstanceProfileAssociation": true,
+}
+
 // IsSharingCall reports whether e is a call that can share a resource with
 // another account (sharingCalls).
 func IsSharingCall(e Event) bool { return sharingCalls[e.EventSource][e.EventName] }
@@ -133,6 +140,10 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		if v := str("name"); v != "" {
 			setFact(e, FactTrailName, v)
 		}
+		if v := str("trailName"); v != "" && e.RequestFacts[FactTrailName] == "" {
+			setFact(e, FactTrailName, v)
+		}
+		setFact(e, FactLoggingEffect, LoggingChangeEffect(name, req))
 	case "secretsmanager.amazonaws.com":
 		if v := joinCapped(rawStrings(req["secretIdList"]), nil); v != "" && e.RequestFacts[FactSecretID] == "" {
 			setFact(e, FactSecretID, v)
@@ -208,6 +219,17 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		if name == "CreateAccessKey" {
 			setFact(e, FactIssuedKeyID, nestedString(resp, "accessKey", "accessKeyId"))
 		}
+		// Detection only (AS-260): what a role's trust and an inline policy
+		// say, so AuthSec's own provisioning can be told from a lookalike.
+		if name == "CreateRole" || name == "UpdateAssumeRolePolicy" {
+			setLongFact(e, FactTrustPrincipals, strings.Join(TrustPrincipals(req["assumeRolePolicyDocument"]), ","))
+			if name == "UpdateAssumeRolePolicy" && e.RequestFacts[FactTrustPrincipals] == "" {
+				setLongFact(e, FactTrustPrincipals, strings.Join(TrustPrincipals(req["policyDocument"]), ","))
+			}
+		}
+		if name == "PutRolePolicy" || name == "PutUserPolicy" || name == "PutGroupPolicy" {
+			setLongFact(e, FactPolicyActions, strings.Join(PolicyActions(req["policyDocument"]), ","))
+		}
 	case "lambda.amazonaws.com":
 		if r := str("role"); r != "" {
 			setFact(e, FactPassedRole, r)
@@ -222,7 +244,22 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 			setFact(e, FactLambdaChange, strings.Join(changed, ","))
 		}
 	case "ec2.amazonaws.com":
-		if v, ok := req["iamInstanceProfile"]; ok {
+		// The EC2 calls that hand an instance profile, so its role, to an
+		// instance (iam:PassRole use; SecOps N2). The record keeps the
+		// profile; detection resolves it to its role(s) from the inventory.
+		if !EC2PassRoleCalls[name] {
+			break
+		}
+		v, ok := req["iamInstanceProfile"]
+		if !ok && name == "RequestSpotInstances" {
+			var spec struct {
+				P json.RawMessage `json:"iamInstanceProfile"`
+			}
+			if json.Unmarshal(req["launchSpecification"], &spec) == nil && len(spec.P) > 0 {
+				v, ok = spec.P, true
+			}
+		}
+		if ok {
 			var p struct {
 				ARN  string `json:"arn"`
 				Name string `json:"name"`
@@ -286,43 +323,4 @@ var logSearchCalls = map[string]bool{
 // IsLogSearch reports whether e searches or reads CloudWatch Logs events.
 func IsLogSearch(e Event) bool {
 	return e.EventSource == "logs.amazonaws.com" && logSearchCalls[e.EventName]
-}
-
-var (
-	queryCredential = []string{"akia", "asia", "aws_secret", "secret_access", "secretaccess", "access_key", "accesskey",
-		"api_key", "apikey", "api-key", "token", "bearer", "authorization", "private key", "private_key", "-----begin",
-		"credential", "secret", "sk-", "ghp_", "xox", "ssh-rsa", "client_secret"}
-	queryPassword  = []string{"password", "passwd", "pwd", "passphrase", "pass="}
-	queryFinancial = []string{"credit", "card", "iban", "swift", "ssn", "social security", "cvv", "routing", "account_number",
-		"accountnumber", "account number", "bank", "payment", "visa", "mastercard", "amex"}
-	queryCardNumber = regexp.MustCompile(`\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}|\\d\{1[3-9]\}|\[0-9\]\{1[3-9]\}`)
-)
-
-// ClassifyLogQuery is the class of a log search pattern or query
-// (credential_like, password_like, financial_like, other). The pattern itself
-// is never kept: a search string can itself be a credential.
-func ClassifyLogQuery(q string) string {
-	l := strings.ToLower(q)
-	if strings.TrimSpace(l) == "" {
-		return QueryClassOther
-	}
-	for _, t := range queryCredential {
-		if strings.Contains(l, t) {
-			return QueryClassCredential
-		}
-	}
-	for _, t := range queryPassword {
-		if strings.Contains(l, t) {
-			return QueryClassPassword
-		}
-	}
-	for _, t := range queryFinancial {
-		if strings.Contains(l, t) {
-			return QueryClassFinancial
-		}
-	}
-	if queryCardNumber.MatchString(q) {
-		return QueryClassFinancial
-	}
-	return QueryClassOther
 }

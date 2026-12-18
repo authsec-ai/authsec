@@ -134,6 +134,12 @@ type AuditActor struct {
 // writeAudit writes the audit_events row of a change in tx (the change's own
 // transaction: the change and its audit record commit together).
 func writeAudit(tx *gorm.DB, ws uuid.UUID, a AuditActor, action, resource, resourceID string, status int, oldV, newV any) error {
+	_, err := writeAuditEvent(tx, ws, a, action, resource, resourceID, status, oldV, newV)
+	return err
+}
+
+// writeAuditEvent is writeAudit returning the row's id (audit_events.id).
+func writeAuditEvent(tx *gorm.DB, ws uuid.UUID, a AuditActor, action, resource, resourceID string, status int, oldV, newV any) (uint, error) {
 	ev := &monitoring.AuditEvent{RequestID: a.RequestID, WorkspaceID: ws.String(), ActorRealm: auditRealmAdmin,
 		UserID: a.UserID.String(), Action: action, Resource: resource, ResourceID: resourceID,
 		Method: a.Method, Path: a.Path, ClientIP: a.ClientIP, UserAgent: a.UserAgent, StatusCode: status}
@@ -152,7 +158,8 @@ func writeAudit(tx *gorm.DB, ws uuid.UUID, a AuditActor, action, resource, resou
 			ev.NewValues = &s
 		}
 	}
-	return monitoring.WriteAuditTx(tx, ev)
+	err := monitoring.WriteAuditTx(tx, ev)
+	return ev.ID, err
 }
 
 /* -------------------------------- retention -------------------------------- */

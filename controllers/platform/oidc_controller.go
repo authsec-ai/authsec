@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/internal/logintickets"
 	"github.com/authsec-ai/authsec/database"
 	sharedmodels "github.com/authsec-ai/authsec/internal/sharedmodels"
@@ -193,6 +194,10 @@ func (oc *OIDCController) Initiate(c *gin.Context) {
 			workspaceID = &existingTenant.WorkspaceID
 			log.Printf("OIDC: Tenant '%s' found (workspace_id=%s), initiating LOGIN flow", input.WorkspaceDomain, existingTenant.WorkspaceID)
 		} else {
+			// A new workspace may not take a system address (F4).
+			if shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) {
+				return
+			}
 			// Tenant doesn't exist → REGISTER flow (create new tenant)
 			action = "register"
 			workspaceID = nil
@@ -396,6 +401,9 @@ func (oc *OIDCController) InitiateRegistration(c *gin.Context) {
 	// Validate tenant domain format
 	if !isValidWorkspaceDomain(input.WorkspaceDomain) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid tenant domain format. Use only lowercase letters, numbers, and hyphens."})
+		return
+	}
+	if shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) { // F4
 		return
 	}
 
@@ -967,6 +975,9 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 
 	// Create the workspace identity row (single master DB — no per-tenant database).
 	fullDomain := fmt.Sprintf("%s.%s", state.WorkspaceDomain, config.AppConfig.WorkspaceDomainSuffix)
+	if shared.RefuseReservedWorkspaceDomain(c, fullDomain) { // F4 (a state minted before the name was reserved)
+		return
+	}
 	username := userInfo.Email
 	providerID := userInfo.Sub
 	tenant := &models.Tenant{
@@ -1018,6 +1029,7 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, userInfo.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.
@@ -1114,6 +1126,9 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid tenant domain format. Use only lowercase letters, numbers, and hyphens."})
 		return
 	}
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) { // F4
+		return
+	}
 
 	// Check if tenant domain already exists
 	existingTenant, err := oc.workspaceRepo.GetWorkspaceByDomain(workspaceDomain)
@@ -1200,6 +1215,7 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, input.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.

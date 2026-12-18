@@ -163,6 +163,9 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		"capabilities":   scopes,
 		"agent_evidence": services.AgentEvidenceCapabilities(ctl.db()),
 		"remediation":    services.RemediationCapabilities(ctl.db()),
+		// SecOps F1: the access-key workflows (planned rotation and
+		// compromise recovery, migration 310).
+		"leaked_keys": services.LeakedKeyCapabilities(ctl.db()),
 		// Exposures (track c6, migrations 265-267).
 		"exposures":        services.ExposureCapabilities(ctl.db()),
 		"graph_projection": mode,
@@ -193,6 +196,10 @@ func (ctl *IGAGraphReadController) GetCapabilities(c *gin.Context) {
 		// findings and backfill progress (170, 250, 251), and whether the
 		// event stream's Quick Create links can be built here.
 		"aws_connect": services.AWSConnectCapabilities(ctl.db()),
+		// AWS unified onboarding (P2): available once migrations 450/452 verify
+		// and automatic onboarding is configured; no feature switch.
+		"aws_unified_onboarding": services.AWSUnifiedOnboardingCapabilities(),
+		"aws_health":             services.AWSHealthCapabilities(ctl.db()),
 		// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 		"agent_inventory": services.AgentInventoryCapabilities(ctl.db()),
 		// SecOps A2: the unified coverage read (GET /coverage/sources) and

@@ -45,8 +45,8 @@ func ValidateSubdomainOrigin(origin string) bool {
 	// Check if it's a valid authsec.dev domain (app or staging)
 	host := u.Host
 
-	// Define allowed base domains
-	allowedDomains := []string{"app.authsec.dev", "stage.authsec.dev", "dev.authsec.dev", "app.authsec.ai", "stage.authsec.ai", "dev.authsec.ai"}
+	// The hosted base domains (one table, passkey_domains.go).
+	allowedDomains := append([]string(nil), HostedPasskeyDomains...)
 
 	// Include the deployment's own base domain (WORKSPACE_DOMAIN_SUFFIX, e.g.
 	// "app.authsec.ai") so its tenant subdomains pass WebAuthn origin
@@ -139,37 +139,10 @@ func SetupWebAuthn(rpName, rpID, origin string) *webauthn.WebAuthn {
 
 	log.Printf("SetupWebAuthn: rpName=%s, rpID=%s, origin=%s", rpName, rpID, origin)
 
-	// Parse origin to extract domain for RP ID matching
-	originURL, err := url.Parse(origin)
-	if err != nil {
-		log.Printf("SetupWebAuthn: Failed to parse origin %s: %v", origin, err)
-	} else {
-		originHost := strings.ToLower(originURL.Host)
-		// Strip port if present
-		if idx := strings.Index(originHost, ":"); idx != -1 {
-			originHost = originHost[:idx]
-		}
-		log.Printf("SetupWebAuthn: origin host=%s", originHost)
-
-		// If origin contains app.authsec.dev, stage.authsec.dev, or dev.authsec.dev, adjust RP ID to match
-		if strings.Contains(originHost, "app.authsec.dev") {
-			rpID = "app.authsec.dev"
-			log.Printf("SetupWebAuthn: Updated rpID to %s to match origin domain", rpID)
-		} else if strings.Contains(originHost, "stage.authsec.dev") {
-			rpID = "stage.authsec.dev"
-			log.Printf("SetupWebAuthn: Updated rpID to %s to match origin domain", rpID)
-		} else if strings.Contains(originHost, "dev.authsec.dev") {
-			rpID = "dev.authsec.dev"
-			log.Printf("SetupWebAuthn: Updated rpID to %s to match origin domain", rpID)
-		} else if strings.Contains(originHost, "app.authsec.ai") {
-			rpID = "app.authsec.ai"
-			log.Printf("SetupWebAuthn: Updated rpID to %s to match origin domain", rpID)
-		} else {
-			// For custom domains, use the origin host as the rpID
-			rpID = originHost
-			log.Printf("SetupWebAuthn: Using custom domain as rpID: %s", rpID)
-		}
-	}
+	// The RP ID follows the origin's host (DeriveRPID, passkey_domains.go):
+	// a hosted base domain, else the host itself. Unchanged by F4: existing
+	// passkeys are bound to these RP IDs.
+	rpID = DeriveRPID(rpID, origin)
 
 	// Build origins list - the dynamic validation will create per-request instances
 	rpOrigins := []string{
@@ -178,7 +151,11 @@ func SetupWebAuthn(rpName, rpID, origin string) *webauthn.WebAuthn {
 	}
 
 	log.Printf("SetupWebAuthn: Final config - rpID=%s, rpOrigins=%v", rpID, rpOrigins)
+	return buildWebAuthn(rpName, rpID, rpOrigins)
+}
 
+// buildWebAuthn is the WebAuthn instance for one RP ID and its origins.
+func buildWebAuthn(rpName, rpID string, rpOrigins []string) *webauthn.WebAuthn {
 	cfg := &webauthn.Config{
 		RPDisplayName:         rpName,                       // Friendly name
 		RPID:                  rpID,                         // e.g. "app.authsec.dev"

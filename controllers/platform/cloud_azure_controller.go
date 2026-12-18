@@ -119,7 +119,7 @@ func (ctl *CloudAzureController) OAuthCallback(c *gin.Context) {
 	// "" for the configured UI origin.
 	redirectTo := func(origin string, query url.Values) string {
 		if config.AppConfig != nil {
-			if u := config.AppConfig.BuildUIRouteURLAt(origin, "/discovery/cloud/azure/oauth/callback", query); u != "" {
+			if u := config.AppConfig.BuildReturnURL(origin, "/discovery/cloud/azure/oauth/callback", query); u != "" {
 				return u
 			}
 		}

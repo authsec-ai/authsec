@@ -20,14 +20,17 @@ var authorizationErrorCodes = map[string]bool{
 }
 
 type rawIdentity struct {
-	Type           string `json:"type"`
-	ARN            string `json:"arn"`
-	PrincipalID    string `json:"principalId"`
-	UserName       string `json:"userName"`
-	InvokedBy      string `json:"invokedBy"`
-	AccessKeyID    string `json:"accessKeyId"`
-	AccountID      string `json:"accountId"`
-	SessionContext *struct {
+	Type        string `json:"type"`
+	ARN         string `json:"arn"`
+	PrincipalID string `json:"principalId"`
+	UserName    string `json:"userName"`
+	InvokedBy   string `json:"invokedBy"`
+	AccessKeyID string `json:"accessKeyId"`
+	AccountID   string `json:"accountId"`
+	// SessionCredentialFromConsole is "true" when the call was signed with a
+	// console sign-in's credentials (a person in the AWS console).
+	SessionCredentialFromConsole string `json:"sessionCredentialFromConsole"`
+	SessionContext               *struct {
 		SourceIdentity      string `json:"sourceIdentity"`
 		EC2RoleDelivery     string `json:"ec2RoleDelivery"`
 		WebIDFederationData *struct {
@@ -82,6 +85,7 @@ var requestFactKeys = map[string]string{
 	"roleName":     FactRoleName,
 	"userName":     FactUserName,
 	"policyArn":    FactPolicyARN,
+	"policyName":   FactPolicyName,
 	"trailName":    FactTrailName,
 	"keyId":        FactKeyID,
 	"functionName": FactFunction,
@@ -115,6 +119,7 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		e.PrincipalType, e.PrincipalARN, e.PrincipalID = id.Type, id.ARN, id.PrincipalID
 		e.UserName, e.InvokedBy, e.AccessKeyID = id.UserName, id.InvokedBy, id.AccessKeyID
 		e.PrincipalAccountID = id.AccountID
+		e.FromConsole = strings.EqualFold(strings.TrimSpace(id.SessionCredentialFromConsole), "true")
 		if id.SessionContext != nil {
 			e.SourceIdentity = id.SessionContext.SourceIdentity
 			e.EC2RoleDelivery = id.SessionContext.EC2RoleDelivery

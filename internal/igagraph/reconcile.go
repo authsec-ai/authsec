@@ -381,7 +381,21 @@ func (rc *Reconciler) retireUnsupported(tx *gorm.DB, snap *Snapshot, events *Eve
 		}
 		retiredBy[class] = ids
 	}
+	return cascadeRetired(tx, ws, retiredBy, now)
+}
 
+// cascadeRetired ends what depends on the objects just retired (by class), in
+// the caller's transaction, with the table in retireUnsupported's comment:
+// an identity's relationships, assignments and grants, a workload's
+// execution edges, a policy's assignments and their grants, a statement's
+// grants and live revision; and a person's association with a retired
+// identity or workload is suspended, a derived one re-derived. Shared by the
+// reconciler and RetireConnector (an integration removed).
+func cascadeRetired(tx *gorm.DB, ws uuid.UUID, retiredBy map[string][]uuid.UUID, now time.Time) error {
+	ctx, q, err := txTenant(tx, ws)
+	if err != nil {
+		return err
+	}
 	end := map[string]any{"state": models.RelEnded, "valid_to": now}
 	endWith := func(reason string) map[string]any {
 		m := map[string]any{"ended_reason": reason}
@@ -391,6 +405,11 @@ func (rc *Reconciler) retireUnsupported(tx *gorm.DB, snap *Snapshot, events *Eve
 		return m
 	}
 	if ids := retiredBy[models.ObjectIdentity]; len(ids) > 0 {
+		// A retired identity's access keys end with it: a user deleted in
+		// AWS takes its keys along (lead audit 2026-12-14).
+		if _, err := revokeCredentialsOf(tx, ws, ids, models.EndedSubjectRetired); err != nil {
+			return err
+		}
 		if err := tx.Model(&models.IGARelationship{}).
 			Where("workspace_id = ? AND state <> ? AND (source_identity_account_id IN ? OR target_identity_account_id IN ?)",
 				ws, models.RelEnded, ids, ids).Updates(endWith(models.EndedSubjectRetired)).Error; err != nil {

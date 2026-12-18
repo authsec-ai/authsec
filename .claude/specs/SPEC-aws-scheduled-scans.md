@@ -3,9 +3,16 @@
 > Status: implemented 2026-10-16; builds, unit tests and the real-Postgres suite
 > (`tests/awsschedule`) pass. Ships dark (gate off). Items under "Unverified" are
 > not proven and must be before the default is turned on.
-> Built differently from the first draft below: the API offers daily (1440) and
-> weekly (10080) only (the table still accepts 360..10080); a slot skipped because
-> a scan was already running is retried after 1 hour, not a whole interval later.
+> Built differently from the first draft below: the API offers every 6 hours
+> (360), daily (1440) and weekly (10080) only (the table accepts 360..10080; a
+> chosen time of day applies to daily and weekly only); a slot skipped because a
+> scan was already running is retried after 1 hour, not a whole interval later.
+> Since 2026-12-08 a newly connected account gets every 6 hours
+> (`models.ScanScheduleDefaultIntervalMinutes`); existing schedules keep theirs.
+> Event-triggered rescans built 2026-12-08 ("Trigger and audit" below): a
+> successful inventory-changing CloudTrail event on the live stream queues a
+> debounced scan of its connector. Exercised through the stream ingest on a
+> scratch Postgres; not yet run against a live AWS account.
 
 ## Summary
 
@@ -33,9 +40,9 @@ Manual scan stays unchanged.
 - Env gate, default OFF, so it ships dark.
 
 **Out of scope (deferred):**
-- Event-driven refresh (EventBridge/CloudTrail forwarding). It needs a customer-side
-  resource, a new template version and customer stack updates (see B11 of
-  SPEC-aws-quick-create-onboarding.md). Separate spec.
+- Event-driven inventory edits. A CloudTrail event on the agent-runtime event stream
+  (SPEC-agent-runtime-visibility.md §5.6) only asks for a scan ("Trigger and audit");
+  the scan confirms and is the only writer of the inventory.
 - GCP and GitHub scheduling. They use their own pipelines (`DiscoveryScanRun` for
   GitHub). The table is provider-neutral so they can adopt it later.
 - A platform-wide default schedule for new connectors. Decide after the soak (see Rollout).
@@ -198,7 +205,7 @@ Errors: 400 (bad id), 401, 403, 404 (not this workspace's connector), 500
 
 PUT /authsec/discovery/aws/connectors/:id/schedule
 Auth: discovery:admin
-Request body: { enabled: bool, interval_minutes: int }   // 1440 or 10080, unknown fields rejected
+Request body: { enabled: bool, interval_minutes: int }   // 360, 1440 or 10080, unknown fields rejected
 Response 200: same shape as GET
 Errors: 400, 401, 403, 404, 409 (connector revoked), 422 (interval out of range)
 Audit: auditAdminMutation "update_scan_schedule" with before/after
@@ -211,6 +218,31 @@ fields).
 ### Trigger and audit
 
 - Scheduled runs carry `trigger = "scheduled"` (the column already exists).
+- Event-triggered runs carry `trigger = "event"` (`services/cloud_aws_event_rescan.go`).
+  The stream ingest (`services/agent_runtime_ingest.go`, after its sinks accept a
+  delivery's new events) hands them to the rescanner, which `cmd/main.go` installs with
+  the scan worker and the scheduler. A successful (`errorCode` empty) management call
+  from the list `inventoryChangeEvents` (IAM identities, policies, keys, tags and trust;
+  Lambda, S3, DynamoDB, Secrets Manager, ECS, Bedrock agents, AgentCore, Cognito
+  identity pool roles) asks for a scan of its connector; it is queued through
+  `CloudScanRunRepository.Enqueue`, the path Scan now and the scheduler use, when:
+  the connector is active; its schedule is not paused and its last 3 runs did not all
+  fail; no run is queued, and none started after the change (that run covers it; a
+  run still going that started before it is waited out, retried every 5 minutes); no
+  event-triggered run was requested in the last 15 minutes (a trailing request waits
+  out the window); and the process has queued fewer than 20 such scans in the last
+  minute (the scheduler's batch per tick). Only the live stream triggers: the poller
+  runs inside a scan and the trail backfill reads history. Pending requests are held
+  in memory, so a restart forgets them; the next event or the schedule scans.
+- The change that started it (event name, source, time, region, caller ARN with
+  credential-shaped text removed as on alerts, and how many qualifying events it
+  answers) is written as the audit row `scan.event_triggered` (resource `cloud_scan_run`, the run
+  id, system actor) in the enqueue's transaction, and logged `[aws-event-scan]`.
+  `cloud_scan_run` has no column for it: `GET .../connectors/:id/scan-runs` reads it
+  back as `trigger_event` (null for other runs, or once audit retention removed the row).
+- Unverified: which events arrive depends on the stream stack (DynamoDB and ECS only
+  with `ForwardAllManagementEvents`); AgentCore's control-plane event source and
+  names are not checked against a lab record.
 - Scheduler audit entries use a system actor (`system:scheduler`), following the
   `auditConnected` pattern in `cloud_aws_quickcreate.go`, so they are distinguishable
   from a person's scan.

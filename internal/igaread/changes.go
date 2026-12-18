@@ -481,7 +481,7 @@ func changesSupports(q *Query, obj changesObject, id uuid.UUID) ([]changesSuppor
 	                     LEFT JOIN iga_projection_state ps
 	                       ON ps.workspace_id = s.workspace_id AND ps.connector_id = s.connector_id
 	                      AND ps.partition_key = s.partition_key
-	                    WHERE s.workspace_id = ? AND s.`+obj.column+` = ?
+	                    WHERE s.workspace_id = ? AND s.`+obj.column+` = ? AND `+CurrentSourceSQL("s")+`
 	                    ORDER BY s.connector_id, s.id`, q.WS, id).Scan(&rows).Error
 	return rows, err
 }

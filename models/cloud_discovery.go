@@ -7,6 +7,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 )
 
 // Cloud discovery providers. One connector row per onboarded scope, and the
@@ -106,6 +109,33 @@ type CloudConnector struct {
 	// when the failure did not match a known sentinel. See ClassifyConnectorError.
 	LastErrorCode string `json:"last_error_code" gorm:"not null;default:''"`
 
+	// RevokedAt is when the integration was removed (migration 370); nil
+	// while active, and on a connector removed before 370 recorded it.
+	// PurgedAt is when its collected data was purged (nil: not purged). A
+	// re-onboard clears both.
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	PurgedAt  *time.Time `json:"purged_at,omitempty"`
+	// ArchivedAt is when the removal's archive committed (migration 420):
+	// a revoked connector without it is still being removed. A re-onboard
+	// clears it.
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	// PurgeStartedAt is when a purge of the removed integration started
+	// (migration 435), committed before any secret is deleted: from then on
+	// the connector reads "purging" and connect, setup, scans and credential
+	// changes are refused until the purge deletes the row. A purge that
+	// stopped is resumed by a retry or by the removal worker.
+	// PurgeLastError / PurgeErrorCode say why the last attempt stopped.
+	PurgeStartedAt *time.Time `json:"purge_started_at,omitempty"`
+	PurgeLastError string     `json:"-" gorm:"column:purge_last_error;not null;default:''"`
+	PurgeErrorCode string     `json:"-" gorm:"column:purge_last_error_code;not null;default:''"`
+	// RemovalState is derived on every read (AfterFind): "" while the
+	// connector is not removed; "removing" when revoked and its archive has
+	// not committed (a repeat removal or the removal worker finishes it);
+	// "removed" when archived; "purging" when a purge started, or an older
+	// purge (before 2026-12-15) set purged_at and left the row: a retry of
+	// the purge finishes it. A purged connector has no row.
+	RemovalState string `json:"removal_state,omitempty" gorm:"-"`
+
 	CreatedBy string    `json:"created_by" gorm:"not null;default:''"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -115,6 +145,45 @@ type CloudConnector struct {
 // but the name is a contract with the Azure and GCP connectors, which are not
 // built in this repository and are writing against `cloud_connector`.
 func (CloudConnector) TableName() string { return "cloud_connector" }
+
+// Removal states (CloudConnector.RemovalState).
+const (
+	CloudConnectorRemoving = "removing"
+	CloudConnectorRemoved  = "removed"
+	CloudConnectorPurging  = "purging"
+)
+
+// DeriveRemovalState sets RemovalState from the stored columns.
+func (c *CloudConnector) DeriveRemovalState() {
+	switch {
+	case c.PurgeStartedAt != nil || c.PurgedAt != nil:
+		c.RemovalState = CloudConnectorPurging
+	case c.Status != CloudConnectorRevoked:
+		c.RemovalState = ""
+	case c.ArchivedAt == nil:
+		c.RemovalState = CloudConnectorRemoving
+	default:
+		c.RemovalState = CloudConnectorRemoved
+	}
+}
+
+// AfterFind derives RemovalState on every read.
+func (c *CloudConnector) AfterFind(*gorm.DB) error {
+	c.DeriveRemovalState()
+	return nil
+}
+
+// Lifecycle is the connector's lifecycle and capabilities
+// (internal/integrationlifecycle: the one derivation). accessLost is the
+// /connections access-lost rule's answer for it (false when not computed: a
+// connector in status error reads access_lost by itself).
+func (c *CloudConnector) Lifecycle(accessLost bool) integrationlifecycle.Lifecycle {
+	return integrationlifecycle.Of(integrationlifecycle.Input{
+		Status: c.Status, RevokedAt: c.RevokedAt, ArchivedAt: c.ArchivedAt, PurgedAt: c.PurgedAt,
+		PurgeStartedAt: c.PurgeStartedAt, PurgeLastError: c.PurgeLastError, PurgeErrorCode: c.PurgeErrorCode,
+		AccessLost: accessLost,
+	})
+}
 
 // Per-surface coverage states, written into CloudConnector.Coverage.
 //
@@ -772,6 +841,13 @@ type AWSConnectorAttrs struct {
 	// a secrets-store read to learn which role to assume.
 	RoleARN string `json:"role_arn,omitempty"`
 
+	// StackID is the CloudFormation stack (its ARN: region and name) that
+	// created RoleARN, as the Quick Create stack itself reported it. Empty for
+	// the manual role-ARN path and for connectors onboarded before it was
+	// recorded. Not secret. A purge names it so the account owner can delete
+	// it (AuthSec's discovery role cannot).
+	StackID string `json:"stack_id,omitempty"`
+
 	// Partition is aws | aws-us-gov | aws-cn, taken from the role ARN. It decides
 	// which endpoints and which managed-policy ARNs apply.
 	Partition string `json:"partition,omitempty"`
@@ -816,6 +892,108 @@ type AWSConnectorAttrs struct {
 	// is "not verified", never "current": read the version through
 	// StackReportedTemplateVersion wherever a decision rests on it.
 	TemplateVersionSource string `json:"template_version_source,omitempty"`
+
+	// RoleARNHistory is every discovery role ARN this connector has used,
+	// RoleARN included, carried over every re-onboard (sorted, unique). It is
+	// how detections still recognise AuthSec's own earlier role after a
+	// reconnect moved to a new one (its activity is still in CloudTrail).
+	RoleARNHistory []string `json:"role_arn_history,omitempty"`
+
+	// MonitoringSince is when AuthSec started watching the account: the first
+	// onboard, and again each time a removed (or purged) connector is
+	// reconnected. Activity before it is history: an alert on it is marked
+	// historical (context, never a fresh incident). Absent on connectors
+	// onboarded before it existed (long past their first read): nothing of
+	// theirs is history until they are reconnected.
+	MonitoringSince *time.Time `json:"monitoring_since,omitempty"`
+
+	// HistoryDays is the past activity the operator chose to import when
+	// monitoring (re)started: one of AWSHistoryDayChoices (0: none). Set with
+	// MonitoringSince and kept with it while the connector is watched; a
+	// re-onboard of a watched connector does not change it (its CloudTrail
+	// cursor is already past MonitoringSince, so a longer choice could not
+	// take effect without rewriting what was read). Remove and reconnect to
+	// choose again.
+	HistoryDays *int `json:"history_days,omitempty"`
+
+	// HistoryFrom is MonitoringSince less HistoryDays: the earliest event any
+	// CloudTrail read of this connector takes (the floor). Events between it
+	// and MonitoringSince are imported as history: they build baselines and
+	// raise historical alerts. Nothing before it is read.
+	HistoryFrom *time.Time `json:"history_from,omitempty"`
+
+	// EventStreamTrails are the CloudTrail trails the connector's own event
+	// stream stacks created (CreateTrail=true; the stack's TrailArn output),
+	// with the S3 bucket each writes to. Recorded by the monitoring readiness
+	// read (AWS unified onboarding P1) and carried over every re-onboard: the
+	// bucket outlives the stack (DeletionPolicy Retain), so a purge names it
+	// as chargeable and never deleted by AuthSec. A trail AuthSec did not
+	// create is never recorded here.
+	EventStreamTrails []AWSEventStreamTrail `json:"event_stream_trails,omitempty"`
+	// ComponentStacks are Complete setup's trail-only and detector-only
+	// stacks of this connector (AWS unified onboarding P3, DECISION U-1),
+	// recorded from AuthSec's stack reads (never from a name or a tag) and
+	// carried over every re-onboard: a purge names them, their trail's
+	// retained bucket and the detector they made.
+	ComponentStacks []AWSComponentStack `json:"component_stacks,omitempty"`
+	// ReusedMonitoring are the trails and GuardDuty detectors AuthSec's
+	// monitoring reads found in the account that AuthSec did NOT create:
+	// a purge lists them as the customer's, left as they are. Never read as
+	// provenance (aws_managed_resource is the only source of "AuthSec's own").
+	ReusedMonitoring []AWSReusedMonitoring `json:"reused_monitoring,omitempty"`
+}
+
+// AWSComponentStack is one Complete setup stack (AuthSecComponent trail or
+// guardduty).
+type AWSComponentStack struct {
+	Component  string    `json:"component"`
+	StackName  string    `json:"stack_name"`
+	StackID    string    `json:"stack_id"`
+	Region     string    `json:"region"`
+	TrailARN   string    `json:"trail_arn,omitempty"`
+	Bucket     string    `json:"bucket,omitempty"`
+	DetectorID string    `json:"detector_id,omitempty"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// AWSReusedMonitoring is a trail (TrailARN) or detector (DetectorID) of the
+// customer's that AuthSec uses but did not create.
+type AWSReusedMonitoring struct {
+	Kind         string    `json:"kind"` // trail | guardduty_detector
+	TrailARN     string    `json:"trail_arn,omitempty"`
+	DetectorID   string    `json:"detector_id,omitempty"`
+	Region       string    `json:"region"`
+	Organization bool      `json:"organization,omitempty"` // an organization trail
+	OrgManaged   bool      `json:"org_managed,omitempty"`  // a detector a delegated administrator manages
+	RecordedAt   time.Time `json:"recorded_at"`
+}
+
+// AWSEventStreamTrail is one trail an event stream stack created.
+type AWSEventStreamTrail struct {
+	TrailARN   string    `json:"trail_arn"`
+	Bucket     string    `json:"bucket,omitempty"`
+	StackName  string    `json:"stack_name"`
+	StackID    string    `json:"stack_id,omitempty"`
+	Region     string    `json:"region"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// AWSHistoryDayChoices are the legal HistoryDays: none, a day, a week, 30
+// days, or the 90 days CloudTrail's event history keeps.
+var AWSHistoryDayChoices = []int{0, 1, 7, 30, 90}
+
+// AWSHistoryDaysDefault is the choice when a request names none: the 90 days
+// (the behaviour before the choice existed).
+const AWSHistoryDaysDefault = 90
+
+// ValidAWSHistoryDays reports whether d is one of AWSHistoryDayChoices.
+func ValidAWSHistoryDays(d int) bool {
+	for _, c := range AWSHistoryDayChoices {
+		if c == d {
+			return true
+		}
+	}
+	return false
 }
 
 // AWSTemplateVersionFromStack is the TemplateVersionSource of a version the

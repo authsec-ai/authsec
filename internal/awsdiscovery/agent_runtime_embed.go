@@ -19,8 +19,25 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // templates (the per-region stack and the StackSet launcher). 2026-11-27
 // added the optional GuardDuty rule (ForwardGuardDutyFindings) and the
 // StackSet launcher (SecOps C1). A stack created from 2026-11-05 keeps
-// working: the new parameter defaults to 'false'.
-const AgentEventStreamTemplateVersion = "2026-11-27"
+// working: the new parameter defaults to 'false'. 2026-12-16: the StackSet
+// launcher's region planner answers CloudFormation itself (it imported
+// cfnresponse on a combined line, which CloudFormation does not inject, so
+// every StackSet launch rolled back); the per-region stack is unchanged.
+// 2026-12-17 (AS-270): the per-region rule no longer forwards events whose
+// userIdentity.invokedBy is apidestinations.events.amazonaws.com --
+// EventBridge's own reads of the connection's secret, made on every delivery,
+// which fed each delivery back into the stream. The StackSet launcher is
+// unchanged but for its version (it deploys the member by version).
+// 2026-12-18 (AWS unified onboarding): both templates take
+// EnableGuardDutyDetector (one detector, every optional protection plan
+// DISABLED; the launcher creates it in its own region only and never passes
+// it to the region stacks), forward GuardDuty findings whenever they create
+// the detector, and report what they made through the optional
+// Custom::AuthSecEventStreamRegistration (CallbackTopicArn, RequestId,
+// RootStackId). The launcher is the Monitoring child of the integration
+// stack. A stack from 2026-12-17 keeps working: every new parameter has a
+// default that changes nothing.
+const AgentEventStreamTemplateVersion = "2026-12-18"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint

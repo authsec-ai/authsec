@@ -9,14 +9,17 @@ import (
 // Limits and trigger labels for automatic AWS rescans.
 const (
 	// ScanScheduleMinIntervalMinutes is 6 hours. Hourly is deliberately not
-	// offered: it multiplies AWS API cost and throttling for little gain until
-	// event-driven refresh exists.
-	ScanScheduleMinIntervalMinutes     = 360
-	ScanScheduleMaxIntervalMinutes     = 10080 // 7 days
-	ScanScheduleDefaultIntervalMinutes = 1440  // daily
+	// offered: it multiplies AWS API cost and throttling, and a change seen
+	// on the event stream already queues a rescan of its account
+	// (services/cloud_aws_event_rescan.go, trigger "event").
+	ScanScheduleMinIntervalMinutes = 360
+	ScanScheduleMaxIntervalMinutes = 10080 // 7 days
+	// ScanScheduleDefaultIntervalMinutes is what a newly connected account
+	// gets (every 6 hours since 2026-12-08); existing schedules keep theirs.
+	ScanScheduleDefaultIntervalMinutes = ScanScheduleSixHourMinutes
 
-	// CloudScanTriggerManual and CloudScanTriggerScheduled are the values of
-	// cloud_scan_run.trigger.
+	// CloudScanTriggerManual and CloudScanTriggerScheduled are values of
+	// cloud_scan_run.trigger; an event-triggered rescan records "event".
 	CloudScanTriggerManual    = "manual"
 	CloudScanTriggerScheduled = "scheduled"
 )
@@ -58,14 +61,18 @@ type CloudScanSchedule struct {
 
 func (CloudScanSchedule) TableName() string { return "cloud_scan_schedule" }
 
-// The only automatic-scan intervals offered: daily and weekly. The 360 and
-// 10080 bounds above are what the database accepts; the API accepts only these.
+// The only automatic-scan intervals offered: every 6 hours, daily and
+// weekly. The 360 and 10080 bounds above are what the database accepts; the
+// API accepts only these. A chosen time of day applies to daily and weekly
+// schedules only.
 const (
-	ScanScheduleDailyMinutes  = 1440
-	ScanScheduleWeeklyMinutes = 10080
+	ScanScheduleSixHourMinutes = 360
+	ScanScheduleDailyMinutes   = 1440
+	ScanScheduleWeeklyMinutes  = 10080
 )
 
 // ScheduleIntervalAllowed reports whether an interval may be set.
 func ScheduleIntervalAllowed(minutes int) bool {
-	return minutes == ScanScheduleDailyMinutes || minutes == ScanScheduleWeeklyMinutes
+	return minutes == ScanScheduleSixHourMinutes || minutes == ScanScheduleDailyMinutes ||
+		minutes == ScanScheduleWeeklyMinutes
 }

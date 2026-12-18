@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,8 +67,17 @@ func (ctl *AgentRuntimeIngestController) WithService(svc *services.AgentRuntimeI
 
 // IngestAWSEvents handles POST /authsec/ingest/aws/events. The workspace and
 // connector come from the secret only; the body is never logged.
+//
+// AS-271: everything before the answer shares one budget under EventBridge's
+// 5 seconds (services.AgentEventRequestBudget); the rate limit is per
+// connector and region (the envelope's region, read after the body); every
+// answer is counted per connector (status and time).
 func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
-	ctx := c.Request.Context()
+	start := time.Now()
+	connector := ""
+	defer func() { ctl.svc.RecordIngest(connector, c.Writer.Status(), time.Since(start)) }()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), services.AgentEventRequestBudget)
+	defer cancel()
 	secret := strings.TrimSpace(c.GetHeader(services.AgentEventSecretHeader))
 	if secret == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing " + services.AgentEventSecretHeader})
@@ -83,11 +93,7 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unknown or revoked event secret"})
 		return
 	}
-	if !ctl.svc.Allow(p.ConnectorID) {
-		c.Header("Retry-After", "1")
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector"})
-		return
-	}
+	connector = p.ConnectorID.String()
 	if c.Request.ContentLength > services.AgentEventMaxRequestBytes {
 		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request larger than 1 MB"})
 		return
@@ -100,6 +106,11 @@ func (ctl *AgentRuntimeIngestController) IngestAWSEvents(c *gin.Context) {
 			return
 		}
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read the request body"})
+		return
+	}
+	if !ctl.svc.AllowRegion(p.ConnectorID, services.AgentEventRegionOf(body)) {
+		c.Header("Retry-After", "1")
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded for this connector and region"})
 		return
 	}
 
@@ -165,7 +176,11 @@ func (ctl *AgentRuntimeIngestController) eventStreamTarget(c *gin.Context) (uuid
 }
 
 func eventStreamError(c *gin.Context, err error) {
+	var ge *services.GovError
 	switch {
+	case errors.As(err, &ge):
+		// The integration lifecycle's refusal (wt/CONTRACT-lifecycle.md §5).
+		awsP2Error(c, ge.Status, ge.Code, ge.Message, gin.H(ge.Detail))
 	case errors.Is(err, repositories.ErrCloudConnectorNotFound):
 		awsP2Error(c, http.StatusNotFound, "not_found", "connector not found", nil)
 	case errors.Is(err, services.ErrAgentEventStreamNotFound):
@@ -189,8 +204,17 @@ type postEventStreamBody struct {
 }
 
 // CreateEventStream handles POST .../aws/connectors/:id/event-stream: turns
-// the stream on, or rotates its secret. The secret is in this response and
-// nowhere else, ever.
+// the stream on. The secret is in this response and nowhere else, ever.
+//
+// DECISION F4-11 (SecOps review fix F4; SPEC §5.4 item 5 "stream setup never
+// rotates by accident"): this route no longer rotates. On a stream that is
+// already on it answers like POST .../event-stream/enable: 200, the stream,
+// data.secret null, data.rotated false, data.enabled false, and a meta note
+// naming POST .../event-stream/rotate. Today's console keeps working for
+// turning the stream on (its first call returns the secret as before); a
+// second call -- a retry, a double click, a page that "ensures" the stream --
+// no longer replaces the secret every deployed stack holds. Rotating is only
+// POST .../rotate.
 func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 	ws, id, actor, ok := ctl.eventStreamTarget(c)
 	if !ok {
@@ -222,32 +246,28 @@ func (ctl *AgentRuntimeIngestController) CreateEventStream(c *gin.Context) {
 		awsP2Error(c, http.StatusUnprocessableEntity, "invalid_parameter", lerr.Error(), gin.H{"parameter": "launch_region"})
 		return
 	}
-	view, secret, rotated, err := ctl.svc.EnableOrRotate(c.Request.Context(), ws, id, actor, silentAfter)
+	view, secret, enabled, err := ctl.svc.Enable(c.Request.Context(), ws, id, actor, silentAfter)
 	if err != nil {
 		eventStreamError(c, err)
 		return
 	}
-	action := "enable_agent_event_stream"
-	if rotated {
-		action = "rotate_agent_event_stream"
-	}
 	// The audit record carries the view: the secret prefix, never the secret.
-	auditAdminMutation(c, ws.String(), action, "cloud_connector", id.String(), http.StatusOK, nil, view)
+	if enabled {
+		auditAdminMutation(c, ws.String(), "enable_agent_event_stream", "cloud_connector", id.String(), http.StatusOK, nil, view)
+	}
 
 	c.Header("Cache-Control", "no-store")
 	// DECISION A4-6: unchanged for today's console, deprecated for the new
 	// one (enable and rotate are separate routes; event_stream_setup_controller.go).
 	c.Header("Deprecation", "true")
 	c.Header("Link", `</authsec/discovery/aws/connectors/`+id.String()+`/event-stream/enable>; rel="successor-version"`)
-	resp := eventStreamCreatedBody(view, secret, rotated, id, time.Now().UTC())
+	// enable's body (the deploy links carry no secret: their parameter list
+	// names it by the same placeholder as the rest of this response).
+	resp := eventStreamSetupBody(view, secret, enabled, false, id, launch)
 	resp["meta"].(gin.H)["deprecated"] = gin.H{
 		"successors": []string{"POST .../event-stream/enable", "POST .../event-stream/rotate"},
-		"note":       "this route enables a stream that is not on and rotates one that is; use enable (idempotent) and rotate (explicit)",
+		"note":       "this route enables a stream that is not on and changes nothing else; rotate with POST .../event-stream/rotate",
 	}
-	// The deploy links carry no secret; their parameter list names the
-	// secret by the same placeholder as the rest of this response.
-	resp["data"].(gin.H)["cloudformation"].(gin.H)["deploy"] =
-		services.BuildEventStreamDeploy(id, launch, services.EventStreamSecretInResponse)
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -284,6 +304,9 @@ type eventStreamRead struct {
 	// Setup: each connect stage's state, per region where a stage is
 	// regional (SPEC-authsec-iga-backend §5.4 item 5; additive).
 	Setup services.EventStreamSetup `json:"setup"`
+	// Readiness: what AWS says about trails, the rule, its destination,
+	// delivery and GuardDuty (AWS unified onboarding P1; additive).
+	Readiness services.MonitoringReadiness `json:"readiness"`
 }
 
 // GetEventStream handles GET .../aws/connectors/:id/event-stream: the
@@ -309,15 +332,30 @@ func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 		eventStreamError(c, err)
 		return
 	}
-	setup, err := ctl.svc.Setup(c.Request.Context(), ws, id, view, delivery)
+	choices := services.EventStreamDeployChoices{CreateTrail: queryTrue(c, "create_trail"), ForwardGuardDuty: queryTrue(c, "forward_guardduty")}
+	setup, readiness, stacks, err := ctl.svc.SetupAndReadiness(c.Request.Context(), ws, id, view, delivery, queryTrue(c, "refresh"))
 	if err != nil {
 		eventStreamError(c, err)
 		return
 	}
+	// No duplicate trails (spec §6): a link that creates one is refused while
+	// a compatible trail is verified in every expected region.
+	if choices.CreateTrail && services.TrailNotNeeded(readiness) {
+		awsP2Error(c, http.StatusUnprocessableEntity, "trail_not_needed", services.ErrTrailNotNeeded.Error(),
+			gin.H{"parameter": "create_trail"})
+		return
+	}
+	deploy := services.WithDeployOffers(services.BuildEventStreamDeployWith(id, launch, "", choices), readiness, stacks)
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": eventStreamRead{
-		AgentEventStreamView: view, Delivery: delivery, Deploy: services.BuildEventStreamDeploy(id, launch, ""),
-		Setup: setup,
+		AgentEventStreamView: view, Delivery: delivery, Deploy: deploy,
+		Setup: setup, Readiness: readiness,
 	}, "meta": gin.H{"as_of": time.Now().UTC()}})
+}
+
+// queryTrue reads a boolean query parameter ("true" or "1").
+func queryTrue(c *gin.Context, name string) bool {
+	v := strings.ToLower(strings.TrimSpace(c.Query(name)))
+	return v == "true" || v == "1"
 }
 
 // RevokeEventStream handles DELETE .../aws/connectors/:id/event-stream: the

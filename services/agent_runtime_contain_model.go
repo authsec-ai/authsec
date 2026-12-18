@@ -116,6 +116,9 @@ type AgentContainmentStep struct {
 	Intent     json.RawMessage `json:"intent" gorm:"type:jsonb;not null;default:'{}'"`
 	Attempts   int             `json:"attempts" gorm:"not null;default:0"`
 	Reconcile  json.RawMessage `json:"reconcile" gorm:"type:jsonb;not null;default:'{}'"`
+	// Retry: when the step is tried next, and whether at all (N4-8,
+	// step_retry.go; reads only, null for a finished step).
+	Retry *StepRetry `json:"retry" gorm:"-"`
 }
 
 // TableName pins agent_containment_step.

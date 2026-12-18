@@ -774,6 +774,7 @@ func idetailActivity(q *Query, ident *idetailIdentityRow) (IdentityActivity, err
 	                         AND ps.connector_id = s.connector_id AND ps.partition_key = s.partition_key
 	                        JOIN cloud_scan_run sr ON sr.workspace_id = ps.workspace_id AND sr.id = ps.last_run_id
 	                       WHERE s.workspace_id = ? AND s.identity_account_id = ? AND s.state <> 'ended'
+	                         AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY (s.state = 'current') DESC, sr.published_at DESC NULLS LAST, sr.id
 	                       LIMIT 1`, q.WS, ident.ID).Scan(&runs).Error; err != nil {
 		return act, err

@@ -422,6 +422,11 @@ func (s *AgentContain) RequestRelease(ctx context.Context, ws, actor, id uuid.UU
 		}
 		kind, aid := userActor(actor)
 		pl := map[string]any{"containment_id": id, "release_request_id": rr.ID, "case_id": caseID, "reason": reason}
+		// The page that answers it (release=<request id>, F4); omitted
+		// without a console origin.
+		if link := ReleaseApprovalConsoleLink(ws, id, rr.ID); link != "" {
+			pl["link"] = link
+		}
 		if !breakGlass {
 			pl["approvers"] = others
 			if err := appendGovEvent(tx, ws, GovEventContainmentReleaseAsked, kind, aid, govEventRefs{}, pl); err != nil {

@@ -17,8 +17,8 @@ import (
 
 // Suggested links (SecOps C5, SPEC-authsec-iga-backend.md §6.6 as revised;
 // migration 286). A medium indicator -- the same identity with the same
-// source IP or user-agent family, where the two alerts do not name different
-// credentials -- never joins an alert to a case by itself. Clustering opens
+// source IP or user-agent family, also between two different credentials of
+// the identity (DECISION N3-1) -- never joins an alert to a case by itself. Clustering opens
 // the alert's own case and records a suggested link from the case it is tied
 // to (agent_case_suggestion: case, alert, matched indicators, a reason in
 // words). An operator decides:
@@ -89,6 +89,12 @@ func AgentCaseSuggestionReason(matched []string) string {
 	what := strings.Join(parts, ", ")
 	if what == "" {
 		what = "a medium indicator"
+	}
+	for _, m := range matched {
+		if m == agentCaseIndOtherCredential {
+			what += ", from a different credential (another session or key of the identity)"
+			break
+		}
 	}
 	return truncateRunes("Medium confidence, not joined: "+what+". Accept to add the alert to this case, or reject.", 2000)
 }

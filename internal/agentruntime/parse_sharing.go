@@ -197,3 +197,113 @@ func sharedAccountsOf(src, name string, req map[string]json.RawMessage) []string
 	}
 	return out
 }
+
+// longFactCap bounds a detection-only fact that must not be cut short at the
+// evidence cap (an inline policy's action list): a list longer than this is
+// dropped whole, so a comparison against it fails rather than matching a
+// prefix.
+const longFactCap = 8192
+
+// setLongFact sets a detection-only fact (never part of the evidence record)
+// without setFact's 512-character cap; "" or a value over longFactCap sets
+// nothing.
+func setLongFact(e *Event, k, v string) {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > longFactCap {
+		return
+	}
+	if e.RequestFacts == nil {
+		e.RequestFacts = map[string]string{}
+	}
+	e.RequestFacts[k] = v
+}
+
+// policyStatements are a policy document's statements (one or a list).
+func policyStatements(raw json.RawMessage) ([]map[string]json.RawMessage, bool) {
+	doc := policyDocument(raw)
+	if doc == nil {
+		return nil, false
+	}
+	var stmts []map[string]json.RawMessage
+	if json.Unmarshal(doc["Statement"], &stmts) != nil {
+		var one map[string]json.RawMessage
+		if json.Unmarshal(doc["Statement"], &one) != nil || one == nil {
+			return nil, false
+		}
+		stmts = []map[string]json.RawMessage{one}
+	}
+	return stmts, true
+}
+
+// TrustPrincipals are the principals a trust policy's Allow statements name,
+// sorted and deduplicated, each as "<kind>:<value>" with the kind lower-cased
+// ("service:events.amazonaws.com", "aws:arn:aws:iam::1:role/x",
+// "federated:..."); a bare "*" principal is "*". An Allow statement with
+// NotPrincipal adds "!notprincipal", which no expected trust holds. Nil when
+// the document cannot be read.
+func TrustPrincipals(raw json.RawMessage) []string {
+	stmts, ok := policyStatements(raw)
+	if !ok {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, st := range stmts {
+		if !strings.EqualFold(rawString(st["Effect"]), "Allow") {
+			continue
+		}
+		if _, has := st["NotPrincipal"]; has {
+			set["!notprincipal"] = true
+		}
+		if rawString(st["Principal"]) == "*" {
+			set["*"] = true
+			continue
+		}
+		var p map[string]json.RawMessage
+		if json.Unmarshal(st["Principal"], &p) != nil {
+			continue
+		}
+		for k, v := range p {
+			for _, s := range rawStrings(v) {
+				if s = strings.TrimSpace(s); s != "" {
+					set[strings.ToLower(k)+":"+s] = true
+				}
+			}
+		}
+	}
+	return sortedSet(set)
+}
+
+// PolicyActions are the actions an inline policy's Allow statements grant,
+// lower-cased, sorted and deduplicated. An Allow statement with NotAction adds
+// "!notaction", which no expected policy holds. Nil when the document cannot
+// be read.
+func PolicyActions(raw json.RawMessage) []string {
+	stmts, ok := policyStatements(raw)
+	if !ok {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, st := range stmts {
+		if !strings.EqualFold(rawString(st["Effect"]), "Allow") {
+			continue
+		}
+		if _, has := st["NotAction"]; has {
+			set["!notaction"] = true
+		}
+		for _, a := range rawStrings(st["Action"]) {
+			if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+				set[a] = true
+			}
+		}
+	}
+	return sortedSet(set)
+}
+
+func sortedSet(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

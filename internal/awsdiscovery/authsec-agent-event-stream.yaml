@@ -44,7 +44,8 @@ Description: >-
 # WHAT IS FORWARDED (the rule's pattern). With ForwardAllManagementEvents
 # 'true' (the default): EVERY management event of the account, from every
 # service and every principal, so AuthSec keeps evidence of all of them (not
-# only of AI workloads). Set it 'false' to forward only the selection below,
+# only of AI workloads), except EventBridge's own delivery activity (NOT
+# FORWARDED below). Set it 'false' to forward only the selection below,
 # which costs fewer API destination invocations. Either way: every event of the
 # endpoints (bedrock, bedrock-mantle, bedrock-agentcore), IAM, Secrets
 # Manager, CloudTrail and Lambda. From the busy read-heavy sources (KMS, STS,
@@ -58,6 +59,30 @@ Description: >-
 # Everything else from those sources reaches AuthSec only through polling
 # during scans.
 #
+# NOT FORWARDED: EVENTBRIDGE'S OWN DELIVERY ACTIVITY (2026-12-17). Every
+# delivery through the API destination makes EventBridge read the
+# connection's secret: CloudTrail logs secretsmanager:GetSecretValue on
+# events!connection/<this stack's connection> by the service-linked role
+# AWSServiceRoleForAmazonEventBridgeApiDestinations, with
+# userIdentity.invokedBy apidestinations.events.amazonaws.com. Forwarded, each
+# such read is one more delivery, which reads the secret again: a loop that
+# keeps itself going (seen in an account at up to 31 reads a minute, and
+# every retried delivery adds another read). The rule therefore drops every
+# event whose userIdentity.invokedBy is exactly
+# apidestinations.events.amazonaws.com: calls AWS's API destination service
+# made itself (the secret reads, and any DescribeSecret or role assumption it
+# logs with that value). Nothing else is dropped: another principal's
+# GetSecretValue (D1), a call another AWS service made (invokedBy
+# lambda.amazonaws.com, ...), and every write to the connection, the rule or
+# the destination (made by a person or CloudFormation, not by the service)
+# are forwarded as before. The dropped events stay in CloudTrail (your trail
+# and Event history) and AuthSec still reads them there during scans. Only
+# the API destination service can set invokedBy to that value, so no other
+# caller can hide behind it. The connection uses EventBridge's default AWS
+# owned key, so KMS logs no Decrypt in this account for those reads; a
+# connection re-encrypted with your own KMS key would log one (invokedBy
+# secretsmanager.amazonaws.com), which this rule does not drop.
+#
 # COST, beyond the trail: EventBridge charges for API destination
 # invocations (USD 0.20 per million in us-east-1 at the time of writing; one
 # per forwarded event); CloudTrail charges for data events per event and for
@@ -65,15 +90,30 @@ Description: >-
 # queue and its alarm cost SQS requests and one CloudWatch alarm. Matching
 # AWS service events on the default bus is not charged.
 #
-# DELIVERY FAILURES. An event AuthSec refuses (401 after the secret was
-# rotated or revoked, 413) is not retried, and one still undelivered after
-# 24 hours of retries is dropped: both go to the SQS dead-letter queue below
-# (kept 14 days, encrypted) and its alarm fires. Redrive or inspect them
-# there.
+# GUARDDUTY DETECTOR (optional, EnableGuardDutyDetector, template
+# 2026-12-18): 'true' creates a GuardDuty detector in THIS region, for an
+# account that has none there. Use it only where AuthSec's check found no
+# detector (the AuthSec integration stack sets it from that check, with your
+# consent): GuardDuty allows one detector per region and a second fails the
+# stack. Every optional protection plan is created DISABLED (GuardDuty turns
+# several on by default otherwise): only GuardDuty's foundational detection
+# runs (CloudTrail management events, VPC flow logs, DNS logs), which
+# GuardDuty charges for. Turn plans on yourself in GuardDuty. A detector this
+# stack created is deleted with the stack.
+#
+# DELIVERY FAILURES. EventBridge waits 5 seconds for AuthSec's answer and
+# retries a timeout and a 401, 407, 409, 429 or 5xx answer (AWS's API
+# destination documentation); AuthSec answers within that time and only
+# 429 (over the per-region limit) or 503 (could not record; retry) asks for
+# a retry. An event refused for good (400, 403, 413) is not retried, and
+# one still undelivered after 24 hours of retries is dropped: both go to
+# the SQS dead-letter queue below (kept 14 days, encrypted) and its alarm
+# fires. A rotated or revoked secret (401) is retried until then. Redrive or
+# inspect them there.
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-27'
+    TemplateVersion: '2026-12-18'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -103,6 +143,16 @@ Metadata:
           - DeadLetterAlarmTopicArn
           - ForwardAllManagementEvents
           - ForwardGuardDutyFindings
+      - Label:
+          default: GuardDuty detector (charged by GuardDuty)
+        Parameters:
+          - EnableGuardDutyDetector
+      - Label:
+          default: Registration with AuthSec - filled in by AuthSec, do not change
+        Parameters:
+          - CallbackTopicArn
+          - RequestId
+          - RootStackId
 
 Parameters:
 
@@ -244,6 +294,46 @@ Parameters:
       GuardDuty enabled in the region. One API destination invocation per
       finding event.
 
+  EnableGuardDutyDetector:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' creates a GuardDuty detector in this region, with every optional
+      protection plan disabled, and forwards its findings to AuthSec. Only for
+      a region with no detector: GuardDuty allows one per region. GuardDuty
+      charges for the detector.
+
+  # Set only by AuthSec's launch link (template 2026-12-18): the stack reports
+  # the resources it made to AuthSec through this SNS topic. Empty (the
+  # default): no registration, nothing else changes.
+  CallbackTopicArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec's Launch link. Leave empty when deploying this
+      template by hand.
+    AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
+    ConstraintDescription: must be empty or the SNS topic ARN AuthSec provided.
+
+  RequestId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when this stack is part of the AuthSec integration
+      stack. Leave empty otherwise.
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be empty or the request id AuthSec provided.
+
+  RootStackId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by the AuthSec integration stack (its own stack id). Leave
+      empty otherwise.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+$'
+    ConstraintDescription: must be empty or a CloudFormation stack id.
+
 Conditions:
 
   CreateTrailCond: !Equals [!Ref CreateTrail, 'true']
@@ -256,7 +346,12 @@ Conditions:
   S3Cond: !And [!Condition CreateTrailCond, !Equals [!Ref DataEventsS3, 'true']]
   HasAlarmTopic: !Not [!Equals [!Ref DeadLetterAlarmTopicArn, '']]
   ForwardAllCond: !Equals [!Ref ForwardAllManagementEvents, 'true']
-  GuardDutyCond: !Equals [!Ref ForwardGuardDutyFindings, 'true']
+  CreateDetectorCond: !Equals [!Ref EnableGuardDutyDetector, 'true']
+  # A detector this stack creates is always forwarded.
+  GuardDutyCond: !Or
+    - !Equals [!Ref ForwardGuardDutyFindings, 'true']
+    - !Condition CreateDetectorCond
+  HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]
 
 Resources:
 
@@ -549,6 +644,14 @@ Resources:
           - AWS API Call via CloudTrail
           - AWS Service Event via CloudTrail
         detail:
+          # Branches that admit calls made by an AWS service come in pairs:
+          # one for calls without userIdentity.invokedBy (exists false) and
+          # one for every invokedBy except the API destination service
+          # (anything-but). An anything-but filter does not match an event
+          # that lacks the field, so it cannot stand alone; the pair together
+          # admits everything except EventBridge's own delivery activity (see
+          # NOT FORWARDED above). The busy-source branches below already admit
+          # only calls without invokedBy.
           $or:
             # Every management event of the account (evidence for every
             # principal), unless ForwardAllManagementEvents is 'false'.
@@ -556,9 +659,19 @@ Resources:
               - ForwardAllCond
               - eventCategory:
                   - Management
+                userIdentity:
+                  invokedBy: [{exists: false}]
+              - !Ref AWS::NoValue
+            - !If
+              - ForwardAllCond
+              - eventCategory:
+                  - Management
+                userIdentity:
+                  invokedBy: [{anything-but: [apidestinations.events.amazonaws.com]}]
               - !Ref AWS::NoValue
             # Everything from the model endpoints and the low-volume sources
-            # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities).
+            # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities),
+            # except EventBridge's own reads of the connection's secret.
             - eventSource:
                 - bedrock.amazonaws.com
                 - !Ref MantleEventSource
@@ -569,6 +682,20 @@ Resources:
                 - lambda.amazonaws.com
                 - cognito-idp.amazonaws.com
                 - cognito-identity.amazonaws.com
+              userIdentity:
+                invokedBy: [{exists: false}]
+            - eventSource:
+                - bedrock.amazonaws.com
+                - !Ref MantleEventSource
+                - bedrock-agentcore.amazonaws.com
+                - iam.amazonaws.com
+                - secretsmanager.amazonaws.com
+                - cloudtrail.amazonaws.com
+                - lambda.amazonaws.com
+                - cognito-idp.amazonaws.com
+                - cognito-identity.amazonaws.com
+              userIdentity:
+                invokedBy: [{anything-but: [apidestinations.events.amazonaws.com]}]
             # Busy sources: writes, by the caller itself.
             - eventSource:
                 - kms.amazonaws.com
@@ -655,10 +782,84 @@ Resources:
           DeadLetterConfig:
             Arn: !GetAtt AuthSecEventDeadLetterQueue.Arn
 
+  # -------------------------------------------------------------- GuardDuty
+
+  # Only where AuthSec's check found no detector and you consented
+  # (EnableGuardDutyDetector). Every optional feature is listed DISABLED:
+  # without the list GuardDuty enables several protection plans on creation.
+  # The names are the Features names of AWS::GuardDuty::Detector in the
+  # CloudFormation resource schema (2026-12-10): S3_DATA_EVENTS,
+  # EKS_AUDIT_LOGS, EBS_MALWARE_PROTECTION, RDS_LOGIN_EVENTS,
+  # LAMBDA_NETWORK_LOGS, RUNTIME_MONITORING (with its agent-management
+  # settings), AI_PROTECTION, AI_ANALYST. EKS_RUNTIME_MONITORING is
+  # deliberately absent: GuardDuty refuses a request naming it together with
+  # RUNTIME_MONITORING, which covers EKS too.
+  AuthSecGuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: CreateDetectorCond
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: DISABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: DISABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: DISABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: DISABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: DISABLED
+        - Name: RUNTIME_MONITORING
+          Status: DISABLED
+          AdditionalConfiguration:
+            - Name: EKS_ADDON_MANAGEMENT
+              Status: DISABLED
+            - Name: ECS_FARGATE_AGENT_MANAGEMENT
+              Status: DISABLED
+            - Name: EC2_AGENT_MANAGEMENT
+              Status: DISABLED
+        - Name: AI_PROTECTION
+          Status: DISABLED
+        - Name: AI_ANALYST
+          Status: DISABLED
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ----------------------------------------------------------- registration
+
+  # Reports what this stack made to AuthSec (template 2026-12-18), so AuthSec
+  # records it as its own and never mistakes setting it up for an attack. It
+  # creates nothing: CloudFormation publishes one message to AuthSec's SNS
+  # topic and waits for the answer. Only with CallbackTopicArn.
+  AuthSecEventStreamRegistration:
+    Type: Custom::AuthSecEventStreamRegistration
+    Condition: HasCallback
+    Properties:
+      ServiceToken: !Ref CallbackTopicArn
+      ServiceTimeout: 600
+      RequestId: !Ref RequestId
+      RootStackId: !Ref RootStackId
+      ConnectorId: !Ref ConnectorId
+      AccountId: !Ref 'AWS::AccountId'
+      TemplateVersion: '2026-12-18'
+      Regions: !Ref 'AWS::Region'
+      RuleArns: !GetAtt AuthSecEventRule.Arn
+      GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
+      ApiDestinationArns: !GetAtt AuthSecEventApiDestination.Arn
+      ConnectionArns: !GetAtt AuthSecEventConnection.Arn
+      InvokeRoleArns: !GetAtt AuthSecEventInvokeRole.Arn
+      TrailArn: !If [CreateTrailCond, !GetAtt AuthSecTrail.Arn, '']
+      DetectorId: !If [CreateDetectorCond, !Ref AuthSecGuardDutyDetector, '']
+
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-11-27'
+    Value: '2026-12-18'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn
@@ -676,3 +877,7 @@ Outputs:
     Condition: GuardDutyCond
     Description: The EventBridge rule forwarding GuardDuty findings to AuthSec.
     Value: !GetAtt AuthSecGuardDutyRule.Arn
+  DetectorId:
+    Condition: CreateDetectorCond
+    Description: The GuardDuty detector this stack created.
+    Value: !Ref AuthSecGuardDutyDetector

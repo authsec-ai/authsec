@@ -29,7 +29,7 @@ var (
 	contractMechanism     = contractEnum("sts_assume_role", "oidc_federation", "saml_federation", "eks_pod_identity") // D-43
 	contractExternalKind  = contractEnum("aws_account", "aws_principal", "aws_service", "oidc", "saml", "k8s_service_account")
 	contractClassifyValue = contractEnum("provider_native_agent", "classified_agent", "unclassified")
-	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "revoked")
+	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "access_lost")
 
 	// account is {id, label, connected} (§2.14.14); where the object may have
 	// no stated account the field is contractNullable(contractAccount).
@@ -62,6 +62,21 @@ var (
 		contractReq("state", contractSurfaceState),
 		contractReq("since", contractNullable(contractTime)),
 	))
+
+	// Inventory state and freshness (wt/CONTRACT-lifecycle.md §7.3).
+	contractInventoryState = contractEnum("no_accounts", "waiting_first_scan", "discovering", "ready", "incomplete")
+	contractIncomplete     = contractArr(contractObj(
+		contractReq("integration", contractNonEmpty),
+		contractReq("account_id", contractNonEmpty),
+		contractReq("label", contractNonEmpty),
+		contractReq("reason", contractEnum("waiting_first_scan", "discovering", "scan_incomplete", "access_lost")),
+		contractReq("as_of", contractNullable(contractTime)),
+	))
+	contractProviderInventory = contractObj(
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+	)
 
 	// A facet chip (§5.2): value, label, count.
 	contractFacetValue = contractObj(
@@ -96,6 +111,17 @@ var contractTotalsRule = contractFunc(func(path string, v any, errs *[]string) {
 	}
 })
 
+// contractFreshness is the inventory state every graph meta carries
+// (wt/CONTRACT-lifecycle.md §7.3).
+func contractFreshness() []contractField {
+	return []contractField{
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+		contractReq("inventory", contractMap(contractProviderInventory)),
+	}
+}
+
 // contractListMeta is the §5.2 list envelope's meta, plus a route's own
 // fields (D-27 kind/history_begins, D-77 the tab's subject).
 func contractListMeta(extra ...contractField) contractShape {
@@ -111,6 +137,7 @@ func contractListMeta(extra ...contractField) contractShape {
 		contractOpt("facets", contractMap(contractNullable(contractArr(contractFacetValue)))),
 		contractReq("coverage", contractArr(contractCoverageNote)),
 	)
+	base = contractExtend(base, contractFreshness()...)
 	return contractAll(contractExtend(base, extra...), contractTotalsRule)
 }
 
@@ -123,7 +150,7 @@ func contractDetailMeta(extra ...contractField) contractShape {
 		contractReq("published_at", contractNullable(contractTime)),
 		contractReq("graph_state", contractGraphState),
 		contractReq("capabilities", contractMap(contractBool)),
-	), extra...)
+	), append(contractFreshness(), extra...)...)
 }
 
 // contractList / contractDetail are the two §5.2 envelopes.
@@ -1212,6 +1239,15 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("capabilities", contractArr(contractCapabilityScope)),
 	// Remediation (SPEC-secops-backend-upgrade.md W8, migration 230).
 	contractOpt("remediation", contractRemediationCapabilities),
+	// SecOps F1: the access-key workflows (310).
+	contractOpt("leaked_keys", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("delete_second_person", contractEnumBool(true)),
+		contractReq("delete_break_glass", contractEnumBool(false)), contractReq("key_reactivation", contractEnum("refused")),
+		contractReq("start_from", contractArrMin(3, contractNonEmpty)), contractReq("steps", contractArrMin(5, contractNonEmpty)),
+		contractReq("routes", contractFunc(contractNonEmptyStringMap)), contractReq("planned_rotation", contractFunc(contractNonEmptyStringMap)),
+		contractReq("switch_confirmed_when", contractNonEmpty), contractReq("delete_offered_when", contractNonEmpty),
+	)),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
 	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
@@ -1249,6 +1285,13 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 			// L3 (DECISION L3-1): an unknown outcome is never run again.
 			contractReq("outcome_unknown", contractEnum("operation_outcome_unknown")),
 			contractReq("rerun_after", contractArrMin(1, contractInt)), contractReq("never_rerun", contractNonEmpty),
+			// N4: the reservation model (POST /operations, ?mine=1, 403
+			// operation_not_yours, deadlines and the reconcile states).
+			contractReq("reserve", contractNonEmpty), contractReq("list", contractNonEmpty),
+			contractReq("not_yours", contractEnum("operation_not_yours")),
+			contractReq("deadline_seconds", contractObj(contractReq("default", contractInt), contractReq("min", contractInt),
+				contractReq("max", contractInt))),
+			contractReq("states", contractArrMin(1, contractNonEmpty)),
 			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
 		)),
 		contractReq("pending_answers", contractAnyValue),
@@ -1330,6 +1373,8 @@ var contractCaseCorrelationCapabilities = contractObj(
 	contractReq("weak", contractEnum("related_link")),
 	contractReq("split_rule", contractEnum("success_after_attempts")),
 	contractReq("one_per_attacker", contractBool),
+	contractReq("confidences", contractArrMin(4, contractEnum("operator", "medium", "unrecorded", "strong"))),
+	contractReq("medium_across_credentials", contractBool), contractReq("split_by", contractEnum("evidence_result")),
 	contractReq("timeline_route", contractNonEmpty), contractReq("reach_route", contractNonEmpty),
 	contractReq("reach_claim", contractEnum("configured_path")),
 	contractReq("export_format", contractEnum("authsec.agent_case.v2")),
@@ -1389,6 +1434,11 @@ var contractCapabilityScope = contractObj(
 // each provider's writer really does (a sentence per provider).
 var contractRemediationCapabilities = contractObj(
 	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	// SecOps F1: a rotation's old key is never handled by time.
+	contractOpt("old_key", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("deactivate", contractEnum("explicit")),
+		contractReq("delete", contractEnum("explicit_second_person")), contractReq("key_reactivation", contractEnum("refused")))),
 	contractReq("kinds", contractArrMin(1, contractNonEmpty)),
 	contractReq("writers", contractFunc(func(path string, v any, errs *[]string) {
 		m, ok := v.(map[string]any)
@@ -1562,4 +1612,27 @@ func contractRevisionStale(requested, current int64) contractShape {
 		contractReq("requested_rev", contractConst(requested)),
 		contractReq("current_rev", contractConst(current)),
 		contractReq("current_published_at", contractTime))
+}
+
+// contractEnumBool pins a boolean to one value.
+func contractEnumBool(want bool) contractShape {
+	return contractFunc(func(path string, v any, errs *[]string) {
+		if b, ok := v.(bool); !ok || b != want {
+			*errs = append(*errs, path+": want "+map[bool]string{true: "true", false: "false"}[want])
+		}
+	})
+}
+
+// contractNonEmptyStringMap: a non-empty object of non-empty strings.
+func contractNonEmptyStringMap(path string, v any, errs *[]string) {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		*errs = append(*errs, path+": want a non-empty object of strings")
+		return
+	}
+	for k, x := range m {
+		if s, ok := x.(string); !ok || s == "" {
+			*errs = append(*errs, path+"."+k+": want a non-empty string")
+		}
+	}
 }

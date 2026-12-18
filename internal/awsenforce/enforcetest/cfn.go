@@ -191,6 +191,13 @@ func EnforcementPolicy(template map[string]any, account string) (Policy, error) 
 // RolePolicy is EnforcementPolicy for any role of a template, by logical id
 // (the remediation stack's AuthSecRemediationRole), with the same checks.
 func RolePolicy(template map[string]any, logicalID, account string) (Policy, error) {
+	return RolePolicyWith(template, logicalID, account, nil)
+}
+
+// RolePolicyWith is RolePolicy with template parameters resolved too (the
+// remediation role names its own stack by ${NameSuffix}). An unresolved
+// ${Param} stays literal and so never matches a real ARN.
+func RolePolicyWith(template map[string]any, logicalID, account string, params map[string]string) (Policy, error) {
 	role := Dig(template, "Resources", logicalID, "Properties")
 	if role == nil {
 		return Policy{}, fmt.Errorf("no %s", logicalID)
@@ -202,8 +209,10 @@ func RolePolicy(template map[string]any, logicalID, account string) (Policy, err
 	if len(pols) != 1 {
 		return Policy{}, fmt.Errorf("the enforcement role must have exactly one inline policy, has %d", len(pols))
 	}
-	doc := Resolve(Dig(pols[0], "PolicyDocument"), map[string]string{
-		"AWS::Partition": "aws", "AWS::AccountId": account,
-	})
+	vars := map[string]string{"AWS::Partition": "aws", "AWS::AccountId": account}
+	for k, v := range params {
+		vars[k] = v
+	}
+	doc := Resolve(Dig(pols[0], "PolicyDocument"), vars)
 	return PolicyFromDocument(doc)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -39,8 +40,8 @@ import (
 //	                                authenticated (or rule) role reaches
 //	                                resources;
 //	public_s3_bucket                cloud_s3_public_access.effective_public;
-//	old_access_key                  an active key 90 days unrotated (W7's
-//	                                overdue_key finding) or unused
+//	old_access_key                  an active key 90 days unrotated (its
+//	                                own create date, N3-5) or unused
 //	                                (cloud_secret.last_used_at) on an
 //	                                identity that reaches a crown jewel;
 //	log_group_searched_for_secrets  R-LOG-SECRET-SEARCH alerts (C4):
@@ -67,6 +68,10 @@ const (
 	ExposureOpen     = "open"
 	ExposureFixed    = "fixed"
 	ExposureAccepted = "accepted"
+	// ExposureClosed left the open list without being fixed (migration 370):
+	// its integration was removed (status_reason says so). Fixed keeps
+	// meaning fixed. Observed again by a live integration, it reopens.
+	ExposureClosed = "closed"
 )
 
 // Exposure thresholds.
@@ -87,6 +92,7 @@ const (
 	GovEventExposureAcceptAsked = "exposure.accept_requested"
 	GovEventExposureAccepted    = "exposure.accepted"
 	GovEventExposureReopened    = "exposure.reopened"
+	GovEventExposureClosed      = "exposure.closed"
 )
 
 func init() {
@@ -96,6 +102,7 @@ func init() {
 		GovEventKind{GovEventExposureAcceptAsked, GovCatExposure, GovObjExposure, "Accepting an exposure (tier 3) waits for a second person with governance:approve."},
 		GovEventKind{GovEventExposureAccepted, GovCatExposure, GovObjExposure, "An exposure was accepted by a second person (or break-glass by the only approver)."},
 		GovEventKind{GovEventExposureReopened, GovCatExposure, GovObjExposure, "An accepted exposure was reopened (by a person, or its acceptance expired)."},
+		GovEventKind{GovEventExposureClosed, GovCatExposure, GovObjExposure, "An exposure left the open list unfixed: the integration that observed it was removed."},
 	)
 	registerPendingChangeKind(PendingChangeKindExpAcc, applyExposureAccept)
 }
@@ -218,6 +225,30 @@ func scanExposures(tx *gorm.DB, q string, args ...any) ([]ExposureView, error) {
 	return out, nil
 }
 
+// exposureStatusAll lists exposures in every status (GET /exposures?status=all).
+const exposureStatusAll = "all"
+
+// ExposureReasonSubjectDeleted is the status reason of an exposure closed
+// because its subject is no longer in the account (DECISION PV-6): deleted,
+// never "fixed".
+const ExposureReasonSubjectDeleted = "subject_deleted"
+
+// exposureSubjectInventory and exposureSubjectColumn name, per kind, the
+// inventory row of an exposure's subject (resource_ref): a subject with no
+// row was deleted in AWS (each table is pruned by the scan that read it
+// completely). Kinds not listed (log groups searched for secrets) have no
+// inventory and are never taken as deleted.
+var (
+	exposureSubjectInventory = map[string]string{
+		ExposurePublicS3: "cloud_s3_public_access", ExposureCognitoSelfSign: "cloud_cognito_user_pool",
+		ExposureCognitoUnauth: "cloud_cognito_identity_pool", ExposureOldAccessKey: "cloud_secret",
+	}
+	exposureSubjectColumn = map[string]string{
+		ExposurePublicS3: "bucket_arn", ExposureCognitoSelfSign: "arn",
+		ExposureCognitoUnauth: "arn", ExposureOldAccessKey: "native_id",
+	}
+)
+
 // ExposureFilter narrows GET /exposures.
 type ExposureFilter struct {
 	Kind, Account, Severity, Status string
@@ -246,8 +277,8 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	if f.Severity != "" && !oneOf(f.Severity, exposureSeverities) {
 		return nil, GovBadParam("severity", "severity must be one of critical, high, medium, low.")
 	}
-	if f.Status != "" && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted}) {
-		return nil, GovBadParam("status", "status must be open, fixed or accepted.")
+	if f.Status != "" && f.Status != exposureStatusAll && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted, ExposureClosed}) {
+		return nil, GovBadParam("status", "status must be open, fixed, accepted, closed or all.")
 	}
 	if f.Account != "" && (len(f.Account) > 64 || strings.ContainsAny(f.Account, " %_")) {
 		return nil, GovBadParam("account", "account must be an AWS account id.")
@@ -259,11 +290,26 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		q := `SELECT ` + exposureCols + ` FROM exposure WHERE workspace_id = ?`
 		args := []any{ws}
-		for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}, {"status", f.Status}} {
+		for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}} {
 			if c.v != "" {
 				q += ` AND ` + c.col + ` = ?`
 				args = append(args, c.v)
 			}
+		}
+		// DECISION PV-3: no status is the current attack surface (open and
+		// accepted), never a removed integration's; fixed, closed or all is
+		// history, kept until the purge.
+		switch f.Status {
+		case "":
+			q += ` AND status IN ('open', 'accepted') AND ` + notRemovedConnectorSQL("exposure", "connector_id")
+		case ExposureOpen, ExposureAccepted:
+			q += ` AND status = ? AND ` + notRemovedConnectorSQL("exposure", "connector_id")
+			args = append(args, f.Status)
+		case exposureStatusAll:
+			q += ` AND ` + notPurgedConnectorSQL("exposure", "connector_id")
+		default:
+			q += ` AND status = ? AND ` + notPurgedConnectorSQL("exposure", "connector_id")
+			args = append(args, f.Status)
 		}
 		q += ` ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, last_seen_at DESC, id LIMIT ?`
 		args = append(args, f.Limit)
@@ -313,6 +359,12 @@ type exposureFinding struct {
 	ResourceType, Ref, Name     string
 	Title, Why                  string
 	Evidence, Reaches, Fix      any
+	// Undetermined: the source could not say whether the exposure exists
+	// (N3-4: a bucket whose Block Public Access, policy status or ACL could
+	// not be read). It is never opened, and an exposure already recorded
+	// for it is neither closed as fixed nor re-observed: its status reason
+	// says it could not be read, and why (Why).
+	Undetermined bool
 }
 
 // ExposureRefreshResult counts one evaluation.
@@ -340,9 +392,30 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 			return err
 		}
 		res.Notes = notes
+		removed, err := removedIntegrations(tx, ws)
+		if err != nil {
+			return err
+		}
 		seen := map[string][]string{}
+		var unread []string
 		for _, f := range found {
 			seen[f.Kind] = append(seen[f.Kind], f.Fingerprint)
+			// A removed integration's inventory is not current evidence: what
+			// it last read neither opens nor reopens an exposure (its own were
+			// closed when it was removed), and is never taken as fixed.
+			if f.ConnectorID != nil && removed[*f.ConnectorID] {
+				continue
+			}
+			if f.Undetermined {
+				// Could not read (N3-4): kept as it is, never fixed on a guess.
+				unread = append(unread, f.Name+" ("+f.Why+")")
+				if err := tx.Exec(`UPDATE exposure SET status_reason = ?, updated_at = now()
+				    WHERE workspace_id = ? AND kind = ? AND fingerprint = ? AND status IN ('open', 'accepted')`,
+					truncate("could not read on the last scan: "+f.Why, 1000), ws, f.Kind, f.Fingerprint).Error; err != nil {
+					return err
+				}
+				continue
+			}
 			res.ByKind[f.Kind]++
 			res.Observed++
 			opened, reopened, id, err := upsertExposure(tx, ws, f, now)
@@ -361,7 +434,39 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 				}
 			}
 		}
+		if len(unread) > 0 {
+			sort.Strings(unread)
+			if len(unread) > 20 {
+				unread = append(unread[:20], fmt.Sprintf("and %d more", len(unread)-20))
+			}
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: could not read whether %d bucket(s) are public: %s", ExposurePublicS3,
+				len(unread), strings.Join(unread, "; ")))
+		}
 		for kind := range evaluated {
+			// A subject gone from the account's inventory was deleted, not
+			// fixed: its exposure closes as subject_deleted (DECISION PV-6).
+			if inv, ok := exposureSubjectInventory[kind]; ok {
+				q := `UPDATE exposure SET status = 'closed', status_reason = ?, accepted_at = NULL,
+				        accepted_by = NULL, accepted_until = NULL, updated_at = now()
+				    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')
+				      AND NOT EXISTS (SELECT 1 FROM ` + inv + ` t WHERE t.workspace_id = exposure.workspace_id AND t.` +
+					exposureSubjectColumn[kind] + ` = exposure.resource_ref)`
+				args := []any{ExposureReasonSubjectDeleted, ws, kind}
+				if l := seen[kind]; len(l) > 0 {
+					q += ` AND fingerprint NOT IN ?`
+					args = append(args, l)
+				}
+				var gone []uuid.UUID
+				if err := tx.Raw(q+` RETURNING id`, args...).Scan(&gone).Error; err != nil {
+					return err
+				}
+				for _, id := range gone {
+					if err := appendGovEvent(tx, ws, GovEventExposureClosed, models.GovActorSystem, "exposures", govEventRefs{},
+						map[string]any{"exposure_id": id, "kind": kind, "reason": ExposureReasonSubjectDeleted}); err != nil {
+						return err
+					}
+				}
+			}
 			q := `UPDATE exposure SET status = 'fixed', fixed_at = ?, status_reason = 'no longer observed', accepted_at = NULL,
 			        accepted_by = NULL, accepted_until = NULL, updated_at = now()
 			    WHERE workspace_id = ? AND kind = ? AND status IN ('open', 'accepted')`
@@ -436,7 +541,7 @@ func upsertExposure(tx *gorm.DB, ws uuid.UUID, f exposureFinding, now time.Time)
 		return true, false, id, err
 	}
 	id = prior[0].ID
-	reopened = prior[0].Status == ExposureFixed
+	reopened = prior[0].Status == ExposureFixed || prior[0].Status == ExposureClosed
 	set := `connector_id = ?, severity = ?, account_id = ?, region = ?, resource_type = ?, resource_ref = ?, resource_name = ?,
 	    title = ?, why = ?, evidence = ?::jsonb, reaches = ?::jsonb, fix = ?::jsonb, last_seen_at = ?, updated_at = now()`
 	if reopened {
@@ -761,6 +866,14 @@ func nonEmptyStr(a, b string) string {
 
 /* --------------------------------- public S3 ------------------------------- */
 
+// evaluatePublicS3 re-evaluates each stored bucket posture with
+// awsdiscovery.EvaluateBucketPublic (DECISION N3-4): a bucket is an
+// exposure only when a door is open on Block Public Access settings that
+// were READ; one whose settings, policy status or ACL could not be read is
+// "could not read" (an undetermined finding, with the failed calls), never
+// public and never fixed on a guess. Rows written before N3 (a refused
+// account read stored as every flag off, effective_public true) are
+// corrected here without waiting for the next scan.
 func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 	var rows []struct {
 		ConnectorID         uuid.UUID
@@ -776,6 +889,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		PublicPolicyActions string
 		PublicVia           string
 		Access              string
+		ReadErrors          string
 		CrownJewel          bool
 	}
 	jewel := `false`
@@ -784,16 +898,42 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 	}
 	if err := tx.Raw(`SELECT s.connector_id, s.account_id, s.region, s.bucket_name, s.bucket_arn, s.account_block::text AS account_block,
 	        s.bucket_block::text AS bucket_block, s.policy_public, s.acl_public_read, s.acl_public_write,
-	        s.public_policy_actions::text AS public_policy_actions, s.public_via::text AS public_via, s.access, `+jewel+` AS crown_jewel
-	    FROM cloud_s3_public_access s WHERE s.workspace_id = ? AND s.effective_public ORDER BY s.bucket_arn`, ws).Scan(&rows).Error; err != nil {
+	        s.public_policy_actions::text AS public_policy_actions, s.public_via::text AS public_via, s.access,
+	        s.read_errors::text AS read_errors, `+jewel+` AS crown_jewel
+	    FROM cloud_s3_public_access s
+	   WHERE s.workspace_id = ? AND (s.effective_public OR s.policy_public IS NULL OR s.read_errors <> '[]'::jsonb
+	         OR (s.account_block->>'known') IS DISTINCT FROM 'true' OR (s.bucket_block->>'known') IS DISTINCT FROM 'true')
+	   ORDER BY s.bucket_arn`, ws).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var out []exposureFinding
 	for _, b := range rows {
 		conn := b.ConnectorID
-		var via, actions []string
-		_ = json.Unmarshal([]byte(b.PublicVia), &via)
+		var actions, readErrors []string
 		_ = json.Unmarshal([]byte(b.PublicPolicyActions), &actions)
+		_ = json.Unmarshal([]byte(b.ReadErrors), &readErrors)
+		p := awsdiscovery.BucketPublicPosture{Name: b.BucketName, ARN: b.BucketARN, Region: b.Region, PolicyPublic: b.PolicyPublic,
+			ACLKnown: true, ACLPublicRead: b.ACLPublicRead, ACLPublicWrite: b.ACLPublicWrite, PublicPolicyActions: actions}
+		_ = json.Unmarshal([]byte(b.AccountBlock), &p.Account) // unreadable: unknown
+		_ = json.Unmarshal([]byte(b.BucketBlock), &p.Bucket)
+		for _, e := range readErrors {
+			if strings.HasPrefix(e, "s3:GetBucketAcl") {
+				p.ACLKnown = false
+			}
+		}
+		awsdiscovery.EvaluateBucketPublic(&p)
+		if p.Verdict == awsdiscovery.BucketUnknown {
+			out = append(out, exposureFinding{Kind: ExposurePublicS3, Fingerprint: b.BucketARN, ConnectorID: &conn, Account: b.AccountID,
+				Region: b.Region, ResourceType: "s3_bucket", Ref: b.BucketARN, Name: b.BucketName, Undetermined: true,
+				Title: "Could not read whether bucket " + b.BucketName + " is public",
+				Why:   strings.Join(p.UnknownReasons, "; ")})
+			continue
+		}
+		if !p.EffectivePublic {
+			continue
+		}
+		via := p.PublicVia
+		b.Access = p.Access
 		what := "read"
 		if b.Access == "write" {
 			what = "write to"
@@ -829,6 +969,17 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 
 /* --------------------------------- old keys -------------------------------- */
 
+// evaluateOldKeys finds the old or unused keys on crown-jewel paths.
+//
+// DECISION N3-5 (PR #114 review §2): "old" is computed here from the key's
+// own create date (cloud_secret.created_at, from the credential report /
+// ListAccessKeys the scan already collects): created more than 90 days ago
+// = not rotated for 90 days. Before, it was W7's open overdue_key finding,
+// so a key the identity sweep had not (yet) flagged, or whose finding was
+// closed, was never old. "Unused" is the key's last use (credential report
+// / GetAccessKeyLastUsed): none for 90 days, or none recorded and created
+// more than 90 days ago. The W7 finding is only cited as evidence, and
+// stands in for the age when the create date was not collected.
 func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFinding, string, error) {
 	cutoff := now.Add(-ExposureKeyAge)
 	type keyRow struct {
@@ -846,16 +997,16 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 		    AND f.subject_key = s.native_id AND f.state = 'open' LIMIT 1)`
 	}
 	var keys []keyRow
-	// Overdue: W7's open overdue_key finding (never re-detected here).
-	// Unused: no recorded use for 90 days, or never used and 90 days old.
+	// Old: created more than 90 days ago (N3-5; the W7 finding only when
+	// the create date is unknown). Unused: no recorded use for 90 days.
 	if err := tx.Raw(`SELECT * FROM (SELECT s.native_id, s.connector_id, s.created_at, s.last_used_at, i.native_id AS identity_arn,
 	        c.scope_id AS account_id, `+finding+` AS finding_id
 	    FROM cloud_secret s
 	    JOIN cloud_identity i ON i.workspace_id = s.workspace_id AND i.id = s.identity_id
 	    JOIN cloud_connector c ON c.workspace_id = s.workspace_id AND c.id = s.connector_id
 	   WHERE s.workspace_id = ? AND s.kind = 'access_key' AND s.status = 'active') k
-	   WHERE k.finding_id IS NOT NULL OR (k.last_used_at IS NOT NULL AND k.last_used_at < ?)
-	      OR (k.last_used_at IS NULL AND k.created_at IS NOT NULL AND k.created_at < ?)
+	   WHERE (k.created_at IS NOT NULL AND k.created_at < ?) OR (k.last_used_at IS NOT NULL AND k.last_used_at < ?)
+	      OR (k.created_at IS NULL AND k.finding_id IS NOT NULL)
 	   ORDER BY k.native_id`, ws, cutoff, cutoff).Scan(&keys).Error; err != nil {
 		return nil, "", err
 	}
@@ -882,9 +1033,22 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 		var reasons []string
 		ev := map[string]any{"access_key_id": k.NativeID, "identity_arn": k.IdentityARN, "created_at": k.CreatedAt, "last_used_at": k.LastUsedAt,
 			"threshold_days": int(ExposureKeyAge.Hours() / 24)}
+		switch {
+		case k.CreatedAt != nil && k.CreatedAt.Before(cutoff):
+			reasons = append(reasons, fmt.Sprintf("not rotated for %d days (created %s)", int(now.Sub(*k.CreatedAt).Hours()/24),
+				k.CreatedAt.UTC().Format("2006-01-02")))
+			ev["old"] = true
+		case k.CreatedAt == nil && k.FindingID != nil:
+			reasons = append(reasons, "not rotated for more than 90 days (the identity sweep's finding; the create date was not collected)")
+			ev["old"] = true
+		}
 		if k.FindingID != nil {
-			reasons = append(reasons, "not rotated for more than 90 days")
 			ev["overdue_key_finding_id"] = *k.FindingID
+		}
+		if k.CreatedAt != nil {
+			ev["age_source"] = "key_created_at"
+		} else {
+			ev["age_source"] = "identity_sweep"
 		}
 		if k.LastUsedAt != nil && k.LastUsedAt.Before(cutoff) {
 			reasons = append(reasons, fmt.Sprintf("unused since %s", k.LastUsedAt.UTC().Format("2006-01-02")))
@@ -1170,7 +1334,8 @@ func GetCognitoInventory(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*Cogni
 			LastSeenAt       time.Time
 		}
 		if err := tx.Raw(`SELECT connector_id, account_id, region, pool_id, arn, name, self_sign_up, mfa_configuration, estimated_users,
-		        attrs::text AS attrs, last_seen_at FROM cloud_cognito_user_pool WHERE workspace_id = ? ORDER BY arn LIMIT 2000`, ws).Scan(&ups).Error; err != nil {
+		        attrs::text AS attrs, last_seen_at FROM cloud_cognito_user_pool WHERE workspace_id = ?
+		      AND `+notRemovedConnectorSQL("cloud_cognito_user_pool", "connector_id")+` ORDER BY arn LIMIT 2000`, ws).Scan(&ups).Error; err != nil {
 			return err
 		}
 		for _, u := range ups {
@@ -1195,7 +1360,8 @@ func GetCognitoInventory(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*Cogni
 		}
 		if err := tx.Raw(`SELECT id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated, allow_classic_flow,
 		        providers::text AS providers, role_mappings::text AS role_mappings, roles_error, last_seen_at
-		    FROM cloud_cognito_identity_pool WHERE workspace_id = ? ORDER BY arn LIMIT 2000`, ws).Scan(&ips).Error; err != nil {
+		    FROM cloud_cognito_identity_pool WHERE workspace_id = ?
+		     AND `+notRemovedConnectorSQL("cloud_cognito_identity_pool", "connector_id")+` ORDER BY arn LIMIT 2000`, ws).Scan(&ips).Error; err != nil {
 			return err
 		}
 		var roles []struct {
@@ -1254,7 +1420,8 @@ func ListExposureScanStates(ctx context.Context, db *gorm.DB, ws uuid.UUID) ([]E
 	var out []ExposureScanState
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		return tx.Raw(`SELECT connector_id, requested_at, last_started_at, last_finished_at, (lease_until IS NOT NULL AND lease_until > now()) AS running,
-		        coverage::text AS coverage, error FROM exposure_scan_state WHERE workspace_id = ? ORDER BY connector_id`, ws).Scan(&out).Error
+		        coverage::text AS coverage, error FROM exposure_scan_state WHERE workspace_id = ?
+		     AND `+notRemovedConnectorSQL("exposure_scan_state", "connector_id")+` ORDER BY connector_id`, ws).Scan(&out).Error
 	})
 	for i := range out {
 		out[i].Coverage = rawOr(out[i].CoverageText, "{}")

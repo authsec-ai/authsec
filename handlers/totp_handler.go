@@ -542,27 +542,13 @@ func (h *TOTPHandler) VerifyTOTP(c *gin.Context) {
 		return
 	}
 
-	var totpData struct {
-		SecretEncrypted string `json:"secret_encrypted"`
-	}
-
-	if err := json.Unmarshal(method.MethodData, &totpData); err != nil {
-		log.Printf("Failed to parse TOTP method data: %v", err)
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "invalid TOTP configuration"})
+	devices, _, err := readAuthenticators(method)
+	if err != nil || !method.Enabled {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "TOTP unavailable"})
 		return
 	}
-
-	// Decrypt secret
-	secret, err := util.DecryptString(totpData.SecretEncrypted)
-	if err != nil {
-		log.Printf("Failed to decrypt TOTP secret: %v", err)
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to verify TOTP"})
-		return
-	}
-
-	// Validate TOTP code: once per time step, under the account lockout (AS-004).
 	valid, handled := guardSecondFactor(c, req.WorkspaceID, client.ID, lockout.TOTP, func() (int64, bool) {
-		return lockout.MatchTOTPStep(secret, req.Code, 1)
+		return matchAuthenticator(devices, req.Code)
 	})
 	if handled {
 		return
@@ -682,27 +668,13 @@ func (h *TOTPHandler) VerifyLoginTOTP(c *gin.Context) {
 	}
 
 	// Verify regular TOTP code
-	var totpData struct {
-		SecretEncrypted string `json:"secret_encrypted"`
-	}
-
-	if err := json.Unmarshal(method.MethodData, &totpData); err != nil {
-		log.Printf("Failed to parse TOTP method data: %v", err)
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "invalid TOTP configuration"})
+	devices, _, err := readAuthenticators(method)
+	if err != nil || !method.Enabled {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "TOTP unavailable"})
 		return
 	}
-
-	// Decrypt secret
-	secret, err := util.DecryptString(totpData.SecretEncrypted)
-	if err != nil {
-		log.Printf("Failed to decrypt TOTP secret: %v", err)
-		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to verify TOTP"})
-		return
-	}
-
-	// Validate TOTP code: once per time step, under the account lockout (AS-004).
 	valid, handled := guardSecondFactor(c, req.WorkspaceID, client.ID, lockout.TOTP, func() (int64, bool) {
-		return lockout.MatchTOTPStep(secret, req.Code, 1)
+		return matchAuthenticator(devices, req.Code)
 	})
 	if handled {
 		return

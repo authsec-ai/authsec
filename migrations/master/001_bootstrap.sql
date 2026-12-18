@@ -17837,6 +17837,82 @@ BEGIN
     END IF;
 END $$;
 
+-- secops fix-leaked-key (310-314)
+-- 310_leaked_key_workflow.sql: access-key workflows (SecOps review fix F1).
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key (
+    id                    uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id          uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    connector_id          uuid        NOT NULL,
+    access_key_id         text        NOT NULL CHECK (access_key_id ~ '^AKIA[A-Z0-9]{16}$'),
+    identity_id           uuid,
+    owner_arn             text        NOT NULL CHECK (owner_arn ~ '^arn:aws[a-z-]*:iam::[0-9]{12}:user/' AND length(owner_arn) <= 2048),
+    origin_kind           text        NOT NULL CHECK (origin_kind IN ('alert', 'case', 'key')),
+    origin_alert_id       uuid,
+    origin_case_id        uuid,
+    suspected_compromised boolean     NOT NULL DEFAULT true,
+    state                 text        NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'closed')),
+    remediation_id        uuid,
+    reason                text        NOT NULL CHECK (btrim(reason) <> '' AND length(reason) <= 2000),
+    created_by            uuid        NOT NULL,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    closed_at             timestamptz,
+    closed_reason         text        NOT NULL DEFAULT '' CHECK (length(closed_reason) <= 2000),
+    CONSTRAINT agent_leaked_key_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_leaked_key_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_leaked_key_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_identity_fkey FOREIGN KEY (workspace_id, connector_id, identity_id)
+        REFERENCES public.cloud_identity (workspace_id, connector_id, id) ON DELETE SET NULL (identity_id),
+    CONSTRAINT agent_leaked_key_alert_fkey FOREIGN KEY (workspace_id, origin_alert_id)
+        REFERENCES public.agent_alert (workspace_id, id) ON DELETE SET NULL (origin_alert_id),
+    CONSTRAINT agent_leaked_key_case_fkey FOREIGN KEY (workspace_id, origin_case_id)
+        REFERENCES public.agent_case (workspace_id, id) ON DELETE SET NULL (origin_case_id),
+    CONSTRAINT agent_leaked_key_remediation_fkey FOREIGN KEY (workspace_id, remediation_id)
+        REFERENCES public.agent_remediation (workspace_id, id) ON DELETE SET NULL (remediation_id),
+    CONSTRAINT agent_leaked_key_origin_chk CHECK (origin_kind <> 'key' OR (origin_alert_id IS NULL AND origin_case_id IS NULL)),
+    CONSTRAINT agent_leaked_key_closed_chk CHECK ((state = 'closed') = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_leaked_key_open
+    ON public.agent_leaked_key (workspace_id, access_key_id) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_list
+    ON public.agent_leaked_key (workspace_id, created_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_remediation
+    ON public.agent_leaked_key (workspace_id, remediation_id) WHERE remediation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.agent_leaked_key_stop (
+    workspace_id   uuid        NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    leaked_key_id  uuid        NOT NULL,
+    containment_id uuid        NOT NULL,
+    kind           text        NOT NULL CHECK (kind IN ('key', 'sessions_before')),
+    linked_by      uuid        NOT NULL,
+    linked_at      timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT agent_leaked_key_stop_pkey PRIMARY KEY (workspace_id, leaked_key_id, containment_id),
+    CONSTRAINT agent_leaked_key_stop_key_fkey FOREIGN KEY (workspace_id, leaked_key_id)
+        REFERENCES public.agent_leaked_key (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_leaked_key_stop_containment_fkey FOREIGN KEY (workspace_id, containment_id)
+        REFERENCES public.agent_containment (workspace_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_agent_leaked_key_stop_containment
+    ON public.agent_leaked_key_stop (workspace_id, containment_id);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key');
+        PERFORM public.tenancy_enable_rls('public.agent_leaked_key_stop');
+    END IF;
+END $$;
+
+COMMENT ON TABLE public.agent_leaked_key IS
+    'Compromise recovery of one long-term access key (SecOps F1): scope, stops, blast radius, rotation, close. One open per key.';
+COMMENT ON TABLE public.agent_leaked_key_stop IS
+    'The C7 stops (key, sessions_before) a leaked-key workflow started or took over.';
+
 -- ============================================================================
 -- 335: mirrored verbatim from migrations/master/335_agent_automation_identity.sql.
 -- ============================================================================
@@ -18156,6 +18232,29 @@ BEGIN
     END IF;
 END $$;
 
+-- ============================================================================
+-- 343: mirrored verbatim from migrations/master/343_remediation_step_state_union.sql.
+-- ============================================================================
+-- 343_remediation_step_state_union.sql
+--
+-- The next-PR merge of SecOps F1 (310) with L3 (341): agent_remediation_step
+-- states are the union of both. 310 admits 'held' (a rotation's old-key
+-- deactivation and deletion wait for an explicit action, DECISION F1-1) and
+-- 'in_flight'; 341 rebuilt the CHECK without 'held' (it was written beside
+-- 310, not on top of it). On a fresh install 341 runs after 310, so this
+-- re-establishes the union after 341: pending, waiting, applied, skipped,
+-- failed, asked (230), held (310), in_flight (310, 341), needs_attention
+-- (341). A database upgraded from staging (341 already applied) gets 310
+-- (which admits needs_attention too) and then this file; the end state is
+-- the same.
+--
+-- Expand only (the CHECK widened); idempotent. 001_bootstrap.sql carries the
+-- same block after 342's.
+
+ALTER TABLE public.agent_remediation_step DROP CONSTRAINT IF EXISTS agent_remediation_step_state_check;
+ALTER TABLE public.agent_remediation_step ADD CONSTRAINT agent_remediation_step_state_check
+    CHECK (state IN ('pending', 'waiting', 'applied', 'skipped', 'failed', 'asked', 'held', 'in_flight', 'needs_attention'));
+
 -- secops l4-case-close (345-349)
 -- 345_case_revision.sql: agent_case.revision, bumped on every update of the row (PR #114 review, the case close rule).
 ALTER TABLE public.agent_case ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
@@ -18192,3 +18291,1092 @@ BEGIN
     EXECUTE format('ALTER TABLE public.iga_gov_notification ADD CONSTRAINT iga_gov_notification_subject_kind_check CHECK (subject_kind IN (%s))',
         (SELECT string_agg(quote_literal(v), ', ' ORDER BY n) FROM unnest(vals) WITH ORDINALITY AS u(v, n)));
 END $$;
+
+-- ============================================================================
+-- secops next-detection (350-354)
+-- ============================================================================
+
+-- 350_agent_indicator_entry.sql
+--
+-- SecOps next-detection N1 (PR #114 review §2 "R-INDICATOR has no write
+-- route"; SPEC-authsec-iga-backend §6.5.3: "stored as data and updated without
+-- a deploy").
+--
+-- agent_indicator_feed (272) is PLATFORM data (no workspace_id, no RLS) and
+-- AuthSec has no platform realm yet (ADR-0001 §4.4: platform operations are
+-- unavailable to tenants until it exists), so no workspace token may write it.
+-- This table is each workspace's own R-INDICATOR entries, added to the
+-- platform feed when its detections run (never replacing or silencing a
+-- platform entry: quieting is a suppression's job):
+--   kind        'ip' (an address or CIDR) or 'user_agent' (a substring)
+--   source      where the indicator comes from (a report, a case), required
+--   expires_at  every entry ends (at most 365 days after it was added)
+--   retired_at  set when it was expired early, by a second person
+--               (pending_change kind 'agent_indicator.expire', tier 3)
+-- At most one live (not retired) entry per workspace, kind and value.
+--
+-- Expand only. Idempotent: safe to run again. 001_bootstrap.sql carries the
+-- same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_indicator_entry (
+    id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id uuid        NOT NULL,
+    kind         text        NOT NULL CHECK (kind IN ('user_agent', 'ip')),
+    value        text        NOT NULL CHECK (length(value) BETWEEN 1 AND 256),
+    source       text        NOT NULL CHECK (length(source) BETWEEN 1 AND 300),
+    added_by     uuid        NOT NULL,
+    added_at     timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    retired_at   timestamptz,
+    retired_by   uuid,
+    retire_reason text       NOT NULL DEFAULT '' CHECK (length(retire_reason) <= 2000),
+    CONSTRAINT agent_indicator_entry_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_indicator_entry_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_indicator_entry_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_indicator_entry_expiry_chk CHECK (expires_at > added_at AND expires_at <= added_at + interval '366 days')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_indicator_entry_live
+    ON public.agent_indicator_entry (workspace_id, kind, lower(value)) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_indicator_entry_ws_expiry
+    ON public.agent_indicator_entry (workspace_id, expires_at);
+
+COMMENT ON TABLE public.agent_indicator_entry IS
+    'A workspace''s own R-INDICATOR entries (IPs/CIDRs, user-agent substrings) with source and expiry; added to the platform feed (agent_indicator_feed) for that workspace only.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_indicator_entry');
+    END IF;
+END $$;
+
+-- secops next-coverage (355-359)
+-- 355: mirrored verbatim from migrations/master/355_evidence_canonical_hash.sql.
+-- ============================================================================
+-- 355: evidence records hashed over canonical JSON (SecOps N2, PR #114 review
+-- §2; SPEC-authsec-iga-backend §5.1, §8 "Redacted export").
+--
+-- record_version 3: body is the allowlisted evidence record in canonical JSON
+-- (agentruntime.CanonicalJSON: keys sorted, compact, defined escaping) and
+-- raw_hash is sha256 over exactly those bytes, so a body read back from jsonb
+-- (which reorders keys) or exported re-hashes to raw_hash after
+-- canonicalisation. Version 2 rows keep their hash over Go's encoding of the
+-- record and stay verifiable; version 1 rows are unchanged.
+--
+-- Expand only: the typed-columns check (270) is replaced by the same check
+-- admitting version 3. No row changes.
+-- ============================================================================
+
+ALTER TABLE public.agent_evidence_event DROP CONSTRAINT IF EXISTS agent_evidence_event_typed_len_chk;
+ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_typed_len_chk CHECK (
+    record_version IN (1, 2, 3)
+    AND length(access_key_id) <= 128 AND length(session_issuer) <= 2048 AND length(session_name) <= 512
+    AND length(source_ip) <= 512 AND length(user_agent) <= 512 AND length(error_code) <= 256);
+
+COMMENT ON COLUMN public.agent_evidence_event.record_version IS
+    '3: body is the allowlisted evidence record in canonical JSON and raw_hash is sha256 over it after redaction; 2: the same record hashed over its Go encoding; 1: written before the contract.';
+
+-- secops next-correlation (360-364)
+-- 360_case_alert_outcome_at_join.sql (N3-2): the alert's outcome when it joined its case.
+ALTER TABLE public.agent_case_alert ADD COLUMN IF NOT EXISTS outcome_class text;
+ALTER TABLE public.agent_case_alert DROP CONSTRAINT IF EXISTS agent_case_alert_outcome_class_chk;
+ALTER TABLE public.agent_case_alert ADD CONSTRAINT agent_case_alert_outcome_class_chk
+    CHECK (outcome_class IS NULL OR outcome_class IN ('success', 'attempt', 'signal'));
+
+-- ============================================================================
+-- secops next-operations (365-369)
+-- 365: mirrored verbatim from migrations/master/365_operation_reservation.sql.
+-- ============================================================================
+-- 365_operation_reservation.sql
+--
+-- PR #114 review §2 "Write recovery and console contracts", N4
+-- (SPEC-authsec-iga-backend.md §5.4 item 1): the reservation model of write
+-- recovery. POST /api/iga/v1/operations reserves an Idempotency-Key for its
+-- caller with a deadline and the intended request (method, path, body hash);
+-- the write then runs under the reservation (services/iga_operations.go,
+-- DECISIONS N4-1..N4-6).
+--
+-- iga_operation gains:
+--   reserved_at         timestamptz  when the key was reserved (NULL: a
+--                                    header-only operation, as before)
+--   deadline_at         timestamptz  the write must start before it; a
+--                                    reserved key past it is 'abandoned', an
+--                                    operation still in flight past it (and
+--                                    its stale window) 'needs_reconciliation'
+--   reconcile_outcome   text         '', applied, not_applied
+--   reconcile_error     text         the last reconcile failure
+--   reconcile_attempts  integer      reconciles tried
+--   reconciled_at       timestamptz  when the outcome was decided
+-- and the states reserved, abandoned, needs_reconciliation and
+-- reconcile_failed (every earlier state, L3's outcome_unknown included, is
+-- kept), the outcome reasons deadline_passed, in_flight_past_deadline and
+-- reconciled_not_applied (every earlier reason kept), and result_withheld
+-- 'reconciled' (the outcome was read from the record, the answer is not
+-- known; '', too_large and secret kept).
+--
+-- Expand only (nullable or defaulted columns, CHECKs widened keeping every
+-- value); idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reserved_at timestamptz;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS deadline_at timestamptz;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_outcome text NOT NULL DEFAULT '';
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_error text NOT NULL DEFAULT '';
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconcile_attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE public.iga_operation ADD COLUMN IF NOT EXISTS reconciled_at timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.iga_operation'::regclass
+                      AND conname = 'iga_operation_reservation_chk') THEN
+        ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_reservation_chk
+            CHECK (reconcile_outcome IN ('', 'applied', 'not_applied')
+               AND length(reconcile_error) <= 2000
+               AND reconcile_attempts >= 0
+               AND (deadline_at IS NULL OR reserved_at IS NOT NULL));
+    END IF;
+END $$;
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_state_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_state_check
+    CHECK (state IN ('in_progress', 'completed', 'failed', 'outcome_unknown',
+                     'reserved', 'abandoned', 'needs_reconciliation', 'reconcile_failed'));
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_outcome_reason_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_outcome_reason_check
+    CHECK (outcome_reason IN ('', 'server_error', 'panic', 'timeout', 'abandoned', 'finish_failed',
+                              'refused_after_external_write',
+                              'deadline_passed', 'in_flight_past_deadline', 'reconciled_not_applied'));
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_result_withheld_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_result_withheld_check
+    CHECK (result_withheld IN ('', 'too_large', 'secret', 'reconciled'));
+
+-- ?mine=1: the caller's operations, newest first.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_actor_created
+    ON public.iga_operation (workspace_id, actor, created_at DESC, idempotency_key);
+-- The reservation worker: reserved and in-flight keys with a deadline, and
+-- those waiting for a reconcile.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_deadline
+    ON public.iga_operation (workspace_id, deadline_at)
+    WHERE deadline_at IS NOT NULL AND state IN ('reserved', 'in_progress', 'needs_reconciliation');
+-- 403 operation_not_yours: a key held by another actor of the workspace.
+CREATE INDEX IF NOT EXISTS idx_iga_operation_ws_key
+    ON public.iga_operation (workspace_id, idempotency_key);
+
+-- 370_integration_lifecycle.sql (the same block as the migration).
+--
+-- Removing an AWS integration archives what it collected; purging it deletes
+-- that data (services/integration_lifecycle.go, P2-DECISIONS D-89 as
+-- revised 2026-12-08).
+--
+--   cloud_connector.revoked_at   timestamptz  when the integration was removed
+--                                             (NULL: active, or removed before
+--                                             this migration; never guessed)
+--   cloud_connector.purged_at    timestamptz  when its collected data was
+--                                             purged (NULL: not purged)
+--   agent_finding.resolved_reason text        why an agent finding was resolved
+--                                             (NULL: not recorded; the
+--                                             removal writes
+--                                             'integration_removed')
+--   exposure.status              + 'closed'   left the open list without being
+--                                             fixed ('fixed' keeps meaning
+--                                             fixed); status_reason says why
+--   agent_case.outcome           + 'integration_removed'
+--   agent_case_closed_chk        a case closed with outcome
+--                                'integration_removed' is closed by the system
+--                                (closed_by NULL); every other closed case
+--                                still names the person who closed it
+--
+-- Expand only (nullable columns, CHECKs widened keeping every value);
+-- idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purged_at timestamptz;
+
+ALTER TABLE public.agent_finding ADD COLUMN IF NOT EXISTS resolved_reason text;
+
+ALTER TABLE public.exposure DROP CONSTRAINT IF EXISTS exposure_status_check;
+ALTER TABLE public.exposure ADD CONSTRAINT exposure_status_check
+    CHECK (status IN ('open', 'fixed', 'accepted', 'closed'));
+
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_outcome_check;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_outcome_check
+    CHECK (outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'integration_removed'));
+
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_closed_chk;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_closed_chk
+    CHECK ((state = 'closed') = (outcome IS NOT NULL AND closed_at IS NOT NULL
+                                 AND (closed_by IS NOT NULL OR outcome = 'integration_removed')));
+
+-- 375_agent_finding_credential_kinds.sql
+--
+-- Agent runtime findings about IAM users' long-term keys
+-- (SPEC-agent-runtime-visibility.md §5.5,
+-- services/agent_runtime_credential_findings.go): agent_finding admits two
+-- more kinds, every earlier kind kept --
+--   orphaned_machine_identity  an IAM user with an active access key, no
+--                              console password and no owner tag
+--   user_key_in_workload       a long-term IAM user key whose CloudTrail
+--                              records show it running inside AWS compute
+--
+-- Expand only (a CHECK widened); idempotent. 001_bootstrap.sql carries the
+-- same block at its end.
+
+DO $$
+BEGIN
+    IF to_regclass('public.agent_finding') IS NOT NULL THEN
+        ALTER TABLE public.agent_finding DROP CONSTRAINT IF EXISTS agent_finding_kind_chk;
+        ALTER TABLE public.agent_finding ADD CONSTRAINT agent_finding_kind_chk
+            CHECK (kind IN ('shared_role', 'human_credentials', 'long_lived_key', 'model_key_secret',
+                            'ai_config_hint', 'ai_network_traffic', 'unaccounted_model_usage',
+                            'orphaned_machine_identity', 'user_key_in_workload'));
+    END IF;
+END $$;
+
+-- ============================================================================
+-- k8s node-process source (380-384)
+-- ============================================================================
+-- 380: the k8s_node discovery source kind (iga-agent node-process DaemonSet).
+ALTER TABLE public.discovery_sources DROP CONSTRAINT IF EXISTS discovery_sources_kind_chk;
+ALTER TABLE public.discovery_sources ADD CONSTRAINT discovery_sources_kind_chk CHECK (
+    kind IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));
+
+ALTER TABLE public.discovered_agents DROP CONSTRAINT IF EXISTS discovered_agents_source_chk;
+ALTER TABLE public.discovered_agents ADD CONSTRAINT discovered_agents_source_chk CHECK (
+    source IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node'));
+
+-- 385_case_subject_deleted.sql
+--
+-- A case closes itself when everything in it is gone (decision 2026-12-10;
+-- services/agent_case_auto_close.go). After a complete AWS scan, an open case
+-- whose every attributed identity a complete scan retired as deleted, that no
+-- alert joined since, and that has nothing in flight, is closed by the system
+-- with outcome 'subject_deleted'; its open alerts resolve by the system too.
+--
+--   agent_case.outcome          + 'subject_deleted'
+--   agent_case_closed_chk       a case closed with outcome 'subject_deleted'
+--                               is closed by the system (closed_by NULL), as
+--                               'integration_removed' is (370); every other
+--                               closed case still names the person
+--   agent_alert_transition      actor_id may be NULL for one transition only:
+--                               a resolution by the system, outcome
+--                               'not_recorded' (no one classified the alert);
+--                               every acknowledgement, reopen and classified
+--                               resolution still names the person
+--
+-- Numbered 385: GitHub authsec-staging already holds 380
+-- (380_discovery_source_k8s_node.sql).
+--
+-- Expand only (CHECKs widened keeping every value, a NOT NULL relaxed under a
+-- CHECK); no row changes; idempotent. A previous backend reads a NULL
+-- actor_id as the zero uuid. 001_bootstrap.sql carries the same block at its
+-- end.
+
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_outcome_check;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_outcome_check
+    CHECK (outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'integration_removed', 'subject_deleted'));
+
+ALTER TABLE public.agent_case DROP CONSTRAINT IF EXISTS agent_case_closed_chk;
+ALTER TABLE public.agent_case ADD CONSTRAINT agent_case_closed_chk
+    CHECK ((state = 'closed') = (outcome IS NOT NULL AND closed_at IS NOT NULL
+                                 AND (closed_by IS NOT NULL OR outcome IN ('integration_removed', 'subject_deleted'))));
+
+ALTER TABLE public.agent_alert_transition ALTER COLUMN actor_id DROP NOT NULL;
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_actor_chk;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_actor_chk
+    CHECK (actor_id IS NOT NULL OR (to_state = 'resolved' AND outcome = 'not_recorded'));
+
+-- ============================================================================
+-- 390_ai_label_override_alert_history.sql
+--
+-- Lab review 2026-12-11 (AI workload labelling, replayed history, noise).
+--
+-- 1. agent_label_override: an analyst's correction of an identity's AI label.
+--    The label itself is still computed on read (services/
+--    agent_runtime_inference.go); this row only overrides it:
+--      label 'not_ai_workload'  the identity is not an AI workload (a person
+--                               trying the Bedrock playground, a one-off
+--                               test): it loses the AI label everywhere
+--                               (alerts, inventory, activity)
+--      label 'ai_workload'      the identity is an AI workload whatever the
+--                               time window or the human signals say
+--    Keyed by the connector and the identity's ARN, with the incarnation
+--    (identity_unique_id, the RoleId / UserId; '' when not collected): a role
+--    recreated under the same ARN is another principal and is not covered.
+--    Not keyed by cloud_identity.id, so a purge and reconnect (which rebuild
+--    the inventory under new ids) keep the analyst's decision. An override
+--    may expire (expires_at); a NULL expiry stands until removed.
+--    'not_ai_workload' hides the AI-only detections, so it is applied only
+--    by a second person (pending_change kind agent_label_override):
+--    approved_by and pending_change_id record who and which request; both
+--    NULL for a change that applied at once (it tightened).
+--
+-- 2. agent_alert.historical: the alert's activity happened before AuthSec
+--    started monitoring the account (the connector's attrs.monitoring_since,
+--    set by each onboard that starts monitoring; the operator chooses how
+--    much past activity to import, attrs.history_days / history_from). Such
+--    an alert is recorded for context only: it joins no case (the cluster
+--    worker skips it) and is sent to no Slack or SIEM endpoint. Existing
+--    rows: false.
+--
+-- 3. agent_alert.recurrence_count / recurrence_key: later runs of the same
+--    recurring pattern (same identity, rule, call, object, user agent and
+--    place; recurrence_key is its fingerprint, '' for rules that never fold)
+--    counted on the open alert instead of opening a new alert (and case)
+--    every day.
+--
+-- Numbered 390: GitHub authsec-staging holds 385 (385_case_subject_deleted).
+--
+-- Expand only: a new table, three columns with defaults. No row changes.
+-- Idempotent. 001_bootstrap.sql carries the same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_label_override (
+    id                 uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id       uuid        NOT NULL,
+    connector_id       uuid        NOT NULL,
+    identity_arn       text        NOT NULL CHECK (length(identity_arn) BETWEEN 1 AND 2048),
+    identity_unique_id text        NOT NULL DEFAULT '' CHECK (length(identity_unique_id) <= 128),
+    label              text        NOT NULL,
+    reason             text        NOT NULL CHECK (length(reason) BETWEEN 1 AND 2000),
+    decided_by         uuid        NOT NULL,
+    decided_at         timestamptz NOT NULL DEFAULT now(),
+    expires_at         timestamptz,
+    CONSTRAINT agent_label_override_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_label_override_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_label_override_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_label_override_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT agent_label_override_subject_key UNIQUE (workspace_id, connector_id, identity_arn, identity_unique_id),
+    CONSTRAINT agent_label_override_label_chk CHECK (label IN ('ai_workload', 'not_ai_workload')),
+    CONSTRAINT agent_label_override_expiry_chk CHECK (expires_at IS NULL OR expires_at > decided_at)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_label_override_ws_connector
+    ON public.agent_label_override (workspace_id, connector_id);
+ALTER TABLE public.agent_label_override ADD COLUMN IF NOT EXISTS approved_by uuid;
+ALTER TABLE public.agent_label_override ADD COLUMN IF NOT EXISTS pending_change_id uuid;
+
+COMMENT ON TABLE public.agent_label_override IS
+    'An analyst''s correction of an AWS identity''s computed AI label (ai_workload / not_ai_workload), per connector, ARN and incarnation.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_label_override');
+    END IF;
+END $$;
+
+ALTER TABLE public.agent_alert ADD COLUMN IF NOT EXISTS historical boolean NOT NULL DEFAULT false;
+ALTER TABLE public.agent_alert ADD COLUMN IF NOT EXISTS recurrence_count integer NOT NULL DEFAULT 0;
+ALTER TABLE public.agent_alert ADD COLUMN IF NOT EXISTS recurrence_key text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_agent_alert_ws_historical_created
+    ON public.agent_alert (workspace_id, historical, created_at DESC);
+
+-- ============================================================================
+-- 405_playground.sql
+--
+-- The Playground (services/playground_service.go, PLAYGROUND_ENABLED): every
+-- workspace gets a sandbox to try AuthSec in -- a hosted Notes MCP server, a
+-- "Notes Assistant" app the test people sign in to, two test people (Sam and
+-- Alex) and a built-in agent that walks the ID-JAG flow.
+--
+--   resource_servers.is_sandbox   the two Playground apps; left out of every
+--                                 Applications list and count
+--   users.is_sandbox              Sam and Alex; left out of End users and
+--                                 counts, and never given access to a real app
+--   mcp_oauth_clients.is_sandbox  the built-in agent; left out of Clients
+--   playground                    one row per workspace: what was created and
+--                                 the secrets the Playground needs (encrypted)
+--   playground_notes              the Notes server's notes
+--   playground_calls              every call to the Notes server, allowed or
+--                                 blocked, with the reason (the activity list)
+--   playground_runs               one built-in agent run: its OAuth state and
+--                                 the tokens it holds (encrypted), 30 minutes
+--
+-- Expand only. Idempotent: safe to run again. 001_bootstrap.sql carries the
+-- same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.resource_servers ADD COLUMN IF NOT EXISTS is_sandbox boolean NOT NULL DEFAULT false;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS is_sandbox boolean NOT NULL DEFAULT false;
+ALTER TABLE public.mcp_oauth_clients ADD COLUMN IF NOT EXISTS is_sandbox boolean NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS public.playground (
+    workspace_id     uuid        NOT NULL,
+    notes_rs_id      uuid        NOT NULL,
+    assistant_rs_id  uuid        NOT NULL,
+    agent_client_id  uuid        NOT NULL,
+    agent_secret     text        NOT NULL,
+    sam_user_id      uuid        NOT NULL,
+    sam_password     text        NOT NULL,
+    alex_user_id     uuid        NOT NULL,
+    alex_password    text        NOT NULL,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT playground_pkey PRIMARY KEY (workspace_id),
+    CONSTRAINT playground_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS public.playground_notes (
+    id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id uuid        NOT NULL,
+    title        text        NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
+    body         text        NOT NULL DEFAULT '' CHECK (length(body) <= 4000),
+    created_by   text        NOT NULL DEFAULT '',
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT playground_notes_pkey PRIMARY KEY (id),
+    CONSTRAINT playground_notes_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_playground_notes_ws ON public.playground_notes (workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.playground_calls (
+    id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id uuid        NOT NULL,
+    at           timestamptz NOT NULL DEFAULT now(),
+    client_id    text        NOT NULL DEFAULT '',
+    client_name  text        NOT NULL DEFAULT '',
+    person       text        NOT NULL DEFAULT '',
+    method       text        NOT NULL DEFAULT '',
+    tool         text        NOT NULL DEFAULT '',
+    allowed      boolean     NOT NULL,
+    http_status  integer     NOT NULL,
+    reason       text        NOT NULL DEFAULT '',
+    scopes       text        NOT NULL DEFAULT '',
+    CONSTRAINT playground_calls_pkey PRIMARY KEY (id),
+    CONSTRAINT playground_calls_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_playground_calls_ws ON public.playground_calls (workspace_id, at DESC);
+
+CREATE TABLE IF NOT EXISTS public.playground_runs (
+    id            uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id  uuid        NOT NULL,
+    created_by    uuid,
+    person        text        NOT NULL CHECK (person IN ('sam', 'alex')),
+    oauth_state   text        NOT NULL,
+    pkce_verifier text        NOT NULL DEFAULT '',
+    id_token      text        NOT NULL DEFAULT '',
+    id_jag        text        NOT NULL DEFAULT '',
+    access_token  text        NOT NULL DEFAULT '',
+    steps         jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    expires_at    timestamptz NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT playground_runs_pkey PRIMARY KEY (id),
+    CONSTRAINT playground_runs_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_playground_runs_state ON public.playground_runs (oauth_state);
+CREATE INDEX IF NOT EXISTS idx_playground_runs_ws ON public.playground_runs (workspace_id, created_at DESC);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.playground');
+        PERFORM public.tenancy_enable_rls('public.playground_notes');
+        PERFORM public.tenancy_enable_rls('public.playground_calls');
+        PERFORM public.tenancy_enable_rls('public.playground_runs');
+    END IF;
+END $$;
+
+-- ============================================================================
+-- 395 · Playground: the built-in agent works with more than one MCP server
+-- ============================================================================
+-- The Playground agent connects to the Notes server and to any MCP server in
+-- the workspace's Applications. Each run keeps, per server, its own ID-JAG,
+-- access token (encrypted), MCP session and the tools the server listed.
+--
+--   playground_runs.servers   { "<resource server id>": { ... } }
+--
+-- Expand only. Idempotent: safe to run again. 001_bootstrap.sql carries the
+-- same block at its end.
+-- ============================================================================
+
+ALTER TABLE public.playground_runs ADD COLUMN IF NOT EXISTS servers jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- ============================================================================
+-- 415_playground_samples.sql
+--
+-- The Playground's sample MCP server ("Sample MCP · Notes") is served by
+-- AuthSec itself, at /playground/<ws>/sample/<app>/mcp. It is a real
+-- application in Applications; its notes live here.
+--
+--   playground_sample_items   one note (app 'notes')
+--
+-- Expand only. Idempotent: safe to run again. 001_bootstrap.sql carries the
+-- same block at its end.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.playground_sample_items (
+    id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id uuid        NOT NULL,
+    app          text        NOT NULL CHECK (app IN ('notes')),
+    title        text        NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
+    body         text        NOT NULL DEFAULT '' CHECK (length(body) <= 4000),
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT playground_sample_items_pkey PRIMARY KEY (id),
+    CONSTRAINT playground_sample_items_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_playground_sample_items_ws ON public.playground_sample_items (workspace_id, app, created_at DESC);
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.playground_sample_items');
+    END IF;
+END $$;
+
+-- purge-removal (420-424)
+-- ============================================================================
+-- 420: mirrored verbatim from migrations/master/420_integration_removal_closes.sql.
+-- ============================================================================
+-- 420_integration_removal_closes.sql
+--
+-- Removing an AWS integration closes everything pending about it, and
+-- nothing keeps acting on the removed account (finishing f717864d / 370;
+-- services/integration_removal.go).
+--
+--   cloud_connector.archived_at      when the removal's archive committed.
+--                                    A revoked connector with NULL here is
+--                                    "removing": a repeat DELETE or the
+--                                    removal worker finishes it. Existing
+--                                    revoked rows start NULL, so the worker
+--                                    closes what an older removal left open.
+--   agent.gone_kept_at               a person answered "keep: it will come
+--                                    back" on a deleted-at-source ask; the
+--                                    sweep does not ask again until a source
+--                                    changes (NULL: not kept)
+--   agent_alert.outcome              + 'integration_removed' (and on
+--   agent_alert_transition.outcome     its transitions, which the system
+--                                    makes alone): resolved by the
+--                                    system because the integration was
+--                                    removed; never a client's code and
+--                                    excluded from every outcome metric
+--   agent_containment.state          + 'ended': a stop AuthSec can no longer
+--                                    act on (its integration was removed);
+--                                    state_reason says why. Terminal.
+--   iga_operation.outcome_reason     + 'integration_removed'
+--   integration_secret_deletion      Vault secrets of a removed integration
+--                                    still to delete (a failed delete is
+--                                    retried, never forgotten)
+--
+-- Expand only (nullable columns, CHECKs widened keeping every value, a new
+-- table); idempotent. 001_bootstrap.sql carries the same block at its end.
+
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+ALTER TABLE public.agent ADD COLUMN IF NOT EXISTS gone_kept_at timestamptz;
+
+ALTER TABLE public.agent_alert DROP CONSTRAINT IF EXISTS agent_alert_outcome_check;
+ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded',
+                                          'integration_removed'));
+
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_outcome_check;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_outcome_check
+    CHECK (outcome IS NULL OR outcome IN ('true_positive', 'benign', 'false_positive', 'duplicate', 'not_recorded',
+                                          'integration_removed'));
+
+-- The system resolves on its own (no person) with integration_removed too.
+ALTER TABLE public.agent_alert_transition DROP CONSTRAINT IF EXISTS agent_alert_transition_actor_chk;
+ALTER TABLE public.agent_alert_transition ADD CONSTRAINT agent_alert_transition_actor_chk
+    CHECK (actor_id IS NOT NULL OR (to_state = 'resolved' AND outcome IN ('not_recorded', 'integration_removed')));
+
+ALTER TABLE public.agent_containment DROP CONSTRAINT IF EXISTS agent_containment_state_check;
+ALTER TABLE public.agent_containment ADD CONSTRAINT agent_containment_state_check
+    CHECK (state IN ('previewed', 'requested', 'containing', 'contained', 'partially_contained', 'failed',
+                     'releasing', 'released', 'ended'));
+
+ALTER TABLE public.iga_operation DROP CONSTRAINT IF EXISTS iga_operation_outcome_reason_check;
+ALTER TABLE public.iga_operation ADD CONSTRAINT iga_operation_outcome_reason_check
+    CHECK (outcome_reason IN ('', 'server_error', 'panic', 'timeout', 'abandoned', 'finish_failed',
+                              'refused_after_external_write',
+                              'deadline_passed', 'in_flight_past_deadline', 'reconciled_not_applied',
+                              'integration_removed'));
+
+CREATE TABLE IF NOT EXISTS public.integration_secret_deletion (
+    id              uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id    uuid        NOT NULL,
+    -- The removed connector (NULL once its row is purged: the deletion is
+    -- still owed).
+    connector_id    uuid,
+    kind            text        NOT NULL,
+    -- The Vault path (a handle, never the secret).
+    secret_path     text        NOT NULL,
+    attempts        integer     NOT NULL DEFAULT 0,
+    last_error      text        NOT NULL DEFAULT '',
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    -- done_at: deleted, or found in use again (done_reason says which).
+    done_at         timestamptz,
+    done_reason     text        NOT NULL DEFAULT '',
+    CONSTRAINT integration_secret_deletion_pkey PRIMARY KEY (id),
+    CONSTRAINT integration_secret_deletion_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT integration_secret_deletion_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT integration_secret_deletion_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE SET NULL (connector_id),
+    CONSTRAINT integration_secret_deletion_kind_chk CHECK (kind IN
+        ('discovery_external_id', 'enforcement_external_id', 'remediation_external_id')),
+    CONSTRAINT integration_secret_deletion_path_chk CHECK (btrim(secret_path) <> '' AND length(secret_path) <= 512),
+    CONSTRAINT integration_secret_deletion_attempts_chk CHECK (attempts >= 0),
+    CONSTRAINT integration_secret_deletion_error_chk CHECK (length(last_error) <= 1000),
+    CONSTRAINT integration_secret_deletion_done_chk CHECK ((done_at IS NULL) = (done_reason = '')
+        AND done_reason IN ('', 'deleted', 'in_use'))
+);
+-- One owed deletion per path.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_integration_secret_deletion_open
+    ON public.integration_secret_deletion (workspace_id, secret_path) WHERE done_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_integration_secret_deletion_due
+    ON public.integration_secret_deletion (workspace_id, next_attempt_at) WHERE done_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_integration_secret_deletion_connector
+    ON public.integration_secret_deletion (workspace_id, connector_id);
+
+COMMENT ON TABLE public.integration_secret_deletion IS
+    'Vault secrets (by path) of a removed integration still to delete; retried until deleted or found in use again.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.integration_secret_deletion');
+    END IF;
+END $$;
+
+-- purge-delete (425-429)
+-- ============================================================================
+-- 425_connector_purge_guards.sql
+--
+-- Purge deletes every last bit of a removed AWS integration (AS-231,
+-- services/integration_purge.go). The append-only guards below refused that
+-- for the integration's case notes, ask events, history snapshots and
+-- activity; each now lets a DELETE through while the purge's own
+-- transaction-local flag is on:
+--
+--     SET LOCAL authsec.connector_purge = 'on'
+--
+-- set only by PurgeAWSIntegration, inside the one workspace transaction that
+-- deletes exactly the integration's rows (every statement bound to the
+-- workspace and the connector). It is never set elsewhere, and SET LOCAL ends
+-- with the transaction, as authsec.workspace_purge and
+-- authsec.activity_retention do.
+--
+-- iga_gov_event stays append-only for DELETE. Under the same flag a row may
+-- be REDACTED once: only its payload changes, and only to a purge marker
+-- ({"purged": true, "connector_id": ...}); every other column and an already
+-- redacted payload stay as they are, except that an event an AWS principal
+-- caused (actor_kind aws) may lose that principal's ARN (actor_id '').
+--
+-- audit_events is NOT opened: it keeps the record that the removal and the
+-- purge happened (CLAUDE.md rule 11).
+--
+-- Expand only. Idempotent: CREATE OR REPLACE of the guard functions; the
+-- triggers are unchanged.
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.agent_case_note_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND (current_setting('authsec.workspace_purge', true) = 'on'
+                           OR current_setting('authsec.connector_purge', true) = 'on') THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'agent_case_note is append-only';
+END $$;
+
+CREATE OR REPLACE FUNCTION public.agent_ask_event_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND (current_setting('authsec.workspace_purge', true) = 'on'
+                           OR current_setting('authsec.connector_purge', true) = 'on') THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'agent_ask_event is append-only';
+END $$;
+
+CREATE OR REPLACE FUNCTION public.agent_activity_event_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND (current_setting('authsec.activity_retention', true) = 'on'
+                             OR current_setting('authsec.workspace_purge', true) = 'on'
+                             OR current_setting('authsec.connector_purge', true) = 'on') THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'agent_activity_event rows are append-only';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.iga_snapshot_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF current_setting('authsec.snapshot_purge', true) = 'on'
+           OR current_setting('authsec.workspace_purge', true) = 'on'
+           OR current_setting('authsec.connector_purge', true) = 'on' THEN
+            RETURN OLD;
+        END IF;
+        RAISE EXCEPTION 'iga_snapshot rows are removed only by retention';
+    END IF;
+    IF NEW.workspace_id IS DISTINCT FROM OLD.workspace_id OR NEW.snapshot_date IS DISTINCT FROM OLD.snapshot_date
+       OR NEW.kind IS DISTINCT FROM OLD.kind OR NEW.stable_id IS DISTINCT FROM OLD.stable_id
+       OR NEW.hash IS DISTINCT FROM OLD.hash OR NEW.absent IS DISTINCT FROM OLD.absent
+       OR NEW.prev_chain_hash IS DISTINCT FROM OLD.prev_chain_hash OR NEW.chain_hash IS DISTINCT FROM OLD.chain_hash
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'iga_snapshot % is immutable: only legal_hold and redaction change', OLD.id;
+    END IF;
+    IF OLD.redacted AND (NOT NEW.redacted OR NEW.body IS DISTINCT FROM OLD.body
+                         OR NEW.redacted_at IS DISTINCT FROM OLD.redacted_at
+                         OR NEW.redacted_by IS DISTINCT FROM OLD.redacted_by
+                         OR NEW.redaction_reason IS DISTINCT FROM OLD.redaction_reason) THEN
+        RAISE EXCEPTION 'iga_snapshot % is redacted; a redaction is final', OLD.id;
+    END IF;
+    IF NOT NEW.redacted AND NEW.body IS DISTINCT FROM OLD.body THEN
+        RAISE EXCEPTION 'iga_snapshot % body changes only by redaction', OLD.id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.iga_gov_event_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND current_setting('authsec.workspace_purge', true) = 'on' THEN
+    RETURN OLD;
+  END IF;
+  -- A connector purge redacts, once: the payload becomes the purge marker and
+  -- nothing else changes.
+  IF TG_OP = 'UPDATE' AND current_setting('authsec.connector_purge', true) = 'on'
+     AND NEW.id = OLD.id AND NEW.workspace_id = OLD.workspace_id AND NEW.occurred_at = OLD.occurred_at
+     AND NEW.event = OLD.event AND NEW.actor_kind = OLD.actor_kind
+     AND (NEW.actor_id = OLD.actor_id OR (OLD.actor_kind = 'aws' AND NEW.actor_id = ''))
+     AND NEW.policy_id IS NOT DISTINCT FROM OLD.policy_id AND NEW.version_id IS NOT DISTINCT FROM OLD.version_id
+     AND NEW.deployment_id IS NOT DISTINCT FROM OLD.deployment_id AND NEW.finding_id IS NOT DISTINCT FROM OLD.finding_id
+     AND COALESCE(OLD.payload->>'purged', '') <> 'true'
+     AND NEW.payload->>'purged' = 'true'
+     AND (NEW.payload - 'purged' - 'connector_id') = '{}'::jsonb THEN
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'iga_gov_event is append-only';
+END $$;
+
+-- ============================================================================
+-- 426_publication_run_purgeable.sql
+--
+-- A purged integration's scan runs are deleted (AS-231). iga_publication is
+-- the workspace's revision log: per workspace, monotonic and gap-free, and
+-- governance records (evaluations, findings, plans, policy versions,
+-- revalidations, service postures) name revisions by number. Deleting the
+-- revisions an integration's runs published would leave gaps and break those
+-- records; keeping the runs would keep the account's data. So the revision
+-- stays and only its link to the purged run goes: scan_run_id becomes NULL
+-- (igagraph.PurgeConnector), and the purged run's partitions leave every
+-- manifest. A NULL scan_run_id reads as "this revision's run was purged".
+--
+-- Expand only (relaxes NOT NULL). Idempotent.
+-- ============================================================================
+
+ALTER TABLE public.iga_publication ALTER COLUMN scan_run_id DROP NOT NULL;
+
+COMMENT ON COLUMN public.iga_publication.scan_run_id IS
+    'The scan run this revision published; NULL once that run''s integration was purged (the revision number stays, gap-free).';
+
+-- purge-views (430-434)
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE public.cloud_resource ADD COLUMN IF NOT EXISTS deleted_by_event text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cloud_resource_ws_deleted
+    ON public.cloud_resource (workspace_id, native_id) WHERE deleted_at IS NOT NULL;
+
+-- lc-core (435-439)
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_started_at timestamptz;
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_last_error text NOT NULL DEFAULT '';
+ALTER TABLE public.cloud_connector ADD COLUMN IF NOT EXISTS purge_last_error_code text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cloud_connector_purging
+    ON public.cloud_connector (workspace_id, id) WHERE purge_started_at IS NOT NULL OR purged_at IS NOT NULL;
+-- multi-user workspace access (445-449)
+CREATE TABLE IF NOT EXISTS public.workspace_invitations (
+    id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id          uuid NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    email                 text NOT NULL,
+    name                  text NOT NULL DEFAULT '',
+    role                  text NOT NULL DEFAULT 'admin',
+    token_hash            text NOT NULL,
+    status                text NOT NULL DEFAULT 'pending',
+    invited_by            uuid,
+    expires_at            timestamptz NOT NULL,
+    accepted_at           timestamptz,
+    accepted_user_id      uuid,
+    cancelled_at          timestamptz,
+    cancelled_by          uuid,
+    delivery_status       text NOT NULL DEFAULT 'pending',
+    delivery_attempts     integer NOT NULL DEFAULT 0,
+    delivery_last_at      timestamptz,
+    delivery_last_error   text,
+    created_at            timestamptz NOT NULL DEFAULT now(),
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT workspace_invitations_role_chk CHECK (role IN ('admin')),
+    CONSTRAINT workspace_invitations_status_chk CHECK (status IN ('pending', 'accepted', 'cancelled')),
+    CONSTRAINT workspace_invitations_delivery_chk CHECK (delivery_status IN ('pending', 'sent', 'failed', 'not_configured')),
+    CONSTRAINT workspace_invitations_email_lower_chk CHECK (email = lower(email)),
+    CONSTRAINT workspace_invitations_workspace_id_id_key UNIQUE (workspace_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workspace_invitations_token_hash
+    ON public.workspace_invitations (token_hash);
+-- One open invitation per (workspace, email).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workspace_invitations_open_email
+    ON public.workspace_invitations (workspace_id, email) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_workspace_invitations_ws_created
+    ON public.workspace_invitations (workspace_id, created_at DESC);
+
+ALTER TABLE public.workspace_memberships DROP CONSTRAINT IF EXISTS workspace_memberships_status_chk;
+ALTER TABLE public.workspace_memberships ADD CONSTRAINT workspace_memberships_status_chk
+    CHECK (status IN ('active', 'invited', 'suspended', 'left', 'removed'));
+
+ALTER TABLE public.workspace_memberships ADD COLUMN IF NOT EXISTS sessions_revoked_before timestamptz;
+
+COMMENT ON COLUMN public.workspace_memberships.sessions_revoked_before IS
+    'Sessions of this member issued at or before this time are refused (suspend/remove); NULL = none.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.workspace_invitations');
+    END IF;
+END $$;
+-- AWS own provenance (451)
+CREATE TABLE IF NOT EXISTS public.aws_managed_resource (
+    id                 uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id       uuid        NOT NULL,
+    connector_id       uuid        NOT NULL,
+    account_id         text        NOT NULL,
+    region             text        NOT NULL DEFAULT '',
+    kind               text        NOT NULL,
+    physical_arn       text        NOT NULL,
+    stack_id           text        NOT NULL,
+    logical_id         text        NOT NULL,
+    stack_created_at   timestamptz NOT NULL,
+    stack_updated_at   timestamptz,
+    template_version   text        NOT NULL DEFAULT '',
+    expected           jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    created_by_authsec boolean     NOT NULL DEFAULT true,
+    source             text        NOT NULL,
+    recorded_at        timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT aws_managed_resource_pkey PRIMARY KEY (id),
+    CONSTRAINT aws_managed_resource_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT aws_managed_resource_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT aws_managed_resource_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT aws_managed_resource_arn_key UNIQUE (workspace_id, physical_arn),
+    CONSTRAINT aws_managed_resource_kind_chk CHECK (kind IN ('event_invoke_role', 'stackset_admin_role',
+        'stackset_exec_role', 'region_plan_role', 'region_plan_function', 'trail', 'event_rule', 'guardduty_rule',
+        'event_connection', 'api_destination', 'stackset')),
+    CONSTRAINT aws_managed_resource_source_chk CHECK (source IN ('cloudformation:DescribeStackResources')),
+    CONSTRAINT aws_managed_resource_account_chk CHECK (account_id ~ '^[0-9]{12}$'),
+    CONSTRAINT aws_managed_resource_arn_chk CHECK (physical_arn LIKE 'arn:%' AND length(physical_arn) <= 2048),
+    CONSTRAINT aws_managed_resource_stack_chk CHECK (stack_id LIKE 'arn:%' AND length(stack_id) <= 2048),
+    CONSTRAINT aws_managed_resource_logical_chk CHECK (btrim(logical_id) <> '' AND length(logical_id) <= 256),
+    CONSTRAINT aws_managed_resource_expected_chk CHECK (jsonb_typeof(expected) = 'object' AND pg_column_size(expected) <= 16384)
+);
+CREATE INDEX IF NOT EXISTS idx_aws_managed_resource_connector
+    ON public.aws_managed_resource (workspace_id, connector_id, kind);
+
+COMMENT ON TABLE public.aws_managed_resource IS
+    'Resources AuthSec''s own event-stream CloudFormation stacks created, by connector (verified provenance for detection).';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.aws_managed_resource');
+    END IF;
+END $$;
+
+-- AWS unified onboarding request (450)
+CREATE TABLE IF NOT EXISTS public.aws_onboarding_request (
+    id                           uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id                 uuid        NOT NULL,
+    created_by                   text        NOT NULL DEFAULT '',
+    creator_user_id              uuid,
+    idempotency_key              text,
+    request_hash                 text,
+    status                       text        NOT NULL DEFAULT 'draft',
+    capabilities                 jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    capability_state             jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    regions                      text[]      NOT NULL,
+    deployment_region            text        NOT NULL,
+    history_days                 integer     NOT NULL DEFAULT 90,
+    display_name                 text        NOT NULL DEFAULT '',
+    suffix                       text        NOT NULL,
+    stack_name                   text        NOT NULL,
+    template_version             text        NOT NULL DEFAULT '',
+    reserved_connector_id        uuid        NOT NULL,
+    enforcement_binding_id       uuid,
+    remediation_binding_id       uuid,
+    account_id                   text,
+    connector_id                 uuid,
+    root_stack_id                text,
+    discovery_stack_id           text,
+    external_id_ref              text        NOT NULL,
+    discovery_external_id_hash   text        NOT NULL,
+    enforcement_external_id_hash text,
+    remediation_external_id_hash text,
+    pending_secret_hash          text,
+    pending_secret_prefix        text,
+    pending_secret_issued_at     timestamptz,
+    secret_promoted_at           timestamptz,
+    callback_results             jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    callback_attempts            integer     NOT NULL DEFAULT 0,
+    discovery_data               jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    last_error_code              text        NOT NULL DEFAULT '',
+    last_error                   text        NOT NULL DEFAULT '',
+    -- What the console needs to act on the error (account_already_connected:
+    -- the workspace's own connector id); never a secret.
+    last_error_detail            jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    expires_at                   timestamptz,
+    terminal_at                  timestamptz,
+    stack_completed_at           timestamptz,
+    last_reconciled_at           timestamptz,
+    next_reconcile_at            timestamptz,
+    secrets_destroyed_at         timestamptz,
+    version                      integer     NOT NULL DEFAULT 1,
+    created_at                   timestamptz NOT NULL DEFAULT now(),
+    updated_at                   timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT aws_onboarding_request_pkey PRIMARY KEY (id),
+    CONSTRAINT aws_onboarding_request_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT aws_onboarding_request_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT aws_onboarding_request_reserved_connector_key UNIQUE (reserved_connector_id),
+    CONSTRAINT aws_onboarding_request_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE SET NULL (connector_id),
+    CONSTRAINT aws_onboarding_request_status_chk CHECK (status IN ('draft', 'awaiting_aws_deployment', 'deploying',
+        'verifying_account', 'provisioning', 'verifying_capabilities', 'ready', 'partially_ready', 'action_required',
+        'failed', 'expired', 'cancelled')),
+    CONSTRAINT aws_onboarding_request_history_chk CHECK (history_days IN (0, 1, 7, 30, 90)),
+    CONSTRAINT aws_onboarding_request_regions_chk CHECK (cardinality(regions) BETWEEN 1 AND 40),
+    CONSTRAINT aws_onboarding_request_suffix_chk CHECK (suffix ~ '^[a-z0-9]{8}$'),
+    CONSTRAINT aws_onboarding_request_account_chk CHECK (account_id IS NULL OR account_id ~ '^[0-9]{12}$'),
+    CONSTRAINT aws_onboarding_request_hash_chk CHECK (discovery_external_id_hash ~ '^[0-9a-f]{64}$'
+        AND (enforcement_external_id_hash IS NULL OR enforcement_external_id_hash ~ '^[0-9a-f]{64}$')
+        AND (remediation_external_id_hash IS NULL OR remediation_external_id_hash ~ '^[0-9a-f]{64}$')),
+    CONSTRAINT aws_onboarding_request_secret_chk CHECK (pending_secret_hash IS NULL
+        OR (pending_secret_hash ~ '^[0-9a-f]{64}$' AND pending_secret_prefix IS NOT NULL)),
+    CONSTRAINT aws_onboarding_request_idem_chk CHECK (idempotency_key IS NULL
+        OR (length(idempotency_key) BETWEEN 1 AND 255 AND request_hash IS NOT NULL)),
+    CONSTRAINT aws_onboarding_request_json_chk CHECK (jsonb_typeof(capabilities) = 'object'
+        AND jsonb_typeof(capability_state) = 'object' AND jsonb_typeof(callback_results) = 'object'
+        AND jsonb_typeof(discovery_data) = 'object' AND pg_column_size(callback_results) <= 65536),
+    CONSTRAINT aws_onboarding_request_error_chk CHECK (length(last_error) <= 2000 AND length(last_error_code) <= 100)
+);
+
+-- An Idempotency-Key belongs to (workspace, actor).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_aws_onboarding_request_idempotency
+    ON public.aws_onboarding_request (workspace_id, created_by, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+-- Open requests of a workspace (refresh recovery) and the reconcile queue.
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_open
+    ON public.aws_onboarding_request (workspace_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_reconcile
+    ON public.aws_onboarding_request (next_reconcile_at)
+    WHERE next_reconcile_at IS NOT NULL;
+-- The callback lookups by ExternalId hash (a callback carries no workspace).
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_discovery_ext
+    ON public.aws_onboarding_request (discovery_external_id_hash);
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_enforcement_ext
+    ON public.aws_onboarding_request (enforcement_external_id_hash)
+    WHERE enforcement_external_id_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_remediation_ext
+    ON public.aws_onboarding_request (remediation_external_id_hash)
+    WHERE remediation_external_id_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_aws_onboarding_request_connector
+    ON public.aws_onboarding_request (workspace_id, connector_id)
+    WHERE connector_id IS NOT NULL;
+
+COMMENT ON TABLE public.aws_onboarding_request IS
+    'AWS unified onboarding requests: capabilities, reserved ids, state, CloudFormation answers; secrets only as hashes and Vault refs.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.aws_onboarding_request');
+    END IF;
+END $$;
+
+-- aws_managed_resource rows from a registration callback (452)
+ALTER TABLE public.aws_managed_resource DROP CONSTRAINT IF EXISTS aws_managed_resource_kind_chk;
+ALTER TABLE public.aws_managed_resource ADD CONSTRAINT aws_managed_resource_kind_chk CHECK (kind IN (
+    'event_invoke_role', 'stackset_admin_role', 'stackset_exec_role', 'region_plan_role', 'region_plan_function',
+    'trail', 'event_rule', 'guardduty_rule', 'event_connection', 'api_destination', 'stackset', 'guardduty_detector'));
+
+ALTER TABLE public.aws_managed_resource DROP CONSTRAINT IF EXISTS aws_managed_resource_source_chk;
+ALTER TABLE public.aws_managed_resource ADD CONSTRAINT aws_managed_resource_source_chk CHECK (source IN (
+    'cloudformation:DescribeStackResources', 'registration'));
+
+-- aws_connection_test (455)
+CREATE TABLE IF NOT EXISTS public.aws_connection_test (
+    id                 uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id       uuid        NOT NULL,
+    connector_id       uuid        NOT NULL,
+    created_by         text        NOT NULL DEFAULT '',
+    status             text        NOT NULL DEFAULT 'running',
+    session_name       text        NOT NULL,
+    role_arn           text        NOT NULL DEFAULT '',
+    event_name         text        NOT NULL DEFAULT 'GetAccountSummary',
+    aws_request_id     text        NOT NULL DEFAULT '',
+    generated_at       timestamptz,
+    recorded_at        timestamptz,
+    recorded_event_id  text        NOT NULL DEFAULT '',
+    lookup_checked_at  timestamptz,
+    received_at        timestamptz,
+    received_event_id  text        NOT NULL DEFAULT '',
+    received_region    text        NOT NULL DEFAULT '',
+    processed_at       timestamptz,
+    destination_check  jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    error_code         text        NOT NULL DEFAULT '',
+    error_message      text        NOT NULL DEFAULT '',
+    deadline_at        timestamptz NOT NULL,
+    finished_at        timestamptz,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    updated_at         timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT aws_connection_test_pkey PRIMARY KEY (id),
+    CONSTRAINT aws_connection_test_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT aws_connection_test_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT aws_connection_test_connector_fkey FOREIGN KEY (workspace_id, connector_id)
+        REFERENCES public.cloud_connector (workspace_id, id) ON DELETE CASCADE,
+    CONSTRAINT aws_connection_test_status_chk CHECK (status IN ('running', 'passed', 'failed', 'timed_out')),
+    CONSTRAINT aws_connection_test_session_chk CHECK (session_name ~ '^authsec-test-[0-9a-f]{8}$'),
+    CONSTRAINT aws_connection_test_text_chk CHECK (length(role_arn) <= 2048 AND length(aws_request_id) <= 128
+        AND length(recorded_event_id) <= 256 AND length(received_event_id) <= 256 AND length(received_region) <= 64
+        AND length(error_code) <= 100 AND length(error_message) <= 2000 AND length(created_by) <= 256
+        AND length(event_name) <= 128),
+    CONSTRAINT aws_connection_test_check_chk CHECK (jsonb_typeof(destination_check) = 'object'
+        AND pg_column_size(destination_check) <= 32768)
+);
+-- One running test per connector.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_aws_connection_test_running
+    ON public.aws_connection_test (workspace_id, connector_id)
+    WHERE status = 'running';
+-- The connector's recent tests, and the ingest's match by session name.
+CREATE INDEX IF NOT EXISTS idx_aws_connection_test_connector
+    ON public.aws_connection_test (workspace_id, connector_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_aws_connection_test_session
+    ON public.aws_connection_test (workspace_id, connector_id, session_name);
+
+COMMENT ON TABLE public.aws_connection_test IS
+    'AWS integration test-connection runs: a synthetic destination check and an end-to-end CloudTrail delivery test; identifiers only, never secrets or payloads.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.aws_connection_test');
+    END IF;
+END $$;
+
+-- agent_guardduty_finding.sample (456)
+ALTER TABLE public.agent_guardduty_finding ADD COLUMN IF NOT EXISTS sample boolean NOT NULL DEFAULT false;

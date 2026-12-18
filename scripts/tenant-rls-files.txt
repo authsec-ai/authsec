@@ -97,6 +97,7 @@ services/workspace_member_directory.go
 services/workspace_permission_check.go
 repository/cloud_scan_schedule_repository.go
 services/cloud_aws_scan_schedule.go
+services/cloud_aws_event_rescan.go
 controllers/platform/cloud_azure_controller.go
 internal/azuregraph/project.go
 internal/azuregraph/reconcile.go
@@ -117,6 +118,7 @@ services/azure_resource_agents.go
 services/azure_signin_origin.go
 controllers/platform/agent_runtime_controller.go
 services/agent_runtime_findings.go
+services/agent_runtime_credential_findings.go
 services/agent_runtime_inference.go
 services/agent_runtime_suggest.go
 controllers/platform/agent_runtime_alerts_controller.go
@@ -130,8 +132,10 @@ controllers/platform/agent_runtime_cases_controller.go
 services/agent_runtime_cases.go
 services/agent_case_investigate.go
 services/agent_case_suggestions.go
+services/agent_case_correlation.go
 services/agent_runtime_case_log.go
 services/agent_case_close.go
+services/agent_case_auto_close.go
 services/agent_case_impact.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
@@ -201,6 +205,10 @@ services/secops_wiring.go
 # SecOps C4 (watch and detect): every statement in a workspace transaction;
 # the platform-wide indicator feed read carries its TENANT-EXEMPT reason.
 services/agent_runtime_detect_context.go
+services/aws_managed_resource.go
+services/aws_own_provisioning.go
+services/agent_alert_citations.go
+services/agent_indicator_entries.go
 services/agent_rule_coverage.go
 services/agent_guardduty.go
 services/agent_access_keys.go
@@ -231,3 +239,43 @@ services/iga_operations.go
 services/agent_event_stream_setup.go
 services/agent_alert_attribution.go
 services/agent_event_stream_enable.go
+services/agent_remediation_old_key.go
+services/agent_leaked_key.go
+controllers/platform/agent_leaked_key_controller.go
+# SecOps N4: write recovery reservations (reserve, list, sweep, reconcilers)
+# and the retry blocks of containment and fix reads (every statement on a
+# workspace tx; the worker lists workspace ids only, TENANT-EXEMPT).
+services/iga_operations_reserve.go
+services/step_retry.go
+services/operation_reservation_worker.go
+services/operation_reconcilers.go
+services/agent_remediation_retry.go
+services/integration_lifecycle.go
+# The purge (AS-231): every statement on the caller workspace transaction.
+services/integration_purge.go
+services/agent_identity_purge.go
+# RetireConnector, ConnectorCitedRows and ConnectorSupportRows run on the
+# caller's workspace transaction (integration_lifecycle.go, tenancy.InWorkspace).
+internal/igagraph/retire_connector.go
+internal/igagraph/purge_connector.go
+# Lifecycle track lc-core (2026-12-15): the purge's AWS-write and ownership reads,
+# the reconcile report and the lifecycle guards: every statement on the caller's
+# workspace transaction or in tenancy.InWorkspace / InWorkspaceRead.
+internal/igagraph/purge_obligations.go
+services/integration_purge_reconcile.go
+services/integration_lifecycle_state.go
+# AI-label overrides (migration 390) and the history-mode floor: every
+# statement in tenancy.InWorkspace / InWorkspaceRead.
+services/agent_label_override.go
+services/aws_monitoring_history.go
+# Alert titles and the case summary: every statement runs on the caller's
+# workspace transaction or in tenancy.InWorkspaceRead.
+services/agent_alert_title.go
+services/agent_case_summary.go
+# Integration removal closes everything (migration 420): every statement in
+# tenancy.InWorkspace / InWorkspaceRead, or the caller's workspace transaction.
+services/integration_removal.go
+services/agent_ask_agent_answers.go
+services/aws_onboarding_request.go
+services/aws_onboarding_callback.go
+services/aws_onboarding_reconcile.go

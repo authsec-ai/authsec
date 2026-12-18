@@ -12,6 +12,7 @@ import (
 	"github.com/lib/pq"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/internal/tenancy"
@@ -78,6 +79,111 @@ type AgentCaseIdentity struct {
 	PrincipalARN  string    `json:"principal_arn"`
 	SubjectName   string    `json:"subject_name"`
 	SubjectLabel  string    `json:"subject_label"`
+	// Lifecycle is where AuthSec's inventory has the identity NOW, read when
+	// the case is read and never stored on it (a case is never changed by
+	// it): the published graph's node lifecycle (active, retired,
+	// tombstoned), else active when the scan inventory holds it, else
+	// unknown (no record is not proof of deletion). RetiredReason and
+	// RetiredAt (the time of the scan pass that retired it, from the graph's
+	// lifecycle history; absent when that history has none) are set for a
+	// retired or tombstoned identity. GET
+	// /cases/:id only: an export leaves them out, so its hash does not move
+	// with the inventory.
+	Lifecycle     string     `json:"lifecycle,omitempty"`
+	RetiredReason string     `json:"retired_reason,omitempty"`
+	RetiredAt     *time.Time `json:"retired_at,omitempty"`
+}
+
+// AgentCaseSubjectUnknown is an identity's lifecycle when AuthSec holds no
+// record of it (AgentCaseIdentity.Lifecycle).
+const AgentCaseSubjectUnknown = "unknown"
+
+// agentCaseSubjectLifecycle sets each identity's current lifecycle, by its
+// ARN's node in the published graph (the active one first, as reach picks
+// it), else by its row in the scan inventory. Read through IGA's GORM models:
+// cases are SecOps code and name no IGA table in SQL.
+func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIdentity) error {
+	if len(idents) == 0 {
+		return nil
+	}
+	nodes := map[string]models.IGAIdentityAccount{} // by source key
+	retiredAt := map[uuid.UUID]time.Time{}
+	if tx.Migrator().HasTable(&models.IGAIdentityAccount{}) {
+		var keys []string
+		for _, id := range idents {
+			if strings.HasPrefix(id.PrincipalARN, "arn:") {
+				keys = append(keys, igagraph.IdentityARNKey(id.PrincipalARN))
+			}
+		}
+		var rows []models.IGAIdentityAccount
+		if len(keys) > 0 {
+			if err := tx.Select("id", "source_key", "lifecycle", "retired_reason", "last_seen_at").
+				Where("workspace_id = ? AND provider = 'aws' AND source_key IN ?", ws, keys).
+				Order("(lifecycle = 'active') DESC, last_seen_at DESC").Find(&rows).Error; err != nil {
+				return err
+			}
+		}
+		var retired []uuid.UUID
+		for _, n := range rows {
+			if _, seen := nodes[n.SourceKey]; !seen {
+				nodes[n.SourceKey] = n
+				if agentCaseNodeGone(n.Lifecycle) {
+					retired = append(retired, n.ID)
+				}
+			}
+		}
+		if len(retired) > 0 && tx.Migrator().HasTable(&models.IGALifecycleEvent{}) {
+			var events []models.IGALifecycleEvent
+			if err := tx.Select("identity_account_id", "occurred_at").
+				Where("workspace_id = ? AND event = ? AND identity_account_id IN ?", ws, models.LifecycleRetired, retired).
+				Find(&events).Error; err != nil {
+				return err
+			}
+			for _, e := range events {
+				if e.IdentityAccountID != nil && e.OccurredAt.After(retiredAt[*e.IdentityAccountID]) {
+					retiredAt[*e.IdentityAccountID] = e.OccurredAt
+				}
+			}
+		}
+	}
+	var inv []uuid.UUID
+	for _, id := range idents {
+		inv = append(inv, id.IdentityID)
+	}
+	var held []uuid.UUID
+	if err := tx.Model(&models.CloudIdentity{}).Where("workspace_id = ? AND id IN ?", ws, inv).
+		Pluck("id", &held).Error; err != nil {
+		return err
+	}
+	inInventory := map[uuid.UUID]bool{}
+	for _, h := range held {
+		inInventory[h] = true
+	}
+	for i := range idents {
+		id := &idents[i]
+		id.Lifecycle = AgentCaseSubjectUnknown
+		n, ok := nodes[igagraph.IdentityARNKey(id.PrincipalARN)]
+		switch {
+		case ok && strings.HasPrefix(id.PrincipalARN, "arn:"):
+			id.Lifecycle = n.Lifecycle
+			if agentCaseNodeGone(n.Lifecycle) {
+				id.RetiredReason = n.RetiredReason
+				if at, found := retiredAt[n.ID]; found {
+					utc := at.UTC()
+					id.RetiredAt = &utc
+				}
+			}
+		case inInventory[id.IdentityID]:
+			id.Lifecycle = models.IGALifecycleActive
+		}
+	}
+	return nil
+}
+
+// agentCaseNodeGone reports whether a graph node's lifecycle says it left the
+// inventory (retired or tombstoned).
+func agentCaseNodeGone(lifecycle string) bool {
+	return lifecycle == models.IGALifecycleRetired || lifecycle == models.IGALifecycleTombstoned
 }
 
 // AgentCaseAttribution is who did it: what the case's alerts name. The user
@@ -191,9 +297,15 @@ type AgentCaseTimelineScope struct {
 // citing it.
 type AgentCaseTimelineEntry struct {
 	AgentEvidenceEvent
-	Result   string      `json:"result"`
-	Rules    []string    `json:"rules"`
-	AlertIDs []uuid.UUID `json:"alert_ids"`
+	// HashAlgorithm says how raw_hash re-computes from body, by
+	// record_version (agentruntime.RecordHashAlgorithm; SecOps N2):
+	// sha256/canonical-json (3: sha256 of the body as exported, or of
+	// agentruntime.CanonicalJSON of any copy), sha256/go-struct-json-v2 (2)
+	// or sha256/raw-record-v1 (1: over the raw record, not kept).
+	HashAlgorithm string      `json:"hash_algorithm"`
+	Result        string      `json:"result"`
+	Rules         []string    `json:"rules"`
+	AlertIDs      []uuid.UUID `json:"alert_ids"`
 }
 
 // agentCaseCallResult maps a record's outcome (agentruntime.EventOutcome).
@@ -339,7 +451,7 @@ func agentCaseCitations(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 
 func agentCaseTimelineEntry(r AgentEvidenceEvent, cites map[string][]AgentCaseAlert) AgentCaseTimelineEntry {
 	e := AgentCaseTimelineEntry{AgentEvidenceEvent: r, Result: agentCaseCallResult(r.Outcome, r.ErrorCode),
-		Rules: []string{}, AlertIDs: []uuid.UUID{}}
+		HashAlgorithm: agentruntime.RecordHashAlgorithm(r.RecordVersion), Rules: []string{}, AlertIDs: []uuid.UUID{}}
 	var rules []string
 	for _, a := range cites[r.EventID] {
 		rules = append(rules, a.Detection)

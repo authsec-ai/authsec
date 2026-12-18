@@ -72,6 +72,12 @@ func CORSMiddleware() gin.HandlerFunc {
 		originSet[origin] = struct{}{}
 	}
 
+	// The IGA console's own origin (IGA_UI_ORIGIN, config/console_address.go)
+	// is ADDED to the list; unset, the list is exactly CORS_ALLOW_ORIGIN.
+	if ca, ok := config.Console(); ok {
+		originSet[ca.Origin] = struct{}{}
+	}
+
 	return func(c *gin.Context) {
 		// Get the request's Origin header
 		origin := c.GetHeader("Origin")

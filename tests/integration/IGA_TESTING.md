@@ -254,8 +254,9 @@ SELECT a.id, count(l.id) AS supporting
   against the fixture provider, so its `<ref>:<path>` URL form is unverified
   until Stage-0.
 - **Nothing here runs in CI.** Every test in this directory skips unless
-  `IGA_TEST_DSN` is set, and the Jenkinsfile has no test stage — so these
-  assertions currently protect nothing automatically. The catalogue fixtures and
-  the redaction and staleness tests were deliberately written as UNIT tests
-  (`go test ./services/ ./models/`) so that at least the coverage claim and the
-  redaction guarantee are gated by an ordinary `go test ./...`.
+  `IGA_TEST_DSN` is set, and no pipeline sets it (the Jenkinsfile's test stage
+  runs unit tests only) — so these assertions currently protect nothing
+  automatically. The catalogue fixtures and the redaction and staleness tests
+  were deliberately written as UNIT tests (`go test ./services/ ./models/`), and
+  the Jenkinsfile runs both packages before every deploy, so at least the
+  coverage claim and the redaction guarantee are gated.

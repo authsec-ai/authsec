@@ -85,40 +85,53 @@ before every build.
   the old binary serving with nothing on screen to say so. This is not
   hypothetical: production ran a pre-Phase-1 binary for days behind
   `authsec:production` while the code sat pushed. Deploy the SHA tag.
-- **CI/CD: `.github/workflows/deploy.yml` in BOTH repos deploys on push to
-  `authsec-staging`.** It re-runs vet, migration hygiene, the isolation check
-  and unit tests first — a direct push is not a pull request, so `pr-checks`
-  never saw it — then builds a SHA-tagged image, `pg_dump`s to the PostgreSQL PVC before the new pods
-  can migrate, points the deployment at the SHA, and fails the job unless the
-  running commit matches. Verification failure rolls back automatically.
+- **CI/CD: Jenkins deploys on push.** Jenkins runs in the cluster (namespace
+  `jenkins`, UI at `jenk8s.authsec.ai`) with a `docker:dind` sidecar. Each job
+  builds one branch from the repository's root `Jenkinsfile`:
 
-  The console's workflow is the same shape, minus the database backup — it owns
-  no schema and runs no migrations, and a ceremonial dump would teach people the
-  step is ceremonial. Its gates are **ratchets, not passes**: the project carries
-  198 TypeScript and 17 ESLint errors, and a gate demanding they be fixed before
-  anything can ship is a gate somebody deletes in week one. A change must not
-  ADD any. Lower a ceiling when you fix some; never raise it. The TypeScript
-  step also fails on a suspiciously LOW count, because a parse error reports as
-  1 and hides every other diagnostic.
+  | Job | Repository | Branch | Deployment |
+  |---|---|---|---|
+  | `authsec-backend` | `authsec-ai/authsec` | `authsec-staging` | `prod-authsec` |
+  | `authsec-iga` | `authsec-ai/authsec-IGA` | `main` | `prod-iga-console` |
+  | `open-agent-identity` | `authsec-ai/open-agent-identity` | `authsec-staging` | `prod-oai` |
 
-  Both require three repository secrets that do not exist yet:
-  `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `KUBECONFIG_B64`. Until they are
-  added the workflow fails at the login step and nothing is deployed — which is
-  the correct failure, not a silent one.
+  A push to that branch runs the tests (`open-agent-identity` has no test
+  stage), builds and pushes `<image>:<full sha>`,
+  (backend only) `pg_dump`s to the PostgreSQL PVC before the new pods can
+  migrate, points the deployment at the SHA tag, and fails unless the version
+  endpoint reports that commit. A crashed rollout or a wrong commit rolls back
+  to the digest that was running; migrations are not reverted. Only then is
+  `:production` moved to the verified image, so a `helm upgrade` from the `diy`
+  chart keeps it. Other branches trigger nothing.
 
-  **Order still matters and no workflow enforces it.** Backend first, console
+  The controller runs two builds at once on one dind daemon, so the backend and
+  console builds each log in to the registry with their own `DOCKER_CONFIG`
+  (`open-agent-identity` still uses the shared one, which no other job
+  touches). Builds still compete for CPU; a slow test can time out while
+  another job builds.
+
+  The jobs use the `k3s-config` credential. It needs only what
+  `deploy/jenkins-deployer-rbac.yaml` grants (minted by
+  `scripts/make-deployer-kubeconfig.sh`), not cluster-admin.
+
+  `.github/workflows/staging-checks.yml` re-runs vet, migration hygiene, the
+  isolation check, the published-template check and unit tests on every push
+  to `authsec-staging` (a direct push is not a pull request, so `pr-checks`
+  never saw it). It builds and deploys nothing: GitHub's runners cannot reach
+  the cluster, and a second build would overwrite the image Jenkins verified
+  under the same SHA tag. Its result does not gate the Jenkins deploy.
+
+  **Order still matters and no pipeline enforces it.** Backend first, console
   second: the console calls the API, and shipping it ahead of the endpoints it
   needs shows a customer errors that are not their problem.
 
-  The `deploy` job targets the `production` GitHub Environment, so a required
-  reviewer can be attached in repository settings without editing the workflow.
-  **There is one cluster and it serves customers**; whether a push reaches it
-  unattended is a decision for a person, and that setting is where it lives.
+  **There is no approval step.** A push or merge to a deployed branch reaches
+  the cluster unattended; there is one cluster and it serves customers.
 
 ## Settings applied by hand to the live deployment
 
 Some settings exist only on the running `prod-authsec` deployment, set with
-`kubectl set env`. The deploy workflow changes only the image, so it keeps them,
+`kubectl set env`. The Jenkins deploy changes only the image, so it keeps them,
 but **anything that re-renders the deployment from a chart or manifest (a Helm
 upgrade, a re-apply, a rebuilt cluster) silently drops them.** Whoever edits the
 chart or recreates the deployment must re-apply every row below, or move it into

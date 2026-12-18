@@ -116,7 +116,10 @@ const sourceHeartbeatColumns = `id, source_kind, source_ref, connector_id, last_
 
 func readHeartbeats(tx *gorm.DB, ws uuid.UUID) ([]SourceHeartbeat, error) {
 	var rows []SourceHeartbeat
+	// A removed integration's heartbeats are not a current source
+	// (DECISION PV-3).
 	err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat WHERE workspace_id = ?
+	               AND `+notRemovedConnectorSQL("source_heartbeat", "connector_id")+`
 	               ORDER BY source_kind, source_ref`, ws).Scan(&rows).Error
 	if rows == nil {
 		rows = []SourceHeartbeat{}
@@ -150,9 +153,14 @@ type coverageStreamRow struct {
 // A revoked stream is not silent (streamSilence), and its heartbeat goes.
 func syncStreamHeartbeats(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
 	var streams []coverageStreamRow
-	if err := tx.Raw(`SELECT connector_id, created_at, rotated_at, revoked_at, last_received_at, last_event_time,
-	                         EXTRACT(EPOCH FROM silent_after)::bigint AS silent_after_seconds
-	                    FROM agent_event_stream WHERE workspace_id = ?`, ws).Scan(&streams).Error; err != nil {
+	// The stream of a removed integration reads revoked (its heartbeat goes).
+	if err := tx.Raw(`SELECT s.connector_id, s.created_at, s.rotated_at,
+	                         COALESCE(s.revoked_at, CASE WHEN c.status = 'revoked' THEN now() END) AS revoked_at,
+	                         s.last_received_at, s.last_event_time,
+	                         EXTRACT(EPOCH FROM s.silent_after)::bigint AS silent_after_seconds
+	                    FROM agent_event_stream s
+	                    LEFT JOIN cloud_connector c ON c.workspace_id = s.workspace_id AND c.id = s.connector_id
+	                   WHERE s.workspace_id = ?`, ws).Scan(&streams).Error; err != nil {
 		return err
 	}
 	for _, st := range streams {

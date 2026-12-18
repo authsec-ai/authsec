@@ -653,6 +653,16 @@ var ErrCrossWorkspacePending = errors.New("client requires admin approval in thi
 // auto-approving it in EVERY workspace let a client minted by workspace A
 // attach itself to workspace B's MCP servers with zero admin gating.
 func (s *OAuthASService) BindClientToRS(client *models.MCPOAuthClient, rs *models.ResourceServer, regType string) error {
+	// Playground: an outside agent (Claude Desktop, Cursor…) pointed at the
+	// Playground Notes server always waits for approval on the Playground
+	// page, so the person sees the approval step. Its home workspace is left
+	// alone: connecting to the sandbox must not adopt it into the workspace.
+	if rs.IsSandbox && !client.IsSandbox {
+		if _, err := s.authzCtx.EnsureClientRegistration(rs.ID, client.ID, rs.WorkspaceID, regType, models.ClientRegStatusPendingApproval); err != nil {
+			return fmt.Errorf("create pending playground registration: %w", err)
+		}
+		return ErrCrossWorkspacePending
+	}
 	if client.HomeWorkspaceID == nil {
 		// First bind anywhere: try to stamp this workspace as home via a
 		// conditional UPDATE so only one winner is possible under concurrency.
@@ -2911,6 +2921,10 @@ func (s *OAuthASService) ListWorkspaceClients(workspaceID uuid.UUID, resourceSer
 	q := s.db.Where("workspace_id = ?", workspaceID)
 	if resourceServerID != nil {
 		q = q.Where("resource_server_id = ?", *resourceServerID)
+	} else {
+		// Connections to the Playground's sandbox apps show on the
+		// Playground page only.
+		q = q.Where("resource_server_id NOT IN (SELECT id FROM resource_servers WHERE workspace_id = ? AND is_sandbox)", workspaceID) // TENANT-EXEMPT: bound to workspace_id = ?
 	}
 	if err := q.Find(&regs).Error; err != nil {
 		return nil, err

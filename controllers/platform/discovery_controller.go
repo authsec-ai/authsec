@@ -655,7 +655,7 @@ func (ctl *DiscoveryController) RegisterAgent(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if conn != nil && conn.InstanceID != req.InstanceID {
+	if conn != nil && (conn.InstanceID != req.InstanceID || conn.Kind != req.Kind) {
 		// A credential speaks for its own connector only.
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
@@ -954,9 +954,10 @@ func (ctl *DiscoveryController) ListDiscoveredAgents(c *gin.Context) {
 		Archetype:        c.Query("archetype"),
 		UnownedOnly:      c.Query("unowned") == "true",
 		RuntimeStatus:    c.Query("runtime_status"),
-		// ?live=true is the actionable queue: drop agents we have observed to be
-		// destroyed, which need no claim decision.
-		LiveOnly:          c.Query("live") == "true",
+		// The list is the current agents (DECISION PV-2): agents observed to
+		// be destroyed are left out unless ?live=false, or runtime_status=gone
+		// names them.
+		LiveOnly:          c.Query("live") != "false" && c.Query("runtime_status") != models.RuntimeStatusGone,
 		DiscoverySourceID: sourceID,
 		// ?tenant_id= narrows Azure agents to one Entra tenant, on the server so
 		// paging and totals count only that tenant.

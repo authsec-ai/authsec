@@ -191,8 +191,11 @@ func TestL2NormalAutomationDayRaisesNoNewHighAlert(t *testing.T) {
 	if n := arCount(t, db, `SELECT hit_count FROM agent_automation_identity WHERE workspace_id = ? AND id = ?`, w.g.ws, tfDecl); n != 3 {
 		t.Errorf("Terraform declaration counted %d quiet D3 hits, want 3", n)
 	}
-	if n := arCount(t, db, `SELECT hit_count FROM agent_automation_identity WHERE workspace_id = ? AND id = ?`, w.g.ws, esoDecl); n != 3 {
-		t.Errorf("External Secrets declaration counted %d quiet sweeps, want 3", n)
+	// External Secrets: its 3 quiet sweeps, plus each repeat GetSecretValue
+	// D1 would have raised (N1-5: D1 runs for every principal; a declared
+	// secrets_sync identity's repeat read is quiet, counted here).
+	if n := arCount(t, db, `SELECT hit_count FROM agent_automation_identity WHERE workspace_id = ? AND id = ?`, w.g.ws, esoDecl); n < 3 {
+		t.Errorf("External Secrets declaration counted %d quiet hits, want at least its 3 sweeps", n)
 	}
 
 	// Real attacks stay loud: the Terraform role used from aws-cli to create a

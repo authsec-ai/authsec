@@ -468,17 +468,21 @@ func TestP2WdetailMayAssumeCoverageNamesTrustingAccounts(t *testing.T) {
 		t.Errorf("no-role-fn meta.coverage = %v, want []: with no execution identity no trust document can name one", got)
 	}
 
-	// B's connector is revoked: its stored row stays visible (D-89), and the
-	// account is named revoked -- nothing more will be read from it.
+	// B's connector is revoked (REVIEW-pr124 P1 #7, replacing D-89 here): a
+	// removed account is not current inventory, so its runs raise no note
+	// and nothing names it; C's gap stays. (Its claims end when the removal's
+	// archive runs, RetireConnector; this test revokes only.)
 	if err := l.db.Exec(`UPDATE cloud_connector SET status = ? WHERE id = ?`, models.CloudConnectorRevoked, b.conn).Error; err != nil {
 		t.Fatal(err)
 	}
 	body = wdetailGet(t, api, tab)
-	if got := notes(body); !got[note{accountB, "*", models.CloudConnectorRevoked}] || !got[cGap] {
-		t.Errorf("meta.coverage after B was revoked = %v, want B revoked (and C's gap)", got)
+	if got := notes(body); !got[cGap] {
+		t.Errorf("meta.coverage after B was revoked = %v, want C's gap", got)
 	}
-	if len(digl(body, "data", "may_assume", "items")) != 1 {
-		t.Errorf("may_assume after B was revoked = %s, want b-reader still shown with its stored state", wdetailJSON(dig(body, "data", "may_assume")))
+	for n := range notes(body) {
+		if n.account == accountB {
+			t.Errorf("meta.coverage after B was revoked names B: %v", n)
+		}
 	}
 
 	// A's EKS Pod Identity read is denied. Pod Identity edges are can_assume

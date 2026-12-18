@@ -582,8 +582,41 @@ var bfkCases = []bfkCase{
 	{fk: "exposure_scan_state_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.exposureScanState("connector_id", p.conn)
 	}},
+	// 390: an AI-label correction names its account's connector.
+	{fk: "agent_label_override_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.labelOverride("connector_id", p.conn)
+	}},
+	// 420: a removed integration's Vault secret still to delete names its
+	// connector (SET NULL (connector_id) when the connector row is purged).
+	{fk: "integration_secret_deletion_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.secretDeletion("connector_id", p.conn)
+	}},
+	// 451 (AS-260): the provenance of AuthSec's own event-stream resources
+	// names its connector.
+	{fk: "aws_managed_resource_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.managedResource("connector_id", p.conn)
+	}},
+	// 450 (P2 core, AS-275): an AWS unified onboarding request names the
+	// connector it created (SET NULL (connector_id) when the row is purged).
+	{fk: "aws_onboarding_request_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.onboardingRequest("connector_id", p.conn)
+	}},
+	// 455 (P3 health, AS-291): a test-connection run names its connector.
+	{fk: "aws_connection_test_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.connectionTest("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.
 	bfkAnchorCase("iga_operation_workspace_id_fkey", (*bfkSide).operation),
+	// 310 (fix F1): a leaked-key workflow names its account's connector and
+	// the key's owner, a collection fact of that account (B20). Its other
+	// references (alert, case, remediation, the stop table) point at agent_*
+	// tables, outside B9's scope; they are composite too.
+	{fk: "agent_leaked_key_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.leakedKey("connector_id", p.conn)
+	}},
+	{fk: "agent_leaked_key_identity_fkey", kind: bfkIntegration, build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.leakedKey("identity_id", p.id("cuser"))
+	}},
 }

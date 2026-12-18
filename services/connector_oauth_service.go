@@ -572,7 +572,8 @@ func ConnectStateBindingValid(state, binding string) bool {
 }
 
 // SafeConnectRedirect reports whether redirect_after may be used after the
-// callback: a same-origin path, or a URL on the configured UI origin or on
+// callback: a same-origin path, or a URL on the configured UI origin, the IGA
+// console origin (IGA_UI_ORIGIN) or on
 // the origin of the browser that started the flow (requestOrigin, the
 // Origin header of the start request).
 func SafeConnectRedirect(raw, requestOrigin string) bool {
@@ -589,6 +590,9 @@ func SafeConnectRedirect(raw, requestOrigin string) bool {
 	allowed := []string{requestOrigin}
 	if config.AppConfig != nil {
 		allowed = append(allowed, config.AppConfig.UIOrigin)
+	}
+	if ca, ok := config.Console(); ok { // the IGA console (IGA_UI_ORIGIN, F4)
+		allowed = append(allowed, ca.Origin)
 	}
 	for _, a := range allowed {
 		o, oErr := url.Parse(strings.TrimSpace(a))

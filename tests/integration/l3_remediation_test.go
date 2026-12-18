@@ -175,7 +175,9 @@ func TestL3FixRotateKeyCrashNeverEndsInKeyLimit(t *testing.T) {
 	f := remediatetest.NewFaults()
 	svc := l3RemInstall(t, db, w, f, &now)
 	user := strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/")
-	u := w.fake.AddUser(user, nil, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
+	// F3 (DECISION F3-4): the role creates keys only for opted-in users.
+	arExec(t, db, `UPDATE cloud_identity SET attrs = attrs || '{"tags":{"authsec:key-rotation":"true"}}'::jsonb WHERE id = ?`, w.userIdentity)
+	u := w.fake.AddUser(user, map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
 	sec := w.fake.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
 	create := func() string {
@@ -240,17 +242,25 @@ func TestL3FixRotateKeyCrashNeverEndsInKeyLimit(t *testing.T) {
 	if w.fake.Writes("iam:CreateAccessKey") != 1 || w.fake.Writes("iam:DeleteAccessKey") != 1 {
 		t.Fatalf("writes: create %d delete %d", w.fake.Writes("iam:CreateAccessKey"), w.fake.Writes("iam:DeleteAccessKey"))
 	}
-	// Applied afresh: rotated and delivered; after its grace the old key is
-	// deactivated.
+	// Applied afresh: rotated and delivered. The old key's deactivation is
+	// held (SecOps F1: never by time); the explicit action deactivates it.
 	if code, body := api.do("POST", "/remediations/"+id+"/apply", nil); code != 200 {
 		t.Fatalf("apply again: %d %v", code, body)
 	}
 	state, _, _, steps = l3RemState(t, db, w.ws, id)
-	if state != "applied" || steps[0].State != "applied" || steps[1].State != "waiting" {
+	if state != "applied" || steps[0].State != "applied" || steps[1].State != services.RemStepHeld {
 		t.Fatalf("fresh rotation: %s %+v", state, steps)
 	}
 	now = now.Add(3 * time.Hour)
 	l3Sweep(t, db, svc, w.ws, &now)
+	for _, k := range u.Keys {
+		if k.ID == "AKIAOLDKEY0000000001" && !k.Active {
+			t.Fatal("the old key was deactivated by time")
+		}
+	}
+	if err := svc.RunHeldStep(context.Background(), w.ws, uuid.MustParse(id), 2, w.requester, "switched"); err != nil {
+		t.Fatalf("explicit deactivation: %v", err)
+	}
 	for _, k := range u.Keys {
 		if k.ID == "AKIAOLDKEY0000000001" && k.Active {
 			t.Fatal("the old key was never deactivated")
@@ -262,8 +272,8 @@ func TestL3FixRotateKeyCrashNeverEndsInKeyLimit(t *testing.T) {
 }
 
 // A crash after the handover landed: the reconcile finds the key delivered,
-// the rotation goes on and the old key is deactivated after its grace -- one
-// key created.
+// the rotation goes on and the old key is deactivated on the explicit action
+// (SecOps F1, never by time) -- one key created.
 func TestL3FixRotateKeyCrashAfterHandoverGoesOn(t *testing.T) {
 	db := igaDB(t)
 	w := remSeed(t, db, "l3rh", true)
@@ -273,7 +283,9 @@ func TestL3FixRotateKeyCrashAfterHandoverGoesOn(t *testing.T) {
 	f := remediatetest.NewFaults()
 	svc := l3RemInstall(t, db, w, f, &now)
 	user := strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/")
-	u := w.fake.AddUser(user, nil, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
+	// F3 (DECISION F3-4): the role creates keys only for opted-in users.
+	arExec(t, db, `UPDATE cloud_identity SET attrs = attrs || '{"tags":{"authsec:key-rotation":"true"}}'::jsonb WHERE id = ?`, w.userIdentity)
+	u := w.fake.AddUser(user, map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
 	sec := w.fake.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
 	_, body := api.do("POST", "/remediations", map[string]any{"kind": "rotate_iam_key", "reason": "key leaked",
@@ -285,11 +297,18 @@ func TestL3FixRotateKeyCrashAfterHandoverGoesOn(t *testing.T) {
 	now = now.Add(11 * time.Minute)
 	l3Sweep(t, db, svc, w.ws, &now)
 	state, _, _, steps := l3RemState(t, db, w.ws, id)
-	if state != "applied" || steps[0].State != "applied" || steps[1].State != "waiting" {
+	if state != "applied" || steps[0].State != "applied" || steps[1].State != services.RemStepHeld {
 		t.Fatalf("after the reconcile: %s %+v", state, steps)
 	}
 	now = now.Add(3 * time.Hour)
 	l3Sweep(t, db, svc, w.ws, &now)
+	if !u.Keys[0].Active {
+		t.Fatalf("the old key was deactivated by time: %v", u.Keys)
+	}
+	// SecOps F1: the old key's deactivation is an explicit action.
+	if err := svc.RunHeldStep(context.Background(), w.ws, uuid.MustParse(id), 2, w.requester, "switched"); err != nil {
+		t.Fatalf("explicit deactivation: %v", err)
+	}
 	if u.Keys[0].Active || w.fake.Writes("iam:CreateAccessKey") != 1 {
 		t.Fatalf("keys %v created %d", u.Keys, w.fake.Writes("iam:CreateAccessKey"))
 	}

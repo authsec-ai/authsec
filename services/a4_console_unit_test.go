@@ -56,27 +56,27 @@ func TestA4ConsoleLinkOriginAndWorkspace(t *testing.T) {
 	if got, src := ConsoleOrigin(); got != "https://iga.authsec.test" || src != IGAUIOriginEnv {
 		t.Fatalf("origin %q from %q", got, src)
 	}
-	a4WS(t, "plain", ConsoleLink(ws, "/iga/policy"), "https://iga.authsec.test/iga/policy?ws=", ws)
+	// On the console's own address the "/iga" prefix is dropped (DECISION
+	// F4-10): the console serves the IGA pages at its root.
+	a4WS(t, "plain", ConsoleLink(ws, "/iga/policy"), "https://iga.authsec.test/policy?ws=", ws)
 	a4WS(t, "query", ConsoleLink(ws, "/iga/policy/setup/notifications?slack_link=abc"),
-		"https://iga.authsec.test/iga/policy/setup/notifications?slack_link=abc&ws=", ws)
-	if got := ConsoleLink(ws, "/iga/x#frag"); got != "https://iga.authsec.test/iga/x?ws="+ws.String()+"#frag" {
+		"https://iga.authsec.test/policy/setup/notifications?slack_link=abc&ws=", ws)
+	if got := ConsoleLink(ws, "/iga/x#frag"); got != "https://iga.authsec.test/x?ws="+ws.String()+"#frag" {
 		t.Errorf("fragment: %q", got)
 	}
-	if got := ConsoleLink(uuid.Nil, "/iga/policy"); got != "https://iga.authsec.test/iga/policy" {
+	if got := ConsoleLink(uuid.Nil, "/iga/policy"); got != "https://iga.authsec.test/policy" {
 		t.Errorf("unknown workspace: %q", got)
 	}
 
-	// A path on the origin is kept.
-	t.Setenv(IGAUIOriginEnv, "https://console.example.test/iga-console")
-	a4WS(t, "path origin", ConsoleLink(ws, "/iga/policy"), "https://console.example.test/iga-console/iga/policy?ws=", ws)
-
-	// Not a URL, or with a query: the documented fallback (BASE_URL).
-	for _, bad := range []string{"iga.authsec.test", "ftp://iga.test", "https://iga.test/?x=1", "   "} {
+	// Not an origin (a path, a query, not a URL): the documented fallback
+	// (BASE_URL), where the app's "/iga" routes are kept (F4-2, F4-10).
+	for _, bad := range []string{"https://console.example.test/iga-console", "iga.authsec.test", "ftp://iga.test", "https://iga.test/?x=1", "   "} {
 		t.Setenv(IGAUIOriginEnv, bad)
 		if got, src := ConsoleOrigin(); got != "https://app.authsec.test" || src != "BASE_URL" {
 			t.Errorf("IGA_UI_ORIGIN=%q: origin %q from %q", bad, got, src)
 		}
 	}
+	a4WS(t, "fallback keeps /iga", ConsoleLink(ws, "/iga/policy"), "https://app.authsec.test/iga/policy?ws=", ws)
 	// Neither: no link.
 	a4Config(t, "", "")
 	if got := ConsoleLink(ws, "/iga/policy"); got != "" {
@@ -95,19 +95,19 @@ func TestA4EveryLinkBuilderCarriesTheWorkspace(t *testing.T) {
 	ws, id := uuid.New(), uuid.New()
 	a4Config(t, "https://app.authsec.test", "https://iga.authsec.test")
 	const o = "https://iga.authsec.test"
-	a4WS(t, "ask", AgentAskConsoleLink(ws, id), o+"/iga/agent-runtime/asks/"+id.String()+"?", ws)
-	a4WS(t, "alert", AgentAlertConsoleLink(ws, id), o+"/iga/agent-runtime/alerts/"+id.String()+"?", ws)
+	a4WS(t, "ask", AgentAskConsoleLink(ws, id), o+"/agent-runtime/asks/"+id.String()+"?", ws)
+	a4WS(t, "alert", AgentAlertConsoleLink(ws, id), o+"/agent-runtime/alerts/"+id.String()+"?", ws)
 	if AgentAlertConsoleLink(ws, uuid.Nil) != "" {
 		t.Error("an alert without an id has no link")
 	}
-	a4WS(t, "slack", SlackConsoleLink(ws, "/iga/policy/setup/notifications"), o+"/iga/policy/setup/notifications?", ws)
+	a4WS(t, "slack", SlackConsoleLink(ws, "/iga/policy/setup/notifications"), o+"/policy/setup/notifications?", ws)
 	n := models.IGAGovNotification{WorkspaceID: ws, SubjectID: id, SubjectKind: GovNoticeAgentAsk}
-	a4WS(t, "ask outcome", askOutcomeLine(n), o+"/iga/agent-runtime/asks/"+id.String()+"?", ws)
-	a4WS(t, "slack notice (ask)", slackNoticeLink(n), o+"/iga/agent-runtime/asks/", ws)
+	a4WS(t, "ask outcome", askOutcomeLine(n), o+"/agent-runtime/asks/"+id.String()+"?", ws)
+	a4WS(t, "slack notice (ask)", slackNoticeLink(n), o+"/agent-runtime/asks/", ws)
 	n.SubjectKind = "policy_version"
-	a4WS(t, "slack notice (policy)", slackNoticeLink(n), o+"/iga/policy?", ws)
+	a4WS(t, "slack notice (policy)", slackNoticeLink(n), o+"/policy?", ws)
 	gn := r2Notice("grant", "/iga/policy/"+id.String(), &n, nil, "t", map[string]any{}, nil)
-	a4WS(t, "r2 notice", gn.Link, o+"/iga/policy/"+id.String()+"?", ws)
+	a4WS(t, "r2 notice", gn.Link, o+"/policy/"+id.String()+"?", ws)
 
 	raw, err := BuildAgentAlertSIEMPayload(AgentAlert{ID: id, WorkspaceID: ws, FirstSeen: time.Now(), LastSeen: time.Now()}, "d1", time.Now())
 	if err != nil {
@@ -119,17 +119,17 @@ func TestA4EveryLinkBuilderCarriesTheWorkspace(t *testing.T) {
 		} `json:"alert"`
 	}
 	_ = json.Unmarshal(raw, &p)
-	a4WS(t, "siem", p.Alert.Link, o+"/iga/agent-runtime/alerts/"+id.String()+"?", ws)
+	a4WS(t, "siem", p.Alert.Link, o+"/agent-runtime/alerts/"+id.String()+"?", ws)
 
 	v := exposureRow{ExposureView: ExposureView{ID: id, WorkspaceID: ws}}.view()
-	a4WS(t, "fix_href", v.FixHref, o+"/iga/exposures/"+id.String()+"?", ws)
+	a4WS(t, "fix_href", v.FixHref, o+"/exposures/"+id.String()+"?", ws)
 	if b, _ := json.Marshal(v); strings.Contains(string(b), `"workspace_id"`) {
 		t.Error("the exposure view must not grow a workspace_id field")
 	}
 
 	s := NewSlackIntegrationService(nil, nil, nil, SlackConfig{SigningSecret: "a4-test"})
 	link, _ := s.LinkURL(ws, "T1", "U1")
-	a4WS(t, "slack account link", link, o+"/iga/policy/setup/notifications?slack_link=", ws)
+	a4WS(t, "slack account link", link, o+"/policy/setup/notifications?slack_link=", ws)
 }
 
 // Item 4: no absolute console link is built outside console_link.go: a file

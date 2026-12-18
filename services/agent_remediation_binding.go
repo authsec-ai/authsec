@@ -21,6 +21,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
@@ -363,6 +364,10 @@ func SetupRemediationBinding(ctx context.Context, db *gorm.DB, ws, connectorID, 
 	if conn.Provider != models.CloudProviderAWS || conn.ScopeKind != "account" {
 		return nil, GovBadParam("connector_id", "A remediation role is connected to an AWS account connector.")
 	}
+	// Only a live integration gets a remediation role (the lifecycle's 409).
+	if ge := LifecycleRefusal(conn.Lifecycle(false), integrationlifecycle.ActionSetup, conn.ID); ge != nil {
+		return nil, ge
+	}
 	path := RemediationExternalIDPath(ws, conn.ScopeID)
 	ext := ""
 	if sec, err := vc.ReadSecret(path); err == nil {
@@ -557,7 +562,10 @@ type RemediationReadiness struct {
 // RemediationWriters describes each kind's writer per provider (also shown
 // by /capabilities).
 var RemediationWriters = map[string]string{
-	"aws":   "write with a verified remediation role; prepared change (or IaC pull request) otherwise",
+	"aws": "write with a verified remediation role, which only removes access (detach a policy, delete an inline policy whose only " +
+		"statement is the grant, deactivate a key, attach the stack's deny-all policy to a retired agent's identities, start a configured " +
+		"secret rotation; a new access key only for a user tagged authsec:key-rotation=true); a change that writes a policy document " +
+		"(rewrite a statement, restore a snapshot) is always a prepared change or an IaC pull request; prepared change (or IaC pull request) without a role",
 	"azure": "prepared change only (custom role documented in deploy/remediation/azure-remediation-role.json)",
 	"k8s":   "prepared change only (ClusterRole documented in deploy/remediation/k8s-remediation-clusterrole.yaml)",
 	"model_provider": "ask: the provider admin key is created in the provider console (no provider write API is used); " +

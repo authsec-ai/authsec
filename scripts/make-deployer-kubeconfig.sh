@@ -1,30 +1,28 @@
 #!/usr/bin/env bash
-# Mint the KUBECONFIG_B64 secret for .github/workflows/deploy.yml.
+# Mint the kubeconfig for Jenkins' `k3s-config` credential (a "Secret file"),
+# which the Jenkinsfiles of this repo, the IGA console and open-agent-identity
+# use to deploy.
 #
 # Run this on a machine with cluster-admin, AFTER:
-#   kubectl apply -f deploy/github-deployer-rbac.yaml
+#   kubectl apply -f deploy/jenkins-deployer-rbac.yaml
 #
-# It prints ONE base64 line. Pipe it straight into `gh secret set` -- do not
-# paste it into a chat, a file, or a commit:
+# It prints the kubeconfig. Write it to a private file, upload that file as the
+# `k3s-config` credential in Jenkins, then delete it -- do not paste it into a
+# chat or a commit:
 #
-#   ./scripts/make-deployer-kubeconfig.sh | gh secret set KUBECONFIG_B64 \
-#       --repo authsec-ai/authsec
+#   (umask 077; ./scripts/make-deployer-kubeconfig.sh > jenkins-deployer.kubeconfig)
 #
-# The UI repo's deploy workflow needs the same secret:
-#
-#   ./scripts/make-deployer-kubeconfig.sh | gh secret set KUBECONFIG_B64 \
-#       --repo authsec-ai/Authsec-ui
-#
-# WHY NOT /etc/rancher/k3s/k3s.yaml: that file is cluster-admin and its server
-# is 127.0.0.1, so it is both over-privileged for CI and unusable from outside
-# the node. This produces a credential scoped to replacing an image on one
-# Deployment, pointed at the API's reachable address.
+# WHY NOT /etc/rancher/k3s/k3s.yaml: that file is cluster-admin, which a build
+# server does not need. This produces a credential scoped to replacing the
+# image of a Deployment in authsec-prod and taking the pre-migration backup.
+# The default server is the in-cluster API address, because Jenkins runs in
+# the cluster (namespace jenkins).
 set -euo pipefail
 
-SERVER="${SERVER:-https://37.27.104.185:6443}"
+SERVER="${SERVER:-https://kubernetes.default.svc}"
 NAMESPACE="${NAMESPACE:-authsec-prod}"
-SA="${SA:-github-deployer}"
-SECRET="${SECRET:-github-deployer-token}"
+SA="${SA:-jenkins-deployer}"
+SECRET="${SECRET:-jenkins-deployer-token}"
 
 # Point this at a wrapper if kubectl is not on PATH, e.g.
 #   KUBECTL=~/.claude/authsec-k3s/kubectl ./scripts/make-deployer-kubeconfig.sh
@@ -52,12 +50,12 @@ token="$(field token | base64 -d)"
 ca="$(field ca.crt)"
 
 if [ -z "$token" ] || [ -z "$ca" ]; then
-    echo "token or CA empty -- has deploy/github-deployer-rbac.yaml been applied?" >&2
+    echo "token or CA empty -- has deploy/jenkins-deployer-rbac.yaml been applied?" >&2
     exit 1
 fi
 
 # Fail loudly rather than emitting a kubeconfig that cannot deploy. A silently
-# under-privileged credential turns into a red workflow at the worst moment.
+# under-privileged credential turns into a red deploy at the worst moment.
 if ! "$KUBECTL" auth can-i patch deployments \
         -n "$NAMESPACE" \
         --as="system:serviceaccount:${NAMESPACE}:${SA}" >/dev/null; then
@@ -65,7 +63,7 @@ if ! "$KUBECTL" auth can-i patch deployments \
     exit 1
 fi
 
-cat <<YAML | base64 | tr -d '\n'
+cat <<YAML
 apiVersion: v1
 kind: Config
 clusters:
@@ -85,4 +83,3 @@ users:
     user:
       token: ${token}
 YAML
-echo

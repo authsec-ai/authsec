@@ -172,7 +172,7 @@ var contractK8sGraphEdge = contractFunc(func(path string, v any, errs *[]string)
 })
 
 // The Kubernetes traversal meta.
-var contractK8sGraphMeta = contractObj(
+var contractK8sGraphMeta = contractExtend(contractObj(
 	contractReq("rev", contractNullable(contractInt)),
 	contractReq("published_at", contractNullable(contractTime)),
 	contractReq("graph_state", contractConst("unrevisioned")),
@@ -186,7 +186,7 @@ var contractK8sGraphMeta = contractObj(
 		map[string]any{"code": "effective_access_not_evaluated"},
 		map[string]any{"code": "k8s_observations_not_recorded"},
 	})),
-)
+), contractFreshness()...)
 
 // The frontier of a Kubernetes traversal names only the Kubernetes kinds --
 // and can_assume, for a ServiceAccount an AWS trust's principal resolves to

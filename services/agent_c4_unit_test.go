@@ -117,12 +117,12 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 			t.Errorf("storedSubjectLabel(%q) = %q", in, got)
 		}
 	}
-	title := agentAlertTitle(agentruntime.Subject{Name: "ci-deployer"}, detect.RRefusedSweep, agentruntime.Event{PrincipalType: "AssumedRole"})
-	if !strings.Contains(title, "attempted and refused") || !strings.Contains(title, "IAM role, not an agent") {
-		t.Errorf("title %q", title)
-	}
-	title = agentAlertTitle(agentruntime.Subject{Name: "bot", Label: agentruntime.LabelAgent}, detect.RLogSecretSearch, agentruntime.Event{})
-	if title != "Searched logs for secrets: bot (agent)" {
+	sweep := detect.Finding{Detection: detect.RRefusedSweep,
+		Detail: "attempted and refused on 4 distinct services within 5 minutes (iam, s3, ec2, kms; completed by kms:ListKeys)"}
+	title := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "ci-deployer"}, Finding: sweep,
+		Event: agentruntime.Event{PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111111111111:role/ci-deployer",
+			EventSource: "kms.amazonaws.com", EventName: "ListKeys", ErrorCode: "AccessDenied", AuthorizationDenied: true}})
+	if title != "Role `ci-deployer` (IAM role) was refused across 4 services in 5 minutes (iam, s3, ec2, kms), the last `kms:ListKeys` on the account's KMS keys" {
 		t.Errorf("title %q", title)
 	}
 	if agentEvidenceResult(agentruntime.Event{ErrorCode: "AccessDenied", AuthorizationDenied: true}) != "attempted" ||
@@ -132,11 +132,11 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 }
 
 func TestC4RuleCoverageStates(t *testing.T) {
-	ok := struct{ state, reason string }{detect.CoverageAvailable, ""}
-	f := ruleCoverageFacts{detect.NeedTrail: ok, detect.NeedReadOnly: ok, detect.NeedLogSearch: ok, detect.NeedCognito: ok,
-		detect.NeedModelCalls: ok, detect.NeedGuardDuty: ok,
+	ok := needState{detect.CoverageAvailable, ""}
+	f := ruleCoverageFacts{needs: map[string]needState{detect.NeedTrail: ok, detect.NeedReadOnly: ok, detect.NeedLogSearch: ok,
+		detect.NeedCognito: ok, detect.NeedModelCalls: ok, detect.NeedGuardDuty: ok, detect.NeedSecretReads: ok,
 		detect.NeedS3Data:    {detect.CoverageUnavailable, "no S3 data events"},
-		detect.NeedAWSRanges: {detect.CoverageUnavailable, "not loaded"}}
+		detect.NeedAWSRanges: {detect.CoverageUnavailable, "not loaded"}}}
 	m := ruleCoverageFrom(f, detect.CoverageDegraded, "stale")
 	want := map[detect.ID]string{detect.D3: detect.CoverageAvailable, detect.RAnonS3: detect.CoverageUnavailable,
 		detect.RWriteDelete: detect.CoverageUnavailable, detect.ROffAWSRoleCreds: detect.CoverageDegraded,
@@ -149,7 +149,7 @@ func TestC4RuleCoverageStates(t *testing.T) {
 	if !m[detect.RLogSecretSearch].Confirm || m[detect.RLogSecretSearch].Verification != "unverified" {
 		t.Errorf("confirm row %+v", m[detect.RLogSecretSearch])
 	}
-	f[detect.NeedTrail] = struct{ state, reason string }{detect.CoverageUnavailable, "no trail"}
+	f.needs[detect.NeedTrail] = needState{detect.CoverageUnavailable, "no trail"}
 	m = ruleCoverageFrom(f, detect.CoverageAvailable, "")
 	for _, id := range detect.All {
 		if id == detect.RGuardDuty {

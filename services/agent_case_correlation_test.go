@@ -55,8 +55,17 @@ func TestAgentCaseMatchStrengths(t *testing.T) {
 			c5Sig(role, nil, "AKIAKEY1", "key:AKIAKEY1", "198.51.100.1", ""), "medium", "ip:198.51.100.1"},
 		{"same identity, UA family, no credentials", c5Sig(role, nil, "", "", "", "Boto3/1.34 md/x"),
 			c5Sig(role, nil, "", "", "", "boto3/1.20"), "medium", "ua:boto3"},
-		{"another session of the same role, same IP and UA: different credentials (C5-2)",
-			c5Sig(role, nil, "", sessA, "198.51.100.1", "boto3/1"), c5Sig(role, nil, "", sessB, "198.51.100.1", "boto3/1"), "weak", "identity:"},
+		// N3-1: the same role re-assumed from the same address is a
+		// suggested link (medium), never a join, and says the credentials differ.
+		{"the same role re-assumed from the same IP: medium between different credentials (N3-1)",
+			c5Sig(role, nil, "", sessA, "198.51.100.1", "python-requests/2"), c5Sig(role, nil, "", sessB, "198.51.100.1", "aws-cli/2"), "medium", "other_credential"},
+		{"another session of the same role, same UA family only (N3-1)",
+			c5Sig(role, nil, "", sessA, "198.51.100.1", "boto3/1"), c5Sig(role, nil, "", sessB, "203.0.113.7", "Boto3/1.34"), "medium", "ua:boto3"},
+		// The CI-vs-attacker case: another session, another address, another tool.
+		{"CI session vs attacker session of one role: different IP and UA stay weak",
+			c5Sig(role, nil, "", sessA, "203.0.113.66", "python-requests/2.31"), c5Sig(role, nil, "", sessB, "198.51.100.20", "aws-cli/2.15.0"), "weak", "identity:"},
+		{"service-invoked sessions share a service host and aws internal: weak between credentials",
+			c5Sig(role, nil, "", sessA, "lambda.amazonaws.com", "AWS Internal"), c5Sig(role, nil, "", sessB, "lambda.amazonaws.com", "AWS Internal"), "weak", "identity:"},
 		{"another key of the same user", c5Sig(role, nil, "AKIAKEY1", "key:AKIAKEY1", "", ""),
 			c5Sig(role, nil, "AKIAKEY2", "key:AKIAKEY2", "", ""), "weak", "identity:"},
 		{"same workload only", c5Sig(role, []uuid.UUID{wl}, "", "", "", ""), c5Sig(other, []uuid.UUID{wl}, "", "", "", ""), "weak", "workload:"},
@@ -83,19 +92,19 @@ func TestChooseAgentCaseMatch(t *testing.T) {
 	}
 	// Most recently active first: the strong one wins over a fresher medium.
 	ms := []agentCaseCandidateMatch{c("weak"), c("medium"), c("strong"), c("strong")}
-	if j, m, w := chooseAgentCaseMatch(ms); j == nil || j.ID != ms[2].ID || m != nil || w != nil {
+	if j, m, w := chooseAgentCaseMatch(ms, nil); j == nil || j.ID != ms[2].ID || m != nil || w != nil {
 		t.Fatalf("strong: %v %v %v", j, m, w)
 	}
 	// Medium never joins (§6.6 as revised): it is suggested; weak links.
 	ms = []agentCaseCandidateMatch{c("weak"), c("medium")}
-	if j, m, w := chooseAgentCaseMatch(ms); j != nil || len(m) != 1 || m[0].ID != ms[1].ID || len(w) != 1 || w[0].ID != ms[0].ID {
+	if j, m, w := chooseAgentCaseMatch(ms, nil); j != nil || len(m) != 1 || m[0].ID != ms[1].ID || len(w) != 1 || w[0].ID != ms[0].ID {
 		t.Fatalf("medium: %v %v %v", j, m, w)
 	}
 	var weak []agentCaseCandidateMatch
 	for i := 0; i < 8; i++ {
 		weak = append(weak, c("weak"), c("medium"))
 	}
-	if j, m, w := chooseAgentCaseMatch(weak); j != nil || len(w) != agentCaseWeakLinks || len(m) != agentCaseWeakLinks || w[0].ID != weak[0].ID {
+	if j, m, w := chooseAgentCaseMatch(weak, nil); j != nil || len(w) != agentCaseWeakLinks || len(m) != agentCaseWeakLinks || w[0].ID != weak[0].ID {
 		t.Fatalf("at most %d suggestions and links: %v %d %d", agentCaseWeakLinks, j, len(m), len(w))
 	}
 }
@@ -103,6 +112,9 @@ func TestChooseAgentCaseMatch(t *testing.T) {
 func TestAgentCaseSuggestionReason(t *testing.T) {
 	r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "ua:boto3"})
 	if !strings.Contains(r, "not joined") || !strings.Contains(r, "198.51.100.1") || !strings.Contains(r, "boto3") {
+		t.Fatal(r)
+	}
+	if r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "other_credential"}); !strings.Contains(r, "different credential") {
 		t.Fatal(r)
 	}
 	if !strings.Contains(AgentCaseWhy("medium", []string{"ip:198.51.100.1"}), "operator accepted") {
@@ -123,7 +135,8 @@ func TestBestAgentCaseMatches(t *testing.T) {
 		{CaseID: c2, IdentityID: role, AccessKeyID: "AKIAKEY8", SessionKey: "key:AKIAKEY8", SourceIP: "198.51.100.1"},
 	}
 	got := bestAgentCaseMatches(a, cands, members)
-	if len(got) != 2 || got[0].Strength != "strong" || got[0].Matched[0] != "access_key:AKIAKEY1" || got[1].Strength != "weak" {
+	// c2: another key of the role from the same IP is medium (N3-1), suggested only.
+	if len(got) != 2 || got[0].Strength != "strong" || got[0].Matched[0] != "access_key:AKIAKEY1" || got[1].Strength != "medium" {
 		t.Fatalf("best matches: %+v", got)
 	}
 }
@@ -171,5 +184,124 @@ func TestAgentCaseAttributionAndScopeWhere(t *testing.T) {
 		if got := agentCaseCallResult(in[0], in[1]); got != want {
 			t.Errorf("result %v = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// N3-2: the split rule reads the alert's outcome, not its rule.
+func TestAgentAlertOutcomeByEvidenceResult(t *testing.T) {
+	for _, c := range []struct{ det, result, want string }{
+		{"R-FAST-PIVOT", "succeeded", AgentAlertClassSuccess}, // a signal by rule
+		{"D1", "attempted", AgentAlertClassAttempt},           // a success by rule
+		{"R-REFUSED-SWEEP", "attempted", AgentAlertClassAttempt},
+		{"D1", "", AgentAlertClassSuccess},        // before 271: the rule's class
+		{"D5", "", AgentAlertClassAttempt},        // before 271
+		{"D6", "reported", AgentAlertClassSignal}, // a GuardDuty finding: the rule's class
+	} {
+		if got := AgentAlertOutcome(c.det, c.result); got != c.want {
+			t.Errorf("AgentAlertOutcome(%q, %q) = %q, want %q", c.det, c.result, got, c.want)
+		}
+	}
+}
+
+// N3-3: an operator's decision is named in the why.
+func TestAgentCaseMemberWhyNamesTheOperator(t *testing.T) {
+	op := uuid.NewString()
+	if w := AgentCaseMemberWhy("manual", []string{"identity:x"}, op); !strings.Contains(w, "An operator put") ||
+		!strings.Contains(w, "the same identity") || !strings.Contains(w, op) {
+		t.Error(w)
+	}
+	if w := AgentCaseMemberWhy("manual", nil, op); !strings.Contains(w, "no indicator") {
+		t.Error(w)
+	}
+	if w := AgentCaseMemberWhy("medium", []string{"identity:x", "ip:198.51.100.1", "other_credential"}, op); !strings.Contains(w, "operator accepted") ||
+		!strings.Contains(w, "different credential") || !strings.Contains(w, op) {
+		t.Error(w)
+	}
+	if w := AgentCaseMemberWhy("strong", []string{"access_key:AKIAKEY1"}, "system"); strings.Contains(w, "decided by") {
+		t.Error(w)
+	}
+}
+
+// AS-272 (D-272-1): EventBridge's service-linked role reads its connection
+// secret in a new session every time, from the service's host name with the
+// service's host name as user agent. Those sessions share what every
+// service-invoked session shares: a weak tie, never a suggestion.
+func TestAgentCaseServiceHostUserAgentTiesNothingBetweenCredentials(t *testing.T) {
+	slr := uuid.New()
+	sessA := "sess:arn:aws:iam::268257862962:role/aws-service-role/apidestinations.events.amazonaws.com/AWSServiceRoleForAmazonEventBridgeApiDestinations/a@2026-12-16T11:00:00Z"
+	sessB := "sess:arn:aws:iam::268257862962:role/aws-service-role/apidestinations.events.amazonaws.com/AWSServiceRoleForAmazonEventBridgeApiDestinations/b@2026-12-16T12:00:00Z"
+	host := "apidestinations.events.amazonaws.com"
+	got := matchAgentCaseSignals(c5Sig(slr, nil, "ASIA1", sessA, host, host), c5Sig(slr, nil, "ASIA2", sessB, host, host))
+	if got.Strength != AgentCaseStrengthWeak {
+		t.Fatalf("service host user agent between two sessions: %q %v, want weak", got.Strength, got.Matched)
+	}
+	// Without a credential on either side the shared user agent still says
+	// medium (N3-1 unchanged), and the same session is still strong.
+	if got := matchAgentCaseSignals(c5Sig(slr, nil, "", "", "", host), c5Sig(slr, nil, "", "", "", host)); got.Strength != AgentCaseStrengthMedium {
+		t.Fatalf("no credentials: %q", got.Strength)
+	}
+	if got := matchAgentCaseSignals(c5Sig(slr, nil, "", sessA, host, host), c5Sig(slr, nil, "", sessA, host, host)); got.Strength != AgentCaseStrengthStrong {
+		t.Fatalf("same session: %q", got.Strength)
+	}
+}
+
+// AS-272 (D-272-2, D-272-3): N alerts of one kind (identity and detection)
+// that each opened a case are tied to one case each -- the most recently
+// active of that kind -- never pairwise; a case an operator refused this kind
+// into is not suggested again; other kinds keep their own ties.
+func TestAgentCaseNoCombinatorialSuggestions(t *testing.T) {
+	role := uuid.New()
+	newAlert := c5Sig(role, nil, "", "", "198.51.100.1", "boto3/1")
+	newAlert.detection = "D1"
+	var cands []agentCaseCandidate
+	var members []agentCaseMemberSignals
+	// Six earlier cases of the same kind (most recently active first), each
+	// tied medium (same identity, same IP), and one of another detection.
+	for i := 0; i < 6; i++ {
+		id := uuid.New()
+		cands = append(cands, agentCaseCandidate{ID: id})
+		members = append(members, agentCaseMemberSignals{CaseID: id, IdentityID: role, SourceIP: "198.51.100.1", Detection: "D1"})
+	}
+	otherKind := uuid.New()
+	cands = append(cands, agentCaseCandidate{ID: otherKind})
+	members = append(members, agentCaseMemberSignals{CaseID: otherKind, IdentityID: role, SourceIP: "198.51.100.1", Detection: "D7"})
+
+	ms := bestAgentCaseMatches(newAlert, cands, members)
+	j, medium, weak := chooseAgentCaseMatch(ms, nil)
+	if j != nil || len(weak) != 0 || len(medium) != 2 || medium[0].ID != cands[0].ID || medium[1].ID != otherKind {
+		t.Fatalf("one suggestion for the kind (the most recent) and one for the other kind; got join %v medium %d weak %d", j, len(medium), len(weak))
+	}
+
+	// The operator refused the most recent one for this kind: the next of
+	// the kind is suggested instead, never the refused one again.
+	_, medium, _ = chooseAgentCaseMatch(ms, map[uuid.UUID]bool{cands[0].ID: true})
+	if len(medium) != 2 || medium[0].ID != cands[1].ID {
+		t.Fatalf("after a refusal: %d suggestions, first %v", len(medium), medium)
+	}
+
+	// Simulate N alerts of the kind arriving one after another: each opens
+	// a case (no strong tie) and ties to the previous one only, so N cases
+	// carry N-1 suggestions instead of up to 5 each.
+	var open []agentCaseCandidate
+	var mem []agentCaseMemberSignals
+	ties := 0
+	pairs := map[[2]uuid.UUID]bool{}
+	for n := 0; n < 10; n++ {
+		ms := bestAgentCaseMatches(newAlert, open, mem)
+		_, med, wk := chooseAgentCaseMatch(ms, nil)
+		id := uuid.New()
+		for _, m := range append(med, wk...) {
+			k := [2]uuid.UUID{id, m.ID}
+			if pairs[k] {
+				t.Fatalf("repeated tie %v", k)
+			}
+			pairs[k] = true
+			ties++
+		}
+		open = append([]agentCaseCandidate{{ID: id}}, open...) // most recent first
+		mem = append(mem, agentCaseMemberSignals{CaseID: id, IdentityID: role, SourceIP: "198.51.100.1", Detection: "D1"})
+	}
+	if ties != 9 {
+		t.Fatalf("10 alerts of one kind made %d ties, want 9", ties)
 	}
 }

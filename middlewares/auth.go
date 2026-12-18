@@ -108,7 +108,7 @@ func AuthMiddlewareWithConfig(cfg *AuthConfig) gin.HandlerFunc {
 		}
 
 		// The user must still belong to the workspace the token names.
-		if ok, _ := principalActiveInWorkspace(info.WorkspaceID, info.UserID); !ok {
+		if ok, _ := principalActiveInWorkspace(info.WorkspaceID, info.UserID, claimIssuedAt(claims)); !ok {
 			c.Header("WWW-Authenticate", `Bearer realm="authsec", error="invalid_token", error_description="session is no longer valid for this workspace"`)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session is no longer valid for this workspace"})
 			return

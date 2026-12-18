@@ -724,17 +724,20 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 	if !evidenceOK {
 		generalSince = time.Now().Add(-awsdiscovery.TrailLegacyWindow)
 	}
+	// The operator's history choice: nothing before attrs.history_from (the
+	// monitoring start less the days chosen) is read or handed on.
+	floor := connectorTrailHistoryFloor(ctx, s.db, workspaceID, snapshot.ConnectorID)
 
 	reads := map[string]awsdiscovery.TrailWindowRead{}
 	readErrs := map[string]error{}
 	general, err := trail.ReadWindow(ctx, awsdiscovery.TrailWindowRequest{
-		Stream: awsdiscovery.TrailStreamGeneral, Since: generalSince})
+		Stream: awsdiscovery.TrailStreamGeneral, Since: generalSince, Floor: floor})
 	reads[awsdiscovery.TrailStreamGeneral], readErrs[awsdiscovery.TrailStreamGeneral] = general, err
 	var bedrock awsdiscovery.TrailWindowRead
 	if evidenceOK {
 		var berr error
 		bedrock, berr = trail.ReadWindow(ctx, awsdiscovery.TrailWindowRequest{
-			Stream: awsdiscovery.TrailStreamBedrock, Since: marks[awsdiscovery.TrailStreamBedrock]})
+			Stream: awsdiscovery.TrailStreamBedrock, Since: marks[awsdiscovery.TrailStreamBedrock], Floor: floor})
 		reads[awsdiscovery.TrailStreamBedrock], readErrs[awsdiscovery.TrailStreamBedrock] = bedrock, berr
 		switch {
 		case berr != nil && !bedrock.Settled:
@@ -837,6 +840,9 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 
 	normalised := make([]agentruntime.Event, 0, len(records))
 	for _, rec := range records {
+		if !floor.IsZero() && rec.Event.EventTime.Before(floor) {
+			continue // before the history the operator chose to import
+		}
 		normalised = append(normalised, rec.Event)
 	}
 	// A sink that panics must not take the scan down with it (the dispatch is

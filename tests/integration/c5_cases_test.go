@@ -135,8 +135,11 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		{"lambda", "ListFunctions20150331"}} {
 		p1 = append(p1, attacker.rec(i*10, c[0]+".amazonaws.com", c[1], deny))
 	}
+	// The log search is refused too (N3-2: the split reads outcomes, so a
+	// succeeded search would make phase 1 more than attempts).
 	p1 = append(p1, attacker.rec(120, "logs.amazonaws.com", "FilterLogEvents", map[string]any{"requestParameters": map[string]any{
-		"logGroupName": "/aws/lambda/payments", "limit": 1000, "filterPattern": `"AKIA" ?"password" ` + c4MarkerSecret}}))
+		"logGroupName": "/aws/lambda/payments", "limit": 1000, "filterPattern": `"AKIA" ?"password" ` + c4MarkerSecret},
+		"errorCode": "AccessDenied", "errorMessage": "User is not authorized; " + c4MarkerPass}))
 	c5Post(t, a, p1...)
 	al := c5Alerts(t, db, a.g.ws)
 	if len(al) < 2 {
@@ -296,7 +299,7 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 			break
 		}
 	}
-	// 8 refused + search + list + 3 reads + put + delete.
+	// 8 refused + refused search + list + 3 reads + put + delete.
 	if len(timeline) != 15 {
 		t.Fatalf("timeline holds %d records, want 15", len(timeline))
 	}
@@ -318,8 +321,8 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 			}
 		}
 	}
-	if refused != 8 || citedRefused == 0 {
-		t.Fatalf("refused records %d (want 8), cited by the sweep %d", refused, citedRefused)
+	if refused != 9 || citedRefused == 0 {
+		t.Fatalf("refused records %d (want 9), cited by the sweep %d", refused, citedRefused)
 	}
 	rawTL, _ := json.Marshal(timeline)
 	for _, m := range []string{c4MarkerSecret, c4MarkerPass, `?\"password\"`, "requestParameters", "responseElements"} {

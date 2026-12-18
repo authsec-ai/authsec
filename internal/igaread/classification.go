@@ -324,8 +324,7 @@ func ClassificationWorkloadReadable(q *Query, workloadID uuid.UUID) (bool, error
 	var found []uuid.UUID
 	if err := q.DB().Raw(`SELECT w.id FROM iga_workload w
 		WHERE w.workspace_id = ? AND w.id = ? AND w.provider = 'aws'
-		  AND EXISTS (SELECT 1 FROM iga_object_support s
-		               WHERE s.workspace_id = w.workspace_id AND s.workload_id = w.id)`,
+		  AND `+SupportedSQL("w", "workload_id"),
 		q.WS, workloadID).Scan(&found).Error; err != nil {
 		return false, err
 	}

@@ -131,6 +131,27 @@ func main() {
 		log.Printf("[migration:phase6] workspaces=%d", workspaces)
 	}
 
+	// The IGA console's address (IGA_UI_ORIGIN, SecOps review fix F4): one
+	// setting for links, CORS, passkeys and the redirect allowlists. Invalid
+	// in production stops the process; the effective setting is logged.
+	if err := config.CheckConsoleAddressAtStartup(); err != nil {
+		log.Fatalf("[console] refusing to start: %v", err)
+	}
+	// Existing workspaces whose name is now reserved keep working; they are
+	// reported (AS-211).
+	if ws, err := services.ReservedWorkspaces(config.Database.DB); err != nil {
+		log.Printf("[console] reserved workspace names: could not check existing workspaces: %v", err)
+	} else if len(ws) > 0 {
+		log.Printf("[console] WARNING %d existing workspace(s) use a reserved name; they keep working, new ones cannot take it (AS-211):", len(ws))
+		for i, w := range ws {
+			if i == 50 {
+				log.Printf("[console]   ... and %d more", len(ws)-50)
+				break
+			}
+			log.Printf("[console]   workspace %s domain=%q slug=%q reserved=%q", w.ID, w.Domain, w.Slug, w.Reserved)
+		}
+	}
+
 	// Hydra reconciler: walks mcp_oauth_clients rows whose Hydra sync failed
 	// previously and converges them. Disabled when AUTHSEC_DISABLE_HYDRA_RECONCILER=true
 	// (e.g. unit-test boots without a Hydra). Interval defaults to 5 minutes
@@ -325,6 +346,9 @@ func main() {
 			// connection starts off). It only queues work, the worker above runs
 			// it, and it needs no environment switch.
 			go services.NewAWSScanScheduler(config.DB).Run(context.Background())
+			// A successful CloudTrail change on the live stream to what a scan
+			// inventories queues a debounced scan of its connector.
+			services.InstallEventRescan(config.DB)
 
 			// SecOps W1: trail-bucket backfills (asked for, and the windows a
 			// silent event stream missed), read with the connector's role.
@@ -381,11 +405,33 @@ func main() {
 	// turns it off).
 	services.InstallRemediation(config.DB)
 	go services.RunRemediationWorker(context.Background(), config.DB)
+	// Integration removal (migration 420): finishes removals whose archive
+	// did not commit (and, once, what older removals left open) and retries
+	// owed Vault deletions, every 15 minutes
+	// (AUTHSEC_DISABLE_INTEGRATION_REMOVAL_WORKER=true turns it off).
+	{
+		var removalSecrets services.SecretDeleter
+		if va, vt := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN"); va != "" && vt != "" {
+			if vc, verr := vault.NewClient(va, vt); verr == nil {
+				removalSecrets = vc
+			} else {
+				log.Printf("[integration] removal worker without Vault (deletions stay owed): %v", verr)
+			}
+		}
+		go services.RunIntegrationRemovalWorker(context.Background(), config.DB, removalSecrets)
+	}
+	// Write recovery reservations (N4, DECISION N4-5): expired reservations
+	// to abandoned, writes in flight past their deadline to
+	// needs_reconciliation, and their reconcile (AUTHSEC_DISABLE_OPERATION_WORKER).
+	go services.RunOperationReservationWorker(context.Background(), config.DB)
 	// Exposures (track c6): Cognito and public-S3 reads through each
 	// connector's discovery role every 6 h (or on request), and the
 	// evaluation of every exposure kind
 	// (AUTHSEC_DISABLE_EXPOSURE_WORKER=true stops the worker on a replica).
 	services.InstallExposures(config.DB)
+	services.InstallEventStreamStackProbe(config.DB) // F4: stack_launched from cloudformation:DescribeStacks
+	services.InstallMonitoringProbe(config.DB)       // P1: trails, rule, destination, delivery and GuardDuty read from AWS
+	services.InstallConnectionTestProber(config.DB)  // P3: Test connection's end-to-end read (discovery role)
 	go services.RunExposureWorker(context.Background(), config.DB)
 	// SecOps cross-workstream hooks (secops_wiring.go): remediation and gateway
 	// hold asks (W4), gateway rule removal on retire (W6), case evidence pins (W1).
@@ -417,6 +463,13 @@ func main() {
 	// stack points at AuthSec's topics this worker must keep running: it is
 	// also what answers the Delete a stack sends when the customer removes it,
 	// and an unanswered Delete fails their stack deletion after 10 minutes.
+	// AWS unified onboarding (P2, wt/CONTRACT-aws-unified.md): the request
+	// service the routes, the callback worker and the reconcile job share.
+	// The reconcile job settles requests from the database and AWS
+	// (AUTHSEC_DISABLE_AWS_ONBOARDING_RECONCILE=true turns it off on a replica).
+	awsRequests := services.InstallAWSOnboardingRequests(config.DB)
+	go services.RunAWSOnboardingReconcileWorker(context.Background(), awsRequests)
+
 	if os.Getenv("AUTHSEC_DISABLE_AWS_CFN_CALLBACK_WORKER") != "true" {
 		cbCfg, cbErr := services.LoadAWSCallbackConfig()
 		vaultAddr, vaultToken := os.Getenv("VAULT_ADDR"), os.Getenv("VAULT_TOKEN")
@@ -436,8 +489,12 @@ func main() {
 					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN"))
 				// The enforcement stack's Custom::AuthSecEnforcementRegistration
 				// (Phase 3, T3.09) reports through the same topics and queue.
+				// The unified onboarding's registrations (discovery bound to a
+				// request, event stream, remediation) and the enforcement
+				// binding matched by request.
+				qc.WithRequests(awsRequests)
 				qc.WithEnforcementHandler(services.NewEnforcementBindingService(config.DB, vc, cbCfg,
-					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN")))
+					os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN")).WithRequestBinding(awsRequests.EnforcementBindingForRequest))
 				// Built inside the goroutine: it reads the queue's settings from
 				// SQS, and a slow or unreachable SQS must never delay boot.
 				go func() {
