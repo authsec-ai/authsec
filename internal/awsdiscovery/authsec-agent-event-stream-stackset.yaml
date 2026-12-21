@@ -593,6 +593,9 @@ Resources:
                   - events:UntagResource
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                  # The forward-all rule (its own rule since EventBridge's 2048-character
+                  # EventPattern limit, AS-356).
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecAgentRuntimeAll-${ConnectorId}'
                   - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
               - Sid: ConnectionAndDestination
                 Effect: Allow
