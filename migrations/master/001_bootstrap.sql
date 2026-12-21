@@ -19457,3 +19457,35 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.agent_tracking_decision');
     END IF;
 END $$;
+
+-- iga_gov_runtime_broker_role trust verification (500)
+ALTER TABLE public.iga_gov_runtime_broker_role
+    ADD COLUMN IF NOT EXISTS binding_kind         text        NOT NULL DEFAULT 'legacy',
+    ADD COLUMN IF NOT EXISTS trust_state          text        NOT NULL DEFAULT 'unverified',
+    ADD COLUMN IF NOT EXISTS trust_checked_at     timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_hash           text,
+    ADD COLUMN IF NOT EXISTS trust_detail         jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS trust_exclusive_from timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_exclusive_to   timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_drift_at       timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iga_gov_rtbr_trust_chk'
+                   AND conrelid = 'public.iga_gov_runtime_broker_role'::regclass) THEN
+        ALTER TABLE public.iga_gov_runtime_broker_role ADD CONSTRAINT iga_gov_rtbr_trust_chk CHECK (
+            binding_kind IN ('legacy', 'shared', 'dedicated')
+            AND trust_state IN ('exclusive', 'non_exclusive', 'requirements_unmet', 'unverified')
+            AND (trust_hash IS NULL OR trust_hash ~ '^sha256:[0-9a-f]{64}$')
+            AND jsonb_typeof(trust_detail) = 'object' AND pg_column_size(trust_detail) <= 4096
+            AND (trust_exclusive_from IS NULL) = (trust_exclusive_to IS NULL)
+            AND (trust_exclusive_from IS NULL OR trust_exclusive_from <= trust_exclusive_to));
+    END IF;
+END $$;
+
+-- The revalidation worker: active roles by when they were last checked.
+CREATE INDEX IF NOT EXISTS idx_iga_gov_runtime_broker_role_trust_due
+    ON public.iga_gov_runtime_broker_role (workspace_id, trust_checked_at NULLS FIRST) WHERE state = 'active';
+
+COMMENT ON COLUMN public.iga_gov_runtime_broker_role.trust_state IS
+    'Trust policy classification (broker-trust/1): exclusive, non_exclusive, requirements_unmet, unverified. Never the document.';

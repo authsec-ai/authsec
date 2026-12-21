@@ -1785,6 +1785,25 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
 
+## 2026-12-21: tracking broker trust and link grading (Agent F, local)
+
+Brief: BRIEF-tracking-round2 (Agent F), decisions Q6, Q7, Q8 of 2026-12-21. Shadow only: no alert, case, severity or notification changes; existing bindings keep their activation and behaviour.
+
+### Done
+- Broker trust (AS-327): migration 500, `internal/awsdiscovery/broker_trust.go` (ClassifyBrokerTrust), `services/iga_gov_r3_broker_trust.go`, `BindBrokerRole` `dedicated`, `RuntimeBrokerDeps.TrustDocument`/`Principal`.
+- Revalidation and drift (AS-328): `RunBrokerTrustWorker`, kill switch `AUTHSEC_DISABLE_BROKER_TRUST_CHECK`, events `broker_role.trust_checked` / `broker_role.trust_drift`.
+- Link grading (AS-329): strong/supporting/weak/insufficient, distinct ids, `trackingRunLinkOf` for Agent D.
+- Link windows (AS-330): `link-windows/1`.
+
+### Checked
+- `go build`, `go vet` (services, awsdiscovery, controllers/platform, models, cmd); tests of awsdiscovery, models, routes, controllers/platform; services (only the cgo/sqlite stubs fail, as on the base).
+- Integration on a scratch DB: TestP3R3RuntimeControlsWorkspaceIsolation, TestP3R2R3RoutesAudited, TestP3EventsRedactedBeforeInsert, TestC7SourceIdentityStopNeedsTheAgentsSession; tests/igagovschema, tests/igaisolation.
+- Ratchet 72/72, quarantine 0; migration and IGA isolation checks; bootstrap parity (BASE_REF=49e49127).
+- Scratch DB with fake AWS: dedicated binds refused for account root, no SetSourceIdentity, no ExternalId, unreadable; an exclusive dedicated binding + verified session = supporting (`execution_not_established`), shared = supporting (`trust_not_exclusive`, `binding_not_dedicated`), legacy flagged; S05 same role = weak, no run_ref; lookalike/chained/no created_at as before; workspace B sees nothing; drift detected with an event; no ExternalId, ARN or error text in trust_detail or events.
+
+### Next
+- Aditya: whether drift on a dedicated binding should stop brokering (today flag only); what a trusted execution id would be (strong needs it).
+
 ## 2026-12-21: tracking replay and run link (Agent C, local)
 
 Brief: BRIEF-tracking-parallel §5 (S04/S05 link source, S11/S16 replay, one case timeline, S15). Read only; nothing changes an alert, a case, a decision or a notification.

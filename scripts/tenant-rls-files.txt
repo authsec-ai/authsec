@@ -81,6 +81,7 @@ services/iga_gov_r2_timebound.go
 services/iga_gov_r3.go
 services/iga_gov_r3_policy.go
 services/iga_gov_r3_runtime.go
+services/iga_gov_r3_broker_trust.go
 services/iga_gov_readiness.go
 services/iga_gov_reads.go
 services/iga_gov_rollout_canary.go
