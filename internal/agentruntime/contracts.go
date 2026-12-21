@@ -111,6 +111,15 @@ type Event struct {
 	RequestFacts map[string]string
 	// Resources are the ARNs the record lists in resources[].
 	Resources []string
+	// Target is the one resource the operation acted on (or tried to), for
+	// the operations target.go lists: a validated, redacted ARN, "" when
+	// unknown. TargetBasis says where it came from (TargetFrom*, or
+	// TargetUnknown with TargetReason). Not part of Resources or
+	// RequestFacts: detections never read it (tracking/1).
+	Target, TargetBasis, TargetReason string
+	// Shadow: request details only the tracking shadow work reads
+	// (shadow_facts.go); never stored, never serialised.
+	Shadow ShadowFacts `json:"-"`
 
 	// Provider is the event id's namespace: "" or ProviderAWS for a
 	// CloudTrail record, ProviderAzure, ProviderK8s (evidence.go).
@@ -140,6 +149,18 @@ const (
 	// record, and not cut at the record's 512 characters.
 	FactTrustPrincipals = "trust_principals"
 	FactPolicyActions   = "policy_actions"
+	// FactPolicyAdmin is what a policy document an IAM write carries
+	// (Put*Policy, CreatePolicyVersion) grants, as a class (PolicyAdminClass*);
+	// FactPolicyVersionID the version a CreatePolicyVersion created or a
+	// SetDefaultPolicyVersion made default; FactSetAsDefault
+	// CreatePolicyVersion's setAsDefault ("true" / "false"); FactGroupName
+	// iam's groupName. Tracking only (tracking/2 S07): set in Event.Shadow.Facts,
+	// never in RequestFacts (the activity timeline and alert titles show those),
+	// never in the evidence record; the document itself is never kept anywhere.
+	FactPolicyAdmin     = "policy_admin"
+	FactPolicyVersionID = "policy_version_id"
+	FactSetAsDefault    = "set_as_default"
+	FactGroupName       = "group_name"
 	FactTrailName       = "trail_name" // cloudtrail name
 	// FactLoggingEffect is what a CloudTrail configuration call's request
 	// does to logging (LoggingEffect*), set for UpdateTrail,

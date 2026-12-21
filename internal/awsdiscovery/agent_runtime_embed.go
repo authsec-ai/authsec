@@ -37,7 +37,14 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // RootStackId). The launcher is the Monitoring child of the integration
 // stack. A stack from 2026-12-17 keeps working: every new parameter has a
 // default that changes nothing.
-const AgentEventStreamTemplateVersion = "2026-12-18"
+// 2026-12-21 (AS-334): with ForwardAllManagementEvents 'true' the region
+// stack's rule no longer forwards EventBridge assuming the stack's own invoke
+// role (sts:AssumeRole, invokedBy events.amazonaws.com, requestParameters.
+// roleArn exactly !GetAtt AuthSecEventInvokeRole.Arn), one per delivery;
+// every other events.amazonaws.com call is forwarded as before. The StackSet
+// launcher is unchanged but for its version (it deploys the member by
+// version).
+const AgentEventStreamTemplateVersion = "2026-12-21"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint

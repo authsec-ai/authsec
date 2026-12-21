@@ -64,12 +64,25 @@ type EvidenceRecord struct {
 	Region             string            `json:"region,omitempty"`
 	Facts              map[string]string `json:"facts,omitempty"`
 	Resources          []string          `json:"resources,omitempty"`
-	Provenance         Provenance        `json:"provenance"`
+	// Target, TargetBasis, TargetReason: the operation's one target and its
+	// provenance (target.go, tracking/1). Absent on records written before
+	// they were kept, and for operations whose target is not recovered.
+	Target       string     `json:"target,omitempty"`
+	TargetBasis  string     `json:"target_basis,omitempty"`
+	TargetReason string     `json:"target_reason,omitempty"`
+	Provenance   Provenance `json:"provenance"`
 
 	// FromConsole: the call was signed with an AWS console sign-in's
 	// credentials (userIdentity.sessionCredentialFromConsole): a person.
 	// Absent (false) on records written before it was kept.
 	FromConsole bool `json:"from_console,omitempty"`
+
+	// SourceIdentity is the session's sourceIdentity (set by whoever opened
+	// the role session, kept through role chaining, never changed by the
+	// holder): tracking reads it to tie an event to the AuthSec broker session
+	// that set it (services/agent_tracking_link.go). Absent on records written
+	// before it was kept.
+	SourceIdentity string `json:"source_identity,omitempty"`
 }
 
 // recordFacts is the allowlist of fact keys a record keeps.
@@ -132,6 +145,7 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 	if connector != uuid.Nil {
 		r.Provenance.ConnectorID = connector.String()
 	}
+	r.SourceIdentity = clipRecord(RedactMarkers(e.SourceIdentity))
 	if e.SessionCreatedAt != nil {
 		r.SessionCreatedAt = e.SessionCreatedAt.UTC().Format(time.RFC3339)
 	}
@@ -149,6 +163,10 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 			break
 		}
 		r.Resources = append(r.Resources, clipRecord(RedactResource(res)))
+	}
+	if e.TargetBasis != "" {
+		r.Target = clipRecord(RedactResource(e.Target))
+		r.TargetBasis, r.TargetReason = clipRecord(e.TargetBasis), clipRecord(e.TargetReason)
 	}
 	return r
 }

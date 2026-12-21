@@ -337,12 +337,13 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 		}
 		return nil
 	}
-	writers := map[string]bool{"event": true, "appendEvent": true, "appendGovEvent": true}
+	// The argument that carries the event name, by writer.
+	writers := map[string]int{"event": 2, "appendEvent": 2, "appendGovEvent": 2}
 	// A helper may take the event name as a parameter and append it inside its
-	// own body: endAgentTx does, since the ending's action (retire, merge,
-	// transfer, not an agent) picks the event. Such a helper's calls are
-	// resolved at each call site's argument, where a person's action decided
-	// the name. helperEventArg is the argument a helper's event comes in at,
+	// own body; such helpers are found here, never listed by hand. endAgentTx
+	// does, since the ending's action (retire, merge, transfer, not an agent)
+	// picks the event. Its calls are resolved at each call site's argument,
+	// where a person's action decided the name. helperEventArg is the argument a helper's event comes in at,
 	// keyed by name AND arity: `event` is a method on a dozen receivers with
 	// the name at a different position in each (h.event(tx, name, payload) vs
 	// a.event(tx, ws, name, kind, actor, policy, version, payload)), and the
@@ -377,10 +378,11 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 				case *ast.SelectorExpr:
 					name = f.Sel.Name
 				}
-				if !writers[name] {
+				wi, ok := writers[name]
+				if !ok || len(x.Args) <= wi {
 					return true
 				}
-				if id, ok := x.Args[2].(*ast.Ident); ok {
+				if id, ok := x.Args[wi].(*ast.Ident); ok {
 					if p, ok := paramAt[id.Name]; ok {
 						k := helperKey(fd.Name.Name, arity)
 						if old, seen := helperEventArg[k]; seen && old != p {
@@ -435,8 +437,8 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 					case *ast.SelectorExpr:
 						name = f.Sel.Name
 					}
-					if writers[name] && len(x.Args) >= 3 {
-						for _, v := range valuesOf(x.Args[2], locals) {
+					if i, ok := writers[name]; ok && len(x.Args) > i {
+						for _, v := range valuesOf(x.Args[i], locals) {
 							add(v, where)
 						}
 					}

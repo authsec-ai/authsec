@@ -281,10 +281,30 @@ func evidenceRecordClass(e agentruntime.Event) string {
 	return EvidenceClassDefault
 }
 
-// insertEvidenceRows inserts rows ON CONFLICT DO NOTHING, in chunks.
+// agentEvidencePathsGate: migration 470's delivery_paths. Without it the
+// insert keeps its pre-470 form (first path only).
+var agentEvidencePathsGate = &agentSchemaGate{head: "470",
+	columns: [][2]string{{"agent_evidence_event", "delivery_paths"}}}
+
+// insertEvidenceRows inserts rows in chunks, one row per event id. A row
+// that exists keeps its body, first source and received_at; with 470 a path
+// that had not delivered it yet is added to delivery_paths (tracking/1 S10:
+// one logical observation, every receipt path visible).
 func insertEvidenceRows(tx *gorm.DB, ws uuid.UUID, source string, conn *uuid.UUID, rows []evidenceRow, now time.Time) error {
 	if !validEvidenceSource(source) {
 		source = agentruntime.DeliveryOther
+	}
+	// TENANT-EXEMPT: the 470 schema check reads the Postgres catalog only.
+	paths, _ := agentEvidencePathsGate.status(tx)
+	cols, conflict := "", ` ON CONFLICT (workspace_id, provider, event_id) DO NOTHING`
+	if paths {
+		cols = `, delivery_paths`
+		conflict = ` ON CONFLICT (workspace_id, provider, event_id) DO UPDATE
+			SET delivery_paths = array_append(CASE WHEN cardinality(agent_evidence_event.delivery_paths) = 0
+			                                       THEN ARRAY[agent_evidence_event.source]
+			                                       ELSE agent_evidence_event.delivery_paths END, EXCLUDED.source)
+			WHERE EXCLUDED.source <> agent_evidence_event.source
+			  AND NOT (EXCLUDED.source = ANY(agent_evidence_event.delivery_paths))`
 	}
 	for start := 0; start < len(rows); start += agentEvidenceInsertChunk {
 		end := start + agentEvidenceInsertChunk
@@ -295,19 +315,26 @@ func insertEvidenceRows(tx *gorm.DB, ws uuid.UUID, source string, conn *uuid.UUI
 		sb.WriteString(`INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time,
 			received_at, skew_ms, principal, principal_kind, principal_detail, account_id, region, event_source, event_name,
 			outcome, raw_hash, body, record_class, record_version, access_key_id, session_issuer, session_name, source_ip,
-			user_agent, error_code) VALUES `)
+			user_agent, error_code` + cols + `) VALUES `)
 		args := make([]any, 0, (end-start)*26)
 		for i, r := range rows[start:end] {
 			if i > 0 {
 				sb.WriteString(",")
 			}
-			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?,?,?,?)")
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?,?,?,?")
+			if paths {
+				sb.WriteString(",ARRAY[?]::text[]")
+			}
+			sb.WriteString(")")
 			args = append(args, ws, r.Provider, source, r.EventID, conn, r.EventTime, now, r.SkewMS, r.Principal,
 				r.PrincipalKind, r.PrincipalDetail, r.AccountID, r.Region, r.EventSource, r.EventName, r.Outcome,
 				r.RawHash, r.Body, r.RecordClass, agentruntime.EvidenceRecordVersion, r.AccessKeyID, r.SessionIssuer,
 				r.SessionName, r.SourceIP, r.UserAgent, r.ErrorCode)
+			if paths {
+				args = append(args, source)
+			}
 		}
-		sb.WriteString(` ON CONFLICT (workspace_id, provider, event_id) DO NOTHING`)
+		sb.WriteString(conflict)
 		if err := tx.Exec(sb.String(), args...).Error; err != nil {
 			return err
 		}
@@ -420,6 +447,43 @@ type AgentEvidenceFilter struct {
 	Principal string
 	Source    string
 	From, To  *time.Time
+	// Outcome (success, denied, error), EventSource (e.g.
+	// ssm.amazonaws.com) and EventName (e.g. GetParameter) narrow the list
+	// (tracking/1: a refused call is found whether or not a rule fired).
+	Outcome, EventSource, EventName string
+}
+
+// validate checks the tracking filters.
+func (f AgentEvidenceFilter) validate() error {
+	switch f.Outcome {
+	case "", "success", "denied", "error":
+	default:
+		return GovBadParam("outcome", "outcome must be one of success, denied, error.")
+	}
+	if len(f.EventSource) > 256 {
+		return GovBadParam("event_source", "event_source is too long.")
+	}
+	if len(f.EventName) > 256 {
+		return GovBadParam("event_name", "event_name is too long.")
+	}
+	return nil
+}
+
+// where appends f's tracking filters to q.
+func (f AgentEvidenceFilter) where(q string, args []any) (string, []any) {
+	if f.Outcome != "" {
+		q += ` AND outcome = ?`
+		args = append(args, f.Outcome)
+	}
+	if f.EventSource != "" {
+		q += ` AND event_source = ?`
+		args = append(args, f.EventSource)
+	}
+	if f.EventName != "" {
+		q += ` AND event_name = ?`
+		args = append(args, f.EventName)
+	}
+	return q, args
 }
 
 // AgentEvidenceService serves the evidence and retention APIs and the purge.
@@ -452,6 +516,9 @@ func (s *AgentEvidenceService) List(ctx context.Context, ws uuid.UUID, f AgentEv
 	if f.From != nil && f.To != nil && f.To.Before(*f.From) {
 		return nil, "", GovBadParam("to", "to must not be before from.")
 	}
+	if err := f.validate(); err != nil {
+		return nil, "", err
+	}
 	if limit <= 0 {
 		limit = agentEvidenceDefaultListLimit
 	}
@@ -471,6 +538,7 @@ func (s *AgentEvidenceService) List(ctx context.Context, ws uuid.UUID, f AgentEv
 		q += ` AND source = ?`
 		args = append(args, f.Source)
 	}
+	q, args = f.where(q, args)
 	if f.From != nil {
 		q += ` AND event_time >= ?`
 		args = append(args, f.From.UTC())

@@ -55,6 +55,11 @@ Description: >-
 # roles, the trail, the detector) to AuthSec, so AuthSec recognises setting
 # it up as its own work.
 #
+# VERSION 2026-12-21. The region stack's rule no longer forwards EventBridge
+# assuming that stack's own invoke role (matched by the role's exact ARN),
+# once per delivery. This stack is unchanged but for its version: update it
+# with MemberTemplateUrl pointing at the 2026-12-21 region template.
+#
 # DELIVERY TIME. AuthSec measures how long events take to arrive, per region
 # (Coverage). This template promises no delivery time.
 #
@@ -65,7 +70,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-18'
+    TemplateVersion: '2026-12-21'
     Kind: agent-event-stream-stackset
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -794,7 +799,7 @@ Resources:
       RootStackId: !Ref RootStackId
       ConnectorId: !Ref ConnectorId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-12-18'
+      TemplateVersion: '2026-12-21'
       Regions: !GetAtt AuthSecStreamRegionPlan.Regions
       StackSetId: !Ref AuthSecEventStreamStackSet
       StackSetArn: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stackset/${AuthSecEventStreamStackSet}'
@@ -812,7 +817,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-18'
+    Value: '2026-12-21'
   StackSetId:
     Description: The StackSet deploying the event stream to every region.
     Value: !Ref AuthSecEventStreamStackSet

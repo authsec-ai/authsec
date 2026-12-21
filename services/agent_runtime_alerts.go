@@ -683,6 +683,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	// Roles this batch shows AuthSec's own principal assuming are AuthSec's
 	// (a reconnect's earlier role included), before anyone is judged own.
 	env.learnOwnAssumes(events)
+	env.markStacksDeleted(ctx, s.db, workspaceID, connectorID, events) // TENANT-EXEMPT: not a statement here: markStacksDeleted writes in its own workspace transaction (tracking shadow S12, AS-312; a provenance fact, no live decision reads it)
 	// AS-260: an event that would alert on something named like AuthSec's
 	// event-stream setup, with no provenance recorded for it yet, refreshes
 	// the connector's provenance once (throttled, ten seconds) before it is
@@ -717,6 +718,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 			first = fmt.Errorf("agent alerts: identity %s: %w", t.subj.IdentityID, err)
 		}
 	}
+	s.trackingOrphans(ctx, workspaceID, connectorID, orphans) // shadow; never fails the batch
 	return first
 }
 
@@ -745,7 +747,10 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 	now := s.now().UTC()
 	window := time.Duration(st.DedupeWindowMinutes) * time.Minute
 	cfg := st.DetectConfig()
-	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+	// Shadow tracking decisions (agent_tracking_decisions.go): captured in
+	// memory here, written after this transaction commits, never read back.
+	trk := newTrackingBatch(subj)
+	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		// One writer per identity at a time: the stream and the poller can
 		// deliver its events concurrently, and both the baseline and the
 		// dedupe decision read before they write.
@@ -784,7 +789,9 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			}
 		}
 		for _, e := range fresh {
+			pre := trackingPreOf(cfg, b, e, now) // before evaluation teaches the baseline
 			fs := st.applySeverity(mergeAgentAlertFindings(detect.EvaluateCtx(cfg, b, e, now, x)))
+			trk.add(e, pre, fs, now.Sub(e.EventTime) > agentAlertMaxEventAge && !env.historical(e), env.historical(e))
 			if len(fs) == 0 || (now.Sub(e.EventTime) > agentAlertMaxEventAge && !env.historical(e)) {
 				continue
 			}
@@ -807,6 +814,7 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 				if h.sup != nil {
 					bump(supHits, *h.sup, e.EventTime.UTC())
 				}
+				trk.suppressed(e.EventID, f.Detection, h.sup)
 				hits = append(hits, h)
 			}
 		}
@@ -854,12 +862,18 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			if err != nil {
 				return err
 			}
+			trk.alerted(h.e.EventID, h.f.Detection, id)
 			if old {
 				backfill[bk] = id
 			}
 		}
 		return nil
 	})
+	if err == nil {
+		// TENANT-EXEMPT: not a statement here: the decisions are written in their own workspace transaction.
+		writeTrackingDecisions(ctx, s.db, ws, subj.ConnectorID, env, trk, now)
+	}
+	return err
 }
 
 // agentAlertFreshEvents records each event as seen and returns those not

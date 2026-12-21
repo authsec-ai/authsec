@@ -297,6 +297,8 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentCorePushFailed, GovCatRuntimeControls, GovObjVersion, "Pushing the allow-list to an AgentCore policy engine failed."},
 	{GovEventBrokerRoleBound, GovCatRuntimeControls, "", "A role was opted in to brokered AWS sessions."},
 	{GovEventBrokerRoleDisabled, GovCatRuntimeControls, "", "A role was opted out of brokered AWS sessions."},
+	{GovEventBrokerRoleTrustChecked, GovCatRuntimeControls, "", "A broker role's trust policy was read and classified for the first time (exclusive, non_exclusive, requirements_unmet or unverified)."},
+	{GovEventBrokerRoleTrustDrift, GovCatRuntimeControls, "", "A broker role's trust policy changed state or document since its last check (flag only; the binding is not changed)."},
 	{GovEventRuntimeDecided, GovCatRuntimeControls, GovObjVersion, "AuthSec decided an agent's tool call (allow, deny or hold), bound to its arguments digest, version and expiry."},
 	{GovEventRuntimeRedeemed, GovCatRuntimeControls, GovObjVersion, "An allow was redeemed (spent once) by the executing point."},
 	{GovEventRuntimeOutcome, GovCatRuntimeControls, GovObjVersion, "The agent reported the tool / AWS outcome (agent-reported, apart from AuthSec's decision); budgets settled."},

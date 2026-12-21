@@ -11,7 +11,7 @@
 | Item | Current value |
 |---|---|
 | Cluster | single-node K3s |
-| Node | `k3s-master` (`37.27.104.185`, `linux/amd64`) |
+| Node | `authsec-prod-1` (`159.69.60.117`, `linux/amd64`, 16 CPU, 128 GiB; Hetzner) |
 | Kubeconfig on node | `/etc/rancher/k3s/k3s.yaml` |
 | Application namespace | `authsec-prod` |
 | Database namespace | `database-prod` |
@@ -19,7 +19,7 @@
 | Vault namespace | `vault-prod` |
 | Ingress namespace | `ingress` |
 | Backend Deployment/container | `prod-authsec` / `prod-authsec` |
-| UI Deployment/container | `prod-ui` / `prod-ui` |
+| UI Deployments | `prod-oai` (`app.authsec.ai`, `*.app.authsec.ai`); `prod-iga-console` (`iga.authsec.ai`, `iga.app.authsec.ai`) |
 | Helm release | `prod` in `authsec-prod` (ownership only; not a pipeline) |
 | UI | `https://app.authsec.ai` and `https://*.app.authsec.ai` |
 | API and OAuth issuer | `https://prod.api.authsec.ai` |
@@ -85,40 +85,87 @@ before every build.
   the old binary serving with nothing on screen to say so. This is not
   hypothetical: production ran a pre-Phase-1 binary for days behind
   `authsec:production` while the code sat pushed. Deploy the SHA tag.
-- **CI/CD: `.github/workflows/deploy.yml` in BOTH repos deploys on push to
-  `authsec-staging`.** It re-runs vet, migration hygiene, the isolation check
-  and unit tests first — a direct push is not a pull request, so `pr-checks`
-  never saw it — then builds a SHA-tagged image, `pg_dump`s to the PostgreSQL PVC before the new pods
-  can migrate, points the deployment at the SHA, and fails the job unless the
-  running commit matches. Verification failure rolls back automatically.
+- **CI/CD standard: only tested commits reach a deployed branch, and Jenkins
+  deploys one build at a time.** (DevOps decision, 2026-12-21; the parts not
+  yet applied are marked.)
 
-  The console's workflow is the same shape, minus the database backup — it owns
-  no schema and runs no migrations, and a ceremonial dump would teach people the
-  step is ceremonial. Its gates are **ratchets, not passes**: the project carries
-  198 TypeScript and 17 ESLint errors, and a gate demanding they be fixed before
-  anything can ship is a gate somebody deletes in week one. A change must not
-  ADD any. Lower a ceiling when you fix some; never raise it. The TypeScript
-  step also fails on a suspiciously LOW count, because a parse error reports as
-  1 and hides every other diagnostic.
+  1. **Tests run on the pull request, on GitHub's runners, and gate the
+     merge.** They are not first run on the production node.
+     - `authsec`: `PR Checks` (job `Merge Gate`: vet, unit tests, migration and
+       published-template hygiene) and `Go CI` (job `go-build-and-test`: the
+       whole suite against PostgreSQL, the tenant ratchet, the IGA isolation
+       check, the integration flows). A ruleset on `authsec-staging` requires
+       both, on a branch that is up to date with `authsec-staging`, and forbids
+       force pushes and deletion. Organisation admins can bypass it only by
+       merging a pull request, so nobody pushes to the branch directly; GitHub
+       records each bypass. Applied 2026-12-21 (ruleset "authsec-staging:
+       deploys only tested commits").
+     - `authsec-IGA` is private on the GitHub Free plan, which refuses branch
+       protection and rulesets. Until the organisation moves to GitHub Team,
+       the Jenkins `Verify` stage (`npm run verify`) is the gate: a failure
+       there deploys nothing.
+     - `open-agent-identity` has no tests; nothing gates it.
 
-  Both require three repository secrets that do not exist yet:
-  `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `KUBECONFIG_B64`. Until they are
-  added the workflow fails at the login step and nothing is deployed — which is
-  the correct failure, not a silent one.
+  2. **Jenkins builds once, deploys, verifies and promotes, one build at a
+     time.** Jenkins runs in the cluster (namespace `jenkins`, UI at
+     `jenk8s.authsec.ai`) with a `docker:dind` sidecar. Each job builds one
+     branch from the repository's root `Jenkinsfile`; other branches trigger
+     nothing:
 
-  **Order still matters and no workflow enforces it.** Backend first, console
+     | Job | Repository | Branch | Deployment |
+     |---|---|---|---|
+     | `authsec-backend` | `authsec-ai/authsec` | `authsec-staging` | `prod-authsec` |
+     | `authsec-iga` | `authsec-ai/authsec-IGA` | `main` | `prod-iga-console` |
+     | `open-agent-identity` | `authsec-ai/open-agent-identity` | `authsec-staging` | `prod-oai` |
+
+     A push to that branch runs a last check (the backend's unit tests, the
+     console's `verify`; `open-agent-identity` has none), builds and pushes
+     `<image>:<full sha>`, (backend only) `pg_dump`s to the PostgreSQL PVC
+     before the new pods can migrate, points the deployment at the SHA tag,
+     and fails unless the version endpoint reports that commit. A crashed
+     rollout or a wrong commit rolls back to the digest that was running;
+     migrations are not reverted. Only then is `:production` moved to the
+     verified image, so a `helm upgrade` from the `diy` chart keeps it. The
+     last check catches an admin's bypass push and is the console's only gate.
+
+     The controller must run one build at a time (one executor), so two
+     builds never share the node's CPU or the one dind daemon: when they did,
+     a console test timed out next to a backend build (console build #9,
+     2026-12-18). **Not yet applied:** the controller has two executors. Each
+     build logs in to the registry with its own `DOCKER_CONFIG`
+     (`open-agent-identity` still uses the shared one), so one build's
+     logout cannot sign another out.
+
+     The jobs use the `k3s-config` credential. It needs only what
+     `deploy/jenkins-deployer-rbac.yaml` grants (minted by
+     `scripts/make-deployer-kubeconfig.sh`), not cluster-admin. **Not yet
+     applied:** it is still a cluster-admin kubeconfig.
+
+  3. **CI is bounded on the production node.** The `jenkins` and `dind`
+     containers have no CPU or memory requests or limits. Production's
+     requests give it the larger CPU share, and those pods are evicted first
+     under memory pressure, but a build can still take every core. Both
+     containers get requests and limits, and the Jenkins image a pinned
+     digest, in a manifest kept in `diy`. **Not yet applied:** the Jenkins
+     Deployment was applied by hand from no repository and runs
+     `amanpd7/jenkins-k8s:latest`.
+
+  4. **Tests do not depend on machine speed.** A console test that waits for
+     the screen waits up to 4 s (console `src/test/setup.ts`), not Testing
+     Library's 1 s default, which a busy builder exceeded.
+
+  **Order still matters and no pipeline enforces it.** Backend first, console
   second: the console calls the API, and shipping it ahead of the endpoints it
   needs shows a customer errors that are not their problem.
 
-  The `deploy` job targets the `production` GitHub Environment, so a required
-  reviewer can be attached in repository settings without editing the workflow.
-  **There is one cluster and it serves customers**; whether a push reaches it
-  unattended is a decision for a person, and that setting is where it lives.
+  **There is no approval step.** The pull request's checks are the gate; a
+  merge to a deployed branch reaches the cluster unattended, and there is one
+  cluster and it serves customers.
 
 ## Settings applied by hand to the live deployment
 
 Some settings exist only on the running `prod-authsec` deployment, set with
-`kubectl set env`. The deploy workflow changes only the image, so it keeps them,
+`kubectl set env`. The Jenkins deploy changes only the image, so it keeps them,
 but **anything that re-renders the deployment from a chart or manifest (a Helm
 upgrade, a re-apply, a rebuilt cluster) silently drops them.** Whoever edits the
 chart or recreates the deployment must re-apply every row below, or move it into

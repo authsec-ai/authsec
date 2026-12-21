@@ -32,7 +32,7 @@ var IntegrationCloudFormationTemplate string
 // IntegrationTemplateVersion identifies the parent template. Must match its
 // Metadata.AuthSec.TemplateVersion and TemplateVersion output (the template
 // test checks both).
-const IntegrationTemplateVersion = "2026-12-18"
+const IntegrationTemplateVersion = "2026-12-21"
 
 // AWSIntegrationTemplateVersion is IntegrationTemplateVersion (the brief's
 // name for it).

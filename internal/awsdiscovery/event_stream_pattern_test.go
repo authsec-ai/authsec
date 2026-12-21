@@ -25,11 +25,22 @@ import (
 //     {exists: false} matches only an absent field;
 //   - an array value in the event matches when any element matches.
 
+// testInvokeRoleARN stands for the stack's own invoke role: the value
+// CloudFormation gives `!GetAtt AuthSecEventInvokeRole.Arn` (AS-334).
+const testInvokeRoleARN = "arn:aws:iam::268257862962:role/AuthSec-Stream-AuthSecEventInvokeRole-1A2B3C4D5E6F"
+
 // resolvePattern resolves Fn::If on ForwardAllCond, Ref MantleEventSource
-// (its default) and drops AWS::NoValue.
+// (its default), Fn::GetAtt AuthSecEventInvokeRole.Arn (testInvokeRoleARN)
+// and drops AWS::NoValue.
 func resolvePattern(v any, forwardAll bool, mantle string) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
+		if ga, ok := x["Fn::GetAtt"].([]any); ok && len(x) == 1 {
+			if len(ga) != 2 || ga[0] != "AuthSecEventInvokeRole" || ga[1] != "Arn" {
+				panic(fmt.Sprintf("unexpected Fn::GetAtt %v in the event pattern", ga))
+			}
+			return testInvokeRoleARN, true
+		}
 		if args, ok := x["Fn::If"].([]any); ok && len(args) == 3 {
 			if args[0] != "ForwardAllCond" {
 				panic(fmt.Sprintf("unexpected condition %v in the event pattern", args[0]))
@@ -225,7 +236,120 @@ const (
 	// A model call (always forwarded).
 	modelCall = `{"eventSource":"bedrock.amazonaws.com","eventName":"Converse","eventCategory":"Management","readOnly":true,
 	  "userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::268257862962:assumed-role/agent/i-1"}}`
+
+	// AS-334: EventBridge assumes the stack's own invoke role to deliver
+	// (one per delivery). Formatted with testInvokeRoleARN.
+	ebAssumeRoleFmt = `{"eventSource":"sts.amazonaws.com","eventName":"AssumeRole","eventCategory":"Management","readOnly":true,
+	  "sourceIPAddress":"events.amazonaws.com","userAgent":"events.amazonaws.com",
+	  "userIdentity":{"type":"AWSService","invokedBy":"events.amazonaws.com"},
+	  "requestParameters":{"roleArn":%q,"roleSessionName":"a1b2c3d4"}}`
+	// EventBridge assumes a role that is not this stack's: a customer rule's
+	// target role, the same name in another path, or another account.
+	ebAssumeOtherRole = "arn:aws:iam::268257862962:role/orders-rule-target"
+	ebAssumeLookalike = "arn:aws:iam::268257862962:role/copy/AuthSec-Stream-AuthSecEventInvokeRole-1A2B3C4D5E6F"
+	ebAssumeOtherAcct = "arn:aws:iam::111122223333:role/AuthSec-Stream-AuthSecEventInvokeRole-1A2B3C4D5E6F"
+	ebAssumeNoRoleArn = `{"eventSource":"sts.amazonaws.com","eventName":"AssumeRole","eventCategory":"Management","readOnly":true,
+	  "errorCode":"ValidationError","userIdentity":{"type":"AWSService","invokedBy":"events.amazonaws.com"}}`
+	ebOtherCall = `{"eventSource":"lambda.amazonaws.com","eventName":"GetFunction","eventCategory":"Management","readOnly":true,
+	  "userIdentity":{"type":"AWSService","invokedBy":"events.amazonaws.com"}}`
+	ebSchedulerWrite = `{"eventSource":"ec2.amazonaws.com","eventName":"StopInstances","eventCategory":"Management","readOnly":false,
+	  "userIdentity":{"type":"AssumedRole","invokedBy":"events.amazonaws.com",
+	    "arn":"arn:aws:sts::268257862962:assumed-role/scheduler-role/x"}}`
+	// A principal assuming the invoke role itself (not EventBridge): kept.
+	personAssumesInvokeRoleFmt = `{"eventSource":"sts.amazonaws.com","eventName":"AssumeRole","eventCategory":"Management","readOnly":true,
+	  "userIdentity":{"type":"IAMUser","arn":"arn:aws:iam::268257862962:user/mallory"},
+	  "requestParameters":{"roleArn":%q,"roleSessionName":"m"}}`
 )
+
+func TestEventStreamPatternDropsOnlyOwnInvokeRoleAssumption(t *testing.T) {
+	ebAssume := func(arn string) string { return fmt.Sprintf(ebAssumeRoleFmt, arn) }
+	cases := []struct {
+		name       string
+		detail     string
+		forwardAll bool
+		want       bool
+	}{
+		{"EventBridge assumes this stack's invoke role (all management)", ebAssume(testInvokeRoleARN), true, false},
+		{"EventBridge assumes this stack's invoke role (selection only)", ebAssume(testInvokeRoleARN), false, false},
+		{"EventBridge assumes a customer rule's role", ebAssume(ebAssumeOtherRole), true, true},
+		{"EventBridge assumes a same-named role in another path", ebAssume(ebAssumeLookalike), true, true},
+		{"EventBridge assumes a same-named role in another account", ebAssume(ebAssumeOtherAcct), true, true},
+		{"EventBridge assumes a role differing only in case", ebAssume(strings.ToLower(testInvokeRoleARN)), true, true},
+		{"EventBridge AssumeRole without roleArn", ebAssumeNoRoleArn, true, true},
+		{"EventBridge makes another call", ebOtherCall, true, true},
+		{"a write made through EventBridge Scheduler", ebSchedulerWrite, true, true},
+		{"a person assumes the invoke role", fmt.Sprintf(personAssumesInvokeRoleFmt, testInvokeRoleARN), true, true},
+		{"a person assumes the invoke role (selection only)", fmt.Sprintf(personAssumesInvokeRoleFmt, testInvokeRoleARN), false, true},
+		// AS-270 still holds next to the new branches.
+		{"SLR reads the connection secret", slrSecretRead, true, false},
+		{"API destination service assumes its role", slrAssumeRole, true, false},
+	}
+	for _, c := range cases {
+		p := eventPattern(t, c.forwardAll)
+		if got := matchPattern(p, cloudTrailEvent(t, c.detail)); got != c.want {
+			t.Errorf("%s: forwarded=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The invoke-role exclusion names the role by the stack's own exact ARN
+// (!GetAtt AuthSecEventInvokeRole.Arn), never by a name, prefix, wildcard,
+// !Sub or tag, and only in branches that admit exactly events.amazonaws.com
+// under ForwardAllCond.
+func TestEventStreamPatternInvokeRoleMatchedByExactArn(t *testing.T) {
+	tpl, err := enforcetest.ParseTemplate(awsdiscovery.AgentEventStreamTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRule", "Properties", "EventPattern", "detail", "$or").([]any)
+	found := 0
+	for i, b := range branches {
+		bm, _ := b.(map[string]any)
+		rp, ok := bm["requestParameters"]
+		if !ok {
+			if args, isIf := bm["Fn::If"].([]any); isIf && len(args) == 3 {
+				inner, _ := args[1].(map[string]any)
+				if rp, ok = inner["requestParameters"]; ok {
+					if inv, _ := enforcetest.Dig(inner, "userIdentity", "invokedBy").([]any); len(inv) != 1 || inv[0] != "events.amazonaws.com" {
+						t.Errorf("branch %d: requestParameters filter on a branch whose invokedBy is %v, want exactly [events.amazonaws.com]", i, inv)
+					}
+					if names, _ := inner["eventName"].([]any); len(names) != 1 || names[0] != "AssumeRole" {
+						t.Errorf("branch %d: requestParameters filter with eventName %v, want exactly [AssumeRole]", i, names)
+					}
+				}
+			}
+		} else {
+			t.Errorf("branch %d: a requestParameters filter outside ForwardAllCond", i)
+		}
+		if !ok {
+			continue
+		}
+		leaf, _ := enforcetest.Dig(rp, "roleArn").([]any)
+		if len(leaf) != 1 {
+			t.Errorf("branch %d: roleArn filter %v, want exactly one filter", i, leaf)
+			continue
+		}
+		fm, _ := leaf[0].(map[string]any)
+		if ex, ok := fm["exists"].(bool); ok && !ex && len(fm) == 1 {
+			continue
+		}
+		ab, _ := fm["anything-but"].([]any)
+		if len(fm) != 1 || len(ab) != 1 {
+			t.Errorf("branch %d: roleArn filter %v, want anything-but [!GetAtt AuthSecEventInvokeRole.Arn] alone", i, fm)
+			continue
+		}
+		ga, _ := ab[0].(map[string]any)
+		ref, _ := ga["Fn::GetAtt"].([]any)
+		if len(ga) != 1 || len(ref) != 2 || ref[0] != "AuthSecEventInvokeRole" || ref[1] != "Arn" {
+			t.Errorf("branch %d: roleArn anything-but %v, want exactly !GetAtt AuthSecEventInvokeRole.Arn", i, ab[0])
+			continue
+		}
+		found++
+	}
+	if found != 1 {
+		t.Errorf("branches excluding the invoke role by !GetAtt: %d, want 1", found)
+	}
+}
 
 func TestEventStreamPatternExcludesEventBridgeOwnDeliveryActivity(t *testing.T) {
 	cases := []struct {
@@ -263,8 +387,12 @@ func TestEventStreamPatternExcludesEventBridgeOwnDeliveryActivity(t *testing.T) 
 // Every branch of the rule's $or must exclude the API destination service's
 // own calls: one branch that forgets would forward the read and restart the
 // loop. A branch either admits only calls without invokedBy, or admits
-// invokedBy with an anything-but that names the API destination service.
+// invokedBy with an anything-but that names the API destination service, or
+// (AS-334) admits exactly events.amazonaws.com, which is not the API
+// destination service. No other exact invokedBy value is allowed.
 func TestEventStreamPatternEveryBranchGuardsInvokedBy(t *testing.T) {
+	exactAllowed := map[string]bool{"events.amazonaws.com": true}
+	anythingButAllowed := map[string]bool{awsdiscovery.APIDestinationsInvoker: true, "events.amazonaws.com": true}
 	for _, forwardAll := range []bool{true, false} {
 		p := eventPattern(t, forwardAll)
 		branches, _ := enforcetest.Dig(p, "detail", "$or").([]any)
@@ -277,13 +405,29 @@ func TestEventStreamPatternEveryBranchGuardsInvokedBy(t *testing.T) {
 				t.Errorf("forwardAll=%v branch %d: invokedBy filter %v, want exactly one filter", forwardAll, i, f)
 				continue
 			}
+			if s, ok := f[0].(string); ok {
+				if !exactAllowed[s] || s == awsdiscovery.APIDestinationsInvoker {
+					t.Errorf("forwardAll=%v branch %d: exact invokedBy %q is not allowed", forwardAll, i, s)
+				}
+				continue
+			}
 			fm, _ := f[0].(map[string]any)
 			if ex, ok := fm["exists"].(bool); ok && !ex {
 				continue
 			}
 			ab, _ := fm["anything-but"].([]any)
-			if len(ab) != 1 || ab[0] != awsdiscovery.APIDestinationsInvoker {
-				t.Errorf("forwardAll=%v branch %d: invokedBy filter %v must be exists:false or anything-but [%s] alone",
+			names := false
+			for _, x := range ab {
+				s, _ := x.(string)
+				if !anythingButAllowed[s] {
+					t.Errorf("forwardAll=%v branch %d: unexpected anything-but value %v", forwardAll, i, x)
+				}
+				if s == awsdiscovery.APIDestinationsInvoker {
+					names = true
+				}
+			}
+			if len(fm) != 1 || !names {
+				t.Errorf("forwardAll=%v branch %d: invokedBy filter %v must be exists:false, an anything-but naming %s, or exactly events.amazonaws.com",
 					forwardAll, i, fm, awsdiscovery.APIDestinationsInvoker)
 			}
 		}
