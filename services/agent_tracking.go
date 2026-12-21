@@ -48,19 +48,57 @@ type TrackingTarget struct {
 }
 
 // TrackingSensitivity is the target's classification as it applies at the
-// event's time.
+// event's time (Q10 temporal classification): a classification counts at
+// the event's time only when evidence shows it was in force then.
+//
+// Value and CrownJewel are the classification AT THE EVENT'S TIME: the
+// classification when ValidAtEvent is "true", else "unknown" and false, so
+// no later classification leaks into a past event (replay, training data).
+// Current is the classification today, shown apart.
 type TrackingSensitivity struct {
-	Value       string     `json:"value"` // high, med, low, unknown
-	CrownJewel  bool       `json:"crown_jewel"`
-	Basis       string     `json:"basis"` // customer_classification, aws_tag, provider_metadata, heuristic_service, not_inventoried, no_target
+	Value      string `json:"value"` // high, med, low, unknown
+	CrownJewel bool   `json:"crown_jewel"`
+	// Basis is the classification's source: customer_classification,
+	// aws_tag, provider_metadata, heuristic_service, unknown,
+	// not_inventoried, no_target.
+	Basis string `json:"basis"`
+	// EffectiveAt is a person's classification time (classified_at).
 	EffectiveAt *time.Time `json:"effective_at"`
-	// ValidAtEventTime: true when the classification is known to have been
-	// in force when the event happened, false when it came later, null when
-	// its time is unknown (tags, provider metadata).
+	// ObservedAt is when AuthSec first saw the current classification: a
+	// person's classified_at, else cloud_resource.classification_observed_at
+	// (migration 495); null when unknown.
+	ObservedAt *time.Time `json:"observed_at"`
+	// ValidAtEvent is "true" when the classification was observed at or
+	// before the event, else "unknown" -- never "false": a classification
+	// observed later says nothing about the event's time.
+	ValidAtEvent string `json:"valid_at_event"`
+	// ValidAtEventTime is ValidAtEvent as a bool: true, or null (unknown).
 	ValidAtEventTime *bool `json:"valid_at_event_time"`
+	// UnknownReason says why ValidAtEvent is unknown: observed_after_event,
+	// observation_time_unknown, not_a_classification, not_inventoried,
+	// no_target.
+	UnknownReason string `json:"unknown_reason,omitempty"`
 	// Verified: sensitive (crown jewel or high) and valid at the event's time.
 	Verified bool `json:"verified"`
+	// Current is the classification today; null when the target is not
+	// inventoried.
+	Current *TrackingClassification `json:"current"`
 }
+
+// TrackingClassification is a target's classification as stored today.
+type TrackingClassification struct {
+	Value        string     `json:"value"`
+	CrownJewel   bool       `json:"crown_jewel"`
+	Source       string     `json:"source"`
+	ObservedAt   *time.Time `json:"observed_at"`
+	ClassifiedAt *time.Time `json:"classified_at,omitempty"`
+}
+
+// Temporal classification values (Q10).
+const (
+	TrackingValidTrue    = "true"
+	TrackingValidUnknown = "unknown"
+)
 
 // TrackingScope is the agent-scope result; tracking/1 has no scope source.
 type TrackingScope struct {
@@ -161,6 +199,31 @@ type trackingClass struct {
 	SensitivitySource string     `gorm:"column:sensitivity_source"`
 	CrownJewel        bool       `gorm:"column:crown_jewel"`
 	ClassifiedAt      *time.Time `gorm:"column:classified_at"`
+	// ObservedAt is classification_observed_at (495); null before 495.
+	ObservedAt *time.Time `gorm:"column:classification_observed_at"`
+}
+
+// trackingClassesOf reads the current inventory's classification of refs
+// (native ids) in tx. A removed integration's resources classify nothing.
+// classification_observed_at is read through to_jsonb so the read works on a
+// database without migration 495 (null: unknown).
+func trackingClassesOf(tx *gorm.DB, ws uuid.UUID, refs []string) (map[string]trackingClass, error) {
+	classes := map[string]trackingClass{}
+	if len(refs) == 0 {
+		return classes, nil
+	}
+	var cs []trackingClass
+	if err := tx.Raw(`SELECT native_id, sensitivity, sensitivity_source, crown_jewel, classified_at,
+	                         (to_jsonb(r) ->> 'classification_observed_at')::timestamptz AS classification_observed_at
+	                    FROM cloud_resource r
+	                   WHERE r.workspace_id = ? AND r.native_id = ANY(?) AND `+
+		notRemovedConnectorSQL("r", "connector_id"), ws, pq.Array(refs)).Scan(&cs).Error; err != nil {
+		return nil, err
+	}
+	for _, c := range cs {
+		classes[c.NativeID] = c
+	}
+	return classes, nil
 }
 
 // Tracking lists tracked events, newest first, keyset-paginated like the
@@ -250,19 +313,11 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 				oldest = rows[i].EventTime
 			}
 		}
-		if len(targets) > 0 {
-			var cs []trackingClass
-			// Current inventory only: a removed integration's resources do
-			// not classify anything.
-			if err := tx.Raw(`SELECT native_id, sensitivity, sensitivity_source, crown_jewel, classified_at
-			                    FROM cloud_resource r
-			                   WHERE r.workspace_id = ? AND r.native_id = ANY(?) AND `+
-				notRemovedConnectorSQL("r", "connector_id"), ws, pq.Array(targets)).Scan(&cs).Error; err != nil {
-				return err
-			}
-			for _, c := range cs {
-				classes[c.NativeID] = c
-			}
+		// Current inventory only: a removed integration's resources do not
+		// classify anything.
+		var err error
+		if classes, err = trackingClassesOf(tx, ws, targets); err != nil {
+			return err
 		}
 		if alerts && len(ids) > 0 {
 			var obs []TrackingObservedAlert
@@ -382,6 +437,9 @@ func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []Track
 	it.Sensitivity = trackingSensitivityOf(it.Target.Ref, it.EventTime, classes)
 	if !it.Sensitivity.Verified {
 		it.Missing["sensitivity"] = it.Sensitivity.Basis
+		if r := it.Sensitivity.UnknownReason; r != "" && r != it.Sensitivity.Basis {
+			it.Missing["sensitivity"] += ": " + r
+		}
 	}
 	it.Missing["scope"] = "no_scope_declaration"
 	it.Missing["run_ref"] = "no_run_link_source"
@@ -391,36 +449,64 @@ func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []Track
 }
 
 // trackingSensitivityOf is the target's classification as it applies at
-// eventTime (classes: the current inventory by native id).
+// eventTime (classes: the current inventory by native id). Q10: a
+// classification is valid at the event only when evidence shows it was in
+// force then:
+//
+//	customer_classification       classified_at <= event time          -> true
+//	aws_tag, provider_metadata    classification_observed_at <= event  -> true
+//	anything later, or no time    -> unknown (never false)
+//	heuristic_service, unknown    -> unknown: a guess is not a classification
+//
+// Verified needs valid_at_event "true". Value and CrownJewel are the
+// classification only when valid; Current always carries today's.
 func trackingSensitivityOf(ref *string, eventTime time.Time, classes map[string]trackingClass) TrackingSensitivity {
-	out := TrackingSensitivity{Value: "unknown", Basis: "no_target"}
-	if ref != nil {
-		c, ok := classes[*ref]
-		if !ok {
-			out.Basis = "not_inventoried"
-		} else {
-			out.Basis = c.SensitivitySource
-			out.Value, out.CrownJewel = c.Sensitivity, c.CrownJewel
-			if out.Value == "" {
-				out.Value = "unknown"
-			}
-			switch c.SensitivitySource {
-			case "customer_classification":
-				if c.ClassifiedAt != nil {
-					at := c.ClassifiedAt.UTC()
-					out.EffectiveAt = &at
-					valid := !at.After(eventTime)
-					out.ValidAtEventTime = &valid
-				}
-			case "heuristic_service", "unknown":
-				// A guess from the service is not a classification.
-				f := false
-				out.ValidAtEventTime = &f
-			}
-			sensitive := c.CrownJewel || c.Sensitivity == "high"
-			out.Verified = sensitive && out.ValidAtEventTime != nil && *out.ValidAtEventTime
-		}
+	out := TrackingSensitivity{Value: "unknown", Basis: "no_target", ValidAtEvent: TrackingValidUnknown, UnknownReason: "no_target"}
+	if ref == nil {
+		return out
 	}
+	c, ok := classes[*ref]
+	if !ok {
+		out.Basis, out.UnknownReason = "not_inventoried", "not_inventoried"
+		return out
+	}
+	out.Basis = c.SensitivitySource
+	value := c.Sensitivity
+	if value == "" {
+		value = "unknown"
+	}
+	cur := &TrackingClassification{Value: value, CrownJewel: c.CrownJewel, Source: c.SensitivitySource}
+	if c.ObservedAt != nil {
+		at := c.ObservedAt.UTC()
+		cur.ObservedAt = &at
+	}
+	var observed *time.Time
+	switch c.SensitivitySource {
+	case "customer_classification":
+		if c.ClassifiedAt != nil {
+			at := c.ClassifiedAt.UTC()
+			out.EffectiveAt, cur.ClassifiedAt, observed = &at, &at, &at
+		}
+	case "aws_tag", "provider_metadata":
+		observed = cur.ObservedAt
+	default:
+		// heuristic_service, unknown: AuthSec's guess from the service.
+		out.Current, out.UnknownReason = cur, "not_a_classification"
+		out.ObservedAt = cur.ObservedAt
+		return out
+	}
+	out.Current, out.ObservedAt = cur, observed
+	switch {
+	case observed == nil:
+		out.UnknownReason = "observation_time_unknown"
+	case observed.After(eventTime):
+		out.UnknownReason = "observed_after_event"
+	default:
+		t := true
+		out.ValidAtEvent, out.ValidAtEventTime, out.UnknownReason = TrackingValidTrue, &t, ""
+		out.Value, out.CrownJewel = value, c.CrownJewel
+	}
+	out.Verified = out.ValidAtEvent == TrackingValidTrue && (c.CrownJewel || c.Sensitivity == "high")
 	return out
 }
 

@@ -19457,3 +19457,67 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.agent_tracking_decision');
     END IF;
 END $$;
+
+-- ============================================================================
+-- 495: same objects as migrations/master/495_cloud_resource_classification_observed.sql.
+-- ============================================================================
+
+ALTER TABLE public.cloud_resource
+    ADD COLUMN IF NOT EXISTS classification_observed_at timestamptz;
+
+COMMENT ON COLUMN public.cloud_resource.classification_observed_at IS
+    'When AuthSec first observed the current classification (sensitivity, crown_jewel, sensitivity_source); NULL = unknown. Kept by trigger cloud_resource_classification_observed.';
+
+CREATE OR REPLACE FUNCTION public.cloud_resource_classification_observed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.classification_observed_at := coalesce(NEW.classification_observed_at, now());
+    ELSIF NEW.sensitivity IS DISTINCT FROM OLD.sensitivity
+       OR NEW.crown_jewel IS DISTINCT FROM OLD.crown_jewel
+       OR NEW.sensitivity_source IS DISTINCT FROM OLD.sensitivity_source THEN
+        NEW.classification_observed_at := now();
+    ELSIF OLD.classification_observed_at IS NULL THEN
+        NEW.classification_observed_at := now();
+    ELSE
+        NEW.classification_observed_at := OLD.classification_observed_at;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS cloud_resource_classification_observed_ins ON public.cloud_resource;
+CREATE TRIGGER cloud_resource_classification_observed_ins
+    BEFORE INSERT ON public.cloud_resource
+    FOR EACH ROW EXECUTE FUNCTION public.cloud_resource_classification_observed();
+
+DROP TRIGGER IF EXISTS cloud_resource_classification_observed_upd ON public.cloud_resource;
+CREATE TRIGGER cloud_resource_classification_observed_upd
+    BEFORE UPDATE OF sensitivity, crown_jewel, sensitivity_source ON public.cloud_resource
+    FOR EACH ROW EXECUTE FUNCTION public.cloud_resource_classification_observed();
+
+-- ============================================================================
+-- 496: same objects as migrations/master/496_cloud_resource_inventory_metadata.sql.
+-- ============================================================================
+
+ALTER TABLE public.cloud_resource
+    ADD COLUMN IF NOT EXISTS inventory_region      text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS inventory_modified_at timestamptz,
+    ADD COLUMN IF NOT EXISTS inventory_attrs       jsonb       NOT NULL DEFAULT '{}'::jsonb;
+
+DO $$
+BEGIN
+    ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_inventory_attrs_chk;
+    ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_inventory_attrs_chk
+        CHECK (jsonb_typeof(inventory_attrs) = 'object' AND pg_column_size(inventory_attrs) <= 16384);
+    ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_inventory_region_chk;
+    ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_inventory_region_chk
+        CHECK (length(inventory_region) <= 64);
+END $$;
+
+-- The inventory's per-region keep and reconcile: this connector's rows of a
+-- kind in a region.
+CREATE INDEX IF NOT EXISTS idx_cloud_resource_connector_kind_region
+    ON public.cloud_resource (workspace_id, connector_id, kind, inventory_region)
+    WHERE inventory_region <> '';

@@ -1840,3 +1840,19 @@ Brief: wt/BRIEF-tracking-parallel.md §3 (Agent A). Shadow only: no alert, case,
 
 ### Next
 - The noise work's `TrackingExplains` / `TrackingIntegrity` (S06, S12) and a trusted run link (S04).
+
+## 2026-12-21: tracking SSM inventory and temporal classification (Agent E, local)
+
+Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIONS-tracking-aditya-2026-12-21.md. Shadow for tracking; the inventory is a new bonus scan surface.
+
+### Done
+- SSM parameter inventory (AS-306, AS-323): the permission scan's parameter pass, metadata and tags only, rows `ssm_parameter` joined by the tracking read through the redacted target ARN; migration 496 (`inventory_region`, `inventory_modified_at`, `inventory_attrs`).
+- Discovery permission (AS-324): not named in the template; proposal only, no template edited or published.
+- Temporal classification (AS-325): migration 495 and trigger; `trackingSensitivityOf` with `observed_at`, `valid_at_event`, `current`; one class reader `trackingClassesOf` (tracking list and replay).
+
+### Checked
+- See the commit's report: build, vet, existing tests, ratchet, migration and isolation checks, bootstrap parity (base 49e49127), scratch scenario on Postgres 55250 (`trke_a`, dropped).
+
+### Next
+- AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
+- AS-326: the decisions' class read must call `trackingClassesOf`.

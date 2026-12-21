@@ -66,6 +66,11 @@ type CloudPermissionRepository interface {
 	// migration 260): see CrownJewelTagApply.
 	ApplyCrownJewelTags(in CrownJewelTagApply) (CrownJewelTagApplied, error)
 
+	// ApplyInventoryResources applies one regional listing of one resource
+	// kind (the SSM parameter inventory, AS-306, migration 496): see
+	// InventoryResourceApply.
+	ApplyInventoryResources(in InventoryResourceApply) (InventoryResourceApplied, error)
+
 	// Fenced returns a view whose mutations refuse to commit unless the
 	// given run is still owned by the caller (§2.10A). Reads are unaffected.
 	Fenced(f ScanFence) CloudPermissionRepository

@@ -91,6 +91,15 @@ func partitionOf(region string) string {
 	return "aws"
 }
 
+// SSMParameterARN is the ARN of the SSM parameter name in region and account,
+// built as target recovery builds it from a request's name (unredacted: the
+// caller redacts with RedactResource, as the parser does, so an inventory row
+// and an event's target join).
+func SSMParameterARN(region, account, name string) string {
+	return "arn:" + partitionOf(region) + ":ssm:" + region + ":" + account + ":parameter/" +
+		strings.TrimPrefix(name, "/")
+}
+
 // validTargetARN reports whether arn names a resource of kind in e's region
 // and recipient account, and why not.
 func validTargetARN(e Event, k targetKind, arn string) (bool, string) {
@@ -151,8 +160,7 @@ func resolveTarget(e *Event, errorMessage string) {
 			}
 		case k == ssmParameterKind:
 			// An SSM parameter's ARN is fixed by its name.
-			fromReq = "arn:" + partitionOf(e.Region) + ":ssm:" + e.Region + ":" + e.AccountID + ":parameter/" +
-				strings.TrimPrefix(v, "/")
+			fromReq = SSMParameterARN(e.Region, e.AccountID, v)
 			if e.Region == "" || e.AccountID == "" {
 				fromReq, reqReason = "", TargetReasonMismatch
 			}
