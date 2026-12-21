@@ -111,6 +111,12 @@ type Event struct {
 	RequestFacts map[string]string
 	// Resources are the ARNs the record lists in resources[].
 	Resources []string
+	// Target is the one resource the operation acted on (or tried to), for
+	// the operations target.go lists: a validated, redacted ARN, "" when
+	// unknown. TargetBasis says where it came from (TargetFrom*, or
+	// TargetUnknown with TargetReason). Not part of Resources or
+	// RequestFacts: detections never read it (tracking/1).
+	Target, TargetBasis, TargetReason string
 
 	// Provider is the event id's namespace: "" or ProviderAWS for a
 	// CloudTrail record, ProviderAzure, ProviderK8s (evidence.go).

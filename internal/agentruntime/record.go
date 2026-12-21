@@ -64,7 +64,13 @@ type EvidenceRecord struct {
 	Region             string            `json:"region,omitempty"`
 	Facts              map[string]string `json:"facts,omitempty"`
 	Resources          []string          `json:"resources,omitempty"`
-	Provenance         Provenance        `json:"provenance"`
+	// Target, TargetBasis, TargetReason: the operation's one target and its
+	// provenance (target.go, tracking/1). Absent on records written before
+	// they were kept, and for operations whose target is not recovered.
+	Target       string     `json:"target,omitempty"`
+	TargetBasis  string     `json:"target_basis,omitempty"`
+	TargetReason string     `json:"target_reason,omitempty"`
+	Provenance   Provenance `json:"provenance"`
 
 	// FromConsole: the call was signed with an AWS console sign-in's
 	// credentials (userIdentity.sessionCredentialFromConsole): a person.
@@ -149,6 +155,10 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 			break
 		}
 		r.Resources = append(r.Resources, clipRecord(RedactResource(res)))
+	}
+	if e.TargetBasis != "" {
+		r.Target = clipRecord(RedactResource(e.Target))
+		r.TargetBasis, r.TargetReason = clipRecord(e.TargetBasis), clipRecord(e.TargetReason)
 	}
 	return r
 }

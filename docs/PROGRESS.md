@@ -1784,3 +1784,21 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Are the legacy uflow, CIBA and oocmgr endpoints still used by any client other than this UI (SDKs, demos)? If not, delete them rather than fix them.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
+
+## 2026-12-21: AWS action tracking, first handoff (tracking/1, local)
+
+Brief: Ritam-IGA-Tracking-and-Alerts §1 (S01, S02, S03, S10). Nothing changes an alert, a case or a notification.
+
+### Done
+- Target recovery for refused and successful SSM parameter and Secrets Manager secret reads (`internal/agentruntime/target.go`, AS-303), on every path (stream, poll, backfill all use `ParseCloudTrailRecord`).
+- Evidence keeps every delivery path once (migration 470, AS-304).
+- Evidence filters by outcome and operation; `GET /api/iga/v1/agent-runtime/tracking/events` with a shadow candidate (AS-305).
+
+### Checked
+- `go build`, `go vet`, unit tests of agentruntime, awsdiscovery, routes, controllers, services (matching).
+- Tenant ratchet 72/72, migration hygiene, IGA isolation, bootstrap parity (base ea25cc02).
+- Scratch database: S01 timeline, S02 timeline with target unknown, S03 queue medium, S10 one row with paths [aws_stream, cloudtrail_poll], a second workspace sees nothing.
+
+### Next
+- AS-306 (SSM parameters not inventoried) needs a decision.
+- §2: candidate decisions computed in the alert sink before the baseline learns, persisted with policy version.

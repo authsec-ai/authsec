@@ -1,0 +1,417 @@
+package services
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/tenancy"
+)
+
+// AWS action tracking, read side (tracking/1; Ritam-IGA-Tracking-and-Alerts
+// §1). GET /agent-runtime/tracking/events lists stored evidence -- every
+// event, whether or not a rule fired -- with what an analyst needs to judge
+// it: the action and its outcome, the target and where it came from, the
+// target's sensitivity as classified at the event's time, the alerts that
+// already cite the event, and a SHADOW candidate decision.
+//
+// Read only. The candidate is computed at read time from the stored record
+// and the classification; it opens, changes and sends nothing, and the
+// alert pipeline does not read it. Policy tracking/1 maps only the named
+// scenarios (S01-S03; S10 is the evidence store's one row per event);
+// every other combination is "unmapped", for Aditya to decide.
+//
+// Every statement runs under row-level security for the caller's workspace
+// (tenancy.InWorkspaceRead); the workspace comes from the token.
+
+// TrackingPolicyVersion is the candidate policy's version.
+const TrackingPolicyVersion = "tracking/1"
+
+// Candidate dispositions (tracking/1). Only timeline and queue are mapped
+// in this version; urgent and immediate are reserved for S04, S07 and S12.
+const (
+	TrackingTimeline = "timeline"
+	TrackingQueue    = "queue"
+	TrackingUnmapped = "unmapped"
+)
+
+// TrackingTarget is the event's target and its provenance.
+type TrackingTarget struct {
+	Ref           *string `json:"ref"`
+	Basis         string  `json:"basis"` // resources, request_field, validated_error_resource, unknown, not_tracked, not_recorded
+	UnknownReason string  `json:"unknown_reason,omitempty"`
+}
+
+// TrackingSensitivity is the target's classification as it applies at the
+// event's time.
+type TrackingSensitivity struct {
+	Value       string     `json:"value"` // high, med, low, unknown
+	CrownJewel  bool       `json:"crown_jewel"`
+	Basis       string     `json:"basis"` // customer_classification, aws_tag, provider_metadata, heuristic_service, not_inventoried, no_target
+	EffectiveAt *time.Time `json:"effective_at"`
+	// ValidAtEventTime: true when the classification is known to have been
+	// in force when the event happened, false when it came later, null when
+	// its time is unknown (tags, provider metadata).
+	ValidAtEventTime *bool `json:"valid_at_event_time"`
+	// Verified: sensitive (crown jewel or high) and valid at the event's time.
+	Verified bool `json:"verified"`
+}
+
+// TrackingScope is the agent-scope result; tracking/1 has no scope source.
+type TrackingScope struct {
+	Value string `json:"value"` // unknown
+	Basis string `json:"basis"`
+}
+
+// TrackingObservedAlert is an existing alert that cites the event.
+type TrackingObservedAlert struct {
+	ID        uuid.UUID `json:"id" gorm:"column:id"`
+	Detection string    `json:"detection" gorm:"column:detection"`
+	Severity  string    `json:"severity" gorm:"column:severity"`
+	State     string    `json:"state" gorm:"column:state"`
+	EventID   string    `json:"-" gorm:"column:event_id"`
+}
+
+// TrackingCandidate is the shadow decision.
+type TrackingCandidate struct {
+	Mode          string   `json:"mode"`       // shadow
+	Evaluation    string   `json:"evaluation"` // read_time
+	PolicyVersion string   `json:"policy_version"`
+	Disposition   string   `json:"disposition"`
+	Severity      *string  `json:"severity"`
+	Reasons       []string `json:"reasons"`
+	EvidenceRefs  []string `json:"evidence_refs"`
+}
+
+// TrackingItem is one row of GET /agent-runtime/tracking/events.
+type TrackingItem struct {
+	EventRef      uuid.UUID  `json:"event_ref"`
+	EventID       string     `json:"event_id"`
+	Provider      string     `json:"provider"`
+	ConnectorID   *uuid.UUID `json:"connector_id"`
+	AccountID     string     `json:"account_id"`
+	Region        string     `json:"region"`
+	Source        string     `json:"source"`
+	DeliveryPaths []string   `json:"delivery_paths"`
+	EventTime     time.Time  `json:"event_time"`
+	FirstReceived time.Time  `json:"first_received_at"`
+	Action        string     `json:"action"`
+	Outcome       string     `json:"outcome"`
+	ErrorCode     string     `json:"error_code,omitempty"`
+	// DeniedBy is "aws" for a refusal CloudTrail records: AWS's own
+	// authorization refused it; no AuthSec intervention is implied.
+	DeniedBy  *string `json:"denied_by"`
+	Principal struct {
+		Kind          string `json:"kind"`
+		Ref           string `json:"ref"`
+		SessionIssuer string `json:"session_issuer,omitempty"`
+		SessionName   string `json:"session_name,omitempty"`
+	} `json:"principal"`
+	Target        TrackingTarget          `json:"target"`
+	Sensitivity   TrackingSensitivity     `json:"sensitivity"`
+	Scope         TrackingScope           `json:"scope"`
+	RunRef        *string                 `json:"run_ref"`
+	LinkStrength  string                  `json:"link_strength"`
+	Observed      []TrackingObservedAlert `json:"observed_alerts"`
+	ObservedState string                  `json:"observed_state"` // read, unavailable
+	Candidate     TrackingCandidate       `json:"candidate"`
+	// Missing names the fields this item could not establish, and why.
+	Missing map[string]string `json:"missing"`
+}
+
+// TrackingFilter is GET /agent-runtime/tracking/events' filter: the
+// evidence filter, and Queue (only candidates in the queue).
+type TrackingFilter struct {
+	AgentEvidenceFilter
+	Queue bool
+}
+
+type trackingRow struct {
+	AgentEvidenceEvent
+	DeliveryPaths pq.StringArray `gorm:"column:delivery_paths;type:text[]"`
+}
+
+type trackingClass struct {
+	NativeID          string     `gorm:"column:native_id"`
+	Sensitivity       string     `gorm:"column:sensitivity"`
+	SensitivitySource string     `gorm:"column:sensitivity_source"`
+	CrownJewel        bool       `gorm:"column:crown_jewel"`
+	ClassifiedAt      *time.Time `gorm:"column:classified_at"`
+}
+
+// Tracking lists tracked events, newest first, keyset-paginated like the
+// evidence list. With f.Queue only denied events with a target are read,
+// and only those whose candidate is queued are returned: a page may hold
+// fewer than limit items while next_cursor continues the scan.
+func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f TrackingFilter, cursor string, limit int) ([]TrackingItem, string, error) {
+	if f.Source != "" && !validEvidenceSource(f.Source) {
+		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, k8s_audit, gateway, other.")
+	}
+	if len(f.Principal) > 2048 {
+		return nil, "", GovBadParam("principal", "principal is too long.")
+	}
+	if f.From != nil && f.To != nil && f.To.Before(*f.From) {
+		return nil, "", GovBadParam("to", "to must not be before from.")
+	}
+	if err := f.validate(); err != nil {
+		return nil, "", err
+	}
+	if limit <= 0 {
+		limit = agentEvidenceDefaultListLimit
+	}
+	if limit > agentEvidenceMaxListLimit {
+		limit = agentEvidenceMaxListLimit
+	}
+	// TENANT-EXEMPT: the 470 schema check reads the Postgres catalog only.
+	paths, _ := agentEvidencePathsGate.status(s.db)
+	// TENANT-EXEMPT: the alert schema check reads the Postgres catalog only.
+	alerts, _ := agentAlertsGate.status(s.db)
+	cols := agentEvidenceColumns
+	if paths {
+		cols += `, delivery_paths`
+	}
+	q := `SELECT ` + cols + ` FROM agent_evidence_event WHERE workspace_id = ? AND ` +
+		notPurgedConnectorSQL("agent_evidence_event", "connector_id")
+	args := []any{ws}
+	if f.Principal != "" {
+		q += ` AND (principal = ? OR principal_detail = ?)`
+		args = append(args, f.Principal, f.Principal)
+	}
+	if f.Source != "" {
+		q += ` AND source = ?`
+		args = append(args, f.Source)
+	}
+	if f.Queue {
+		f.Outcome = "denied"
+		q += ` AND coalesce(body->>'target', '') <> ''`
+	}
+	q, args = f.where(q, args)
+	if f.From != nil {
+		q += ` AND event_time >= ?`
+		args = append(args, f.From.UTC())
+	}
+	if f.To != nil {
+		q += ` AND event_time < ?`
+		args = append(args, f.To.UTC())
+	}
+	if cursor != "" {
+		t, id, err := decodeAgentAlertCursor(cursor)
+		if err != nil {
+			return nil, "", GovBadParam("cursor", "The cursor is not valid.")
+		}
+		q += ` AND (event_time, id) < (?, ?)`
+		args = append(args, t, id)
+	}
+	q += ` ORDER BY event_time DESC, id DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	var rows []trackingRow
+	classes := map[string]trackingClass{}
+	observed := map[string][]TrackingObservedAlert{}
+	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		var targets, ids []string
+		var oldest time.Time
+		for i := range rows {
+			if t := recordTarget(rows[i].Body).Target; t != "" {
+				targets = append(targets, t)
+			}
+			ids = append(ids, rows[i].EventID)
+			if oldest.IsZero() || rows[i].EventTime.Before(oldest) {
+				oldest = rows[i].EventTime
+			}
+		}
+		if len(targets) > 0 {
+			var cs []trackingClass
+			// Current inventory only: a removed integration's resources do
+			// not classify anything.
+			if err := tx.Raw(`SELECT native_id, sensitivity, sensitivity_source, crown_jewel, classified_at
+			                    FROM cloud_resource r
+			                   WHERE r.workspace_id = ? AND r.native_id = ANY(?) AND `+
+				notRemovedConnectorSQL("r", "connector_id"), ws, pq.Array(targets)).Scan(&cs).Error; err != nil {
+				return err
+			}
+			for _, c := range cs {
+				classes[c.NativeID] = c
+			}
+		}
+		if alerts && len(ids) > 0 {
+			var obs []TrackingObservedAlert
+			// An alert cites an event by its evidence array's event_id; an
+			// alert cannot be seen before its first event.
+			if err := tx.Raw(`SELECT a.id, a.detection, a.severity, a.state, ref->>'event_id' AS event_id
+			                    FROM agent_alert a, jsonb_array_elements(
+			                         CASE WHEN jsonb_typeof(a.evidence) = 'array' THEN a.evidence ELSE '[]'::jsonb END) ref
+			                   WHERE a.workspace_id = ? AND a.last_seen >= ? AND ref->>'event_id' = ANY(?)`,
+				ws, oldest.Add(-time.Hour), pq.Array(ids)).Scan(&obs).Error; err != nil {
+				return err
+			}
+			for _, o := range obs {
+				observed[o.EventID] = append(observed[o.EventID], o)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(rows) > limit {
+		rows = rows[:limit]
+		last := rows[len(rows)-1]
+		next = encodeAgentAlertCursor(last.EventTime, last.ID)
+	}
+	out := make([]TrackingItem, 0, len(rows))
+	for _, r := range rows {
+		it := trackingItemOf(r, classes, observed[r.EventID], alerts)
+		if f.Queue && it.Candidate.Disposition != TrackingQueue {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out, next, nil
+}
+
+// recordTarget reads the target fields of a stored record body.
+func recordTarget(body json.RawMessage) agentruntime.EvidenceRecord {
+	var rec agentruntime.EvidenceRecord
+	_ = json.Unmarshal(body, &rec)
+	return rec
+}
+
+// trackingItemOf builds one item and its tracking/1 candidate.
+func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []TrackingObservedAlert, alertsRead bool) TrackingItem {
+	rec := recordTarget(r.Body)
+	it := TrackingItem{
+		EventRef: r.ID, EventID: r.EventID, Provider: r.Provider, ConnectorID: r.ConnectorID,
+		AccountID: r.AccountID, Region: r.Region, Source: r.Source, DeliveryPaths: []string(r.DeliveryPaths),
+		EventTime: r.EventTime.UTC(), FirstReceived: r.ReceivedAt.UTC(),
+		Action: actionOf(r.EventSource, r.EventName), Outcome: r.Outcome, ErrorCode: r.ErrorCode,
+		Scope:        TrackingScope{Value: "unknown", Basis: "no_scope_declaration"},
+		LinkStrength: "unknown", Observed: obs, ObservedState: "read", Missing: map[string]string{},
+	}
+	if len(it.DeliveryPaths) == 0 {
+		it.DeliveryPaths = []string{r.Source}
+	}
+	if it.Observed == nil {
+		it.Observed = []TrackingObservedAlert{}
+	}
+	if !alertsRead {
+		it.ObservedState = "unavailable"
+		it.Missing["observed_alerts"] = "alert schema not available"
+	}
+	if r.Outcome == "denied" {
+		aws := "aws"
+		it.DeniedBy = &aws
+	}
+	it.Principal.Kind, it.Principal.Ref = r.PrincipalKind, r.Principal
+	it.Principal.SessionIssuer, it.Principal.SessionName = r.SessionIssuer, r.SessionName
+
+	// Target.
+	switch {
+	case rec.TargetBasis != "":
+		it.Target.Basis, it.Target.UnknownReason = rec.TargetBasis, rec.TargetReason
+		if rec.Target != "" {
+			t := rec.Target
+			it.Target.Ref = &t
+		}
+	case agentruntime.TracksTarget(agentruntime.Event{EventSource: r.EventSource, EventName: r.EventName}):
+		it.Target.Basis = "not_recorded"
+		it.Target.UnknownReason = "record written before target recovery"
+	default:
+		it.Target.Basis = "not_tracked"
+	}
+	if it.Target.Ref == nil {
+		it.Missing["target"] = it.Target.Basis
+		if it.Target.UnknownReason != "" {
+			it.Missing["target"] += ": " + it.Target.UnknownReason
+		}
+	}
+
+	// Sensitivity, as classified at the event's time.
+	it.Sensitivity = TrackingSensitivity{Value: "unknown", Basis: "no_target"}
+	if it.Target.Ref != nil {
+		c, ok := classes[*it.Target.Ref]
+		if !ok {
+			it.Sensitivity.Basis = "not_inventoried"
+		} else {
+			it.Sensitivity.Basis = c.SensitivitySource
+			it.Sensitivity.Value, it.Sensitivity.CrownJewel = c.Sensitivity, c.CrownJewel
+			if it.Sensitivity.Value == "" {
+				it.Sensitivity.Value = "unknown"
+			}
+			switch c.SensitivitySource {
+			case "customer_classification":
+				if c.ClassifiedAt != nil {
+					at := c.ClassifiedAt.UTC()
+					it.Sensitivity.EffectiveAt = &at
+					valid := !at.After(it.EventTime)
+					it.Sensitivity.ValidAtEventTime = &valid
+				}
+			case "heuristic_service", "unknown":
+				// A guess from the service is not a classification.
+				f := false
+				it.Sensitivity.ValidAtEventTime = &f
+			}
+			sensitive := c.CrownJewel || c.Sensitivity == "high"
+			it.Sensitivity.Verified = sensitive && it.Sensitivity.ValidAtEventTime != nil && *it.Sensitivity.ValidAtEventTime
+		}
+	}
+	if !it.Sensitivity.Verified {
+		it.Missing["sensitivity"] = it.Sensitivity.Basis
+	}
+	it.Missing["scope"] = "no_scope_declaration"
+	it.Missing["run_ref"] = "no_run_link_source"
+
+	it.Candidate = trackingCandidate(it)
+	return it
+}
+
+func actionOf(source, name string) string {
+	svc := source
+	if i := len(svc) - len(".amazonaws.com"); i > 0 && svc[i:] == ".amazonaws.com" {
+		svc = svc[:i]
+	}
+	return svc + ":" + name
+}
+
+// trackingCandidate is policy tracking/1 for the scenarios it maps.
+//
+//	S03  denied, target verified sensitive at the event's time  -> queue, medium
+//	S02  denied, target unknown or not tracked                  -> timeline
+//	     denied, target known, sensitivity not verified          -> timeline
+//	S01  success or error, no existing finding, target not verified sensitive -> timeline
+//	     anything else (an existing finding, a success on a verified
+//	     sensitive target)                                       -> unmapped
+//
+// A denial is never read as a successful access.
+func trackingCandidate(it TrackingItem) TrackingCandidate {
+	c := TrackingCandidate{Mode: "shadow", Evaluation: "read_time", PolicyVersion: TrackingPolicyVersion,
+		EvidenceRefs: []string{it.EventRef.String()}}
+	medium := "medium"
+	switch {
+	case it.Outcome == "denied" && it.Target.Ref != nil && it.Sensitivity.Verified:
+		c.Disposition, c.Severity = TrackingQueue, &medium
+		c.Reasons = []string{"denied", "sensitive_target"}
+	case it.Outcome == "denied" && len(it.Observed) > 0:
+		c.Disposition, c.Reasons = TrackingUnmapped, []string{"denied", "existing_finding"}
+	case it.Outcome == "denied" && it.Target.Ref == nil:
+		c.Disposition, c.Reasons = TrackingTimeline, []string{"denied", "target_unknown"}
+	case it.Outcome == "denied":
+		c.Disposition, c.Reasons = TrackingTimeline, []string{"denied", "sensitivity_not_verified"}
+	case len(it.Observed) > 0:
+		c.Disposition, c.Reasons = TrackingUnmapped, []string{"existing_finding"}
+	case it.Sensitivity.Verified:
+		c.Disposition, c.Reasons = TrackingUnmapped, []string{"sensitive_target"}
+	default:
+		c.Disposition, c.Reasons = TrackingTimeline, []string{"no_supporting_signal"}
+	}
+	return c
+}

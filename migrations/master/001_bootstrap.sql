@@ -19380,3 +19380,11 @@ END $$;
 
 -- agent_guardduty_finding.sample (456)
 ALTER TABLE public.agent_guardduty_finding ADD COLUMN IF NOT EXISTS sample boolean NOT NULL DEFAULT false;
+
+-- agent_evidence_event.delivery_paths (470)
+ALTER TABLE public.agent_evidence_event
+    ADD COLUMN IF NOT EXISTS delivery_paths text[] NOT NULL DEFAULT '{}'::text[];
+
+CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_not_success
+    ON public.agent_evidence_event (workspace_id, outcome, event_time DESC, id DESC)
+    WHERE outcome <> 'success';

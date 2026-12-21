@@ -89,6 +89,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar := g.Group("/agent-runtime")
 	ar.GET("/evidence", read, ctl.requireSchema, ctl.ListEvidence)
 	ar.GET("/evidence/retention", read, ctl.requireSchema, ctl.GetRetention)
+	// tracking/1: every event with target, sensitivity and a shadow candidate.
+	ar.GET("/tracking/events", read, ctl.requireSchema, ctl.ListTracking)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)
@@ -171,21 +173,9 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f := services.AgentEvidenceFilter{Principal: c.Query("principal"), Source: c.Query("source")}
-	if f.From, ok = optionalTime(c, "from"); !ok {
+	f, limit, ok := evidenceFilterOf(c)
+	if !ok {
 		return
-	}
-	if f.To, ok = optionalTime(c, "to"); !ok {
-		return
-	}
-	limit := 0
-	if v := c.Query("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 500 {
-			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 500."))
-			return
-		}
-		limit = n
 	}
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
@@ -193,6 +183,61 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
+}
+
+// ListTracking handles GET /agent-runtime/tracking/events (tracking/1): the
+// evidence list with target, sensitivity at the event's time, the alerts
+// citing each event and a shadow candidate decision. queue=true lists only
+// queued candidates. Read only.
+func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	f, limit, ok := evidenceFilterOf(c)
+	if !ok {
+		return
+	}
+	tf := services.TrackingFilter{AgentEvidenceFilter: f}
+	switch c.Query("queue") {
+	case "", "false":
+	case "true":
+		tf.Queue = true
+	default:
+		govErrorOut(c, services.GovBadParam("queue", "queue must be true or false."))
+		return
+	}
+	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
+		"policy_version": services.TrackingPolicyVersion, "mode": "shadow"}})
+}
+
+// evidenceFilterOf reads the evidence and tracking list filters and limit
+// (1..500); false when it already answered 400.
+func evidenceFilterOf(c *gin.Context) (services.AgentEvidenceFilter, int, bool) {
+	f := services.AgentEvidenceFilter{Principal: c.Query("principal"), Source: c.Query("source"),
+		Outcome: c.Query("outcome"), EventSource: c.Query("event_source"), EventName: c.Query("event_name")}
+	var ok bool
+	if f.From, ok = optionalTime(c, "from"); !ok {
+		return f, 0, false
+	}
+	if f.To, ok = optionalTime(c, "to"); !ok {
+		return f, 0, false
+	}
+	limit := 0
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 500."))
+			return f, 0, false
+		}
+		limit = n
+	}
+	return f, limit, true
 }
 
 // GetRetention handles GET /agent-runtime/evidence/retention.
