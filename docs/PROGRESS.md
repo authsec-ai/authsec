@@ -1961,3 +1961,22 @@ Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIO
 ### Next
 - AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
 - AS-326: the decisions' class read must call `trackingClassesOf`.
+
+## 2026-12-22: tracking policy v3 and noise checks (Agent I, local, shadow only)
+
+Brief: wt/BRIEF-tracking-round4.md (Agent I), decisions wt/DECISIONS-tracking-aditya-round2.md Q4-Q9. Nothing changes a live detection, suppression, alert, case or delivery.
+
+### Done
+- tracking/3 (`services/agent_tracking_policy3.go`): the privilege change's severity table with `effect`, `severity_basis` and an `approval` matched on operation, actor, resource, window and intent (AS-351).
+- `has_existing_finding` and `view=combined` on `/tracking/events` and `/tracking/replay`, `marks` on every item (AS-352).
+- Q7 shadow comparison of the live own-provisioning quiet with the exact template check: `context.own_setup_check`, `own_setup_shadow` in `/tracking/self-traffic` (AS-353, live unchanged).
+- Versioned template registry from git history (`internal/awsdiscovery/managed_template_registry.go`, `templatehistory/`), used by `TrackingExplains` (AS-354).
+- Stack deletion while connected is `unexpected_loss`, resources deleted with it too; AuthSec's own disconnection (integration removed, event stream revoked) is the only planned teardown (AS-355).
+
+### Checked
+- build, vet (services, awsdiscovery, controllers/platform), unit tests of awsdiscovery and controllers/platform (services: only this machine's existing sqlite/cgo failures), integration tests on scratch DB `trki_it` (own provenance, alerts, evidence, C4, L2, N1, F2, purge): pass; ratchet 72; migration and isolation checks. No migration.
+- Scratch program on `trki_demo` through `agentruntime.Dispatch` (evidence and alert sinks, the real CloudTrail parser): decisions p1-p7, e1-e6, h1-h2, d1-d3, the filters, replay, the self-traffic summary, workspace B isolation.
+
+### Next
+- Read `own_setup_shadow` on UberX; decide AS-353 (narrow live suppression).
+- AS-336 still blocks: publish templates 2026-12-21.
