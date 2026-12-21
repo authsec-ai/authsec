@@ -91,6 +91,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/evidence/retention", read, ctl.requireSchema, ctl.GetRetention)
 	// tracking/1: every event with target, sensitivity and a shadow candidate.
 	ar.GET("/tracking/events", read, ctl.requireSchema, ctl.ListTracking)
+	// Read-only replay of one identity, session or case (AS-316).
+	ar.GET("/tracking/replay", read, ctl.requireSchema, ctl.Replay)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)
@@ -214,6 +216,55 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
 		"policy_version": services.TrackingPolicyVersion, "mode": "shadow"}})
+}
+
+// Replay handles GET /agent-runtime/tracking/replay: exactly one of
+// identity_id, session ("sess:<issuer>/<name>@<issue time>" or
+// "key:<access key id>") and case_id; from, to (RFC 3339), cursor, limit
+// (1..1000, default 500). Read only: it writes nothing and notifies no one.
+func (ctl *AgentEvidenceController) Replay(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	q := services.TrackingReplayQuery{Session: c.Query("session"), Cursor: c.Query("cursor")}
+	for _, p := range []struct {
+		name string
+		dst  **uuid.UUID
+	}{{"identity_id", &q.IdentityID}, {"case_id", &q.CaseID}} {
+		if v := c.Query(p.name); v != "" {
+			id, err := uuid.Parse(v)
+			if err != nil {
+				govErrorOut(c, services.GovBadParam(p.name, p.name+" must be a UUID."))
+				return
+			}
+			*p.dst = &id
+		}
+	}
+	if len(q.Session) > 2048 {
+		govErrorOut(c, services.GovBadParam("session", "session is too long."))
+		return
+	}
+	if q.From, ok = optionalTime(c, "from"); !ok {
+		return
+	}
+	if q.To, ok = optionalTime(c, "to"); !ok {
+		return
+	}
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 1000."))
+			return
+		}
+		q.Limit = n
+	}
+	out, err := services.NewAgentEvidenceService(ctl.db()).Replay(c.Request.Context(), ws, q)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
 // evidenceFilterOf reads the evidence and tracking list filters and limit

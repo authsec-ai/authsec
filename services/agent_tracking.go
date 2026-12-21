@@ -122,6 +122,10 @@ type TrackingItem struct {
 	Candidate     TrackingCandidate       `json:"candidate"`
 	// Missing names the fields this item could not establish, and why.
 	Missing map[string]string `json:"missing"`
+
+	// RunLink is how run_ref was established (agent_tracking_link.go);
+	// null when nothing AuthSec issued names the call.
+	RunLink *TrackingRunLink `json:"run_link"`
 }
 
 // TrackingFilter is GET /agent-runtime/tracking/events' filter: the
@@ -269,12 +273,24 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		next = encodeAgentAlertCursor(last.EventTime, last.ID)
 	}
 	out := make([]TrackingItem, 0, len(rows))
+	links := map[uuid.UUID]trackingLinkRecord{}
 	for _, r := range rows {
 		it := trackingItemOf(r, classes, observed[r.EventID], alerts)
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
 			continue
 		}
+		links[r.ID] = trackingLinkRecordOf(r.Body)
 		out = append(out, it)
+	}
+	// Run link (S04/S05): read only, the candidate does not use it.
+	// TENANT-EXEMPT: the R3 broker schema check reads the Postgres catalog only.
+	broker, _ := trackingBrokerGate.status(s.db)
+	if len(out) > 0 {
+		if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+			return applyTrackingLinks(tx, ws, out, links, broker)
+		}); err != nil {
+			return nil, "", err
+		}
 	}
 	return out, next, nil
 }

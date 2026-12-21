@@ -1785,6 +1785,24 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
 
+## 2026-12-21: tracking replay and run link (Agent C, local)
+
+Brief: BRIEF-tracking-parallel §5 (S04/S05 link source, S11/S16 replay, one case timeline, S15). Read only; nothing changes an alert, a case, a decision or a notification.
+
+### Done
+- Run link (AS-315): `services/agent_tracking_link.go`; the R3 broker session is the only source AuthSec sets. Evidence records keep `source_identity`. `/tracking/events` items gain `run_ref`, `link_strength`, `run_link`, and a brokered `scope`.
+- Replay (AS-316): `GET /api/iga/v1/agent-runtime/tracking/replay` (`services/agent_tracking_replay.go`), reading A's decisions through its own gate.
+- Case timeline (AS-317): `access`, `tracking`, `decisions` per record; notes, handoffs, configured reach reference and coverage beside them (`services/agent_case_tracking.go`).
+- Coverage gaps per region over the window (AS-318).
+
+### Checked
+- `go build`, `go vet` (services, controllers/platform, agentruntime, routes), tests of agentruntime, routes, controllers/platform; services tests (only the cgo/sqlite stubs fail, as on the base).
+- Tenant ratchet 72/72, quarantine 0; migration and IGA isolation checks.
+- Scratch database (synthetic): S04 link verified + out_of_scope for the denied payroll read; S05 two runs on one role a minute apart get separate run_refs, an ordinary session on the same role gets none; lookalike session none; S11 event order vs receipt order, late poll event, historical backfill; S15 eu-west-1 read_failed + stream_never_seen while us-east-1 receives (partial); S16 closed case replayed twice: same digest and verdict, table fingerprints unchanged; S13 the other workspace gets 404 and no links; persisted-decision path with a mock 475 table (two revisions explained).
+
+### Next
+- A maps S04 from `run_ref` + `scope.value = out_of_scope`; Aditya to confirm the 10-minute chained-session window and whether R3-brokered calls are the S04 run definition.
+
 ## 2026-12-21: AWS action tracking, first handoff (tracking/1, local)
 
 Brief: Ritam-IGA-Tracking-and-Alerts §1 (S01, S02, S03, S10). Nothing changes an alert, a case or a notification.
