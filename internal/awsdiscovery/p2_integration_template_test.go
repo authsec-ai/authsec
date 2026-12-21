@@ -521,7 +521,12 @@ func TestEventStreamRegistrations(t *testing.T) {
 	if got := keys(region); !reflect.DeepEqual(got, want) {
 		t.Errorf("region registration properties\n got %v\nwant %v", got, want)
 	}
-	for k, w := range map[string]string{"Regions": "ref:AWS::Region", "RuleArns": "getatt:AuthSecEventRule.Arn",
+	// RuleArns names both event rules in forward-all mode (AuthSecEventRuleAll).
+	if f, _ := enforcetest.Dig(region["RuleArns"], "Fn::If").([]any); len(f) != 3 || f[0] != "ForwardAllCond" ||
+		sv(f[2]) != "getatt:AuthSecEventRule.Arn" {
+		t.Errorf("region RuleArns = %v, want !If [ForwardAllCond, both rules, AuthSecEventRule]", region["RuleArns"])
+	}
+	for k, w := range map[string]string{"Regions": "ref:AWS::Region",
 		"ApiDestinationArns": "getatt:AuthSecEventApiDestination.Arn", "ConnectionArns": "getatt:AuthSecEventConnection.Arn",
 		"InvokeRoleArns": "getatt:AuthSecEventInvokeRole.Arn"} {
 		if got := sv(region[k]); got != w {

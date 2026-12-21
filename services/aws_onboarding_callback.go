@@ -902,7 +902,14 @@ func registrationManagedRows(r *awsOnbRequest, stackID string, stack awsdiscover
 			}
 		}
 	}
-	add(awsdiscovery.ManagedEventRule, "AuthSecEventRule", p.RuleArns...)
+	// RuleArns: the selection rule, then the forward-all rule when there is one.
+	for i, arn := range p.RuleArns {
+		logical := "AuthSecEventRule"
+		if i > 0 {
+			logical = "AuthSecEventRuleAll"
+		}
+		add(awsdiscovery.ManagedEventRule, logical, arn)
+	}
 	add(awsdiscovery.ManagedGuardDutyRule, "AuthSecGuardDutyRule", p.GuardDutyRuleArns...)
 	add(awsdiscovery.ManagedAPIDestination, "AuthSecEventApiDestination", p.APIDestinationArns...)
 	add(awsdiscovery.ManagedEventConnection, "AuthSecEventConnection", p.ConnectionArns...)

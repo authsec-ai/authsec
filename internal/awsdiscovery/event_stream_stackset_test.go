@@ -40,11 +40,13 @@ func TestEventStreamGuardDutyRule(t *testing.T) {
 	if enforcetest.Dig(tgt, "DeadLetterConfig") == nil {
 		t.Error("GuardDuty deliveries need the dead-letter queue too")
 	}
-	// The invoke role trusts both rules (and nothing else).
+	// The invoke role trusts the three rules (selection, forward-all,
+	// GuardDuty) and nothing else.
 	src := enforcetest.Dig(tpl, "Resources", "AuthSecEventInvokeRole", "Properties", "AssumeRolePolicyDocument",
 		"Statement", 0, "Condition", "StringEquals", "aws:SourceArn")
 	arns, _ := src.([]any)
-	if len(arns) != 2 || !strings.Contains(enforcetest.Dig(arns[1], "Fn::Sub").(string), "rule/AuthSecGuardDuty-") {
+	if len(arns) != 3 || !strings.Contains(enforcetest.Dig(arns[1], "Fn::Sub").(string), "rule/AuthSecAgentRuntimeAll-") ||
+		!strings.Contains(enforcetest.Dig(arns[2], "Fn::Sub").(string), "rule/AuthSecGuardDuty-") {
 		t.Errorf("invoke role trust: %v", src)
 	}
 	if strings.Contains(awsdiscovery.AgentEventStreamTemplate, "within about a minute") {

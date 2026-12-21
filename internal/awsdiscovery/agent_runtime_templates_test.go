@@ -246,18 +246,19 @@ func TestAgentEventStreamForwardsAllManagementEvents(t *testing.T) {
 	if d := enforcetest.Dig(tpl, "Parameters", "ForwardAllManagementEvents", "Default"); d != "true" {
 		t.Fatalf("ForwardAllManagementEvents default %v, want 'true'", d)
 	}
-	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRule", "Properties", "EventPattern", "detail", "$or").([]any)
+	// Forward-all is its own rule (AuthSecEventRuleAll, ForwardAllCond): the
+	// 2048-character EventPattern limit does not fit it beside the selection.
+	if c, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRuleAll", "Condition").(string); c != "ForwardAllCond" {
+		t.Fatalf("AuthSecEventRuleAll condition %q, want ForwardAllCond", c)
+	}
+	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRuleAll", "Properties", "EventPattern", "detail", "$or").([]any)
 	found := false
 	for _, b := range branches {
-		ifs, ok := enforcetest.Dig(b, "Fn::If").([]any)
-		if !ok || len(ifs) != 3 || ifs[0] != "ForwardAllCond" {
-			continue
-		}
-		if cats := strs(enforcetest.Dig(ifs[1], "eventCategory")); len(cats) == 1 && cats[0] == "Management" {
+		if cats := strs(enforcetest.Dig(b, "eventCategory")); len(cats) == 1 && cats[0] == "Management" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("no ForwardAllCond branch forwarding eventCategory Management")
+		t.Fatal("no forward-all branch forwarding eventCategory Management")
 	}
 }
