@@ -215,6 +215,19 @@ type IGAGovRuntimeBrokerRole struct {
 	DisabledBy        *uuid.UUID `json:"disabled_by,omitempty" gorm:"type:uuid"`
 	DisabledAt        *time.Time `json:"disabled_at,omitempty"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+
+	// Trust verification (migration 500, decision Q8). BindingKind is
+	// legacy (bound before 500), shared or dedicated; only a dedicated
+	// binding needs an exclusive trust to be created. TrustDetail holds
+	// reason codes and counts, never the trust document.
+	BindingKind        string          `json:"binding_kind" gorm:"default:legacy"`
+	TrustState         string          `json:"trust_state" gorm:"default:unverified"`
+	TrustCheckedAt     *time.Time      `json:"trust_checked_at,omitempty"`
+	TrustHash          *string         `json:"trust_hash,omitempty"`
+	TrustDetail        json.RawMessage `json:"trust_detail,omitempty" gorm:"type:jsonb;default:'{}'"`
+	TrustExclusiveFrom *time.Time      `json:"trust_exclusive_from,omitempty"`
+	TrustExclusiveTo   *time.Time      `json:"trust_exclusive_to,omitempty"`
+	TrustDriftAt       *time.Time      `json:"trust_drift_at,omitempty"`
 }
 
 func (IGAGovRuntimeBrokerRole) TableName() string { return "iga_gov_runtime_broker_role" }

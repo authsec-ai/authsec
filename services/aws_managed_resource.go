@@ -193,6 +193,15 @@ func RefreshAWSManagedResources(ctx context.Context, db *gorm.DB, ws, connectorI
 	}
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		now := time.Now().UTC()
+		// 480: a row recorded again for ANOTHER stack (the resource made again
+		// by a new stack) is no longer the deleted stack's.
+		clearDeleted := ""
+		if has, err := managedStackDeletedColumn(tx); err != nil {
+			return err
+		} else if has {
+			clearDeleted = `, stack_deleted_at = CASE WHEN aws_managed_resource.stack_id = EXCLUDED.stack_id
+			                     THEN aws_managed_resource.stack_deleted_at END`
+		}
 		for _, r := range rows {
 			// Never another connector's row: the same ARN recorded for one
 			// connector is not re-assigned by another's stacks.
@@ -204,7 +213,7 @@ func RefreshAWSManagedResources(ctx context.Context, db *gorm.DB, ws, connectorI
 			                    region = EXCLUDED.region, kind = EXCLUDED.kind, stack_id = EXCLUDED.stack_id,
 			                    logical_id = EXCLUDED.logical_id, stack_created_at = EXCLUDED.stack_created_at,
 			                    stack_updated_at = EXCLUDED.stack_updated_at, template_version = EXCLUDED.template_version,
-			                    expected = EXCLUDED.expected, source = EXCLUDED.source, recorded_at = EXCLUDED.recorded_at
+			                    expected = EXCLUDED.expected, source = EXCLUDED.source, recorded_at = EXCLUDED.recorded_at`+clearDeleted+`
 			                 WHERE aws_managed_resource.connector_id = EXCLUDED.connector_id`,
 				ws, connectorID, r.AccountID, r.Region, r.Kind, r.PhysicalARN, r.StackID, r.LogicalID, r.StackCreatedAt,
 				r.StackUpdatedAt, r.TemplateVersion, string(r.Expected), AWSManagedSourceDescribeStackResources, now)
@@ -280,11 +289,27 @@ func loadAWSManagedResources(tx *gorm.DB, ws, connectorID uuid.UUID) ([]awsManag
 		return nil, err
 	}
 	var rows []awsManagedResource
+	// 480: stack_deleted_at when present (NULL before it).
+	deleted := "NULL::timestamptz"
+	if has, err := managedStackDeletedColumn(tx); err != nil {
+		return nil, err
+	} else if has {
+		deleted = "stack_deleted_at"
+	}
 	err := tx.Raw(`SELECT connector_id, account_id, region, kind, physical_arn, stack_id, logical_id, stack_created_at,
-	                      stack_updated_at, template_version, expected
+	                      stack_updated_at, `+deleted+` AS stack_deleted_at, source, template_version, expected
 	                 FROM aws_managed_resource WHERE workspace_id = ? AND connector_id = ? ORDER BY physical_arn`,
 		ws, connectorID).Scan(&rows).Error
 	return rows, err
+}
+
+// managedStackDeletedColumn reports whether migration 480's
+// aws_managed_resource.stack_deleted_at exists (a catalog read).
+func managedStackDeletedColumn(tx *gorm.DB) (bool, error) {
+	var has bool
+	err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+	                AND table_name = 'aws_managed_resource' AND column_name = 'stack_deleted_at')`).Scan(&has).Error
+	return has, err
 }
 
 // Provenance-miss refresh budget (AS-260): at most once per connector every

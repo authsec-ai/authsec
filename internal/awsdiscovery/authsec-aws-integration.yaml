@@ -42,10 +42,15 @@ Description: >-
 # NO TAGS ON THE NESTED STACKS: CloudFormation copies a stack's tags to every
 # resource in it, and the enforcement self-test role must not carry AuthSec's
 # management tags (AuthSec's own writer roles never touch a role that does).
+#
+# VERSION 2026-12-21: Discovery and Monitoring move to 2026-12-21 (the
+# discovery role names ssm:DescribeParameters; the event stream no longer
+# forwards EventBridge assuming its own invoke role). Enforcement and
+# Remediation stay at 2026-12-18.
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-18'
+    TemplateVersion: '2026-12-21'
     Kind: integration
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -359,7 +364,7 @@ Resources:
   Discovery:
     Type: AWS::CloudFormation::Stack
     Properties:
-      TemplateURL: !Sub '${TemplateBaseUrl}/aws/2026-12-18/authsec-aws-discovery-role.yaml'
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/2026-12-21/authsec-aws-discovery-role.yaml'
       Parameters:
         AuthSecPrincipalArn: !Ref AuthSecPrincipalArn
         ExternalId: !Ref DiscoveryExternalId
@@ -385,12 +390,12 @@ Resources:
           ignore_checks:
             - W3005
     Properties:
-      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-18/authsec-agent-event-stream-stackset.yaml'
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream-stackset.yaml'
       Parameters:
         EndpointUrl: !Ref EndpointUrl
         EventSecret: !Ref EventSecret
         ConnectorId: !Ref ConnectorId
-        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-18/authsec-agent-event-stream.yaml'
+        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream.yaml'
         Regions: !Ref MonitoringRegions
         CreateTrail: !If [TrailConsentCond, !GetAtt Discovery.Outputs.CreateTrail, 'false']
         EnableGuardDutyDetector: !If [DetectorConsentCond, !GetAtt Discovery.Outputs.EnableGuardDutyDetector, 'false']
@@ -431,7 +436,7 @@ Outputs:
 
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-18'
+    Value: '2026-12-21'
 
   RootStackId:
     Description: This stack's id, as AuthSec records it.

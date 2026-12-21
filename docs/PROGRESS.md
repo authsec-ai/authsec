@@ -1784,3 +1784,165 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Are the legacy uflow, CIBA and oocmgr endpoints still used by any client other than this UI (SDKs, demos)? If not, delete them rather than fix them.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
+
+## 2026-12-21: tracking templates (Agent H, local, not published)
+
+Brief: wt/BRIEF-tracking-round3.md (Agent H). Prepared only: no AWS call, nothing published. No migration.
+
+### Done
+- Event stream self-traffic filter (AS-334, AS-310's proposal): `authsec-agent-event-stream.yaml` 2026-12-21. The forward-all pair's invokedBy anything-but names events.amazonaws.com too; three ForwardAllCond branches admit invokedBy exactly events.amazonaws.com except sts:AssumeRole whose requestParameters.roleArn is `!GetAtt AuthSecEventInvokeRole.Arn` (exact ARN; never name, path, prefix or tag). AS-270's rule kept (every branch: invokedBy absent, an anything-but naming the API destination service, or exactly events.amazonaws.com).
+- Discovery SSM permission (AS-335, closes AS-324 once published): `SsmParameterInventory` (ssm:DescribeParameters on `*`) in AuthSecCloudDiscoveryAdditionalReads, `permissions.go` surface `ssm-parameters`; `NeverReadSecretValues` unchanged (every GetParameter* denied).
+- Versions 2026-12-21: discovery, event stream member, StackSet launcher (version only), integration parent (Discovery and Monitoring pins; Enforcement and Remediation stay 2026-12-18); `TemplateVersion`, `AgentEventStreamTemplateVersion`, `IntegrationTemplateVersion`; new `SSMParameterInventoryTemplateVersion`; `PermissionsVersion` unchanged.
+
+### Checked
+- `go build ./...`, `go vet ./internal/awsdiscovery/`, `go test ./internal/awsdiscovery/` (pass; extended `event_stream_pattern_test.go`), `go test ./services/` (only the 7 cgo/sqlite stub failures of this machine).
+- cfn-lint: not available on this machine (no cfn-lint, no AUTHSEC_CFN_LINT).
+
+### Next
+- Integrator: publish the four objects in order (AS-336) before deploying, then `scripts/check-published-templates.sh`.
+- Decisions: move `services.EventStreamLoopFixVersion` to 2026-12-21 so Complete setup offers the update to 2026-12-17/18 stream stacks; AS-313 (2026-12-18 stacks lose S06 explanation after the bump).
+## 2026-12-21: tracking training export (tracking_features/1, Agent G, local)
+
+Brief: BRIEF-tracking-round3 (Agent G); decisions Q3 and Q10 of 2026-12-21. Read only: nothing live reads or writes anything new; no migration.
+
+### Done
+- Manifest `tracking_features/1` (AS-331, AS-332): 44 features in `services/agent_tracking_export.go` (`TrackingFeatureNames`), documented with type, source and null rule in `docs/tracking-features-v1.md`; checksum (SHA-256 of the names joined with `
+`) `91637159fd86aacab3050754105ee65659706ac50ad6a46ba74839fc1b43baf5`.
+- No leakage: features are a pure function of `trackingFeatureInput`, which has no field for the disposition, severity, reasons, impact, suspicion, evidence quality, revision, would_be, retrospective, privilege class, effective access, attachments, ongoing exposure, mapping, scoring or any alert outcome. Sensitivity counts only as valid at the event; the AI label is null on historical rows; potential exposure comes from the request alone.
+- Export route `GET /api/iga/v1/agent-runtime/tracking/export?from=&to=` (`discovery:admin`, UTC, at most 31 days): NDJSON streamed 500 events per read-only workspace transaction; ids only as 12 hex of SHA-256; stored disposition as `baseline` outside `x`; labels at export time from resolved alerts citing the event (never stored, never on TEST rows).
+- `labs/tracking-export/scenarios.yaml` (template, two synthetic refs) and `README.md` (export, checksum validation, scenario join).
+- One test file, `services/agent_tracking_export_test.go`: names, order, checksum, the doc's table, the input's fields, and that changing every decision output, later fact and identifier leaves `x` unchanged; a row carries no raw id, ARN, account, key or name; TEST rows and non-analyst outcomes never label.
+
+### Checked
+- `go build ./...`; `go vet` services, controllers/platform; tests of services (Tracking, Evidence), routes, controllers/platform.
+- Ratchet 72/72, quarantine 0; migration and IGA isolation checks (no migration, so no parity run).
+- Scratch DB `trkg_demo` (dropped): workspace A with S01, S02 (two revisions: the newest, `unmapped`, exported), S03, S07 and a TEST GuardDuty sample; an alert citing S03 resolved true_positive -> `suspicious`; S01's alert resolved duplicate -> no label; a forced true_positive alert on the TEST row -> no label; nulls where the evidence is absent (GuardDuty, workspace B). Workspace B (same event id as A's S03) exported only its own row; an unknown workspace exported the meta line only; 40 days, a non-UTC bound and a missing `to` -> 400.
+
+### Next
+- Aman: provide `aws_event/1` so the two manifests can be mapped (AS-333).
+- Aditya: whether event refs should be salted per workspace (today the same CloudTrail event id gives the same ref in any workspace, as the brief specifies).
+
+## 2026-12-21: tracking policy v2 (tracking/2, Agent D, local)
+
+Brief: wt/BRIEF-tracking-round2.md (Agent D), decisions wt/DECISIONS-tracking-aditya-2026-12-21.md Q1-Q5, Q7 and S04's mapping. Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes. No migration.
+
+### Done
+- Q1 S07 by effective privilege change (AS-319): `services/agent_tracking_policy2.go` (`trackingPrivilegeOf`, `trackingPrivilegeEnrich`, `judge`); parser facts of the document's class only (`agentruntime.PolicyAdminClass`).
+- Q2 history (AS-320): `context.retrospective`, `would_have_alerted=true` filter on the tracking list and the replay, `ongoing_exposure_candidate`.
+- Q3 scoring metadata, Q5 mapping states, Q7 windows, S04 on `link_strength == "strong"` (AS-321); policy version `tracking/2`, older rows read as written.
+- Q4 retention follows the evidence (AS-322); the case timeline says when complete replay is no longer available.
+
+### Checked
+- `go build ./...`, `go vet` (services, agentruntime, controllers/platform, cmd, routes), unit tests of those packages.
+- Integration on scratch Postgres: TestAgentEvidence*, TestC4ARTEX/NormalDay/GuardDutyThroughStream pass (none skipped).
+- Ratchet 72/72, migration hygiene, IGA isolation. No migration, so no parity run.
+- Scratch scenarios (deleted): S01, S02, S03, S07 attach / inline over restrictive / version default / version not default / SetDefault known (earlier decision) / SetDefault unknown / denied / conditional, S11 history with retrospective critical and ongoing exposure, S14 scoring metadata, a partially mapped event, S04 matrix, S13, Q4 purge.
+
+### Next
+- F's link grading (`strong`) to make S04 reachable; E's temporal classification feeds `sensitivity.verified` unchanged.
+- Aditya: severities of potential exposures; whether `would_have_alerted` should also cover live findings of unmapped history.
+## 2026-12-21: tracking broker trust and link grading (Agent F, local)
+
+Brief: BRIEF-tracking-round2 (Agent F), decisions Q6, Q7, Q8 of 2026-12-21. Shadow only: no alert, case, severity or notification changes; existing bindings keep their activation and behaviour.
+
+### Done
+- Broker trust (AS-327): migration 500, `internal/awsdiscovery/broker_trust.go` (ClassifyBrokerTrust), `services/iga_gov_r3_broker_trust.go`, `BindBrokerRole` `dedicated`, `RuntimeBrokerDeps.TrustDocument`/`Principal`.
+- Revalidation and drift (AS-328): `RunBrokerTrustWorker`, kill switch `AUTHSEC_DISABLE_BROKER_TRUST_CHECK`, events `broker_role.trust_checked` / `broker_role.trust_drift`.
+- Link grading (AS-329): strong/supporting/weak/insufficient, distinct ids, `trackingRunLinkOf` for Agent D.
+- Link windows (AS-330): `link-windows/1`.
+
+### Checked
+- `go build`, `go vet` (services, awsdiscovery, controllers/platform, models, cmd); tests of awsdiscovery, models, routes, controllers/platform; services (only the cgo/sqlite stubs fail, as on the base).
+- Integration on a scratch DB: TestP3R3RuntimeControlsWorkspaceIsolation, TestP3R2R3RoutesAudited, TestP3EventsRedactedBeforeInsert, TestC7SourceIdentityStopNeedsTheAgentsSession; tests/igagovschema, tests/igaisolation.
+- Ratchet 72/72, quarantine 0; migration and IGA isolation checks; bootstrap parity (BASE_REF=49e49127).
+- Scratch DB with fake AWS: dedicated binds refused for account root, no SetSourceIdentity, no ExternalId, unreadable; an exclusive dedicated binding + verified session = supporting (`execution_not_established`), shared = supporting (`trust_not_exclusive`, `binding_not_dedicated`), legacy flagged; S05 same role = weak, no run_ref; lookalike/chained/no created_at as before; workspace B sees nothing; drift detected with an event; no ExternalId, ARN or error text in trust_detail or events.
+
+### Next
+- Aditya: whether drift on a dedicated binding should stop brokering (today flag only); what a trusted execution id would be (strong needs it).
+
+## 2026-12-21: tracking replay and run link (Agent C, local)
+
+Brief: BRIEF-tracking-parallel §5 (S04/S05 link source, S11/S16 replay, one case timeline, S15). Read only; nothing changes an alert, a case, a decision or a notification.
+
+### Done
+- Run link (AS-315): `services/agent_tracking_link.go`; the R3 broker session is the only source AuthSec sets. Evidence records keep `source_identity`. `/tracking/events` items gain `run_ref`, `link_strength`, `run_link`, and a brokered `scope`.
+- Replay (AS-316): `GET /api/iga/v1/agent-runtime/tracking/replay` (`services/agent_tracking_replay.go`), reading A's decisions through its own gate.
+- Case timeline (AS-317): `access`, `tracking`, `decisions` per record; notes, handoffs, configured reach reference and coverage beside them (`services/agent_case_tracking.go`).
+- Coverage gaps per region over the window (AS-318).
+
+### Checked
+- `go build`, `go vet` (services, controllers/platform, agentruntime, routes), tests of agentruntime, routes, controllers/platform; services tests (only the cgo/sqlite stubs fail, as on the base).
+- Tenant ratchet 72/72, quarantine 0; migration and IGA isolation checks.
+- Scratch database (synthetic): S04 link verified + out_of_scope for the denied payroll read; S05 two runs on one role a minute apart get separate run_refs, an ordinary session on the same role gets none; lookalike session none; S11 event order vs receipt order, late poll event, historical backfill; S15 eu-west-1 read_failed + stream_never_seen while us-east-1 receives (partial); S16 closed case replayed twice: same digest and verdict, table fingerprints unchanged; S13 the other workspace gets 404 and no links; persisted-decision path with a mock 475 table (two revisions explained).
+
+### Next
+- A maps S04 from `run_ref` + `scope.value = out_of_scope`; Aditya to confirm the 10-minute chained-session window and whether R3-brokered calls are the S04 run definition.
+
+## 2026-12-21: AWS action tracking, first handoff (tracking/1, local)
+
+Brief: Ritam-IGA-Tracking-and-Alerts §1 (S01, S02, S03, S10). Nothing changes an alert, a case or a notification.
+
+### Done
+- Target recovery for refused and successful SSM parameter and Secrets Manager secret reads (`internal/agentruntime/target.go`, AS-303), on every path (stream, poll, backfill all use `ParseCloudTrailRecord`).
+- Evidence keeps every delivery path once (migration 470, AS-304).
+- Evidence filters by outcome and operation; `GET /api/iga/v1/agent-runtime/tracking/events` with a shadow candidate (AS-305).
+
+### Checked
+- `go build`, `go vet`, unit tests of agentruntime, awsdiscovery, routes, controllers, services (matching).
+- Tenant ratchet 72/72, migration hygiene, IGA isolation, bootstrap parity (base ea25cc02).
+- Scratch database: S01 timeline, S02 timeline with target unknown, S03 queue medium, S10 one row with paths [aws_stream, cloudtrail_poll], a second workspace sees nothing.
+
+### Next
+- AS-306 (SSM parameters not inventoried) needs a decision.
+- §2: candidate decisions computed in the alert sink before the baseline learns, persisted with policy version.
+
+## 2026-12-21: tracking decisions (tracking/1, persisted shadow, local)
+
+Brief: wt/BRIEF-tracking-parallel.md §3 (Agent A). Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes; nothing live reads the table.
+
+### Done
+- Migration 475 `agent_tracking_decision` + bootstrap mirror, RLS, purge rule and statement, 180-day retention worker (kill switch `AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION`) (AS-307).
+- `services/agent_tracking_decisions.go`: capture in the alert sink (baseline state before evaluation, findings, quiet, suppression, alert ids), decisions written after the identity transaction commits in their own workspace transaction; orphan events and GuardDuty findings decided too; one decision per event, revisions only on a changed interpretation (AS-307).
+- Policy tracking/1 precedence 2-7 in one pure function `trackingDecide` (AS-308); S14 recorded as `scorer_unavailable` (AS-309).
+- The tracking read returns the persisted decision with `revision`, `decided_at`, the three levels and `observed` (additive).
+
+### Checked
+- `go build ./...`, `go vet` (services, monitoring, cmd), unit tests of services (the sqlite/cgo resource-server tests fail the same at the base), monitoring, controllers/platform, routes, agentruntime.
+- Integration on scratch Postgres: alert, rule, noise, detection, evidence, purge, provenance, GuardDuty and health suites pass; TestAgentLiveDiscovery and TestAgentRuntimePossibleAIWorkloadFromConfigHints fail identically on the base commit. RLS flows pass with the new table.
+- Ratchet 72/72, migration hygiene, IGA isolation, bootstrap parity (base af081cd3).
+- Scratch scenarios: S01, S02, S03, S07 (also on a familiar role), S08, S09, S10, S13, S14, historical, orphan; hook wiring for S06 and S12 with stand-in hooks; revision 2 kept beside revision 1; a panicking hook contained.
+- Lock: the added in-transaction work is in memory, about 1-3 ms per 1,000 events; the separate decision write takes about 0.5 s per 1,000 events (one statement per 200 rows), outside the identity lock.
+
+### Next
+- The noise work's `TrackingExplains` / `TrackingIntegrity` (S06, S12) and a trusted run link (S04).
+## 2026-12-21: tracking noise (self traffic, S06, S12; local, shadow only)
+
+Brief: wt/BRIEF-tracking-parallel.md §4 (agent B). Nothing changes a detection, an alert, a case or a delivery.
+
+### Done
+- `GET /api/iga/v1/agent-runtime/tracking/self-traffic` (`services.SelfTrafficReport`, AS-310): AuthSec's own traffic by exact ARN, the proposed narrow stream filter and its denominator. Template change proposed, not applied.
+- `TrackingExplains` (S06, AS-311): exact template documents resolved per stack (`internal/awsdiscovery/managed_policy_shape.go`), request details on `Event.Shadow` (never stored).
+- `TrackingIntegrity` (S12, AS-312) and migration 480 `aws_managed_resource.stack_deleted_at` (one line in the alert sink records it before the batch is judged).
+
+### Checked
+- build, vet, unit tests of agentruntime, awsdiscovery, routes, controllers; integration tests on the scratch DB; ratchet 72; migration and isolation checks; bootstrap parity.
+- Scratch program on real code: S06 a-i and S07, S12 a-m, self traffic on 1,108 synthetic events, S13.
+
+### Next
+- AS-311 and AS-313 need decisions; AS-314 needs the decision writer's revisions.
+
+## 2026-12-21: tracking SSM inventory and temporal classification (Agent E, local)
+
+Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIONS-tracking-aditya-2026-12-21.md. Shadow for tracking; the inventory is a new bonus scan surface.
+
+### Done
+- SSM parameter inventory (AS-306, AS-323): the permission scan's parameter pass, metadata and tags only, rows `ssm_parameter` joined by the tracking read through the redacted target ARN; migration 496 (`inventory_region`, `inventory_modified_at`, `inventory_attrs`).
+- Discovery permission (AS-324): not named in the template; proposal only, no template edited or published.
+- Temporal classification (AS-325): migration 495 and trigger; `trackingSensitivityOf` with `observed_at`, `valid_at_event`, `current`; one class reader `trackingClassesOf` (tracking list and replay).
+
+### Checked
+- See the commit's report: build, vet, existing tests, ratchet, migration and isolation checks, bootstrap parity (base 49e49127), scratch scenario on Postgres 55250 (`trke_a`, dropped).
+
+### Next
+- AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
+- AS-326: the decisions' class read must call `trackingClassesOf`.

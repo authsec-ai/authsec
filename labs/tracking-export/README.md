@@ -1,0 +1,95 @@
+# Tracking training export
+
+How to take AuthSec's tracking export (`tracking_features/1`), join it to a lab
+run's scenarios, and check that it is the manifest you expect. The manifest is
+`docs/tracking-features-v1.md`.
+
+## 1. Export
+
+`GET /api/iga/v1/agent-runtime/tracking/export?from=<RFC 3339 UTC>&to=<RFC 3339 UTC>`
+
+- Permission `discovery:admin`; the workspace is the one in your token.
+- `from` and `to` are required, in UTC (`Z`), `from` before `to`, at most 31
+  days apart; anything else is 400 `invalid_parameter`. Without the decisions
+  table (migration 475) the answer is 503 `decisions_unavailable`.
+- The answer is NDJSON (`application/x-ndjson`), streamed. Line 1 is
+  `{"meta": {...}}`; every other line is one event; a stream that failed part
+  way ends with `{"error":{"code":"export_incomplete","rows":N}}`.
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "$AUTHSEC/api/iga/v1/agent-runtime/tracking/export?from=2026-12-01T00:00:00Z&to=2026-12-22T00:00:00Z" \
+  -o export.ndjson
+tail -n 1 export.ndjson | grep -q '"export_incomplete"' && echo "INCOMPLETE: export again"
+```
+
+Rows carry no raw identifiers: `ws`, `ident` and `event_ref` are the first 12
+hex digits of a SHA-256: `ws` of the workspace id; `ident` and `event_ref` of
+`<workspace id>:<identity id>` and `<workspace id>:<CloudTrail event id>`. `baseline` is AuthSec's stored shadow disposition, for comparison only: it
+is not a feature and must not be used as one. `label` comes from analysts'
+alert outcomes at export time (`true_positive` -> `suspicious`, `benign` ->
+`notable`, `false_positive` -> `routine`, the highest when several); it is
+`""` when no analyst outcome exists, and always `""` on TEST rows.
+
+## 2. Validate the manifest
+
+The checksum is the SHA-256 of the ordered feature names joined with `\n`
+(no trailing newline). Check the meta line against itself and against the
+version you trained on:
+
+```sh
+head -n 1 export.ndjson | jq -j '.meta.names | join("\n")' | sha256sum
+head -n 1 export.ndjson | jq -r '.meta.checksum, .meta.features_version'
+```
+
+The two hashes must be equal, and both must equal
+`91637159fd86aacab3050754105ee65659706ac50ad6a46ba74839fc1b43baf5` for
+`tracking_features/1`. Every row's `x` has exactly `len(meta.names)` entries,
+in that order; `null` means "not established" (see the manifest), not zero.
+
+```python
+import hashlib, json
+lines = open("export.ndjson").read().splitlines()
+meta = json.loads(lines[0])["meta"]
+assert hashlib.sha256("\n".join(meta["names"]).encode()).hexdigest() == meta["checksum"]
+assert meta["features_version"] == "tracking_features/1"
+rows = [json.loads(l) for l in lines[1:] if not l.startswith('{"error"')]
+assert all(len(r["x"]) == len(meta["names"]) for r in rows)
+```
+
+## 3. Join a lab run's scenarios
+
+`scenarios.yaml` (in this folder) is a TEMPLATE: copy it per lab run and fill
+`event_refs` with the refs of the run's events. Compute a ref from a
+CloudTrail eventID exactly as the export does (scoped by the workspace id):
+
+```sh
+printf '%s:%s' "$WORKSPACE_ID" "$EVENT_ID" | sha256sum | cut -c1-12
+```
+
+Then join on `event_ref`:
+
+```python
+import yaml
+scen = yaml.safe_load(open("scenarios-run-1.yaml"))
+assert scen["features_checksum"] == meta["checksum"]
+by_ref = {r["event_ref"]: r for r in rows}
+for s in scen["scenarios"]:
+    for ref in s["event_refs"]:
+        r = by_ref.get(ref)
+        print(s["scenario"], ref, "missing" if r is None else (r["baseline"], r["label"]))
+```
+
+Keep the scenario file out of the export and out of AuthSec: it is the lab's
+own record. Never write raw event ids, ARNs, account ids or names into it.
+
+## Notes
+
+- `sampling` is `all`: every decided event of the window is exported.
+- TEST rows (GuardDuty samples) are exported with `test: true` and never
+  labelled; drop them from training.
+- `historical: true` rows are activity from before monitoring started; their
+  AI label feature is `null` (it was decided after the event).
+- `event_ref` and `ident` are scoped by the workspace id (SHA-256 of
+  `<workspace id>:<id>`): the same CloudTrail event in two workspaces gets two
+  different refs, so exports of different workspaces cannot be joined.

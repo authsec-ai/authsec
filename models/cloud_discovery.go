@@ -381,6 +381,11 @@ const (
 	// of the workspace's crown-jewel tag (C3). Bonus evidence: it gates no
 	// reconciliation, and only a complete read clears a tag's classification.
 	SurfaceResourceTags = "resource_tags"
+	// SurfaceSSMParameters is the per-region ssm:DescribeParameters listing
+	// of the SSM parameter inventory (AS-306; metadata and tags, never a
+	// value). Bonus evidence: it gates no reconciliation of other rows, and a
+	// region it could not list keeps its parameters.
+	SurfaceSSMParameters = "ssm_parameters"
 	// SurfaceOrganizations is AWS Organizations and SCPs, which AuthSec does
 	// not collect. Always reported unsupported (§1.2, §1.4, T3.8), so coverage
 	// can say what that prevents instead of staying silent about it.

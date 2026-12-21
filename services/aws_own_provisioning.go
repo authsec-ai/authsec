@@ -74,6 +74,13 @@ type awsManagedResource struct {
 	TemplateVersion string          `gorm:"column:template_version"`
 	Expected        json.RawMessage `gorm:"column:expected"`
 
+	// StackDeletedAt: when a DeleteStack of this row's stack was seen
+	// (480; nil before it or when none). Tracking shadow only (S12): no live
+	// decision reads it.
+	StackDeletedAt *time.Time `gorm:"column:stack_deleted_at"`
+	// Source: how the row was recorded (a stack read or a registration).
+	Source string `gorm:"column:source"`
+
 	exp    awsdiscovery.ManagedExpected
 	parsed bool
 }

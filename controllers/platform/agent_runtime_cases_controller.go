@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,7 +23,7 @@ import (
 //	GET  /cases                     governance:read or discovery:read
 //	     ?state=&severity=&assignee=<uuid>|none&agent=<identity or workload id>&cursor=&limit=
 //	GET  /cases/:id                 governance:read or discovery:read
-//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5)
+//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5; tracking block, AS-317)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
@@ -281,7 +282,18 @@ func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope}})
+	// Tracking (additive): each record's tracked view and access kind, the
+	// case's notes, handoffs and window coverage. Read only; a failure
+	// leaves the timeline as it was.
+	tracked, block, terr := ctl.svc().TimelineTracking(c.Request.Context(), ws, id, rows, scope)
+	if terr != nil {
+		log.Printf("[tracking] workspace %s: case %s timeline tracking: %v", ws, id, terr)
+		reason := "tracking_unavailable"
+		c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope},
+			"tracking": gin.H{"available": false, "reason": reason}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": tracked, "meta": gin.H{"next_cursor": next, "scope": scope}, "tracking": block})
 }
 
 // CaseReach handles GET /cases/:id/reach (C5): what the case's identities

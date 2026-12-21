@@ -240,6 +240,15 @@ func AdditionalPermissions() []Permission {
 			Redundant: true,
 		},
 		{
+			Surface: "ssm-parameters",
+			Actions: []string{"ssm:DescribeParameters"},
+			Why: "Lists the SSM parameters of each selected region (template " +
+				"2026-12-21): name, type, tier, data type and last change. " +
+				"Metadata only: reading any parameter value stays explicitly " +
+				"denied (secret-values below). SecurityAudit may already grant it.",
+			Redundant: true,
+		},
+		{
 			Surface: "exposures",
 			Actions: append(CognitoReadActions(), S3PublicReadActions()...),
 			Why: "Finds open doors before any attack (template 2026-11-27): Cognito " +

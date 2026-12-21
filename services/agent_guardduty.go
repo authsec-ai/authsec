@@ -266,7 +266,11 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 		if f.UpdatedAt.After(newest) {
 			newest = f.UpdatedAt
 		}
+		// Shadow tracking decision (agent_tracking_decisions.go): set only
+		// when this update is stored, written after the commit.
+		var trk *trackingBatch
 		err = tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+			trk = nil
 			if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, "agent_alert:"+ws.String()+":"+subj.IdentityID.String()).Error; err != nil {
 				return err
 			}
@@ -310,6 +314,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 				return fmt.Errorf("guardduty finding upsert returned %d rows", len(rowIDs))
 			}
 			rowID := rowIDs[0]
+			trk = trackingGuardDuty(subj, e, f, rowID, settings)
 			if err := touchSourceHeartbeat(tx, ws, agentruntime.Delivery{Kind: agentruntime.DeliveryOther,
 				Ref: GuardDutyHeartbeatRef(connectorID)}, conn, &f.UpdatedAt, now); err != nil {
 				return err
@@ -347,10 +352,15 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			if err != nil {
 				return err
 			}
+			trk.suppressed(e.EventID, detect.RGuardDuty, hit.sup)
+			trk.alerted(e.EventID, detect.RGuardDuty, alertID)
 			return tx.Exec(`UPDATE agent_guardduty_finding SET alert_id = ? WHERE workspace_id = ? AND id = ?`, alertID, ws, rowID).Error
 		})
 		if err != nil && first == nil {
 			first = fmt.Errorf("guardduty finding %s: %w", f.ID, err)
+		}
+		if err == nil && trk != nil {
+			writeTrackingDecisions(ctx, db, ws, connectorID, nil, trk, now)
 		}
 	}
 	return first

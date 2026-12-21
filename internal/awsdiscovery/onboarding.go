@@ -118,7 +118,20 @@ var CloudFormationTemplate string
 // EnableGuardDutyDetector, which the integration stack hands to its
 // monitoring child. Role permissions are unchanged, so PermissionsVersion
 // does not move.
-const TemplateVersion = "2026-12-18"
+//
+// Bumped again (2026-12-21, AS-335, SSMParameterInventoryTemplateVersion):
+// SsmParameterInventory names ssm:DescribeParameters for the SSM parameter
+// inventory (ssm_parameters.go), which had relied on SecurityAudit granting
+// it. NeverReadSecretValues still denies every GetParameter* call.
+// SecurityAudit is expected to grant it (unverified against a live policy),
+// so PermissionsVersion does not move: an older stack is not reported
+// outdated, and a refusal on one stays the ssm_parameters surface's denied
+// coverage state, with the update as its remedy.
+const TemplateVersion = "2026-12-21"
+
+// SSMParameterInventoryTemplateVersion is the oldest template version that
+// names ssm:DescribeParameters explicitly (SsmParameterInventory).
+const SSMParameterInventoryTemplateVersion = "2026-12-21"
 
 // MonitoringReadsTemplateVersion is the oldest template version that names
 // the monitoring readiness reads explicitly (MonitoringReadinessActions).

@@ -19380,3 +19380,178 @@ END $$;
 
 -- agent_guardduty_finding.sample (456)
 ALTER TABLE public.agent_guardduty_finding ADD COLUMN IF NOT EXISTS sample boolean NOT NULL DEFAULT false;
+
+-- agent_evidence_event.delivery_paths (470)
+ALTER TABLE public.agent_evidence_event
+    ADD COLUMN IF NOT EXISTS delivery_paths text[] NOT NULL DEFAULT '{}'::text[];
+
+CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_not_success
+    ON public.agent_evidence_event (workspace_id, outcome, event_time DESC, id DESC)
+    WHERE outcome <> 'success';
+
+-- agent_tracking_decision (475): shadow tracking decisions
+CREATE TABLE IF NOT EXISTS public.agent_tracking_decision (
+    id               uuid        NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id     uuid        NOT NULL,
+    provider         text        NOT NULL,
+    event_id         text        NOT NULL,
+    evidence_id      uuid,
+    connector_id     uuid,
+    identity_id      uuid,
+    event_time       timestamptz NOT NULL,
+    decided_at       timestamptz NOT NULL DEFAULT now(),
+    policy_version   text        NOT NULL,
+    revision         integer     NOT NULL DEFAULT 1,
+    mode             text        NOT NULL DEFAULT 'shadow',
+    disposition      text        NOT NULL,
+    severity         text,
+    impact           text        NOT NULL DEFAULT 'unknown',
+    suspicion        text        NOT NULL DEFAULT 'unknown',
+    evidence_quality text        NOT NULL DEFAULT 'unknown',
+    reasons          text[]      NOT NULL DEFAULT '{}'::text[],
+    evidence_refs    text[]      NOT NULL DEFAULT '{}'::text[],
+    observed         jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    context          jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    historical       boolean     NOT NULL DEFAULT false,
+    test             boolean     NOT NULL DEFAULT false,
+    CONSTRAINT agent_tracking_decision_pkey PRIMARY KEY (id),
+    CONSTRAINT agent_tracking_decision_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_tracking_decision_workspace_id_key UNIQUE (workspace_id, id),
+    CONSTRAINT agent_tracking_decision_revision_key
+        UNIQUE (workspace_id, provider, event_id, policy_version, revision),
+    CONSTRAINT agent_tracking_decision_provider_chk CHECK (provider IN ('aws', 'azure', 'k8s', 'gateway')),
+    CONSTRAINT agent_tracking_decision_event_chk CHECK (length(event_id) BETWEEN 1 AND 256),
+    CONSTRAINT agent_tracking_decision_policy_chk CHECK (length(policy_version) BETWEEN 1 AND 64),
+    CONSTRAINT agent_tracking_decision_revision_chk CHECK (revision >= 1),
+    CONSTRAINT agent_tracking_decision_mode_chk CHECK (mode IN ('shadow')),
+    CONSTRAINT agent_tracking_decision_disposition_chk CHECK (disposition IN
+        ('timeline', 'queue', 'urgent', 'immediate', 'unmapped', 'test', 'quiet_explained')),
+    CONSTRAINT agent_tracking_decision_severity_chk CHECK (severity IS NULL OR severity IN ('low', 'medium', 'high', 'critical')),
+    CONSTRAINT agent_tracking_decision_levels_chk CHECK (
+        impact IN ('none', 'low', 'medium', 'high', 'unknown')
+        AND suspicion IN ('none', 'low', 'medium', 'high', 'unknown')
+        AND evidence_quality IN ('none', 'low', 'medium', 'high', 'unknown')),
+    CONSTRAINT agent_tracking_decision_json_chk CHECK (jsonb_typeof(observed) = 'object' AND jsonb_typeof(context) = 'object'
+        AND pg_column_size(observed) <= 16384 AND pg_column_size(context) <= 16384),
+    CONSTRAINT agent_tracking_decision_arrays_chk CHECK (cardinality(reasons) <= 32 AND cardinality(evidence_refs) <= 64)
+);
+-- The tracking read: an event's decisions, newest revision first.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_decision_event
+    ON public.agent_tracking_decision (workspace_id, provider, event_id, revision DESC);
+-- Timeline and replay reads by event time.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_decision_time
+    ON public.agent_tracking_decision (workspace_id, event_time DESC, id DESC);
+-- The purge of a removed integration, and retention by decision time.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_decision_connector
+    ON public.agent_tracking_decision (workspace_id, connector_id);
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_decision_retention
+    ON public.agent_tracking_decision (workspace_id, decided_at);
+
+COMMENT ON TABLE public.agent_tracking_decision IS
+    'Shadow tracking decisions (tracking/1): one row per event, policy version and revision; observed = the live decision at that moment. Read by nothing live.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_tracking_decision');
+    END IF;
+END $$;
+-- aws_managed_resource.stack_deleted_at (480)
+ALTER TABLE public.aws_managed_resource ADD COLUMN IF NOT EXISTS stack_deleted_at timestamptz;
+
+-- ============================================================================
+-- 495: same objects as migrations/master/495_cloud_resource_classification_observed.sql.
+-- ============================================================================
+
+ALTER TABLE public.cloud_resource
+    ADD COLUMN IF NOT EXISTS classification_observed_at timestamptz;
+
+COMMENT ON COLUMN public.cloud_resource.classification_observed_at IS
+    'When AuthSec first observed the current classification (sensitivity, crown_jewel, sensitivity_source); NULL = unknown. Kept by trigger cloud_resource_classification_observed.';
+
+CREATE OR REPLACE FUNCTION public.cloud_resource_classification_observed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.classification_observed_at := coalesce(NEW.classification_observed_at, now());
+    ELSIF NEW.sensitivity IS DISTINCT FROM OLD.sensitivity
+       OR NEW.crown_jewel IS DISTINCT FROM OLD.crown_jewel
+       OR NEW.sensitivity_source IS DISTINCT FROM OLD.sensitivity_source THEN
+        NEW.classification_observed_at := now();
+    ELSIF OLD.classification_observed_at IS NULL THEN
+        NEW.classification_observed_at := now();
+    ELSE
+        NEW.classification_observed_at := OLD.classification_observed_at;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS cloud_resource_classification_observed_ins ON public.cloud_resource;
+CREATE TRIGGER cloud_resource_classification_observed_ins
+    BEFORE INSERT ON public.cloud_resource
+    FOR EACH ROW EXECUTE FUNCTION public.cloud_resource_classification_observed();
+
+DROP TRIGGER IF EXISTS cloud_resource_classification_observed_upd ON public.cloud_resource;
+CREATE TRIGGER cloud_resource_classification_observed_upd
+    BEFORE UPDATE OF sensitivity, crown_jewel, sensitivity_source ON public.cloud_resource
+    FOR EACH ROW EXECUTE FUNCTION public.cloud_resource_classification_observed();
+
+-- ============================================================================
+-- 496: same objects as migrations/master/496_cloud_resource_inventory_metadata.sql.
+-- ============================================================================
+
+ALTER TABLE public.cloud_resource
+    ADD COLUMN IF NOT EXISTS inventory_region      text        NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS inventory_modified_at timestamptz,
+    ADD COLUMN IF NOT EXISTS inventory_attrs       jsonb       NOT NULL DEFAULT '{}'::jsonb;
+
+DO $$
+BEGIN
+    ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_inventory_attrs_chk;
+    ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_inventory_attrs_chk
+        CHECK (jsonb_typeof(inventory_attrs) = 'object' AND pg_column_size(inventory_attrs) <= 16384);
+    ALTER TABLE public.cloud_resource DROP CONSTRAINT IF EXISTS cloud_resource_inventory_region_chk;
+    ALTER TABLE public.cloud_resource ADD CONSTRAINT cloud_resource_inventory_region_chk
+        CHECK (length(inventory_region) <= 64);
+END $$;
+
+-- The inventory's per-region keep and reconcile: this connector's rows of a
+-- kind in a region.
+CREATE INDEX IF NOT EXISTS idx_cloud_resource_connector_kind_region
+    ON public.cloud_resource (workspace_id, connector_id, kind, inventory_region)
+    WHERE inventory_region <> '';
+
+-- iga_gov_runtime_broker_role trust verification (500)
+ALTER TABLE public.iga_gov_runtime_broker_role
+    ADD COLUMN IF NOT EXISTS binding_kind         text        NOT NULL DEFAULT 'legacy',
+    ADD COLUMN IF NOT EXISTS trust_state          text        NOT NULL DEFAULT 'unverified',
+    ADD COLUMN IF NOT EXISTS trust_checked_at     timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_hash           text,
+    ADD COLUMN IF NOT EXISTS trust_detail         jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS trust_exclusive_from timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_exclusive_to   timestamptz,
+    ADD COLUMN IF NOT EXISTS trust_drift_at       timestamptz;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iga_gov_rtbr_trust_chk'
+                   AND conrelid = 'public.iga_gov_runtime_broker_role'::regclass) THEN
+        ALTER TABLE public.iga_gov_runtime_broker_role ADD CONSTRAINT iga_gov_rtbr_trust_chk CHECK (
+            binding_kind IN ('legacy', 'shared', 'dedicated')
+            AND trust_state IN ('exclusive', 'non_exclusive', 'requirements_unmet', 'unverified')
+            AND (trust_hash IS NULL OR trust_hash ~ '^sha256:[0-9a-f]{64}$')
+            AND jsonb_typeof(trust_detail) = 'object' AND pg_column_size(trust_detail) <= 4096
+            AND (trust_exclusive_from IS NULL) = (trust_exclusive_to IS NULL)
+            AND (trust_exclusive_from IS NULL OR trust_exclusive_from <= trust_exclusive_to));
+    END IF;
+END $$;
+
+-- The revalidation worker: active roles by when they were last checked.
+CREATE INDEX IF NOT EXISTS idx_iga_gov_runtime_broker_role_trust_due
+    ON public.iga_gov_runtime_broker_role (workspace_id, trust_checked_at NULLS FIRST) WHERE state = 'active';
+
+COMMENT ON COLUMN public.iga_gov_runtime_broker_role.trust_state IS
+    'Trust policy classification (broker-trust/1): exclusive, non_exclusive, requirements_unmet, unverified. Never the document.';

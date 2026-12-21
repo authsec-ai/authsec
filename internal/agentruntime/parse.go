@@ -176,6 +176,7 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		}
 	}
 	serviceFacts(&e, r.RequestParameters, r.ResponseElements)
+	setShadowFacts(&e, r.RequestParameters)
 	if e.EventSource == "cognito-idp.amazonaws.com" && e.RequestFacts[FactUserPoolID] == "" {
 		// SignUp and InitiateAuth name the app client, not the pool: the pool
 		// is read from the record's user pool resource, else from
@@ -192,6 +193,9 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		}
 		setFact(&e, FactUserPoolID, pool)
 	}
+	// The operation's one target, before redaction (target.go). The error
+	// message is read here only; it is never kept.
+	resolveTarget(&e, r.ErrorMessage)
 	// Caller-chosen free text is redacted at the parser, so no sink sees it
 	// (SPEC-authsec-iga-backend §5.1.2; the evidence record redacts again).
 	// Every request fact and resource ARN gets the record's redaction too
@@ -203,6 +207,9 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 	}
 	for i, res := range e.Resources {
 		e.Resources[i] = RedactResource(res)
+	}
+	if e.Target != "" {
+		e.Target = RedactResource(e.Target)
 	}
 	if e.PrincipalAccountID == "" && e.PrincipalType != "AWSService" {
 		e.PrincipalAccountID = AccountOfARN(e.PrincipalARN)

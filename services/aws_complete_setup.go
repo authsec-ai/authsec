@@ -34,7 +34,7 @@ import (
    - GuardDuty forwarding off but a detector exists: an update of the existing
      event stream stack (ForwardGuardDutyFindings=true, EventSecret kept);
    - no detector (with consent): the detector-only stack;
-   - an event stream stack on a template before 2026-12-17 (EventBridge's own
+   - an event stream stack on a template before 2026-12-21 (EventBridge's own
      secret reads looped back into the stream): an update to the current one;
    - enforcement or remediation missing: the existing flows.
 
@@ -84,9 +84,11 @@ const (
 )
 
 // EventStreamLoopFixVersion is the first event stream template that leaves
-// out EventBridge's own reads of the connection secret (AS-270): a stack
-// before it feeds every delivery back into the stream.
-const EventStreamLoopFixVersion = "2026-12-17"
+// out all of EventBridge's own delivery activity: its reads of the connection
+// secret (2026-12-17, AS-270) and its AssumeRole of the stack's own invoke
+// role, matched by exact ARN (2026-12-21, AS-334). A stack before it feeds
+// every delivery back into the stream, so Complete setup offers the update.
+const EventStreamLoopFixVersion = "2026-12-21"
 
 // CompleteSetupConsent is what the person agreed to (chargeable stacks).
 type CompleteSetupConsent struct {

@@ -408,7 +408,7 @@ func (ctl *IGAGovPolicyController) ListBrokerRoles(c *gin.Context) {
 func (ctl *IGAGovPolicyController) BindBrokerRole(c *gin.Context) {
 	ctl.govMutation(c, http.StatusCreated, func(ws, actor uuid.UUID) (any, *audited, error) {
 		var req services.BrokerRoleRequest
-		if err := bindBody(c, &req, "{connector_id, role_arn, max_session_seconds?}"); err != nil {
+		if err := bindBody(c, &req, "{connector_id, role_arn, max_session_seconds?, dedicated?}"); err != nil {
 			return nil, nil, err
 		}
 		r, err := ctl.r3().BindBrokerRole(c.Request.Context(), ws, actor, req)
@@ -416,7 +416,7 @@ func (ctl *IGAGovPolicyController) BindBrokerRole(c *gin.Context) {
 			return nil, nil, err
 		}
 		return r, &audited{"broker_role_bind", "iga_gov_runtime_broker_role", r.ID.String(), nil,
-			gin.H{"role_arn": r.RoleARN, "max_session_seconds": r.MaxSessionSeconds}}, nil
+			gin.H{"role_arn": r.RoleARN, "max_session_seconds": r.MaxSessionSeconds, "binding_kind": r.BindingKind}}, nil
 	})
 }
 
