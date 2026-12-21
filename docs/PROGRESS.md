@@ -1802,3 +1802,23 @@ Brief: Ritam-IGA-Tracking-and-Alerts §1 (S01, S02, S03, S10). Nothing changes a
 ### Next
 - AS-306 (SSM parameters not inventoried) needs a decision.
 - §2: candidate decisions computed in the alert sink before the baseline learns, persisted with policy version.
+
+## 2026-12-21: tracking decisions (tracking/1, persisted shadow, local)
+
+Brief: wt/BRIEF-tracking-parallel.md §3 (Agent A). Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes; nothing live reads the table.
+
+### Done
+- Migration 475 `agent_tracking_decision` + bootstrap mirror, RLS, purge rule and statement, 180-day retention worker (kill switch `AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION`) (AS-307).
+- `services/agent_tracking_decisions.go`: capture in the alert sink (baseline state before evaluation, findings, quiet, suppression, alert ids), decisions written after the identity transaction commits in their own workspace transaction; orphan events and GuardDuty findings decided too; one decision per event, revisions only on a changed interpretation (AS-307).
+- Policy tracking/1 precedence 2-7 in one pure function `trackingDecide` (AS-308); S14 recorded as `scorer_unavailable` (AS-309).
+- The tracking read returns the persisted decision with `revision`, `decided_at`, the three levels and `observed` (additive).
+
+### Checked
+- `go build ./...`, `go vet` (services, monitoring, cmd), unit tests of services (the sqlite/cgo resource-server tests fail the same at the base), monitoring, controllers/platform, routes, agentruntime.
+- Integration on scratch Postgres: alert, rule, noise, detection, evidence, purge, provenance, GuardDuty and health suites pass; TestAgentLiveDiscovery and TestAgentRuntimePossibleAIWorkloadFromConfigHints fail identically on the base commit. RLS flows pass with the new table.
+- Ratchet 72/72, migration hygiene, IGA isolation, bootstrap parity (base af081cd3).
+- Scratch scenarios: S01, S02, S03, S07 (also on a familiar role), S08, S09, S10, S13, S14, historical, orphan; hook wiring for S06 and S12 with stand-in hooks; revision 2 kept beside revision 1; a panicking hook contained.
+- Lock: the added in-transaction work is in memory, about 1-3 ms per 1,000 events; the separate decision write takes about 0.5 s per 1,000 events (one statement per 200 rows), outside the identity lock.
+
+### Next
+- The noise work's `TrackingExplains` / `TrackingIntegrity` (S06, S12) and a trusted run link (S04).
