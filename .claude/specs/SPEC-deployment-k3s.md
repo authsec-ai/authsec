@@ -96,9 +96,10 @@ before every build.
        whole suite against PostgreSQL, the tenant ratchet, the IGA isolation
        check, the integration flows). A ruleset on `authsec-staging` requires
        both, on a branch that is up to date with `authsec-staging`, and forbids
-       force pushes and deletion. Organisation admins can bypass it for an
-       emergency; GitHub records each bypass. **Not yet applied:** today
-       nothing protects `authsec-staging` (the only ruleset covers `main`).
+       force pushes and deletion. Organisation admins can bypass it only by
+       merging a pull request, so nobody pushes to the branch directly; GitHub
+       records each bypass. Applied 2026-12-21 (ruleset "authsec-staging:
+       deploys only tested commits").
      - `authsec-IGA` is private on the GitHub Free plan, which refuses branch
        protection and rulesets. Until the organisation moves to GitHub Team,
        the Jenkins `Verify` stage (`npm run verify`) is the gate: a failure
