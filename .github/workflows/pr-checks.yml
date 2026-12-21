@@ -13,12 +13,17 @@ env:
 jobs:
   # ── Unit tests (always run, no DB required) ─────────────────────────────────
   migration-hygiene:
-    name: Migration hygiene
+    name: Migration and template hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - name: No duplicate or self-transacting migrations
         run: ./scripts/ci-migration-check.sh
+      # A template changed in code must be published before the build that
+      # links customers to it goes out (the enforcement v2 file drifted for a
+      # month). Read-only; it prints the upload command on failure.
+      - name: Published CloudFormation templates match the build
+        run: ./scripts/check-published-templates.sh
 
   unit-tests:
     name: Unit Tests
@@ -58,10 +63,10 @@ jobs:
         run: |
           echo "Unit tests failed or were cancelled — merge blocked"
           exit 1
-      - name: Migration hygiene must pass
+      - name: Migration and template hygiene must pass
         if: needs.migration-hygiene.result != 'success'
         run: |
-          echo "Migration hygiene failed — merge blocked"
+          echo "Migration or template hygiene failed — merge blocked"
           exit 1
       - name: All checks passed
         run: echo "All required checks passed"

@@ -1,7 +1,8 @@
 // AuthSec backend (github.com/authsec-ai/authsec): test, build, push and
 // deploy to authsec-prod-1. This is the only pipeline that builds or deploys
-// the backend; .github/workflows/staging-checks.yml only runs checks (GitHub's
-// runners cannot reach this cluster).
+// the backend. GitHub runs the checks on pull requests (PR Checks, Go CI)
+// and builds nothing: its runners cannot reach this cluster, and a second
+// build would overwrite the image this one verified under the same SHA tag.
 //   1. go vet + unit tests (cgo on), in the Dockerfile's builder stage
 //   2. build and push authsec:<full git sha>
 //   3. back up the prod database (pg_dump on the PostgreSQL volume)
