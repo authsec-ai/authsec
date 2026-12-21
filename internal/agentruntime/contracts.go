@@ -117,6 +117,9 @@ type Event struct {
 	// TargetUnknown with TargetReason). Not part of Resources or
 	// RequestFacts: detections never read it (tracking/1).
 	Target, TargetBasis, TargetReason string
+	// Shadow: request details only the tracking shadow work reads
+	// (shadow_facts.go); never stored, never serialised.
+	Shadow ShadowFacts `json:"-"`
 
 	// Provider is the event id's namespace: "" or ProviderAWS for a
 	// CloudTrail record, ProviderAzure, ProviderK8s (evidence.go).

@@ -19388,3 +19388,6 @@ ALTER TABLE public.agent_evidence_event
 CREATE INDEX IF NOT EXISTS idx_agent_evidence_event_not_success
     ON public.agent_evidence_event (workspace_id, outcome, event_time DESC, id DESC)
     WHERE outcome <> 'success';
+
+-- aws_managed_resource.stack_deleted_at (480)
+ALTER TABLE public.aws_managed_resource ADD COLUMN IF NOT EXISTS stack_deleted_at timestamptz;

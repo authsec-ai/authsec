@@ -683,6 +683,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	// Roles this batch shows AuthSec's own principal assuming are AuthSec's
 	// (a reconnect's earlier role included), before anyone is judged own.
 	env.learnOwnAssumes(events)
+	env.markStacksDeleted(ctx, s.db, workspaceID, connectorID, events) // TENANT-EXEMPT: not a statement here: markStacksDeleted writes in its own workspace transaction (tracking shadow S12, AS-312; a provenance fact, no live decision reads it)
 	// AS-260: an event that would alert on something named like AuthSec's
 	// event-stream setup, with no provenance recorded for it yet, refreshes
 	// the connector's provenance once (throttled, ten seconds) before it is

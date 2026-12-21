@@ -91,6 +91,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/evidence/retention", read, ctl.requireSchema, ctl.GetRetention)
 	// tracking/1: every event with target, sensitivity and a shadow candidate.
 	ar.GET("/tracking/events", read, ctl.requireSchema, ctl.ListTracking)
+	// Tracking shadow: AuthSec's own traffic in the stored evidence (AS-310).
+	ar.GET("/tracking/self-traffic", middlewares.Require("discovery", "read"), ctl.requireSchema, ctl.GetSelfTraffic)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)

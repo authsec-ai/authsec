@@ -131,6 +131,13 @@ type agentDetectEnv struct {
 	// managed: the connector's resources AuthSec's own event-stream stacks
 	// created (aws_managed_resource, AS-260): ownProvisioning's provenance.
 	managed []awsManagedResource
+	// Tracking shadow only (AS-310..312; nothing live reads these): the
+	// batch's connector, whether it was removed in AuthSec and when, and the
+	// customer's trails AuthSec's monitoring reuses (attrs.reused_monitoring).
+	connectorID        uuid.UUID
+	connectorRemoved   bool
+	connectorRevokedAt *time.Time
+	reusedTrails       []string
 }
 
 // authsecAWSPrincipal is AuthSec's AWS principal ARN, its account and its
@@ -332,15 +339,27 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		if connectorID != uuid.Nil {
 			var conns []struct {
-				ScopeID string
-				Attrs   json.RawMessage
+				ScopeID   string
+				Attrs     json.RawMessage
+				Status    string
+				RevokedAt *time.Time
 			}
-			if err := tx.Raw(`SELECT scope_id, attrs FROM cloud_connector WHERE workspace_id = ? AND id = ? AND provider = 'aws'`,
+			if err := tx.Raw(`SELECT scope_id, attrs, status, revoked_at FROM cloud_connector WHERE workspace_id = ? AND id = ? AND provider = 'aws'`,
 				ws, connectorID).Scan(&conns).Error; err != nil {
 				return err
 			}
 			if len(conns) == 1 {
 				env.connectorAccount = conns[0].ScopeID
+				// Tracking shadow (S12): an integration removed in AuthSec
+				// expects its stacks to be deleted.
+				env.connectorID = connectorID
+				env.connectorRemoved, env.connectorRevokedAt = conns[0].Status == models.CloudConnectorRevoked, conns[0].RevokedAt
+				reused := models.CloudConnector{Attrs: conns[0].Attrs}
+				for _, m := range reused.AWSAttrs().ReusedMonitoring {
+					if m.TrailARN != "" {
+						env.reusedTrails = append(env.reusedTrails, m.TrailARN)
+					}
+				}
 				// Only a connector onboarded since monitoring_since exists
 				// has one. An older connector has long finished its first
 				// read, so nothing it delivers now is history.
