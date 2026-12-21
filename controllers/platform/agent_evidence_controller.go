@@ -209,13 +209,29 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 		govErrorOut(c, services.GovBadParam("queue", "queue must be true or false."))
 		return
 	}
+	if tf.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
+		return
+	}
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
-		"policy_version": services.TrackingPolicyVersion, "mode": "shadow"}})
+		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows()}})
+}
+
+// boolQuery reads an optional true/false query parameter; false when it
+// already answered 400.
+func boolQuery(c *gin.Context, name string) (bool, bool) {
+	switch c.Query(name) {
+	case "", "false":
+		return false, true
+	case "true":
+		return true, true
+	}
+	govErrorOut(c, services.GovBadParam(name, name+" must be true or false."))
+	return false, false
 }
 
 // Replay handles GET /agent-runtime/tracking/replay: exactly one of
@@ -249,6 +265,9 @@ func (ctl *AgentEvidenceController) Replay(c *gin.Context) {
 		return
 	}
 	if q.To, ok = optionalTime(c, "to"); !ok {
+		return
+	}
+	if q.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
 		return
 	}
 	if v := c.Query("limit"); v != "" {

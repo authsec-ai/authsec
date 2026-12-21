@@ -29,8 +29,12 @@ import (
 // Every statement runs under row-level security for the caller's workspace
 // (tenancy.InWorkspaceRead); the workspace comes from the token.
 
-// TrackingPolicyVersion is the candidate policy's version.
-const TrackingPolicyVersion = "tracking/1"
+// TrackingPolicyVersion is the candidate policy's version. tracking/2
+// (Aditya's decisions of 2026-12-21, agent_tracking_policy2.go): S07 by
+// effective privilege change, history with retrospective severity, scoring
+// as metadata, mapping states, S04 only on a strong run link. A decision of
+// an earlier version is kept as it was written and still read.
+const TrackingPolicyVersion = "tracking/2"
 
 // Candidate dispositions (tracking/1). Only timeline and queue are mapped
 // in this version; urgent and immediate are reserved for S04, S07 and S12.
@@ -97,6 +101,17 @@ type TrackingCandidate struct {
 	EvidenceQuality string     `json:"evidence_quality,omitempty"`
 	Historical      *bool      `json:"historical,omitempty"`
 	Test            *bool      `json:"test,omitempty"`
+
+	// tracking/2 metadata (agent_tracking_policy2.go). Scoring is on every
+	// candidate: the deterministic engine decides, a model is metadata
+	// (Q3). Mapping says how many of the event's findings have a defined
+	// interpretation (Q5). Retrospective is what a historical event would
+	// have been (Q2; never notified). Privilege is the effective privilege
+	// change an IAM write made or attempted (Q1).
+	Scoring       TrackingScoring        `json:"scoring"`
+	Mapping       *TrackingMapping       `json:"mapping"`
+	Retrospective *TrackingRetrospective `json:"retrospective,omitempty"`
+	Privilege     *TrackingPrivilege     `json:"privilege,omitempty"`
 }
 
 // TrackingItem is one row of GET /agent-runtime/tracking/events.
@@ -148,6 +163,10 @@ type TrackingItem struct {
 type TrackingFilter struct {
 	AgentEvidenceFilter
 	Queue bool
+	// WouldHaveAlerted: only historical events whose persisted decision
+	// would have alerted (queue, urgent or immediate) had they been live
+	// (Q2). Never notified.
+	WouldHaveAlerted bool
 }
 
 type trackingRow struct {
@@ -208,6 +227,13 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	if f.Queue {
 		f.Outcome = "denied"
 		q += ` AND coalesce(body->>'target', '') <> ''`
+	}
+	if f.WouldHaveAlerted {
+		// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
+		if ok, _ := agentTrackingDecisionGate.status(s.db); !ok {
+			return []TrackingItem{}, "", nil
+		}
+		q += ` AND ` + trackingWouldHaveAlertedSQL("agent_evidence_event")
 	}
 	q, args = f.where(q, args)
 	if f.From != nil {
@@ -309,7 +335,8 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		links[r.ID] = trackingLinkRecordOf(r.Body)
 		out = append(out, it)
 	}
-	// Run link (S04/S05): read only, the candidate does not use it.
+	// Run link (S04/S05): read only. A read-time candidate takes S04 only
+	// on a strong link (tracking/2); a persisted one stays as written.
 	// TENANT-EXEMPT: the R3 broker schema check reads the Postgres catalog only.
 	broker, _ := trackingBrokerGate.status(s.db)
 	if len(out) > 0 {
@@ -317,6 +344,9 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 			return applyTrackingLinks(tx, ws, out, links, broker)
 		}); err != nil {
 			return nil, "", err
+		}
+		for i := range out {
+			out[i].applyReadTimeLink()
 		}
 	}
 	return out, next, nil
@@ -442,9 +472,10 @@ func actionOf(source, name string) string {
 //	     sensitive target)                                       -> unmapped
 //
 // A denial is never read as a successful access.
-func trackingCandidate(it TrackingItem) TrackingCandidate {
-	c := TrackingCandidate{Mode: "shadow", Evaluation: "read_time", PolicyVersion: TrackingPolicyVersion,
-		EvidenceRefs: []string{it.EventRef.String()}}
+func trackingCandidate(it TrackingItem) (c TrackingCandidate) {
+	c = TrackingCandidate{Mode: "shadow", Evaluation: "read_time", PolicyVersion: TrackingPolicyVersion,
+		EvidenceRefs: []string{it.EventRef.String()}, Scoring: trackingScoringOf(nil)}
+	defer func() { c.Mapping = trackingReadTimeMapping(it, c) }()
 	medium := "medium"
 	switch {
 	case it.Outcome == "denied" && it.Target.Ref != nil && it.Sensitivity.Verified:

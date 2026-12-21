@@ -299,6 +299,69 @@ func PolicyActions(raw json.RawMessage) []string {
 	return sortedSet(set)
 }
 
+// Classes of what a policy document grants (PolicyAdminClass).
+const (
+	// PolicyAdminFull: an Allow statement, with no Condition, of "*",
+	// "*:*" or "iam:*" on Resource "*" (iam:* on everything grants itself
+	// anything else).
+	PolicyAdminFull = "admin"
+	// PolicyAdminConditional: the same, under a Condition: whether it is in
+	// effect cannot be told from the document alone.
+	PolicyAdminConditional = "admin_conditional"
+	// PolicyAdminBroad: an Allow statement of NotAction on Resource "*":
+	// close to admin, or not, depending on what NotAction leaves out.
+	PolicyAdminBroad = "broad"
+	// PolicyAdminNone: a readable document with none of the above.
+	PolicyAdminNone = "not_admin"
+)
+
+// PolicyAdminClass is the class of what a policy document grants
+// (PolicyAdmin*); "" when the document cannot be read. Only the class is
+// kept: never the document.
+func PolicyAdminClass(raw json.RawMessage) string {
+	stmts, ok := policyStatements(raw)
+	if !ok {
+		return ""
+	}
+	rank := map[string]int{PolicyAdminNone: 0, PolicyAdminBroad: 1, PolicyAdminConditional: 2, PolicyAdminFull: 3}
+	out := PolicyAdminNone
+	for _, st := range stmts {
+		if !strings.EqualFold(rawString(st["Effect"]), "Allow") {
+			continue
+		}
+		if _, has := st["NotResource"]; has {
+			continue
+		}
+		all := false
+		for _, r := range rawStrings(st["Resource"]) {
+			if strings.TrimSpace(r) == "*" {
+				all = true
+			}
+		}
+		if !all {
+			continue
+		}
+		_, cond := st["Condition"]
+		class := ""
+		if _, has := st["NotAction"]; has {
+			class = PolicyAdminBroad
+		}
+		for _, a := range rawStrings(st["Action"]) {
+			switch strings.ToLower(strings.TrimSpace(a)) {
+			case "*", "*:*", "iam:*":
+				class = PolicyAdminFull
+				if cond {
+					class = PolicyAdminConditional
+				}
+			}
+		}
+		if class != "" && rank[class] > rank[out] {
+			out = class
+		}
+	}
+	return out
+}
+
 func sortedSet(set map[string]bool) []string {
 	out := make([]string, 0, len(set))
 	for k := range set {

@@ -71,6 +71,9 @@ type TrackingReplayQuery struct {
 	From, To   *time.Time
 	Cursor     string
 	Limit      int
+	// WouldHaveAlerted: only historical events whose persisted decision
+	// would have alerted had they been live (tracking/2 Q2).
+	WouldHaveAlerted bool
 }
 
 // TrackingDecision is one persisted shadow decision (A's row, read only).
@@ -285,6 +288,9 @@ func trackingReadItems(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, g tracking
 	}
 	if err := applyTrackingLinks(tx, ws, items, links, g.broker); err != nil {
 		return nil, nil, err
+	}
+	for i := range items {
+		items[i].applyReadTimeLink()
 	}
 	decisions := map[string][]TrackingDecision{}
 	if g.decisions && len(ids) > 0 {
@@ -524,6 +530,13 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 		if cAt != nil {
 			sq += ` AND (event_time, id) > (?, ?)`
 			sargs = append(sargs, *cAt, cID)
+		}
+		if q.WouldHaveAlerted {
+			out.Selector["would_have_alerted"] = "true"
+			if !g.decisions {
+				return nil
+			}
+			sq += ` AND ` + trackingWouldHaveAlertedSQL("agent_evidence_event")
 		}
 		sq += ` ORDER BY event_time, id LIMIT ?`
 		sargs = append(sargs, q.Limit+1)

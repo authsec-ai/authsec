@@ -146,6 +146,17 @@ const (
 	// record, and not cut at the record's 512 characters.
 	FactTrustPrincipals = "trust_principals"
 	FactPolicyActions   = "policy_actions"
+	// FactPolicyAdmin is what a policy document an IAM write carries
+	// (Put*Policy, CreatePolicyVersion) grants, as a class (PolicyAdminClass*);
+	// FactPolicyVersionID the version a CreatePolicyVersion created or a
+	// SetDefaultPolicyVersion made default; FactSetAsDefault
+	// CreatePolicyVersion's setAsDefault ("true" / "false"); FactGroupName
+	// iam's groupName. Detection and tracking only (tracking/2 S07): never part
+	// of the evidence record; the document itself is never kept anywhere.
+	FactPolicyAdmin     = "policy_admin"
+	FactPolicyVersionID = "policy_version_id"
+	FactSetAsDefault    = "set_as_default"
+	FactGroupName       = "group_name"
 	FactTrailName       = "trail_name" // cloudtrail name
 	// FactLoggingEffect is what a CloudTrail configuration call's request
 	// does to logging (LoggingEffect*), set for UpdateTrail,

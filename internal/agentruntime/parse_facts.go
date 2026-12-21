@@ -230,6 +230,26 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		if name == "PutRolePolicy" || name == "PutUserPolicy" || name == "PutGroupPolicy" {
 			setLongFact(e, FactPolicyActions, strings.Join(PolicyActions(req["policyDocument"]), ","))
 		}
+		// Tracking only (tracking/2 S07): the CLASS of what the document
+		// grants, never the document; the version a call created or made
+		// default.
+		switch name {
+		case "PutRolePolicy", "PutUserPolicy", "PutGroupPolicy", "CreatePolicyVersion":
+			setFact(e, FactPolicyAdmin, PolicyAdminClass(req["policyDocument"]))
+		}
+		switch name {
+		case "CreatePolicyVersion":
+			setFact(e, FactPolicyVersionID, nestedString(resp, "policyVersion", "versionId"))
+			switch strings.TrimSpace(string(req["setAsDefault"])) {
+			case "true", `"true"`:
+				setFact(e, FactSetAsDefault, "true")
+			case "false", `"false"`:
+				setFact(e, FactSetAsDefault, "false")
+			}
+		case "SetDefaultPolicyVersion":
+			setFact(e, FactPolicyVersionID, str("versionId"))
+		}
+		setFact(e, FactGroupName, str("groupName"))
 	case "lambda.amazonaws.com":
 		if r := str("role"); r != "" {
 			setFact(e, FactPassedRole, r)
