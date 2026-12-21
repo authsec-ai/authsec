@@ -1,0 +1,126 @@
+# AuthSecStackSetExecutionRole as published in the StackSet launcher
+# authsec-agent-event-stream-stackset.yaml, TemplateVersion 2026-11-27:
+# copied verbatim from git (commit 4ed05b2c, blob fa8e3f70; the same block
+# in every commit that carries 2026-11-27). Later versions add the
+# EventBridgeServiceLinkedRole statement. Data for the tracking template
+# registry (managed_template_registry.go); never deployed.
+Resources:
+  AuthSecStackSetExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'AuthSecStreamExec-${ConnectorId}'
+      Description: AuthSec event stream StackSet execution role; manages only the event stream stack's resources.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt AuthSecStackSetAdministrationRole.Arn
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuthSecEventStreamResources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StackInstances
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:*:${AWS::AccountId}:stack/StackSet-AuthSecEventStream-${ConnectorId}-*'
+              - Sid: Template
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: '*'
+              - Sid: Rules
+                Effect: Allow
+                Action:
+                  - events:PutRule
+                  - events:DeleteRule
+                  - events:DescribeRule
+                  - events:EnableRule
+                  - events:DisableRule
+                  - events:PutTargets
+                  - events:RemoveTargets
+                  - events:ListTargetsByRule
+                  - events:TagResource
+                  - events:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
+              - Sid: ConnectionAndDestination
+                Effect: Allow
+                Action:
+                  - events:CreateConnection
+                  - events:UpdateConnection
+                  - events:DeleteConnection
+                  - events:DescribeConnection
+                  - events:CreateApiDestination
+                  - events:UpdateApiDestination
+                  - events:DeleteApiDestination
+                  - events:DescribeApiDestination
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:connection/*'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/*'
+              # EventBridge keeps the connection's API key in a secret it
+              # creates with the caller's permissions.
+              - Sid: ConnectionSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:UpdateSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:events!connection/*'
+              - Sid: InvokeRole
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/StackSet-AuthSecEventStream-*'
+              - Sid: PassInvokeRoleToEventBridge
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/StackSet-AuthSecEventStream-*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: events.amazonaws.com
+              - Sid: DeadLetterQueue
+                Effect: Allow
+                Action:
+                  - sqs:CreateQueue
+                  - sqs:DeleteQueue
+                  - sqs:GetQueueAttributes
+                  - sqs:SetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:TagQueue
+                  - sqs:UntagQueue
+                  - sqs:ListQueueTags
+                Resource: !Sub 'arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:StackSet-AuthSecEventStream-*'
+              - Sid: DeadLetterAlarm
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:StackSet-AuthSecEventStream-*'
+              - Sid: DescribeAlarms
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: '*'
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+  # ---------------------------------------------------------------- StackSet
+
