@@ -1961,3 +1961,29 @@ Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIO
 ### Next
 - AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
 - AS-326: the decisions' class read must call `trackingClassesOf`.
+
+## 2026-12-21: tracking explanation, keyed export refs, feature reconciliation (Agent K, local)
+
+Branch `feat/tracking-explain` (base `30cba227`) covers Aditya's round-2 decisions P0 (incident replay), Q10 and Q11. All of it is shadow and read only: nothing live changes. No migration.
+
+- **Explanation (AS-346).** `GET /api/iga/v1/agent-runtime/tracking/events/:event_ref/explain` answers:
+  - who initiated the event, and in which role session;
+  - what happened in the 30 minutes before and after (same session, else same principal);
+  - the target and its basis;
+  - why AWS refused: the error code is observed, and an explicit Deny is inferred from the configured policies (the document is never returned);
+  - why the candidate is what it is: the stored decision, rule S03, and sensitivity valid at the event;
+  - what High (S04) would need: a strong run link, a trusted execution id and a declared scope.
+
+  Every statement is `observed`, `inferred` or `unavailable`, with evidence refs. "Nothing after" is observed only with complete coverage. `/tracking/replay` also takes `session_issuer` + `session_name` + `session_created_at`.
+- **Keyed export refs (AS-347, AS-349).** `ws`, `ident` and `event_ref` are HMAC-SHA256 under a platform secret in Vault (`kv/data/secret/platform/tracking-export-ref`), derived per workspace and versioned (`meta.ref_key_version`, `ref_scheme`). Without a key the export answers 503 `export_ref_key_unavailable`; it never falls back to SHA-256. `GET /tracking/export/refs?event_id=` gives labs refs for joins. The key must be provisioned before deploy (AS-349).
+- **Reconciliation (AS-348).** `docs/tracking-features-reconciliation.md` compares `tracking_features/1` (44 features) with `aws_event/1` (65): 14 equivalent, 10 mapped, 20 only in tracking and 41 only in aws_event. Neither contract changed.
+- **Checked on scratch** (`trkk_explain`, dropped afterwards):
+  - The payroll scenario explains as expected: receipt read allowed 2 s before, payroll denied, crown-jewel tag observed 12:25:53Z, decision queue/medium.
+  - The other workspace's event, and the same ref under another workspace, are 404.
+  - Denial variants: explicit, conditional, implicit, allowed elsewhere, and first seen after the event.
+  - Exporting twice gives identical refs, with no raw id or key in the stream. The same event id gets different refs in two workspaces. A rotation changes the refs. A missing or short key, or no Vault, is 503.
+  - Gates: build, vet, `services` tracking tests, ratchet 72, migration and IGA isolation checks.
+- **Next:**
+  - Provision the Vault key (AS-349).
+  - Aditya and Aman to decide §8 of the reconciliation.
+  - The S04 evidence (execution id, scope declaration) is Agent J's design.
