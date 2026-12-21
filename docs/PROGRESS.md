@@ -1785,6 +1785,23 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
 
+## 2026-12-21: tracking templates (Agent H, local, not published)
+
+Brief: wt/BRIEF-tracking-round3.md (Agent H). Prepared only: no AWS call, nothing published. No migration.
+
+### Done
+- Event stream self-traffic filter (AS-334, AS-310's proposal): `authsec-agent-event-stream.yaml` 2026-12-21. The forward-all pair's invokedBy anything-but names events.amazonaws.com too; three ForwardAllCond branches admit invokedBy exactly events.amazonaws.com except sts:AssumeRole whose requestParameters.roleArn is `!GetAtt AuthSecEventInvokeRole.Arn` (exact ARN; never name, path, prefix or tag). AS-270's rule kept (every branch: invokedBy absent, an anything-but naming the API destination service, or exactly events.amazonaws.com).
+- Discovery SSM permission (AS-335, closes AS-324 once published): `SsmParameterInventory` (ssm:DescribeParameters on `*`) in AuthSecCloudDiscoveryAdditionalReads, `permissions.go` surface `ssm-parameters`; `NeverReadSecretValues` unchanged (every GetParameter* denied).
+- Versions 2026-12-21: discovery, event stream member, StackSet launcher (version only), integration parent (Discovery and Monitoring pins; Enforcement and Remediation stay 2026-12-18); `TemplateVersion`, `AgentEventStreamTemplateVersion`, `IntegrationTemplateVersion`; new `SSMParameterInventoryTemplateVersion`; `PermissionsVersion` unchanged.
+
+### Checked
+- `go build ./...`, `go vet ./internal/awsdiscovery/`, `go test ./internal/awsdiscovery/` (pass; extended `event_stream_pattern_test.go`), `go test ./services/` (only the 7 cgo/sqlite stub failures of this machine).
+- cfn-lint: not available on this machine (no cfn-lint, no AUTHSEC_CFN_LINT).
+
+### Next
+- Integrator: publish the four objects in order (AS-336) before deploying, then `scripts/check-published-templates.sh`.
+- Decisions: move `services.EventStreamLoopFixVersion` to 2026-12-21 so Complete setup offers the update to 2026-12-17/18 stream stacks; AS-313 (2026-12-18 stacks lose S06 explanation after the bump).
+
 ## 2026-12-21: tracking policy v2 (tracking/2, Agent D, local)
 
 Brief: wt/BRIEF-tracking-round2.md (Agent D), decisions wt/DECISIONS-tracking-aditya-2026-12-21.md Q1-Q5, Q7 and S04's mapping. Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes. No migration.

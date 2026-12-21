@@ -25,10 +25,11 @@ import (
 // the discovery role already grants for the crown-jewel tag pass (template
 // 2026-11-27), instead of one ssm:ListTagsForResource call per parameter.
 //
-// ssm:DescribeParameters is not named in the discovery template: SecurityAudit
-// is expected to grant it, but that is unverified against a live policy, so
-// a refusal is reported as the surface's own coverage state (denied, with
-// the call and AWS's code), never as a failed scan.
+// ssm:DescribeParameters is named in the discovery template since 2026-12-21
+// (SsmParameterInventory, AS-335); older stacks rely on SecurityAudit
+// granting it, which is unverified against a live policy, so a refusal is
+// reported as the surface's own coverage state (denied, with the call and
+// AWS's code), never as a failed scan.
 
 // SSMParametersAPI is the one SSM call the inventory makes.
 type SSMParametersAPI interface {

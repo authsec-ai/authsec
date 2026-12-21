@@ -83,6 +83,17 @@ Description: >-
 # connection re-encrypted with your own KMS key would log one (invokedBy
 # secretsmanager.amazonaws.com), which this rule does not drop.
 #
+# Since 2026-12-21 (AS-334) the rule also drops EventBridge assuming THIS
+# stack's invoke role (AuthSecEventInvokeRole) to deliver: CloudTrail logs
+# sts:AssumeRole with userIdentity.invokedBy events.amazonaws.com and
+# requestParameters.roleArn the role's ARN, once per delivery, so each
+# forwarded assumption was one more delivery. The role is matched by its
+# exact ARN (the stack's own GetAtt), never by its name, path or tags: an
+# assumption of any other role by EventBridge (your own rules' targets,
+# EventBridge Scheduler) and every other call EventBridge makes are forwarded
+# as before. With ForwardAllManagementEvents 'false' those assumptions were
+# never forwarded (the STS branches admit only calls without invokedBy).
+#
 # COST, beyond the trail: EventBridge charges for API destination
 # invocations (USD 0.20 per million in us-east-1 at the time of writing; one
 # per forwarded event); CloudTrail charges for data events per event and for
@@ -113,7 +124,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-18'
+    TemplateVersion: '2026-12-21'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -651,7 +662,10 @@ Resources:
           # that lacks the field, so it cannot stand alone; the pair together
           # admits everything except EventBridge's own delivery activity (see
           # NOT FORWARDED above). The busy-source branches below already admit
-          # only calls without invokedBy.
+          # only calls without invokedBy. Since 2026-12-21 the forward-all
+          # pair also leaves out events.amazonaws.com, which the three
+          # branches after it admit by its exact value, all but the
+          # assumption of this stack's invoke role.
           $or:
             # Every management event of the account (evidence for every
             # principal), unless ForwardAllManagementEvents is 'false'.
@@ -667,7 +681,43 @@ Resources:
               - eventCategory:
                   - Management
                 userIdentity:
-                  invokedBy: [{anything-but: [apidestinations.events.amazonaws.com]}]
+                  invokedBy: [{anything-but: [apidestinations.events.amazonaws.com, events.amazonaws.com]}]
+              - !Ref AWS::NoValue
+            # Calls EventBridge itself makes (invokedBy events.amazonaws.com,
+            # template 2026-12-21, AS-334), every one but its assumption of
+            # THIS stack's invoke role, matched by that role's exact ARN: each
+            # delivery assumes it, so forwarded, each assumption is one more
+            # delivery. Another role EventBridge assumes (a customer's rule
+            # target, Scheduler) and every other call it makes are forwarded.
+            # The invokedBy value is exact, so the API destination service
+            # (AS-270) is never admitted here.
+            - !If
+              - ForwardAllCond
+              - eventCategory:
+                  - Management
+                userIdentity:
+                  invokedBy: [events.amazonaws.com]
+                eventName: [{anything-but: [AssumeRole]}]
+              - !Ref AWS::NoValue
+            - !If
+              - ForwardAllCond
+              - eventCategory:
+                  - Management
+                userIdentity:
+                  invokedBy: [events.amazonaws.com]
+                eventName: [AssumeRole]
+                requestParameters:
+                  roleArn: [{anything-but: [!GetAtt AuthSecEventInvokeRole.Arn]}]
+              - !Ref AWS::NoValue
+            - !If
+              - ForwardAllCond
+              - eventCategory:
+                  - Management
+                userIdentity:
+                  invokedBy: [events.amazonaws.com]
+                eventName: [AssumeRole]
+                requestParameters:
+                  roleArn: [{exists: false}]
               - !Ref AWS::NoValue
             # Everything from the model endpoints and the low-volume sources
             # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities),
@@ -846,7 +896,7 @@ Resources:
       RootStackId: !Ref RootStackId
       ConnectorId: !Ref ConnectorId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-12-18'
+      TemplateVersion: '2026-12-21'
       Regions: !Ref 'AWS::Region'
       RuleArns: !GetAtt AuthSecEventRule.Arn
       GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
@@ -859,7 +909,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-18'
+    Value: '2026-12-21'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn
