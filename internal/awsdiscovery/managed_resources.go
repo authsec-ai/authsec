@@ -62,6 +62,7 @@ var managedLogical = map[string]struct{ kind, typ string }{
 	"AuthSecStreamRegionPlanFunction":   {ManagedRegionPlanFunction, "AWS::Lambda::Function"},
 	"AuthSecTrail":                      {ManagedTrail, "AWS::CloudTrail::Trail"},
 	"AuthSecEventRule":                  {ManagedEventRule, "AWS::Events::Rule"},
+	"AuthSecEventRuleAll":               {ManagedEventRule, "AWS::Events::Rule"},
 	"AuthSecGuardDutyRule":              {ManagedGuardDutyRule, "AWS::Events::Rule"},
 	"AuthSecEventConnection":            {ManagedEventConnection, "AWS::Events::Connection"},
 	"AuthSecEventApiDestination":        {ManagedAPIDestination, "AWS::Events::ApiDestination"},
