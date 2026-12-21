@@ -43,8 +43,9 @@ import (
    effective access, ongoing exposure), the mapping, the scoring or any
    alert outcome; agent_tracking_export_test.go pins that.
 
-   No identifiers: the workspace, identity and event ids leave only as the
-   first 12 hex digits of their SHA-256; no principal name, ARN, account,
+   No identifiers: the workspace, identity and event ids leave only as keyed
+   references (HMAC-SHA256 under a platform secret from Vault, derived per
+   workspace; agent_tracking_refs.go, Q10); no principal name, ARN, account,
    access key, prompt, resource path, error text or token is written. The
    evidence body is read in memory, reduced to features and dropped.
 
@@ -146,6 +147,10 @@ type TrackingExportMeta struct {
 	From            string   `json:"from"`
 	To              string   `json:"to"`
 	LabelsAvailable bool     `json:"labels_available"`
+	// RefScheme and RefKeyVersion name how ws, ident and event_ref were
+	// made (Q10): refs are stable across exports of the same version.
+	RefScheme     string `json:"ref_scheme"`
+	RefKeyVersion int    `json:"ref_key_version"`
 }
 
 // TrackingExportRow is one event's line.
@@ -168,19 +173,12 @@ type TrackingExportRow struct {
 // TrackingErrClass is a log-safe class of err: never its text.
 func TrackingErrClass(err error) string { return trackingErrClass(err) }
 
-// TrackingExportRef is the exported form of an id: the first 12 hex digits
-// of its SHA-256.
+// TrackingExportRef is a plain truncated SHA-256 of id. The export does NOT
+// use it any more (Q10: references are keyed, agent_tracking_refs.go); it is
+// kept only as an opaque placeholder string for callers that need one.
 func TrackingExportRef(id string) string {
 	h := sha256.Sum256([]byte(id))
 	return hex.EncodeToString(h[:])[:12]
-}
-
-// TrackingScopedRef is the exported form of an id that belongs to one
-// workspace (an event, an identity): the first 12 hex digits of the SHA-256
-// of "<workspace id>:<id>", so the same CloudTrail event connected to two
-// workspaces gets different refs and exports cannot be joined across them.
-func TrackingScopedRef(ws uuid.UUID, id string) string {
-	return TrackingExportRef(ws.String() + ":" + id)
 }
 
 /* ------------------------------------------------------------------------- */
@@ -540,14 +538,18 @@ type trackingExportKey struct {
 // TrackingExport writes the export of [from, to) to w, one page (one
 // read-only workspace transaction) at a time, calling flush after each page.
 // It returns the number of rows written. The caller validated the range and
-// TrackingExportReady.
-func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID, from, to time.Time, w io.Writer, flush func()) (int, error) {
+// TrackingExportReady, and read k (TrackingExportRefKey) for ws.
+func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID, k trackingRefKey, from, to time.Time, w io.Writer, flush func()) (int, error) {
 	from, to = from.UTC(), to.UTC()
+	if k.ws != ws || k.version < 1 || len(k.derived) == 0 {
+		return 0, errTrackingRefKey
+	}
 	// TENANT-EXEMPT: the 280 schema check reads the Postgres catalog only.
 	labels, _ := agentTrackingLabelGate.status(s.db)
 	meta := TrackingExportMeta{V: 1, FeaturesVersion: TrackingFeaturesVersion, Names: TrackingFeatureNames,
 		Checksum: TrackingFeaturesChecksum(), Classes: TrackingExportClasses,
-		From: from.Format(time.RFC3339), To: to.Format(time.RFC3339), LabelsAvailable: labels}
+		From: from.Format(time.RFC3339), To: to.Format(time.RFC3339), LabelsAvailable: labels,
+		RefScheme: TrackingExportRefScheme, RefKeyVersion: k.version}
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(map[string]any{"meta": meta}); err != nil {
 		return 0, err
@@ -555,7 +557,7 @@ func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID,
 	if flush != nil {
 		flush()
 	}
-	wsRef := TrackingExportRef(ws.String())
+	wsRef := k.workspaceRef()
 	n := 0
 	var after *trackingExportKey
 	for {
@@ -649,7 +651,12 @@ func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID,
 			return a.EventID < b.EventID
 		})
 		for _, r := range rows {
-			if err := enc.Encode(trackingExportRowOf(ws, wsRef, r, evidence[r.Provider+"|"+r.EventID], label[r.EventID])); err != nil {
+			row := trackingExportRowOf(ws, wsRef, r, evidence[r.Provider+"|"+r.EventID], label[r.EventID])
+			row.EventRef = k.eventRef(r.EventID)
+			if r.IdentityID != nil {
+				row.Ident = k.identityRef(*r.IdentityID)
+			}
+			if err := enc.Encode(row); err != nil {
 				return n, err
 			}
 			n++
@@ -665,15 +672,14 @@ func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID,
 	}
 }
 
-// trackingExportRowOf is one row. label: the highest class rank of the
+// trackingExportRowOf is one row without its event_ref and ident, which
+// only TrackingExport sets, from the keyed references (Q10): this function
+// never derives a reference itself. label: the highest class rank of the
 // alerts citing the event (0: none). TEST rows are never labelled.
-func trackingExportRowOf(ws uuid.UUID, wsRef string, r trackingDecisionRow, ev *trackingExportEvidence, label int) TrackingExportRow {
-	row := TrackingExportRow{WS: wsRef, EventRef: TrackingScopedRef(ws, r.EventID), EventTime: r.EventTime.UTC().Format(time.RFC3339),
+func trackingExportRowOf(_ uuid.UUID, wsRef string, r trackingDecisionRow, ev *trackingExportEvidence, label int) TrackingExportRow {
+	row := TrackingExportRow{WS: wsRef, EventTime: r.EventTime.UTC().Format(time.RFC3339),
 		PolicyVersion: r.PolicyVersion, Baseline: r.Disposition, Sampling: "all", Historical: r.Historical, Test: r.Test,
 		X: trackingFeatures(trackingFeatureInputOf(r, ev))}
-	if r.IdentityID != nil {
-		row.Ident = TrackingScopedRef(ws, r.IdentityID.String())
-	}
 	switch {
 	case ev != nil && validEvidenceSource(ev.Source):
 		row.Source = ev.Source

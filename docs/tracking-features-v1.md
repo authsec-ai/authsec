@@ -110,14 +110,14 @@ column.
 NDJSON, `application/x-ndjson`, streamed 500 events per page. Line 1:
 
 ```json
-{"meta":{"v":1,"features_version":"tracking_features/1","names":["pk_assumed_role","..."],"checksum":"91637159...baf5","classes":["routine","notable","suspicious"],"from":"2026-12-01T00:00:00Z","to":"2026-12-22T00:00:00Z","labels_available":true}}
+{"meta":{"v":1,"features_version":"tracking_features/1","names":["pk_assumed_role","..."],"checksum":"91637159...baf5","classes":["routine","notable","suspicious"],"from":"2026-12-01T00:00:00Z","to":"2026-12-22T00:00:00Z","labels_available":true,"ref_scheme":"hmac-sha256/ws-derived/v1","ref_key_version":1}}
 ```
 
 Then one row per event, ordered by event time:
 
 | Field | Meaning |
 |---|---|
-| `ws`, `ident`, `event_ref` | first 12 hex digits of SHA-256: `ws` of the workspace id; `ident` of `<workspace id>:<identity id>` (`""` when none); `event_ref` of `<workspace id>:<event id>` (workspace-scoped, so exports of different workspaces cannot be joined) |
+| `ws`, `ident`, `event_ref` | keyed references (Q10, AS-347): first 12 hex digits of HMAC-SHA256 under a key derived per workspace from the platform secret in Vault (`kv/data/secret/platform/tracking-export-ref`, `{"version","key"}`): `ws` of the workspace id, `ident` of the identity id (`""` when none), `event_ref` of the provider event id. Stable across exports while `meta.ref_key_version` holds; different in every workspace, so exports of different workspaces cannot be joined. Without the key the export is 503 `export_ref_key_unavailable` (never an unkeyed hash). The export format, not the features: the manifest and checksum are unchanged |
 | `event_time` | RFC 3339 UTC |
 | `source` | delivery path kind (`aws_stream`, `cloudtrail_poll`, `trail_backfill`, ...), `guardduty`, or `unavailable` (evidence gone) |
 | `policy_version` | the decision's policy (`tracking/2`, ...) |
