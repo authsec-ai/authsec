@@ -29,6 +29,21 @@ type ShadowFacts struct {
 	// PutRolePolicy (inline policy) writes; nil when the document is absent
 	// or unreadable.
 	PolicyShape []string
+	// Facts: tracking-only request facts by fact key (FactPolicyAdmin,
+	// FactPolicyVersionID, FactSetAsDefault, FactGroupName). Kept out of
+	// RequestFacts, which the activity timeline and alert titles show.
+	Facts map[string]string
+}
+
+// setShadowFact sets the tracking-only fact k (empty values are skipped).
+func setShadowFact(e *Event, k, v string) {
+	if v == "" {
+		return
+	}
+	if e.Shadow.Facts == nil {
+		e.Shadow.Facts = map[string]string{}
+	}
+	e.Shadow.Facts[k] = v
 }
 
 // setShadowFacts fills e.Shadow from the request (before redaction; the

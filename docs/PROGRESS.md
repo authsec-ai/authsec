@@ -1785,6 +1785,26 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
 
+## 2026-12-21: tracking policy v2 (tracking/2, Agent D, local)
+
+Brief: wt/BRIEF-tracking-round2.md (Agent D), decisions wt/DECISIONS-tracking-aditya-2026-12-21.md Q1-Q5, Q7 and S04's mapping. Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes. No migration.
+
+### Done
+- Q1 S07 by effective privilege change (AS-319): `services/agent_tracking_policy2.go` (`trackingPrivilegeOf`, `trackingPrivilegeEnrich`, `judge`); parser facts of the document's class only (`agentruntime.PolicyAdminClass`).
+- Q2 history (AS-320): `context.retrospective`, `would_have_alerted=true` filter on the tracking list and the replay, `ongoing_exposure_candidate`.
+- Q3 scoring metadata, Q5 mapping states, Q7 windows, S04 on `link_strength == "strong"` (AS-321); policy version `tracking/2`, older rows read as written.
+- Q4 retention follows the evidence (AS-322); the case timeline says when complete replay is no longer available.
+
+### Checked
+- `go build ./...`, `go vet` (services, agentruntime, controllers/platform, cmd, routes), unit tests of those packages.
+- Integration on scratch Postgres: TestAgentEvidence*, TestC4ARTEX/NormalDay/GuardDutyThroughStream pass (none skipped).
+- Ratchet 72/72, migration hygiene, IGA isolation. No migration, so no parity run.
+- Scratch scenarios (deleted): S01, S02, S03, S07 attach / inline over restrictive / version default / version not default / SetDefault known (earlier decision) / SetDefault unknown / denied / conditional, S11 history with retrospective critical and ongoing exposure, S14 scoring metadata, a partially mapped event, S04 matrix, S13, Q4 purge.
+
+### Next
+- F's link grading (`strong`) to make S04 reachable; E's temporal classification feeds `sensitivity.verified` unchanged.
+- Aditya: severities of potential exposures; whether `would_have_alerted` should also cover live findings of unmapped history.
+
 ## 2026-12-21: tracking replay and run link (Agent C, local)
 
 Brief: BRIEF-tracking-parallel §5 (S04/S05 link source, S11/S16 replay, one case timeline, S15). Read only; nothing changes an alert, a case, a decision or a notification.

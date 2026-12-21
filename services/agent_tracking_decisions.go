@@ -40,27 +40,36 @@ import (
 // interpretation writes nothing, a changed interpretation writes the next
 // revision and keeps the earlier ones.
 //
-// Policy tracking/1, first that applies (brief §1; precedence 1, the
-// existing boundaries, never reaches here):
+// Policy tracking/2 (agent_tracking_policy2.go), first that applies (brief
+// §1; precedence 1, the existing boundaries, never reaches here):
 //
 //	2 GuardDuty sample                                -> test (no severity)
 //	  (an explicitly isolated replay is never written: only the live sinks call this)
-//	3 successful admin grant (AdministratorAccess, iam:*, *:*) not explained
+//	3 successful administrator grant, effect established, not explained
+//	  (attach, inline, version made default on an attached policy)
 //	                                                  -> immediate, critical (S07)
 //	  unexpected loss of monitoring (TrackingIntegrity) -> urgent, high (S12)
 //	  planned teardown (TrackingIntegrity)            -> timeline, planned_coverage_change
+//	  the same grant explained by an approved deployment -> queue, low (judged
+//	                                                     against intent, never quiet)
+//	  administrator grant AWS refused                 -> queue, medium (prevented_attempt)
+//	  administrator document not (or not known to be) in force
+//	                                                  -> queue, high/medium/low (potential_exposure)
 //	4 every live finding explained (TrackingExplains) -> quiet_explained (only those;
 //	  an unexplained finding keeps its own entry and decides below)
-//	5 denied read of a verified sensitive target      -> queue, medium (S03)
+//	5 access to a verified sensitive target by a STRONGLY linked run, out of
+//	  its scope                                       -> urgent, high (S04)
+//	  denied read of a verified sensitive target      -> queue, medium (S03)
 //	6 any other live finding                          -> unmapped (existing protection kept)
 //	7 nothing                                         -> timeline
 //
-// Activity before monitoring started (historical) is recorded with the
-// disposition it would have had in context.would_be and decided "timeline":
-// history is never paged. Impact, suspicion and evidence quality are kept
-// apart: a missing attribution lowers evidence quality, never raises
-// suspicion. No risk scorer is wired (S14): every row says
-// scorer_unavailable, and suspicion without a rule signal is "unknown",
+// Activity before monitoring started (historical) is recorded with what it
+// would have been (context.would_be, context.retrospective: disposition,
+// retrospective severity, why) and decided "timeline": history is never
+// paged or notified. Impact, suspicion and evidence quality are kept apart:
+// a missing attribution lowers evidence quality, never raises suspicion. The
+// rules decide; a model's status and score are metadata only
+// (context.scoring, S14): suspicion without a rule signal is "unknown",
 // never "low".
 
 // Dispositions beyond tracking/1's read-time ones.
@@ -83,15 +92,14 @@ const (
 // trackingInsertChunk is how many decisions one INSERT carries.
 const trackingInsertChunk = 200
 
-// trackingDecisionRetention is how long a decision is kept (by decided_at).
-const trackingDecisionRetention = 180 * 24 * time.Hour
-
 // agentTrackingDecisionGate: migration 475. Without it nothing is written.
 var agentTrackingDecisionGate = &agentSchemaGate{head: "475", relations: []string{"agent_tracking_decision"}}
 
-// trackingScorer is the risk model, when one is wired: nil today (S14).
-// ok false: the model could not score the event.
-var trackingScorer func(e agentruntime.Event) (risk string, ok bool)
+// trackingScorer is the risk model, when one is wired: nil today (S14,
+// ml_status not_configured). ok false: the model could not score the event
+// (ml_status unavailable). Its score is metadata: it never changes the rules'
+// decision.
+var trackingScorer func(e agentruntime.Event) (score float64, ok bool)
 
 // trackingLive is one live finding of an event and what the pipeline did
 // with it. Never the finding's detail text.
@@ -234,7 +242,7 @@ func (r trackingDecisionRow) sameInterpretation(o trackingDecisionRow) bool {
 	}
 	return r.Disposition == o.Disposition && sev(r.Severity) == sev(o.Severity) && r.Impact == o.Impact &&
 		r.Suspicion == o.Suspicion && r.EvidenceQuality == o.EvidenceQuality && slices.Equal(r.Reasons, o.Reasons) &&
-		r.Historical == o.Historical && r.Test == o.Test
+		r.Historical == o.Historical && r.Test == o.Test && trackingInterpOf(r.Context) == trackingInterpOf(o.Context)
 }
 
 // trackingFacts is what the decision reads beside the live outcome.
@@ -248,7 +256,12 @@ type trackingFacts struct {
 	explainedReason string
 	// integrity: "planned_teardown" or "unexpected_loss" (B), "" otherwise.
 	integrity, integrityReason string
-	scorer                     string // "unavailable" or the model's risk
+	// tracking/2: scoring metadata, the privilege change (enriched from the
+	// inventory), the run link, and the evidence's record class.
+	scoring     TrackingScoring
+	privilege   *TrackingPrivilege
+	link        trackingLinkFacts
+	recordClass string
 }
 
 type trackingObserved struct {
@@ -274,9 +287,15 @@ type trackingContext struct {
 	Integrity    *trackingEx `json:"integrity,omitempty"`
 	AdminGrant   bool        `json:"admin_grant,omitempty"`
 	WouldBe      string      `json:"would_be,omitempty"`
-	Scorer       string      `json:"scorer"`
 	RunRef       *string     `json:"run_ref"`
 	LinkStrength string      `json:"link_strength"`
+	// tracking/2 (agent_tracking_policy2.go).
+	Scoring       TrackingScoring        `json:"scoring"`
+	Mapping       *TrackingMapping       `json:"mapping"`
+	Retrospective *TrackingRetrospective `json:"retrospective,omitempty"`
+	Privilege     *TrackingPrivilege     `json:"privilege,omitempty"`
+	Windows       string                 `json:"windows"`
+	RecordClass   string                 `json:"record_class,omitempty"`
 }
 
 type trackingEx struct {
@@ -285,31 +304,9 @@ type trackingEx struct {
 	Reason     string   `json:"reason,omitempty"`
 }
 
-// trackingAdminGrant: e is a successful IAM grant of full admin -- the AWS
-// managed AdministratorAccess policy attached, or an inline policy allowing
-// "*", "*:*" or "iam:*" (precedence 3, S07). A role's name never matters.
-func trackingAdminGrant(e agentruntime.Event) bool {
-	if e.EventSource != "iam.amazonaws.com" || agentruntime.EventOutcome(e) != "success" {
-		return false
-	}
-	switch e.EventName {
-	case "AttachRolePolicy", "AttachUserPolicy", "AttachGroupPolicy":
-		p := strings.SplitN(e.RequestFacts[agentruntime.FactPolicyARN], ":", 6)
-		return len(p) == 6 && p[0] == "arn" && p[2] == "iam" && p[4] == "aws" && p[5] == "policy/AdministratorAccess"
-	case "PutRolePolicy", "PutUserPolicy", "PutGroupPolicy":
-		for _, a := range strings.Split(e.RequestFacts[agentruntime.FactPolicyActions], ",") {
-			switch strings.ToLower(strings.TrimSpace(a)) {
-			case "*", "*:*", "iam:*":
-				return true
-			}
-		}
-	}
-	return false
-}
-
 var trackingSeverityRank = map[string]int{"low": 1, "medium": 2, "high": 3, "critical": 4}
 
-// trackingDecide is policy tracking/1 for one event: pure.
+// trackingDecide is policy tracking/2 for one event: pure.
 func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	e := in.e
 	outcome := agentruntime.EventOutcome(e)
@@ -320,7 +317,17 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		Impact: trackingLevelUnknown, Suspicion: trackingLevelUnknown, EvidenceQuality: trackingLevelHigh}
 	ctx := trackingContext{Target: f.target, Sensitivity: f.sensitivity,
 		Scope:  TrackingScope{Value: "unknown", Basis: "no_scope_declaration"},
-		Action: actionOf(e.EventSource, e.EventName), Outcome: outcome, Scorer: f.scorer, LinkStrength: "unknown"}
+		Action: actionOf(e.EventSource, e.EventName), Outcome: outcome, LinkStrength: "unknown",
+		Scoring: f.scoring, Windows: TrackingWindowsVersion, RecordClass: f.recordClass}
+	if ctx.Scoring.Engine == "" {
+		ctx.Scoring = TrackingScoring{Engine: TrackingEngine, MLStatus: TrackingMLNotConfigured}
+	}
+	if f.link.Strength != "" {
+		ctx.LinkStrength, ctx.RunRef = f.link.Strength, f.link.RunRef
+		if f.link.Scope != "" {
+			ctx.Scope = TrackingScope{Value: f.link.Scope, Basis: "run_link"}
+		}
+	}
 	ctx.Actor.Class, ctx.Actor.Label, ctx.Actor.Before = "resolved", f.label, in.pre
 	if f.unresolved {
 		ctx.Actor.Class = "unresolved"
@@ -359,12 +366,15 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	}
 	var unexplained []*trackingLive
 	var ex []string
+	var findings []TrackingFinding
 	for _, l := range in.live {
 		if explained[l.Detection] {
 			ex = append(ex, l.Detection)
+			findings = append(findings, TrackingFinding{Finding: l.Detection, Kind: "live", Interpretation: "expected_operation"})
 			continue
 		}
 		unexplained = append(unexplained, l)
+		findings = append(findings, TrackingFinding{Finding: l.Detection, Kind: "live"})
 	}
 	if len(ex) > 0 {
 		ctx.ExplainedBy = &trackingEx{Kind: "expected_operation", Detections: ex, Reason: f.explainedReason}
@@ -372,7 +382,20 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	if f.integrity != "" {
 		ctx.Integrity = &trackingEx{Kind: f.integrity, Reason: f.integrityReason}
 	}
-	ctx.AdminGrant = trackingAdminGrant(e)
+	// Q1: the effective privilege change, judged on evidence; an approved
+	// deployment explains it only when it explains every live finding.
+	priv := f.privilege
+	if priv != nil && !in.sample {
+		priv.judge(len(ex) > 0 && len(unexplained) == 0)
+		ctx.Privilege = priv
+	} else {
+		priv = nil
+	}
+	privClass := TrackingPrivNone
+	if priv != nil {
+		privClass = priv.Class
+	}
+	ctx.AdminGrant = privClass == TrackingPrivS07 || privClass == TrackingPrivApprovedIntent
 	topLive := ""
 	for _, l := range unexplained {
 		if !l.Quiet && trackingSeverityRank[l.Severity] > trackingSeverityRank[topLive] {
@@ -398,20 +421,37 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	}
 
 	// Precedence, first that applies.
+	s04 := false
 	switch {
 	case in.sample: // 2
 		row.Disposition, row.Test = TrackingTest, true
 		row.Suspicion, row.EvidenceQuality = trackingLevelNone, trackingLevelHigh
 		reasons = []string{"guardduty_sample"}
-	case ctx.AdminGrant && len(ex) == 0: // 3, S07: never the name, never familiarity
+		findings = append(findings, TrackingFinding{Finding: "guardduty_sample", Kind: "policy", Interpretation: "S08"})
+	case privClass == TrackingPrivS07: // 3, S07: never the name, never familiarity
 		row.Disposition, row.Severity, row.Suspicion = TrackingImmediate, sev("critical"), trackingLevelHigh
-		reasons = append(reasons, "admin_grant_success", "not_explained")
+		reasons = append(reasons, "admin_grant_success", "not_explained", "privilege_"+priv.Change)
+		if priv.Replaced == "restrictive_replaced" {
+			reasons = append(reasons, "restrictive_replaced")
+		}
 	case f.integrity == "unexpected_loss": // 3, S12
 		row.Disposition, row.Severity, row.Suspicion = TrackingUrgent, sev("high"), trackingLevelHigh
 		reasons = append(reasons, "unexpected_monitoring_loss")
 	case f.integrity == "planned_teardown": // 3, S12
 		row.Disposition, row.Suspicion = TrackingTimeline, trackingLevelLow
 		reasons = append(reasons, "planned_coverage_change")
+	case privClass == TrackingPrivApprovedIntent: // 3: judged against intent, never quiet
+		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev("low"), trackingLevelLow
+		reasons = append(reasons, "admin_grant_success", "approved_intent", "privilege_"+priv.Change)
+	case privClass == TrackingPrivPreventedAttempt: // 3: AWS refused it
+		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev("medium"), trackingLevelMedium
+		reasons = append(reasons, "prevented_attempt", "admin_grant_denied", "privilege_"+priv.Change)
+	case privClass == TrackingPrivPotentialExposure: // 3: the effect is not established
+		row.Disposition, row.Severity = TrackingQueue, sev(priv.potentialSeverity())
+		reasons = append(reasons, "potential_exposure", "effective_access_"+priv.EffectiveAccess, "privilege_"+priv.Change)
+		if row.Impact == trackingLevelUnknown && priv.EffectiveAccess != "unknown" {
+			row.Impact = trackingLevelMedium
+		}
 	case len(ex) > 0 && len(unexplained) == 0: // 4
 		row.Disposition, row.Suspicion = TrackingQuietExplained, trackingLevelLow
 		reasons = append(reasons, "expected_operation")
@@ -423,8 +463,20 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		c := trackingCandidate(it)
 		row.Disposition, row.Severity = c.Disposition, c.Severity
 		reasons = append(reasons, c.Reasons...)
+		if trackingS04(outcome, f.sensitivity, f.link.Strength, f.link.Scope) && f.target.Ref != nil {
+			// 5, S04: only on a strong link (Q6).
+			s04 = true
+			row.Disposition, row.Severity = TrackingUrgent, sev("high")
+			reasons = append(reasons, "linked_run", "out_of_scope")
+		} else if f.link.possible() && f.sensitivity.Verified {
+			// The link is a suggestion; S03 (or the existing rule) stays.
+			reasons = append(reasons, "possible_run_link")
+		}
 		if len(ex) > 0 {
 			reasons = append(reasons, "partly_explained")
+		}
+		if priv != nil && privClass == TrackingPrivUnverified {
+			reasons = append(reasons, "privilege_change_unverified")
 		}
 		if in.skipped != "" {
 			reasons = append(reasons, "live_skipped_"+in.skipped)
@@ -433,7 +485,9 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 			reasons = append(reasons, "guardduty")
 		}
 		switch {
-		case c.Disposition == TrackingQueue:
+		case s04:
+			row.Suspicion = trackingLevelHigh
+		case row.Disposition == TrackingQueue:
 			row.Suspicion = trackingLevelMedium
 		case topLive == "critical" || topLive == "high":
 			row.Suspicion = trackingLevelHigh
@@ -441,17 +495,53 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 			row.Suspicion = topLive
 		}
 	}
-	if row.Suspicion == trackingLevelUnknown && f.scorer != "" && f.scorer != "unavailable" {
-		row.Suspicion = f.scorer
+
+	// Q5: the tracking signals beside the live findings.
+	if priv != nil {
+		interp := map[string]string{TrackingPrivS07: "S07", TrackingPrivApprovedIntent: "S07_approved_intent",
+			TrackingPrivPreventedAttempt: "prevented_attempt", TrackingPrivPotentialExposure: "potential_exposure"}[privClass]
+		if privClass != TrackingPrivNone {
+			findings = append(findings, TrackingFinding{Finding: "privilege_change", Kind: "policy", Interpretation: interp})
+		}
 	}
-	if f.scorer == "unavailable" && !in.sample {
-		reasons = append(reasons, "scorer_unavailable")
+	switch f.integrity {
+	case "unexpected_loss":
+		findings = append(findings, TrackingFinding{Finding: "monitoring_change", Kind: "policy", Interpretation: "S12"})
+	case "planned_teardown":
+		findings = append(findings, TrackingFinding{Finding: "monitoring_change", Kind: "policy", Interpretation: "S12_planned"})
 	}
-	// History is context, never a page.
-	if in.historical && !in.sample && row.Disposition != TrackingTimeline {
-		ctx.WouldBe = row.Disposition
-		row.Disposition, row.Severity = TrackingTimeline, nil
-		reasons = append(reasons, "historical")
+	if !in.sample && f.sensitivity.Verified && f.target.Ref != nil {
+		switch {
+		case s04:
+			findings = append(findings, TrackingFinding{Finding: "sensitive_" + outcome, Kind: "policy", Interpretation: "S04"})
+		case outcome == "denied":
+			findings = append(findings, TrackingFinding{Finding: "sensitive_denial", Kind: "policy", Interpretation: "S03"})
+		case outcome == "success":
+			findings = append(findings, TrackingFinding{Finding: "sensitive_success", Kind: "policy"})
+		}
+	}
+	ctx.Mapping = trackingMappingOf(findings)
+
+	// Q2: history is context, never a page: what it would have been, and why.
+	if in.historical && !in.sample {
+		retro := &TrackingRetrospective{Disposition: row.Disposition, Severity: row.Severity, Notifications: trackingNotificationNone,
+			Reasons: append([]string{}, reasons...)}
+		switch row.Disposition {
+		case TrackingQueue, TrackingUrgent, TrackingImmediate:
+			retro.WouldHaveAlerted = true
+		}
+		ctx.Retrospective = retro
+		if row.Disposition != TrackingTimeline {
+			ctx.WouldBe = row.Disposition
+			row.Disposition, row.Severity = TrackingTimeline, nil
+			reasons = append(reasons, "historical")
+		}
+		// An independently verified ongoing risk: the historical grant
+		// still holds administrator access by today's inventory (read
+		// only; no exposure finding is made here).
+		if privClass == TrackingPrivS07 && priv.OngoingExposure == "still_admin" {
+			reasons = append(reasons, "ongoing_exposure_candidate")
+		}
 	}
 	row.Reasons = reasons
 
@@ -546,7 +636,8 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			}
 		}()
 	}
-	scorer := "unavailable"
+	// TENANT-EXEMPT: the R3 broker schema check reads the Postgres catalog only.
+	broker, _ := trackingBrokerGate.status(db)
 	written, unchanged := 0, 0
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		written, unchanged = 0, 0
@@ -561,10 +652,17 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			Target       string     `gorm:"column:target"`
 			TargetBasis  string     `gorm:"column:target_basis"`
 			TargetReason string     `gorm:"column:target_reason"`
+			RecordClass  string     `gorm:"column:record_class"`
+			Issuer       string     `gorm:"column:session_issuer"`
+			Session      string     `gorm:"column:session_name"`
+			Body         []byte     `gorm:"column:body"`
 		}
 		var evs []evRow
 		if err := tx.Raw(`SELECT id, event_id, connector_id, coalesce(body->>'target', '') AS target,
-		                         coalesce(body->>'target_basis', '') AS target_basis, coalesce(body->>'target_reason', '') AS target_reason
+		                         coalesce(body->>'target_basis', '') AS target_basis, coalesce(body->>'target_reason', '') AS target_reason,
+		                         record_class, coalesce(session_issuer, '') AS session_issuer, coalesce(session_name, '') AS session_name,
+		                         jsonb_build_object('session_created_at', body->'session_created_at',
+		                                            'source_identity', body->'source_identity')::text AS body
 		                    FROM agent_evidence_event WHERE workspace_id = ? AND provider = ? AND event_id = ANY(?)`,
 			ws, agentruntime.ProviderAWS, pq.Array(ids)).Scan(&evs).Error; err != nil {
 			return err
@@ -624,17 +722,71 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		for _, r := range latest {
 			prev[r.EventID] = r
 		}
+		facts := make([]trackingFacts, len(batch.events))
+		// The run link (S04) of events on a verified sensitive target, read
+		// exactly as the tracking read reads it (agent_tracking_link.go).
+		var linkItems []TrackingItem
+		var linkOf []int
+		bodies := map[uuid.UUID]trackingLinkRecord{}
+		// Policy versions this batch created (events in event order): a
+		// version made default later in the same batch reads its class.
+		created := map[string]string{}
 		for i, in := range batch.events {
 			f := trackingFacts{target: targets[i], unresolved: batch.subj.Label == AgentAlertLabelUnresolved,
 				label: storedSubjectLabel(batch.subj.Label), explained: hooks[i].explained,
 				explainedReason: hooks[i].explainedReason, integrity: hooks[i].integrity,
-				integrityReason: hooks[i].integrityWhy, scorer: scorer}
-			if trackingScorer != nil {
-				if risk, ok := trackingScorer(in.e); ok {
-					f.scorer = risk
+				integrityReason: hooks[i].integrityWhy, scoring: trackingScoringOf(&in.e),
+				recordClass: evidenceRecordClass(in.e)}
+			f.sensitivity = trackingSensitivityOf(f.target.Ref, in.e.EventTime.UTC(), classes)
+			r, hasEv := evidence[in.e.EventID]
+			if hasEv && r.RecordClass != "" {
+				f.recordClass = r.RecordClass
+			}
+			if !in.sample && in.guardDuty == nil {
+				if p := trackingPrivilegeOf(in.e); p != nil {
+					if err := trackingPrivilegeEnrich(tx, ws, in.e, p, in.historical); err != nil {
+						return err
+					}
+					key := p.PolicyARN + "|" + p.VersionID
+					switch {
+					case p.Change == "policy_version_created" && p.Outcome == "success" && p.AdminBasis == "request_document" && p.VersionID != "":
+						created[key] = p.Admin
+					case p.Change == "policy_version_default" && p.Admin == "unknown" && created[key] != "":
+						p.Admin, p.AdminBasis = created[key], "earlier_decision"
+					}
+					f.privilege = p
 				}
 			}
-			f.sensitivity = trackingSensitivityOf(f.target.Ref, in.e.EventTime.UTC(), classes)
+			if f.sensitivity.Verified && f.target.Ref != nil && in.guardDuty == nil {
+				it := TrackingItem{EventRef: uuid.New(), EventTime: in.e.EventTime.UTC(), Action: actionOf(in.e.EventSource, in.e.EventName),
+					Outcome: agentruntime.EventOutcome(in.e), Target: f.target, Sensitivity: f.sensitivity,
+					Scope: TrackingScope{Value: "unknown", Basis: "no_scope_declaration"}, Missing: map[string]string{}}
+				it.Principal.SessionIssuer, it.Principal.SessionName = in.e.SessionIssuerARN, in.e.SessionName
+				rec := trackingLinkRecord{SourceIdentity: strings.TrimSpace(in.e.SourceIdentity)}
+				if in.e.SessionCreatedAt != nil {
+					rec.SessionCreatedAt = in.e.SessionCreatedAt.UTC().Format(time.RFC3339)
+				}
+				if hasEv {
+					it.EventRef = r.ID
+					it.Principal.SessionIssuer, it.Principal.SessionName = r.Issuer, r.Session
+					rec = trackingLinkRecordOf(r.Body)
+				}
+				bodies[it.EventRef] = rec
+				linkItems = append(linkItems, it)
+				linkOf = append(linkOf, i)
+			}
+			facts[i] = f
+		}
+		if len(linkItems) > 0 {
+			if err := applyTrackingLinks(tx, ws, linkItems, bodies, broker); err != nil {
+				return err
+			}
+			for k, it := range linkItems {
+				facts[linkOf[k]].link = trackingLinkFacts{Strength: it.LinkStrength, Scope: it.Scope.Value, RunRef: it.RunRef}
+			}
+		}
+		for i, in := range batch.events {
+			f := facts[i]
 			row := trackingDecide(in, f)
 			row.ID, row.WorkspaceID, row.Provider, row.EventID = uuid.New(), ws, agentruntime.ProviderAWS, in.e.EventID
 			row.EventTime, row.DecidedAt, row.Revision = in.e.EventTime.UTC(), now, 1
@@ -728,30 +880,10 @@ func (s *AgentAlertSink) trackingOrphans(ctx context.Context, ws, connectorID uu
 /*                                 Retention                                  */
 /* ------------------------------------------------------------------------- */
 
-// PurgeTrackingDecisions deletes one workspace's decisions older than the
-// retention (by decided_at).
-func PurgeTrackingDecisions(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (int64, error) {
-	cutoff := now.Add(-trackingDecisionRetention)
-	var total int64
-	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
-		for {
-			res := tx.Exec(`DELETE FROM agent_tracking_decision WHERE workspace_id = ? AND id IN (
-			                   SELECT id FROM agent_tracking_decision WHERE workspace_id = ? AND decided_at < ? LIMIT ?)`,
-				ws, ws, cutoff, agentEvidencePurgeBatch)
-			if res.Error != nil {
-				return res.Error
-			}
-			total += res.RowsAffected
-			if res.RowsAffected < agentEvidencePurgeBatch {
-				return nil
-			}
-		}
-	})
-	return total, err
-}
-
-// RunTrackingDecisionRetention purges expired decisions hourly until ctx
-// ends. AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION=true turns it off.
+// RunTrackingDecisionRetention purges, hourly until ctx ends, the decisions
+// whose evidence is gone (PurgeTrackingDecisions: they follow the
+// workspace's evidence retention, Q4).
+// AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION=true turns it off.
 func RunTrackingDecisionRetention(ctx context.Context, db *gorm.DB) {
 	if os.Getenv("AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION") == "true" {
 		log.Printf("[tracking] decision retention not started: AUTHSEC_DISABLE_TRACKING_DECISION_RETENTION=true")
@@ -788,7 +920,9 @@ func RunTrackingDecisionRetention(ctx context.Context, db *gorm.DB) {
 /*                                 The read side                              */
 /* ------------------------------------------------------------------------- */
 
-// trackingPersisted reads the newest tracking/1 decision of each event id.
+// trackingPersisted reads the newest decision of each event id: of the
+// current policy version when there is one, else of an earlier version (a
+// decision is kept as it was written).
 func trackingPersisted(tx *gorm.DB, ws uuid.UUID, provider string, ids []string) (map[string]trackingDecisionRow, error) {
 	out := map[string]trackingDecisionRow{}
 	if len(ids) == 0 {
@@ -796,9 +930,9 @@ func trackingPersisted(tx *gorm.DB, ws uuid.UUID, provider string, ids []string)
 	}
 	var rows []trackingDecisionRow
 	if err := tx.Raw(`SELECT DISTINCT ON (provider, event_id) * FROM agent_tracking_decision
-	                   WHERE workspace_id = ? AND policy_version = ? AND provider = ? AND event_id = ANY(?)
-	                   ORDER BY provider, event_id, revision DESC`,
-		ws, TrackingPolicyVersion, provider, pq.Array(ids)).Scan(&rows).Error; err != nil {
+	                   WHERE workspace_id = ? AND provider = ? AND event_id = ANY(?)
+	                   ORDER BY provider, event_id, (policy_version = ?) DESC, decided_at DESC, revision DESC`,
+		ws, provider, pq.Array(ids), TrackingPolicyVersion).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, r := range rows {
@@ -822,6 +956,7 @@ func (it *TrackingItem) applyPersisted(r trackingDecisionRow) {
 	c.Impact, c.Suspicion, c.EvidenceQuality = r.Impact, r.Suspicion, r.EvidenceQuality
 	hist, test := r.Historical, r.Test
 	c.Historical, c.Test = &hist, &test
+	c.trackingPersistedMeta(r.Context)
 	it.Candidate = c
 	if len(r.Observed) > 0 {
 		it.LiveDecision = json.RawMessage(r.Observed)

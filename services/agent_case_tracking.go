@@ -62,6 +62,17 @@ type AgentCaseTimelineTracking struct {
 	Notes    []AgentCaseNote    `json:"notes"`
 	Handoffs []AgentCaseHandoff `json:"handoffs"`
 	Coverage TrackingCoverage   `json:"coverage"`
+	// Replay says whether the case's events can still be replayed in full:
+	// a decision lives as long as its evidence (tracking/2 Q4), so an event
+	// a case alert cites whose evidence has expired cannot be replayed.
+	Replay AgentCaseReplayState `json:"replay"`
+}
+
+// AgentCaseReplayState is whether a case's evidence is all still held.
+type AgentCaseReplayState struct {
+	Complete        bool    `json:"complete"`
+	MissingEvidence int64   `json:"missing_evidence"`
+	Reason          *string `json:"reason"`
 }
 
 // agentCaseHandoffEvents are the case events that hand it from one person
@@ -127,6 +138,21 @@ func (s *AgentCaseService) TimelineTracking(ctx context.Context, ws, id uuid.UUI
 			return err
 		}
 		connectors = append(connectors, alertConnectors...)
+		// Events the case's alerts cite whose evidence is no longer held.
+		if err := tx.Raw(`SELECT count(DISTINCT ref->>'event_id') FROM agent_alert a
+		                   JOIN agent_case_alert m ON m.workspace_id = a.workspace_id AND m.alert_id = a.id,
+		                        jsonb_array_elements(CASE WHEN jsonb_typeof(a.evidence) = 'array' THEN a.evidence ELSE '[]'::jsonb END) ref
+		                  WHERE a.workspace_id = ? AND m.case_id = ? AND coalesce(ref->>'event_id', '') <> ''
+		                    AND NOT EXISTS (SELECT 1 FROM agent_evidence_event ev
+		                                     WHERE ev.workspace_id = a.workspace_id AND ev.event_id = ref->>'event_id')`,
+			ws, id).Scan(&block.Replay.MissingEvidence).Error; err != nil {
+			return err
+		}
+		block.Replay.Complete = block.Replay.MissingEvidence == 0
+		if !block.Replay.Complete {
+			r := "evidence_expired: complete replay is no longer available"
+			block.Replay.Reason = &r
+		}
 		if sc != nil && sc.From != nil {
 			block.Coverage, err = trackingCoverageOf(tx, ws, connectors, *sc.From, *sc.To)
 			return err
