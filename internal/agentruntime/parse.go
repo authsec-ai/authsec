@@ -176,6 +176,7 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 		}
 	}
 	serviceFacts(&e, r.RequestParameters, r.ResponseElements)
+	setShadowFacts(&e, r.RequestParameters)
 	if e.EventSource == "cognito-idp.amazonaws.com" && e.RequestFacts[FactUserPoolID] == "" {
 		// SignUp and InitiateAuth name the app client, not the pool: the pool
 		// is read from the record's user pool resource, else from

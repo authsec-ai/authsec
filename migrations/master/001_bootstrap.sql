@@ -19457,3 +19457,5 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.agent_tracking_decision');
     END IF;
 END $$;
+-- aws_managed_resource.stack_deleted_at (480)
+ALTER TABLE public.aws_managed_resource ADD COLUMN IF NOT EXISTS stack_deleted_at timestamptz;

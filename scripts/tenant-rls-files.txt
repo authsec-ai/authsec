@@ -163,6 +163,8 @@ services/agent_tracking.go
 services/agent_tracking_link.go
 services/agent_tracking_replay.go
 services/agent_case_tracking.go
+services/agent_tracking_noise.go
+services/agent_tracking_self_traffic.go
 services/agent_coverage.go
 services/agent_ingest_collectors.go
 services/agent_trail_backfill.go

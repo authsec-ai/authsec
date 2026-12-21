@@ -93,6 +93,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/tracking/events", read, ctl.requireSchema, ctl.ListTracking)
 	// Read-only replay of one identity, session or case (AS-316).
 	ar.GET("/tracking/replay", read, ctl.requireSchema, ctl.Replay)
+	// Tracking shadow: AuthSec's own traffic in the stored evidence (AS-310).
+	ar.GET("/tracking/self-traffic", middlewares.Require("discovery", "read"), ctl.requireSchema, ctl.GetSelfTraffic)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)
