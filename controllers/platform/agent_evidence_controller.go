@@ -95,6 +95,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/tracking/replay", read, ctl.requireSchema, ctl.Replay)
 	// Tracking shadow: AuthSec's own traffic in the stored evidence (AS-310).
 	ar.GET("/tracking/self-traffic", middlewares.Require("discovery", "read"), ctl.requireSchema, ctl.GetSelfTraffic)
+	// Training export (tracking_features/1, AS-331): NDJSON, no raw ids.
+	ar.GET("/tracking/export", discoveryAdmin, ctl.requireSchema, ctl.ExportTracking)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)
@@ -221,6 +223,45 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
 		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows()}})
+}
+
+// ExportTracking handles GET /agent-runtime/tracking/export?from=&to= (UTC,
+// at most 31 days): the training export (tracking_features/1), streamed as
+// NDJSON in pages. Read only; the workspace is the token's.
+func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	from, ok := optionalTime(c, "from")
+	if !ok {
+		return
+	}
+	to, ok := optionalTime(c, "to")
+	if !ok {
+		return
+	}
+	if err := services.ValidateTrackingExportRange(from, to); err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	svc := services.NewAgentEvidenceService(ctl.db())
+	if err := svc.TrackingExportReady(); err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="authsec-tracking-export-`+from.UTC().Format("20060102")+`.ndjson"`)
+	c.Header("Cache-Control", "no-store")
+	c.Status(http.StatusOK)
+	n, err := svc.TrackingExport(c.Request.Context(), ws, *from, *to, c.Writer, c.Writer.Flush)
+	if err != nil {
+		// The status is already sent: the export ends with an error line, and
+		// the log says why (a class, never the text).
+		_, _ = c.Writer.Write([]byte(`{"error":{"code":"export_incomplete","rows":` + strconv.Itoa(n) + "}}\n"))
+		c.Writer.Flush()
+		log.Printf("[tracking] export for %s stopped after %d rows: %s", ws, n, services.TrackingErrClass(err))
+	}
 }
 
 // boolQuery reads an optional true/false query parameter; false when it

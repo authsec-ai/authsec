@@ -1785,6 +1785,27 @@ Same branch (`fix/p0-containment`), nothing pushed.
   - Is the TOTP key typo (AS-020) still live in prod, and can we schedule a re-encryption migration?
   - Should `ENV-001` (root-owned Go module cache) be fixed with `sudo chown`?
 
+## 2026-12-21: tracking training export (tracking_features/1, Agent G, local)
+
+Brief: BRIEF-tracking-round3 (Agent G); decisions Q3 and Q10 of 2026-12-21. Read only: nothing live reads or writes anything new; no migration.
+
+### Done
+- Manifest `tracking_features/1` (AS-331, AS-332): 44 features in `services/agent_tracking_export.go` (`TrackingFeatureNames`), documented with type, source and null rule in `docs/tracking-features-v1.md`; checksum (SHA-256 of the names joined with `
+`) `91637159fd86aacab3050754105ee65659706ac50ad6a46ba74839fc1b43baf5`.
+- No leakage: features are a pure function of `trackingFeatureInput`, which has no field for the disposition, severity, reasons, impact, suspicion, evidence quality, revision, would_be, retrospective, privilege class, effective access, attachments, ongoing exposure, mapping, scoring or any alert outcome. Sensitivity counts only as valid at the event; the AI label is null on historical rows; potential exposure comes from the request alone.
+- Export route `GET /api/iga/v1/agent-runtime/tracking/export?from=&to=` (`discovery:admin`, UTC, at most 31 days): NDJSON streamed 500 events per read-only workspace transaction; ids only as 12 hex of SHA-256; stored disposition as `baseline` outside `x`; labels at export time from resolved alerts citing the event (never stored, never on TEST rows).
+- `labs/tracking-export/scenarios.yaml` (template, two synthetic refs) and `README.md` (export, checksum validation, scenario join).
+- One test file, `services/agent_tracking_export_test.go`: names, order, checksum, the doc's table, the input's fields, and that changing every decision output, later fact and identifier leaves `x` unchanged; a row carries no raw id, ARN, account, key or name; TEST rows and non-analyst outcomes never label.
+
+### Checked
+- `go build ./...`; `go vet` services, controllers/platform; tests of services (Tracking, Evidence), routes, controllers/platform.
+- Ratchet 72/72, quarantine 0; migration and IGA isolation checks (no migration, so no parity run).
+- Scratch DB `trkg_demo` (dropped): workspace A with S01, S02 (two revisions: the newest, `unmapped`, exported), S03, S07 and a TEST GuardDuty sample; an alert citing S03 resolved true_positive -> `suspicious`; S01's alert resolved duplicate -> no label; a forced true_positive alert on the TEST row -> no label; nulls where the evidence is absent (GuardDuty, workspace B). Workspace B (same event id as A's S03) exported only its own row; an unknown workspace exported the meta line only; 40 days, a non-UTC bound and a missing `to` -> 400.
+
+### Next
+- Aman: provide `aws_event/1` so the two manifests can be mapped (AS-333).
+- Aditya: whether event refs should be salted per workspace (today the same CloudTrail event id gives the same ref in any workspace, as the brief specifies).
+
 ## 2026-12-21: tracking policy v2 (tracking/2, Agent D, local)
 
 Brief: wt/BRIEF-tracking-round2.md (Agent D), decisions wt/DECISIONS-tracking-aditya-2026-12-21.md Q1-Q5, Q7 and S04's mapping. Shadow only: no alert, case, severity, suppression, quiet rule, notification or containment changes. No migration.
