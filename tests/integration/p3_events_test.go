@@ -337,7 +337,10 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 		}
 		return nil
 	}
-	writers := map[string]bool{"event": true, "appendEvent": true, "appendGovEvent": true}
+	// The argument that carries the event name, by writer. endAgentTx writes
+	// the event its caller chose (EndAgent's switch, an agent ask's answer),
+	// so the name is read at its callers.
+	writers := map[string]int{"event": 2, "appendEvent": 2, "appendGovEvent": 2, "endAgentTx": 7}
 	for _, af := range parsed {
 		for _, d := range af.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -380,8 +383,8 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 					case *ast.SelectorExpr:
 						name = f.Sel.Name
 					}
-					if writers[name] && len(x.Args) >= 3 {
-						for _, v := range valuesOf(x.Args[2], locals) {
+					if i, ok := writers[name]; ok && len(x.Args) > i {
+						for _, v := range valuesOf(x.Args[i], locals) {
 							add(v, where)
 						}
 					}
