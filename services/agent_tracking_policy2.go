@@ -162,7 +162,7 @@ type trackingLinkFacts struct {
 // trackingPossibleLink: a link worth reporting as a suggestion.
 func (l trackingLinkFacts) possible() bool {
 	switch l.Strength {
-	case "", "unknown", TrackingLinkNone, "insufficient":
+	case "", "unknown", TrackingLinkInsufficient:
 		return false
 	}
 	return true
@@ -173,7 +173,7 @@ func (l trackingLinkFacts) possible() bool {
 // dedicated to one execution, Q6/Q8), outside the run's declared scope. A
 // decision id, a shared session, a role or a time window never suffices.
 func trackingS04(outcome string, sens TrackingSensitivity, strength, scope string) bool {
-	return (outcome == "denied" || outcome == "success") && sens.Verified && strength == "strong" && scope == "out_of_scope"
+	return (outcome == "denied" || outcome == "success") && sens.Verified && strength == TrackingLinkStrong && scope == "out_of_scope"
 }
 
 // trackingScoringOf is the scoring metadata of e (nil: a read-time

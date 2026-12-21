@@ -238,6 +238,13 @@ func main() {
 	services.SetPolicyR3Gate(r3Gate)
 	go r3Gate.VerifyUntilReady(context.Background(), config.DB, 30*time.Second, func() {
 		go services.RunR3Sweeper(context.Background(), config.DB, time.Minute)
+		// Broker role trust revalidation and drift detection (decision Q8):
+		// AUTHSEC_DISABLE_BROKER_TRUST_CHECK=true stops it on a replica.
+		if os.Getenv("AUTHSEC_DISABLE_BROKER_TRUST_CHECK") != "true" {
+			go services.RunBrokerTrustWorker(context.Background(), config.DB, 5*time.Minute)
+		} else {
+			log.Printf("[runtime] broker trust check not started: AUTHSEC_DISABLE_BROKER_TRUST_CHECK=true")
+		}
 	})
 	// The policy job worker (§8.1, T3.08) starts once the Phase 3 schema has
 	// verified: it is started from VerifyUntilReady's ready hook, never
