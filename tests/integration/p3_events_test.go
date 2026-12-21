@@ -342,7 +342,12 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 	// own body: endAgentTx does, since the ending's action (retire, merge,
 	// transfer, not an agent) picks the event. Such a helper's calls are
 	// resolved at each call site's argument, where a person's action decided
-	// the name. helperEventArg is the argument a helper's event comes in at.
+	// the name. helperEventArg is the argument a helper's event comes in at,
+	// keyed by name AND arity: `event` is a method on a dozen receivers with
+	// the name at a different position in each (h.event(tx, name, payload) vs
+	// a.event(tx, ws, name, kind, actor, policy, version, payload)), and the
+	// call site's argument count is what tells which one it calls.
+	helperKey := func(name string, arity int) string { return name + "/" + strconv.Itoa(arity) }
 	helperEventArg := map[string]int{}
 	for _, af := range parsed {
 		for _, d := range af.Decls {
@@ -351,12 +356,12 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 				continue
 			}
 			paramAt := map[string]int{}
+			arity := 0
 			if fd.Type.Params != nil {
-				i := 0
 				for _, f := range fd.Type.Params.List {
 					for _, n := range f.Names {
-						paramAt[n.Name] = i
-						i++
+						paramAt[n.Name] = arity
+						arity++
 					}
 				}
 			}
@@ -377,7 +382,11 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 				}
 				if id, ok := x.Args[2].(*ast.Ident); ok {
 					if p, ok := paramAt[id.Name]; ok {
-						helperEventArg[fd.Name.Name] = p
+						k := helperKey(fd.Name.Name, arity)
+						if old, seen := helperEventArg[k]; seen && old != p {
+							t.Fatalf("two helpers %s take the event at arguments %d and %d: the scan cannot tell their calls apart; rename one", k, old, p)
+						}
+						helperEventArg[k] = p
 					}
 				}
 				return true
@@ -431,7 +440,7 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 							add(v, where)
 						}
 					}
-					if p, ok := helperEventArg[name]; ok && p < len(x.Args) {
+					if p, ok := helperEventArg[helperKey(name, len(x.Args))]; ok && p < len(x.Args) {
 						for _, v := range valuesOf(x.Args[p], locals) {
 							add(v, where+":"+name)
 						}
