@@ -697,18 +697,11 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			}
 			targets[i] = t
 		}
-		classes := map[string]trackingClass{}
-		if len(refs) > 0 {
-			var cs []trackingClass
-			if err := tx.Raw(`SELECT native_id, sensitivity, sensitivity_source, crown_jewel, classified_at
-			                    FROM cloud_resource r
-			                   WHERE r.workspace_id = ? AND r.native_id = ANY(?) AND `+
-				notRemovedConnectorSQL("r", "connector_id"), ws, pq.Array(refs)).Scan(&cs).Error; err != nil {
-				return err
-			}
-			for _, c := range cs {
-				classes[c.NativeID] = c
-			}
+		// The one class reader (AS-326): it carries classification_observed_at,
+		// so a tag classification seen before the event can be verified.
+		classes, err := trackingClassesOf(tx, ws, refs)
+		if err != nil {
+			return err
 		}
 		var latest []trackingDecisionRow
 		if err := tx.Raw(`SELECT DISTINCT ON (provider, event_id) * FROM agent_tracking_decision

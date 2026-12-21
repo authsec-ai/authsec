@@ -255,15 +255,9 @@ func trackingReadItems(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, g tracking
 		}
 	}
 	if len(targets) > 0 {
-		var cs []trackingClass
-		if err := tx.Raw(`SELECT native_id, sensitivity, sensitivity_source, crown_jewel, classified_at
-		                    FROM cloud_resource r
-		                   WHERE r.workspace_id = ? AND r.native_id = ANY(?) AND `+
-			notRemovedConnectorSQL("r", "connector_id"), ws, pq.Array(targets)).Scan(&cs).Error; err != nil {
+		var err error
+		if classes, err = trackingClassesOf(tx, ws, targets); err != nil {
 			return nil, nil, err
-		}
-		for _, c := range cs {
-			classes[c.NativeID] = c
 		}
 	}
 	if g.alerts && len(ids) > 0 {

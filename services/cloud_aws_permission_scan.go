@@ -80,6 +80,10 @@ type AWSPermissionScanner struct {
 	// tagging is the crown-jewel tag pass's client source (C3,
 	// cloud_aws_resource_tags.go); nil skips the pass.
 	tagging TaggingClientFunc
+
+	// ssmParams is the SSM parameter inventory's client source (AS-306,
+	// cloud_aws_ssm_parameters.go); nil skips the pass.
+	ssmParams SSMParametersClientFunc
 }
 
 // WithEvidence attaches an observation writer for this run.
@@ -356,6 +360,22 @@ func (s *AWSPermissionScanner) ScanFromSnapshot(
 			log.Printf("aws permission scan: resource tags: %v", tagErr)
 		}
 		out.Surfaces[models.SurfaceResourceTags] = resourceTagsCoverage(tags, tagErr)
+	}
+
+	// SSM parameter inventory (AS-306): bonus evidence like the tags,
+	// after the tag pass and before reconciliation, so a region it could not
+	// list keeps its parameters (cloud_aws_ssm_parameters.go).
+	if s.ssmParams != nil {
+		params, paramErr := s.scanSSMParameters(ctx, workspaceID, snapshot)
+		if errors.Is(paramErr, repositories.ErrScanFenceLost) {
+			return out, paramErr
+		}
+		if paramErr != nil {
+			log.Printf("aws permission scan: ssm parameters: %v", paramErr)
+		}
+		if params == nil || !params.NoClient {
+			out.Surfaces[models.SurfaceSSMParameters] = ssmParametersCoverage(params, paramErr)
+		}
 	}
 
 	if out.Complete {
