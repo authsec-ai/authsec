@@ -139,6 +139,10 @@ type SelfTrafficReportResult struct {
 	LookalikeExamples []SelfTrafficExample `json:"lookalike_examples"`
 	ProposedFilter    SelfTrafficFilter    `json:"proposed_filter"`
 	Truncated         bool                 `json:"truncated"`
+	// OwnSetupShadow (round 2 Q7, tracking/3): the live own-provisioning
+	// quiet decision against the exact-template check, from the persisted
+	// decisions of the window. Shadow only.
+	OwnSetupShadow *SelfTrafficOwnSetup `json:"own_setup_shadow"`
 }
 
 type selfTrafficRow struct {
@@ -255,6 +259,10 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		var hasPaths bool
 		if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
 		                    AND table_name = 'agent_evidence_event' AND column_name = 'delivery_paths')`).Scan(&hasPaths).Error; err != nil {
+			return err
+		}
+		var err error
+		if res.OwnSetupShadow, err = selfTrafficOwnSetup(tx, ws, from, to); err != nil {
 			return err
 		}
 		paths := "''"

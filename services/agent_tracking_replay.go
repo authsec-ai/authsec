@@ -74,6 +74,10 @@ type TrackingReplayQuery struct {
 	// WouldHaveAlerted: only historical events whose persisted decision
 	// would have alerted had they been live (tracking/2 Q2).
 	WouldHaveAlerted bool
+	// HasExistingFinding: only events an alert cites; View "combined":
+	// either (round 2 Q6). Each event is marked (marks).
+	HasExistingFinding bool
+	View               string
 }
 
 // TrackingDecision is one persisted shadow decision (A's row, read only).
@@ -525,12 +529,21 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 			sq += ` AND (event_time, id) > (?, ?)`
 			sargs = append(sargs, *cAt, cID)
 		}
-		if q.WouldHaveAlerted {
-			out.Selector["would_have_alerted"] = "true"
-			if !g.decisions {
+		if q.WouldHaveAlerted || q.HasExistingFinding || q.View != "" {
+			if q.WouldHaveAlerted {
+				out.Selector["would_have_alerted"] = "true"
+			}
+			if q.HasExistingFinding {
+				out.Selector["has_existing_finding"] = "true"
+			}
+			if q.View != "" {
+				out.Selector["view"] = q.View
+			}
+			hist, ok := trackingHistoryFilterSQL("agent_evidence_event", q.WouldHaveAlerted, q.HasExistingFinding, q.View, g.decisions, g.alerts)
+			if !ok {
 				return nil
 			}
-			sq += ` AND ` + trackingWouldHaveAlertedSQL("agent_evidence_event")
+			sq += hist
 		}
 		sq += ` ORDER BY event_time, id LIMIT ?`
 		sargs = append(sargs, q.Limit+1)
@@ -656,6 +669,12 @@ func trackingReplayEvents(rows []trackingRow, items []TrackingItem, decisions ma
 		case r.ConnectorID != nil && !since[*r.ConnectorID].IsZero() && r.EventTime.Before(since[*r.ConnectorID]):
 			e.Historical, e.HistoricalBasis = true, "before_monitoring_since"
 		}
+		retro := false
+		if ds := decisions[r.EventID]; len(ds) > 0 {
+			last := ds[len(ds)-1]
+			retro = trackingContextWouldHaveAlerted(last.Historical, last.Context)
+		}
+		e.Marks = trackingMarks(e.Observed, retro)
 		if ds := decisions[r.EventID]; len(ds) > 0 {
 			e.Decisions = ds
 			e.Revisions = trackingRevisions(ds)
