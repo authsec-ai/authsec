@@ -376,6 +376,33 @@ func trackingRevisions(ds []TrackingDecision) []TrackingRevision {
 	return out
 }
 
+// trackingSessionFormat is the session selector's documented format.
+const trackingSessionFormat = `session must be "sess:<issuer>/<name>@<issue time>" (issuer = the role ARN, ` +
+	`e.g. sess:arn:aws:iam::123456789012:role/MyRole/my-session@2026-12-21T12:20:01Z) or "key:<access key id>"; ` +
+	`or give session_issuer (the role ARN), session_name and session_created_at (RFC 3339) as three parameters.`
+
+// TrackingSessionSelector builds the replay's session key from the three
+// friendlier parameters (the role ARN, the session name and the session's
+// creation time, any RFC 3339 offset; stored records keep it in UTC to the
+// second). given is false when none is set; all three are required together.
+func TrackingSessionSelector(issuer, name, created string) (key string, given bool, err error) {
+	issuer, name, created = strings.TrimSpace(issuer), strings.TrimSpace(name), strings.TrimSpace(created)
+	if issuer == "" && name == "" && created == "" {
+		return "", false, nil
+	}
+	if issuer == "" || name == "" || created == "" {
+		return "", true, GovBadParam("session", "session_issuer, session_name and session_created_at go together. "+trackingSessionFormat)
+	}
+	if len(issuer)+len(name) > 2048 || !strings.HasPrefix(issuer, "arn:") || strings.ContainsAny(name, "/@") {
+		return "", true, GovBadParam("session", trackingSessionFormat)
+	}
+	t, perr := time.Parse(time.RFC3339, created)
+	if perr != nil {
+		return "", true, GovBadParam("session_created_at", "session_created_at must be an RFC 3339 time. "+trackingSessionFormat)
+	}
+	return "sess:" + issuer + "/" + name + "@" + t.UTC().Truncate(time.Second).Format(time.RFC3339), true, nil
+}
+
 func strOr(p *string) string {
 	if p == nil {
 		return ""
@@ -484,7 +511,7 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 			}
 			issuer, name, issued, ok := ParseAgentCaseSession(key)
 			if !ok || name == "" || issued == "" {
-				return GovBadParam("session", `session must be "sess:<issuer>/<name>@<issue time>" or "key:<access key id>".`)
+				return GovBadParam("session", trackingSessionFormat)
 			}
 			where, args = `(session_issuer = ? AND session_name = ? AND body->>'session_created_at' = ?)`, []any{issuer, name, issued}
 			if t, err := time.Parse(time.RFC3339, issued); err == nil {
