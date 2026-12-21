@@ -176,6 +176,13 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventDeploymentRequeued, GovCatDeploymentAttempt, GovObjDeployment, "An in-flight deployment had no job to move it; its job was queued again."},
 	{GovEventDeploymentRecovered, GovCatDeploymentAttempt, GovObjDeployment, "An unresolved deployment was handed over to its successor atomically."},
 	{GovEventAcceptObservedOpened, GovCatDeploymentAttempt, GovObjDeployment, "A version accepting the observed state was proposed; the role stays held."},
+	// T3.10's executor (iga_gov_aws_executor.go): its writes were in place
+	// since 2026-10-08 but named only through a helper's parameter, so the
+	// vocabulary scan did not see them until it read such arguments (AS-300).
+	{"deployment.ledger_intended", GovCatDeploymentAttempt, GovObjDeployment, "The run wrote its first ledger rows (boundary policy and attachment) before the first op; once per run."},
+	{"deployment.op_recognised", GovCatDeploymentAttempt, GovObjDeployment, "A read showed an op already done, so it was recorded as completed and not sent again."},
+	{"deployment.op_not_needed", GovCatDeploymentAttempt, GovObjDeployment, "A selector op had nothing to do in the live state; nothing was sent."},
+	{"deployment.readback", GovCatDeploymentAttempt, GovObjDeployment, "The run's two discovery reads settled the live state (state hash, boundary, ledger changes), after every op."},
 	{GovEventVerificationRecorded, GovCatVerification, GovObjDeployment, "Verification dimensions were recorded."},
 	{GovEventDeploymentVerified, GovCatVerification, GovObjDeployment, "The deployment was verified (artifact and graph)."},
 	{GovEventDeploymentSuperseded, GovCatVerification, GovObjDeployment, "A newer deployment on the role replaced this one's artifact."},

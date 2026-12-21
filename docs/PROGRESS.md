@@ -4,6 +4,21 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-17 — AS-337 (was AS-300): the event vocabulary scan sees events passed through a helper
+
+Branch `fix/agent-merged-transferred` from `authsec-staging` (`0365c6bb`). Staging's Go CI was red: `TestP3T320EventVocabularyMatchesWriters` reported "vocabulary names no writer uses: [agent.merged agent.transferred]".
+
+- Cause: `endAgentTx` (5149798d) takes the event as a parameter — the ending's action picks it — and `EndAgent` and `agentAskAnswered` pass it. `govEventNamesInSource` resolved literals, constants and locals in the same function, not a parameter's value at the call site, so the two names looked unwritten.
+- Fix: a pre-pass finds helpers that hand a parameter into a writer call's 3rd argument (helper -> parameter index); every call site then resolves that argument through the same literal/constant/local rules. Test helper only, no product code.
+- Helpers are keyed by name AND argument count: `event` is a method on a dozen receivers with the name at different positions (found by a parallel review); two that disagree fail the test. That surfaced four executor events written since T3.10 and never listed (`deployment.ledger_intended`, `deployment.op_recognised`, `deployment.op_not_needed`, `deployment.readback`; the old scan read only the 3rd argument and `execRun.event` takes the name 2nd); added to the vocabulary.
+- The full `tests/integration` package against a migrated Postgres 16 has 8 failures; all 8 fail identically on the staging base (`clearScanRuns` FK leftovers, a stale `/capabilities` allowlist lacking `aws_health`/`aws_unified_onboarding`, two detection-behaviour tests). Not touched here.
+- Mutation-checked: dropping the two vocabulary entries still fails the test and now names the call sites (`EndAgent:endAgentTx`, `agentAskAnswered:endAgentTx`).
+- Merged with staging (2026-12-21): 4856b5a9 had fixed the two names by listing `endAgentTx` at argument 7 by hand; the merge keeps the general helper discovery (it finds `endAgentTx` itself) and staging's index-per-writer map. Staging had taken AS-300..AS-336, so this is AS-337.
+- Also closed PR #125 (superseded: the B9 case for 390 landed on staging as `ca85c0aa`).
+- Deploy is still blocked past the template check, at "Set up cluster access"; the cluster API (`37.27.104.185:6443`) refuses connections.
+
+---
+
 ## 2026-12-17 — AWS integration health and Test connection (P3 health, AS-290..AS-294)
 
 Branch `feat/aws-health-test` from `secops/p2-merge`. Local only. Contract: `wt/CONTRACT-aws-health.md` Part H (written first).
