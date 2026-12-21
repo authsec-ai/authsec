@@ -1802,3 +1802,19 @@ Brief: Ritam-IGA-Tracking-and-Alerts §1 (S01, S02, S03, S10). Nothing changes a
 ### Next
 - AS-306 (SSM parameters not inventoried) needs a decision.
 - §2: candidate decisions computed in the alert sink before the baseline learns, persisted with policy version.
+
+## 2026-12-21: tracking noise (self traffic, S06, S12; local, shadow only)
+
+Brief: wt/BRIEF-tracking-parallel.md §4 (agent B). Nothing changes a detection, an alert, a case or a delivery.
+
+### Done
+- `GET /api/iga/v1/agent-runtime/tracking/self-traffic` (`services.SelfTrafficReport`, AS-310): AuthSec's own traffic by exact ARN, the proposed narrow stream filter and its denominator. Template change proposed, not applied.
+- `TrackingExplains` (S06, AS-311): exact template documents resolved per stack (`internal/awsdiscovery/managed_policy_shape.go`), request details on `Event.Shadow` (never stored).
+- `TrackingIntegrity` (S12, AS-312) and migration 480 `aws_managed_resource.stack_deleted_at` (one line in the alert sink records it before the batch is judged).
+
+### Checked
+- build, vet, unit tests of agentruntime, awsdiscovery, routes, controllers; integration tests on the scratch DB; ratchet 72; migration and isolation checks; bootstrap parity.
+- Scratch program on real code: S06 a-i and S07, S12 a-m, self traffic on 1,108 synthetic events, S13.
+
+### Next
+- AS-311 and AS-313 need decisions; AS-314 needs the decision writer's revisions.
