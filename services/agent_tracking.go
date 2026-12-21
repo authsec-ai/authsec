@@ -86,6 +86,17 @@ type TrackingCandidate struct {
 	Severity      *string  `json:"severity"`
 	Reasons       []string `json:"reasons"`
 	EvidenceRefs  []string `json:"evidence_refs"`
+	// Persisted decisions only (evaluation "persisted", migration 475): the
+	// revision shown (1 first), when it was decided, its three separate
+	// levels (none, low, medium, high, unknown), and the history and TEST
+	// marks.
+	Revision        *int       `json:"revision,omitempty"`
+	DecidedAt       *time.Time `json:"decided_at,omitempty"`
+	Impact          string     `json:"impact,omitempty"`
+	Suspicion       string     `json:"suspicion,omitempty"`
+	EvidenceQuality string     `json:"evidence_quality,omitempty"`
+	Historical      *bool      `json:"historical,omitempty"`
+	Test            *bool      `json:"test,omitempty"`
 }
 
 // TrackingItem is one row of GET /agent-runtime/tracking/events.
@@ -120,6 +131,10 @@ type TrackingItem struct {
 	Observed      []TrackingObservedAlert `json:"observed_alerts"`
 	ObservedState string                  `json:"observed_state"` // read, unavailable
 	Candidate     TrackingCandidate       `json:"candidate"`
+	// LiveDecision is what the live pipeline decided when the persisted
+	// candidate was recorded (detections, severities, suppressed or quiet,
+	// alert ids); absent for a read-time candidate.
+	LiveDecision json.RawMessage `json:"observed,omitempty"`
 	// Missing names the fields this item could not establish, and why.
 	Missing map[string]string `json:"missing"`
 }
@@ -213,6 +228,9 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	var rows []trackingRow
 	classes := map[string]trackingClass{}
 	observed := map[string][]TrackingObservedAlert{}
+	persisted := map[string]trackingDecisionRow{}
+	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
+	decisions, _ := agentTrackingDecisionGate.status(s.db)
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 			return err
@@ -257,6 +275,12 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 				observed[o.EventID] = append(observed[o.EventID], o)
 			}
 		}
+		if decisions && len(ids) > 0 {
+			var err error
+			if persisted, err = trackingPersisted(tx, ws, agentruntime.ProviderAWS, ids); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -271,6 +295,9 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	out := make([]TrackingItem, 0, len(rows))
 	for _, r := range rows {
 		it := trackingItemOf(r, classes, observed[r.EventID], alerts)
+		if d, ok := persisted[r.EventID]; ok && r.Provider == d.Provider {
+			it.applyPersisted(d)
+		}
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
 			continue
 		}
@@ -336,34 +363,7 @@ func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []Track
 	}
 
 	// Sensitivity, as classified at the event's time.
-	it.Sensitivity = TrackingSensitivity{Value: "unknown", Basis: "no_target"}
-	if it.Target.Ref != nil {
-		c, ok := classes[*it.Target.Ref]
-		if !ok {
-			it.Sensitivity.Basis = "not_inventoried"
-		} else {
-			it.Sensitivity.Basis = c.SensitivitySource
-			it.Sensitivity.Value, it.Sensitivity.CrownJewel = c.Sensitivity, c.CrownJewel
-			if it.Sensitivity.Value == "" {
-				it.Sensitivity.Value = "unknown"
-			}
-			switch c.SensitivitySource {
-			case "customer_classification":
-				if c.ClassifiedAt != nil {
-					at := c.ClassifiedAt.UTC()
-					it.Sensitivity.EffectiveAt = &at
-					valid := !at.After(it.EventTime)
-					it.Sensitivity.ValidAtEventTime = &valid
-				}
-			case "heuristic_service", "unknown":
-				// A guess from the service is not a classification.
-				f := false
-				it.Sensitivity.ValidAtEventTime = &f
-			}
-			sensitive := c.CrownJewel || c.Sensitivity == "high"
-			it.Sensitivity.Verified = sensitive && it.Sensitivity.ValidAtEventTime != nil && *it.Sensitivity.ValidAtEventTime
-		}
-	}
+	it.Sensitivity = trackingSensitivityOf(it.Target.Ref, it.EventTime, classes)
 	if !it.Sensitivity.Verified {
 		it.Missing["sensitivity"] = it.Sensitivity.Basis
 	}
@@ -372,6 +372,40 @@ func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []Track
 
 	it.Candidate = trackingCandidate(it)
 	return it
+}
+
+// trackingSensitivityOf is the target's classification as it applies at
+// eventTime (classes: the current inventory by native id).
+func trackingSensitivityOf(ref *string, eventTime time.Time, classes map[string]trackingClass) TrackingSensitivity {
+	out := TrackingSensitivity{Value: "unknown", Basis: "no_target"}
+	if ref != nil {
+		c, ok := classes[*ref]
+		if !ok {
+			out.Basis = "not_inventoried"
+		} else {
+			out.Basis = c.SensitivitySource
+			out.Value, out.CrownJewel = c.Sensitivity, c.CrownJewel
+			if out.Value == "" {
+				out.Value = "unknown"
+			}
+			switch c.SensitivitySource {
+			case "customer_classification":
+				if c.ClassifiedAt != nil {
+					at := c.ClassifiedAt.UTC()
+					out.EffectiveAt = &at
+					valid := !at.After(eventTime)
+					out.ValidAtEventTime = &valid
+				}
+			case "heuristic_service", "unknown":
+				// A guess from the service is not a classification.
+				f := false
+				out.ValidAtEventTime = &f
+			}
+			sensitive := c.CrownJewel || c.Sensitivity == "high"
+			out.Verified = sensitive && out.ValidAtEventTime != nil && *out.ValidAtEventTime
+		}
+	}
+	return out
 }
 
 func actionOf(source, name string) string {
