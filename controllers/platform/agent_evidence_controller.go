@@ -216,6 +216,10 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	if tf.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
 		return
 	}
+	if tf.HasExistingFinding, ok = boolQuery(c, "has_existing_finding"); !ok {
+		return
+	}
+	tf.View = c.Query("view")
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
@@ -311,6 +315,14 @@ func (ctl *AgentEvidenceController) Replay(c *gin.Context) {
 		return
 	}
 	if q.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
+		return
+	}
+	if q.HasExistingFinding, ok = boolQuery(c, "has_existing_finding"); !ok {
+		return
+	}
+	q.View = c.Query("view")
+	if err := services.TrackingView(q.View, q.WouldHaveAlerted, q.HasExistingFinding); err != nil {
+		govErrorOut(c, err)
 		return
 	}
 	if v := c.Query("limit"); v != "" {

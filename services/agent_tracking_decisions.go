@@ -40,7 +40,7 @@ import (
 // interpretation writes nothing, a changed interpretation writes the next
 // revision and keeps the earlier ones.
 //
-// Policy tracking/2 (agent_tracking_policy2.go), first that applies (brief
+// Policy tracking/3 (agent_tracking_policy2.go, agent_tracking_policy3.go), first that applies (brief
 // §1; precedence 1, the existing boundaries, never reaches here):
 //
 //	2 GuardDuty sample                                -> test (no severity)
@@ -53,8 +53,9 @@ import (
 //	  the same grant explained by an approved deployment -> queue, low (judged
 //	                                                     against intent, never quiet)
 //	  administrator grant AWS refused                 -> queue, medium (prevented_attempt)
-//	  administrator document not (or not known to be) in force
-//	                                                  -> queue, high/medium/low (potential_exposure)
+//	  administrator document not (or not known to be) in force, or unknown
+//	                                                  -> queue, high/medium/low (potential_exposure,
+//	                                                     tracking/3 severity table, policy3.go)
 //	4 every live finding explained (TrackingExplains) -> quiet_explained (only those;
 //	  an unexplained finding keeps its own entry and decides below)
 //	5 access to a verified sensitive target by a STRONGLY linked run, out of
@@ -262,6 +263,8 @@ type trackingFacts struct {
 	privilege   *TrackingPrivilege
 	link        trackingLinkFacts
 	recordClass string
+	// tracking/3 (Q7): the live own-setup quiet vs the exact check.
+	ownSetup *TrackingOwnSetupCheck
 }
 
 type trackingObserved struct {
@@ -296,6 +299,9 @@ type trackingContext struct {
 	Privilege     *TrackingPrivilege     `json:"privilege,omitempty"`
 	Windows       string                 `json:"windows"`
 	RecordClass   string                 `json:"record_class,omitempty"`
+	// tracking/3 (Q7, shadow comparison only): the live own-provisioning
+	// quiet decision against the exact-template check.
+	OwnSetupCheck *TrackingOwnSetupCheck `json:"own_setup_check,omitempty"`
 }
 
 type trackingEx struct {
@@ -382,11 +388,21 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	if f.integrity != "" {
 		ctx.Integrity = &trackingEx{Kind: f.integrity, Reason: f.integrityReason}
 	}
-	// Q1: the effective privilege change, judged on evidence; an approved
-	// deployment explains it only when it explains every live finding.
+	ctx.OwnSetupCheck = f.ownSetup
+	// Q1 (tracking/3 Q4/Q5): the effective privilege change, judged on
+	// evidence by the severity table; an approved deployment counts only
+	// when it matched operation, actor, resource, window and intent and
+	// explains every live finding; a deviation is judged on its own.
 	priv := f.privilege
 	if priv != nil && !in.sample {
-		priv.judge(len(ex) > 0 && len(unexplained) == 0)
+		// The approval is the exact check's, for the event itself: the hook's
+		// reason when the hook ran (the event had live findings), else the
+		// own-setup comparison's (live quieted every finding).
+		basis := f.explainedReason
+		if basis == "" && f.ownSetup != nil {
+			basis = f.ownSetup.ExactBasis
+		}
+		priv.judge(trackingApprovalOf(basis, len(unexplained) == 0), trackingSuspicious(unexplained))
 		ctx.Privilege = priv
 	} else {
 		priv = nil
@@ -431,6 +447,9 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	case privClass == TrackingPrivS07: // 3, S07: never the name, never familiarity
 		row.Disposition, row.Severity, row.Suspicion = TrackingImmediate, sev("critical"), trackingLevelHigh
 		reasons = append(reasons, "admin_grant_success", "not_explained", "privilege_"+priv.Change)
+		if priv.Approval != nil && priv.Approval.Status == TrackingApprovalDeviation {
+			reasons = append(reasons, "approval_deviation")
+		}
 		if priv.Replaced == "restrictive_replaced" {
 			reasons = append(reasons, "restrictive_replaced")
 		}
@@ -441,14 +460,18 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		row.Disposition, row.Suspicion = TrackingTimeline, trackingLevelLow
 		reasons = append(reasons, "planned_coverage_change")
 	case privClass == TrackingPrivApprovedIntent: // 3: judged against intent, never quiet
-		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev("low"), trackingLevelLow
-		reasons = append(reasons, "admin_grant_success", "approved_intent", "privilege_"+priv.Change)
+		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev(priv.Severity), trackingLevelLow
+		reasons = append(reasons, "admin_grant_success", "approved_intent", "privilege_"+priv.Change, priv.SeverityBasis)
 	case privClass == TrackingPrivPreventedAttempt: // 3: AWS refused it
-		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev("medium"), trackingLevelMedium
+		row.Disposition, row.Severity, row.Suspicion = TrackingQueue, sev(priv.Severity), trackingLevelMedium
 		reasons = append(reasons, "prevented_attempt", "admin_grant_denied", "privilege_"+priv.Change)
 	case privClass == TrackingPrivPotentialExposure: // 3: the effect is not established
-		row.Disposition, row.Severity = TrackingQueue, sev(priv.potentialSeverity())
-		reasons = append(reasons, "potential_exposure", "effective_access_"+priv.EffectiveAccess, "privilege_"+priv.Change)
+		row.Disposition, row.Severity = TrackingQueue, sev(priv.Severity)
+		reasons = append(reasons, "potential_exposure", "effective_access_"+priv.EffectiveAccess, "privilege_"+priv.Change,
+			"effect_"+priv.Effect, priv.SeverityBasis)
+		if priv.Approval != nil && priv.Approval.Status == TrackingApprovalDeviation {
+			reasons = append(reasons, "approval_deviation")
+		}
 		if row.Impact == trackingLevelUnknown && priv.EffectiveAccess != "unknown" {
 			row.Impact = trackingLevelMedium
 		}
@@ -618,6 +641,10 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		integrity, integrityWhy string
 	}
 	hooks := make([]hooked, len(batch.events))
+	owns := make([]*TrackingOwnSetupCheck, len(batch.events))
+	// Q9: whether AuthSec's own disconnection had revoked the event stream
+	// (read once per env, in its own read; a failure leaves it unknown).
+	loadTrackingStreamState(ctx, db, ws, env)
 	for i, in := range batch.events {
 		if in.sample {
 			continue
@@ -633,6 +660,9 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			}
 			if TrackingIntegrity != nil {
 				hooks[i].integrity, hooks[i].integrityWhy = TrackingIntegrity(env, in.e)
+			}
+			if in.guardDuty == nil {
+				owns[i] = trackingOwnSetupCheckOf(env, in.e)
 			}
 		}()
 	}
@@ -729,7 +759,7 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 				label: storedSubjectLabel(batch.subj.Label), explained: hooks[i].explained,
 				explainedReason: hooks[i].explainedReason, integrity: hooks[i].integrity,
 				integrityReason: hooks[i].integrityWhy, scoring: trackingScoringOf(&in.e),
-				recordClass: evidenceRecordClass(in.e)}
+				recordClass: evidenceRecordClass(in.e), ownSetup: owns[i]}
 			f.sensitivity = trackingSensitivityOf(f.target.Ref, in.e.EventTime.UTC(), classes)
 			r, hasEv := evidence[in.e.EventID]
 			if hasEv && r.RecordClass != "" {
