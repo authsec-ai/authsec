@@ -566,7 +566,7 @@ func TestP3T320EveryMutationAudited(t *testing.T) {
 		"POST /runtime/policies/:id/versions/:no/reject", "POST /runtime/policies/:id/versions/:no/withdraw",
 		"POST /runtime/policies/:id/agentcore/push", "PUT /runtime/settings", "POST /runtime/routing-proofs",
 		"POST /runtime/routing-proofs/:id/revoke", "POST /runtime/holds/:id/approve", "POST /runtime/holds/:id/reject",
-		"POST /runtime/broker-roles", "POST /runtime/broker-roles/:id/disable",
+		"POST /runtime/broker-roles", "POST /runtime/broker-roles/:id/disable", "POST /runtime/broker-roles/:id/verify-trust",
 	} {
 		method, path, _ := strings.Cut(r, " ")
 		exempt[method+" "+prefix+path] = "audited in TestP3R2R3RoutesAudited"

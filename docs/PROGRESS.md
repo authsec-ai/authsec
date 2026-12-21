@@ -1961,3 +1961,19 @@ Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIO
 ### Next
 - AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
 - AS-326: the decisions' class read must call `trackingClassesOf`.
+
+## 2026-12-21: tracking broker suspension, conversion and execution attribution (Agent J, local)
+
+Brief: BRIEF-tracking-round4 (Agent J), decisions Q1, Q2, Q3 and P1 of DECISIONS-tracking-aditya-round2. Branch `feat/tracking-broker2` (base 30cba227). Migration 515, AS-342..345.
+
+### Done
+- **Q2** (AS-342): a confirmed trust drift on a DEDICATED broker binding suspends new brokered sessions (`services/iga_gov_r3_broker_suspend.go`, hooked into `recordBrokerTrust`); `BrokerSession` refuses with 409 `broker_role_trust_suspended` before the decision is spent and records `broker_session.refused`; existing sessions are listed in the suspension and on `GET /runtime/broker-roles/:id/sessions`, never revoked; an exclusive read restores (`broker_role.restored`), on the hourly worker or `POST /runtime/broker-roles/:id/verify-trust`. Shared and legacy bindings unchanged.
+- **Q3** (AS-343): `POST /runtime/broker-roles` with `dedicated: true` + `confirm_dedicated_conversion: true` (interactive administrator, exclusive trust now) replaces a live legacy/shared binding; the old row is kept disabled with `superseded_by`, its sessions stay on it.
+- **Q1/P1** (AS-344, AS-345): `docs/design/execution-attribution.md` (AWS telemetry alone vs the broker vs minimum changes vs SDK/runtime). Not built.
+- Scratch DB `trkj_main` (dropped): conversion refusals (409 unconfirmed, 403 automation, 422 non_exclusive, 404 other workspace's connector), conversion (legacy row disabled + superseded_by, dedicated row exclusive, max_session_seconds kept), session before drift issued, drift -> suspended with the live session listed, new session 409 and decision unspent, shared non-exclusive binding still issues, workspace A gets 404 on B's binding, verify after fix restores and the refused decision then brokers.
+
+### Checks
+build, vet, tier test, existing tests of touched packages (services' sqlite tests need cgo, unrelated), integration `TestP3T320*`, `TestP3R2R3RoutesAudited` (verify-trust added to the audit walk), `TestP3R3RuntimeControlsWorkspaceIsolation`, ratchet, migration and isolation checks, bootstrap parity (base 30cba227).
+
+### Next
+- Decide the design's open questions (execution lifetime, sub-agents, scope-violation evidence) before building steps 1-5.
