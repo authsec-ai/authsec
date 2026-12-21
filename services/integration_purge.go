@@ -783,6 +783,7 @@ var secopsPurgeSteps = []purgeStep{
 	{"agent_automation_identity", `DELETE FROM agent_automation_identity WHERE workspace_id = @ws AND position(@arn in principal_pattern) > 0`},
 	// Runtime evidence, activity and their cursors.
 	{"agent_evidence_event", `DELETE FROM agent_evidence_event WHERE workspace_id = @ws AND connector_id = @conn`},
+	{"agent_tracking_decision", `DELETE FROM agent_tracking_decision WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_activity_event", `DELETE FROM agent_activity_event WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_activity_cursor", `DELETE FROM agent_activity_cursor WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_dns_lookup", `DELETE FROM agent_dns_lookup WHERE workspace_id = @ws AND connector_id = @conn`},
