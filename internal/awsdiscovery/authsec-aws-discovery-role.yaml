@@ -8,7 +8,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-18'
+    TemplateVersion: '2026-12-21'
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
@@ -527,6 +527,18 @@ Resources:
                   - cloudformation:ListStackResources
                   - cloudformation:DescribeStackResources
                 Resource: '*'
+              # SSM parameter inventory (template 2026-12-21, AS-335): each
+              # parameter's name, type, tier, data type and last change,
+              # one paginated listing per selected region. METADATA ONLY:
+              # every value read (GetParameter, GetParameters,
+              # GetParametersByPath, GetParameterHistory) stays denied
+              # below (NeverReadSecretValues). SecurityAudit may grant it
+              # too; it is named so the inventory does not depend on it.
+              - Sid: SsmParameterInventory
+                Effect: Allow
+                Action:
+                  - ssm:DescribeParameters
+                Resource: '*'
 
         # ------------------------------------------------------------------
         # Explicit denies. SecurityAudit does not grant any of these, so this
@@ -613,7 +625,7 @@ Resources:
       AccountId: !Ref 'AWS::AccountId'
       RequestId: !Ref RequestId
       RootStackId: !Ref RootStackId
-      TemplateVersion: '2026-12-18'
+      TemplateVersion: '2026-12-21'
 
 Outputs:
 
@@ -632,7 +644,7 @@ Outputs:
     Description: >-
       Report this to AuthSec support if a scan says a permission is missing. It
       identifies which set of read permissions this stack granted.
-    Value: '2026-12-18'
+    Value: '2026-12-21'
 
   # AuthSec's decisions, from the registration's answer (template
   # 2026-12-18). The integration stack passes CreateTrail and
