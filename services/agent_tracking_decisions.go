@@ -480,7 +480,29 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		if priv.Approval != nil && priv.Approval.Status == TrackingApprovalDeviation {
 			reasons = append(reasons, "approval_deviation")
 		}
-		if row.Impact == trackingLevelUnknown && priv.EffectiveAccess != "unknown" {
+		if priv.Controls != nil {
+			// tracking/4: which restrictions decided the effect.
+			for _, n := range priv.Controls.Limiting {
+				reasons = append(reasons, "control_limits_"+n)
+			}
+			for _, n := range priv.Controls.Unavailable {
+				reasons = append(reasons, "control_unavailable_"+n)
+			}
+			for _, n := range priv.Controls.Qualified {
+				reasons = append(reasons, "control_qualifies_"+n)
+			}
+		}
+		if priv.ConditionClass != "" {
+			reasons = append(reasons, "condition_"+priv.ConditionClass)
+			if priv.ConditionClass == agentruntime.ConditionRestrictsUnestablished {
+				reasons = append(reasons, "deployment_context_not_established")
+			}
+		}
+		switch {
+		case row.Impact != trackingLevelUnknown:
+		case priv.Effect == TrackingEffectPotential:
+			row.Impact = trackingLevelHigh // in force as far as AuthSec can see
+		case priv.EffectiveAccess != "unknown":
 			row.Impact = trackingLevelMedium
 		}
 	case len(ex) > 0 && len(unexplained) == 0: // 4
@@ -505,6 +527,9 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		}
 		if len(ex) > 0 {
 			reasons = append(reasons, "partly_explained")
+		}
+		if priv != nil && priv.AdminCapability == TrackingCapBelowAdmin {
+			reasons = append(reasons, "privilege_below_admin")
 		}
 		if priv != nil && privClass == TrackingPrivUnverified {
 			reasons = append(reasons, "privilege_change_unverified")
@@ -793,6 +818,16 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 					case p.Change == "policy_version_default" && p.Admin == "unknown" && created[key] != "":
 						p.Admin, p.AdminBasis = created[key], "earlier_decision"
 					}
+					// tracking/4: the restrictions on a successful
+					// administrator-class grant (documents classified in
+					// memory and dropped).
+					if trackingPrivilegeNeedsControls(p) {
+						ctl, err := trackingPrivilegeControlsOf(tx, ws, in.e, p)
+						if err != nil {
+							return err
+						}
+						p.Controls = ctl
+					}
 					f.privilege = p
 				}
 			}
@@ -864,6 +899,9 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 					continue
 				}
 				row.Revision = p.Revision + 1
+				// tracking/4: a re-decision says what changed and keeps
+				// every earlier revision (never overwritten).
+				row.Context = trackingWithRevisionReason(p, row)
 			}
 			pending = append(pending, row)
 		}

@@ -236,6 +236,19 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 		switch name {
 		case "PutRolePolicy", "PutUserPolicy", "PutGroupPolicy", "CreatePolicyVersion":
 			setShadowFact(e, FactPolicyAdmin, PolicyAdminClass(req["policyDocument"]))
+			setShadowFact(e, FactPolicyDeny, PolicyDenyClass(req["policyDocument"]))
+			// tracking/4: the conditions of a conditional administrative
+			// grant and the escalation actions a NotAction leaves reachable,
+			// in memory only (Event.Shadow is never serialised).
+			holder := PolicyHolder{Account: e.AccountID}
+			switch name {
+			case "PutRolePolicy":
+				holder.Kind, holder.Name = "role", str("roleName")
+			case "PutUserPolicy":
+				holder.Kind, holder.Name = "user", str("userName")
+			}
+			e.Shadow.AdminConditions = AssessAdminConditions(req["policyDocument"], holder)
+			e.Shadow.EscalationReachable = PolicyEscalationReachable(req["policyDocument"])
 		}
 		switch name {
 		case "CreatePolicyVersion":

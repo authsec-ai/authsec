@@ -295,6 +295,9 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 				"impact": d.Impact, "suspicion": d.Suspicion, "evidence_quality": d.EvidenceQuality, "revision": d.Revision,
 				"policy_version": d.PolicyVersion, "mode": "shadow"},
 			EvidenceRefs: append([]string{decRef}, prefixRefs("evidence", c.EvidenceRefs)...)})
+		for _, st := range trackingPrivilegeStatements(d.Context, decRef) {
+			add(st)
+		}
 	} else {
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingInferredFact, Basis: "read_time_candidate",
 			Statement: fmt.Sprintf("No decision was stored for this event; the read-time candidate (%s, from the record and today's classification) is %s / %s for reasons %s.",

@@ -39,6 +39,12 @@ type ShadowFacts struct {
 	// only roleArn, roleSessionName and durationSeconds: a session policy,
 	// tags, a source identity or an external id is never excluded.
 	RequestKeys []string
+	// AdminConditions: the parse of a conditional administrative grant's
+	// conditions (pinned principal ARNs in memory only); EscalationReachable:
+	// the IAM escalation actions an administrative NotAction leaves
+	// reachable. Tracking only (tracking/4).
+	AdminConditions     *AdminConditions
+	EscalationReachable []string
 }
 
 // setShadowFact sets the tracking-only fact k (empty values are skipped).

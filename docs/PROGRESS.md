@@ -2034,3 +2034,48 @@ build, vet, gofmt, `awsevent` and `detect` tests, services tests (new `TestAWSEv
 
 ### Next
 - Aman's updated pack (64 hex) for acceptance; his reconciliation CSV; principals.yaml from the lab workspace via `/export/refs?principal=`.
+
+## 2026-12-22: tracking effective privilege, tracking/4 (Agent N, local, shadow only)
+
+Brief: wt/BRIEF-tracking-round5.md (Agent N); decisions wt/DECISIONS-tracking-aditya-round2.md Q4 and wt/DECISIONS-effective-privilege-aditya-2026-12-22.md (milestone 1). Nothing changes a live detection, suppression, alert, case or delivery.
+
+### Done
+- tracking/4 (`services/agent_tracking_privilege.go`, `judge` in `agent_tracking_policy3.go`): five effects; confirmed effective only for a full grant in force with every control (boundary, SCP, explicit deny, conditions) checked or not applicable and none limiting; severity, effect and evidence confidence independent (AS-365).
+- NotAction judged with its effect, resource scope, the document's own denies and the holder's restrictions (`agentruntime.PolicyAdminClass`, `PolicyEscalationReachable`, `PolicyDeniedActions`).
+- Conditions judged per key (`agentruntime.AssessAdminConditions`, `Settle`): classification, evaluation, a fixed sentence; never a value; not_evaluable distinct from proven_impossible; CloudFormation-only stays high unless a principal pin is established from the inventory. `/explain` shows each key.
+- Revisions: `context.revision_reason` (previous revision and what changed); earlier revisions and tracking/3 rows are kept.
+- The SCP control is `unavailable` (`organization_not_read`) in this commit: no organization data is collected, so no grant is confirmed effective. The optional organization read is a separate commit (see below).
+
+### Scratch DB `trkn_rev` (real writer, CloudTrail parser, RLS transaction; one workspace decided by 87e3ee00, then 075d92b5, then this code)
+
+| Case | Expected | Actual | Effect | Evidence confidence | Reason codes |
+|---|---|---|---|---|---|
+| A attach AdministratorAccess, no boundary, no SCP data | high | high | potentially_effective | medium | control_unavailable_scp |
+| B boundary allows only s3 | medium | medium | restricted_by_known_controls | medium | control_limits_permissions_boundary |
+| C explicit Deny `*` on `*` | medium | medium | restricted_by_known_controls | medium | control_limits_explicit_deny |
+| D all controls established (with organization data) | critical | critical | confirmed_effective | high | admin_grant_success |
+| E conditional explicit deny | high | high | potentially_effective | high | control_qualifies_explicit_deny |
+| F member account | high | high | potentially_effective | medium | control_unavailable_scp |
+| G inline admin + narrow deny | high | high | potentially_effective | high | control_qualifies_explicit_deny |
+| H holder not inventoried | high | high | potentially_effective | low | control_unavailable_permissions_boundary, control_unavailable_explicit_deny |
+| I boundary allows everything (with organization data) | critical | critical | confirmed_effective | high | admin_grant_success |
+| J version not made default | medium | medium | configured | - | admin_inactive_or_unattached |
+| K attach refused | medium | medium | not_effective | - | prevented_attempt |
+| L PowerUserAccess-shaped NotAction | not admin | none (timeline) | - (below_admin) | - | privilege_below_admin |
+| M NotAction leaving iam:*, holders unknown | high | high | potentially_effective | low | admin_potentially_effective_holders_unknown |
+| N MFA-conditioned admin | high | high | potentially_effective | high | condition_readily_satisfiable |
+| O SourceIp-conditioned admin | high | high | potentially_effective | high | condition_not_evaluable |
+| P CalledVia cloudformation admin | high | high | potentially_effective | high | condition_restricts_unestablished, deployment_context_not_established |
+| Q impossible condition (Bool true + Null true) | restricted | medium | restricted_by_known_controls | high | condition_proven_impossible |
+| R CalledVia + PrincipalArn pinned to another role | restricted | medium | restricted_by_known_controls | high | condition_proven_impossible (pin excludes the holder) |
+| S CalledVia + PrincipalArn pinned to the holder, trust read | medium | medium | potentially_effective | high | condition_restricts_established |
+
+Without the organization commit D and I read potentially_effective / high (`organization_not_read`); every other severity is the same, but evidence confidence drops to medium where the SCP was the only gap (D, E, G, I, N-S).
+
+Changed from the first tracking/4 run (075d92b5): L high -> none (below admin); M effect unknown -> potentially_effective (high kept); N, O, P medium (restricted) -> high; Q and R medium (restricted, condition presence) -> medium (restricted, proven impossible); every row gained admin_capability and evidence_confidence (revision 2 with `revision_reason`). From tracking/3: A-I critical -> as above; M medium -> high.
+
+### Checked
+- See the commit report: build, vet, unit tests of touched packages, ratchet 72, migration and isolation checks, bootstrap parity with and without the organization commit.
+
+### Next
+- Milestone 2 (proposal first): Organizations discovery, attachment history with stream IAM updates, per-holder assessment (AS-368).

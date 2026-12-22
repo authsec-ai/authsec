@@ -444,8 +444,10 @@ func trackingFeatureMap(in trackingFeatureInput) map[string]*float64 {
 		if p == nil {
 			m["priv_potential_exposure"], m["priv_set_as_default"] = trackingBit(false), trackingBit(false)
 		} else {
+			// tracking/4 split "broad" into broad (administrative potential)
+			// and broad_below_admin: both stay 1, as tracking_features/1 had it.
 			lv, adminKnown := map[string]float64{agentruntime.PolicyAdminNone: 0, agentruntime.PolicyAdminBroad: 1,
-				agentruntime.PolicyAdminConditional: 2, agentruntime.PolicyAdminFull: 3}[p.Admin]
+				agentruntime.PolicyAdminBroadLimited: 1, agentruntime.PolicyAdminConditional: 2, agentruntime.PolicyAdminFull: 3}[p.Admin]
 			if adminKnown {
 				m["priv_admin_level"] = trackingNum(lv)
 			}
@@ -454,7 +456,8 @@ func trackingFeatureMap(in trackingFeatureInput) map[string]*float64 {
 				if p.SetAsDefault != nil {
 					m["priv_set_as_default"] = trackingBit(*p.SetAsDefault)
 					if adminKnown {
-						m["priv_potential_exposure"] = trackingBit(!*p.SetAsDefault && trackingAdminish(p.Admin) &&
+						m["priv_potential_exposure"] = trackingBit(!*p.SetAsDefault &&
+							(trackingAdminish(p.Admin) || p.Admin == agentruntime.PolicyAdminBroadLimited) &&
 							in.EventOutcome == "success")
 					}
 				}
