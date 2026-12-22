@@ -2,7 +2,7 @@
 
 # AuthSec feature-health audit: core flows (read-only)
 
-- **Repo:** `/home/sauron/k1/authsec/merger/authsec`
+- **Repo:** `authsec`
 - **Branch / commit:** `multitenacyV2` @ `e25d76f`
 - **Date:** 2026-10-06
 - **Method:** static code tracing only. No server was run and no DB was touched.

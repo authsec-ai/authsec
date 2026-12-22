@@ -1,9 +1,14 @@
 # SPEC: Agent runtime visibility on AWS — discover, detect, contain
 
-> **Status: revision 2, build started 2026-11-05 on `feat/agent-runtime-aws`** (Q1–Q4 answered in review 2, §10; Q6 decided; Q5, Q7 at the build defaults in §10) (Ritam, 2026-11-05). Reviewer:
-> Aditya Agarwal and his agents. Revision 1 (AWS, Azure, Kubernetes, gateways)
-> was reviewed the same day; this revision is **AWS only** and answers that
-> review point by point (§9). Nothing here is built.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built, P1:** AI workloads, suggestions and findings (`controllers/platform/agent_runtime_controller.go:67`).
+> - **Built, P2:** event ingest and streams (`routes/routes.go:1576,1797`), alerts, Slack and SIEM delivery (migration 150).
+> - **Built, P3 and §11:** containments (`controllers/platform/agent_runtime_contain_controller.go:51`, migration 151); DNS query-log reads (`services/cloud_aws_workload_scan.go:515`).
+> - **Not demonstrated:** no §7 acceptance run is recorded; only the dated lab observations in §11 and §12.1.
+> - **Proposed, not decided:** §12.3. P4 is [SPEC-agent-runtime-activity.md](SPEC-agent-runtime-activity.md).
+>
+> Revision 2 (Q1–Q4 answered in review 2, §10; Q6 decided; Q5, Q7 at the build defaults in §10); AWS only, answering review 1 point by point (§9).
 >
 > "Today" statements cite `origin/authsec-staging` at `910c491`. Read them with
 > `git show 910c491:<path>`; a local branch older than that lacks some files.
@@ -365,8 +370,8 @@ available, detail, how_to_enable, connector_id?}]}`.
   scopes), `contain_workload` (the containment preview's workload level),
   `plan_fix` (remediation readiness), `leaked_key_response` (a cited AKIA key of
   an inventoried user), `ask`. When not available, `how_to_enable` names what to
-  add and where ("Add the enforcement stack to AWS 220171243705 (Integrations →
-  AWS 220171243705 → Enforcement) …"), or why it cannot be; a closed case says
+  add and where ("Add the enforcement stack to AWS 123456789012 (Integrations →
+  AWS 123456789012 → Enforcement) …"), or why it cannot be; a closed case says
   to reopen it.
 - The evidence record (`agentruntime.EvidenceRecord`) keeps `from_console`
   (omitted when false; older records lack it).
@@ -420,7 +425,7 @@ released`.
 ## 7. Plan
 
 Backend estimates include tests and docs; "live" adds UI, lab-account testing
-(220171243705) and review.
+and review.
 
 | Phase | Deliverable | Covers | Backend | Live |
 |---|---|---|---|---|
@@ -753,7 +758,7 @@ first to grant the DNS query-log reads; this connector's stack reports ...".
 Deliberately **not** granted: `route53resolver:Get*` and
 `logs:DescribeLogGroups` (never called).
 Template 2026-11-06 changes only that scope; 2026-11-07 adds `AgentActivitySpans`
-(the activity timeline's `aws/spans` reads), and `PermissionsVersion` is 2026-11-07. A query refused on a 2026-11-06 stack says to add the log group's
+(the activity timeline's `aws/spans` reads); the current `PermissionsVersion` is in `internal/awsdiscovery/onboarding.go:154`. A query refused on a 2026-11-06 stack says to add the log group's
 ARN to `DnsQueryLogGroupArns`. A 2026-11-05 stack still grants `StartQuery`
 on every log group until the customer updates it. The 2026-11-06 template
 must be published to `<base>/aws/2026-11-06/authsec-aws-discovery-role.yaml`
@@ -761,7 +766,7 @@ before release.
 
 ### 11.7 Customer setup
 
-1. Update the AuthSec discovery stack to template 2026-11-05.
+1. Update the AuthSec discovery stack to template 2026-11-05 or later.
 2. In each region, create a Route 53 Resolver **query logging configuration**
    whose destination is a **CloudWatch Logs log group** in the same account
    (Route 53 > Resolver > Query logging), and associate every VPC whose
@@ -790,9 +795,9 @@ claims were checked against the code and AWS's documentation on 2026-11-11.
 
 ### 12.2 Verified, not changed (needs a product decision)
 
-- **Detections run only for labelled identities** (`AgentAlertLabels`,
-  `agent_runtime_alerts.go`): an unlabelled or newly seen identity raises
-  nothing until a scan labels it.
+- **Labels gate only the AI-only detections** (D1, D6, D8): every identity is
+  evaluated, and `AgentAlertLabels` (`services/agent_runtime_alerts.go:172`)
+  decides only whether a subject counts as AI (decided in C4).
 - **Containment success is configuration, not effect.** `contained` means the
   steps were applied; behavioural verification is separate (`effective`, late
   events). Lambda concurrency 0 stops **new invocations** only; restricting an

@@ -1,7 +1,7 @@
 # AuthSec AWS remediation role: permissions
 
 Template `internal/awsdiscovery/authsec-aws-remediation-role.yaml`, version
-**2026-12-01** (SecOps review fix F3; 2026-12-18 adds the optional registration `Custom::AuthSecRemediationRegistration` and `ProtectAuthSecManagedPrincipals`, grants unchanged). This page is written for a customer's
+**2026-12-18** (`RemediationTemplateVersion`, `internal/awsdiscovery/remediation.go:40`). Its grants are those of 2026-12-01 (SecOps review fix F3); 2026-12-18 adds the optional registration `Custom::AuthSecRemediationRegistration` and `ProtectAuthSecManagedPrincipals`. This page is written for a customer's
 security review: every permission the role holds, the AuthSec writer that
 uses it, why, and the condition that limits it.
 

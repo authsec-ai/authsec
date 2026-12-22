@@ -1,5 +1,11 @@
 # Policy implementation disposition
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Carried out in the backend:** `migrations/master/158_retire_legacy_agent_policy.sql` drops the five tables and bootstrap mirrors it; no non-test Go code names them, `AgentPolicyManager` or `/api/iga/v1/legacy/*`.
+> - **Kept:** the enforcement plan routes (`routes/routes.go:2058,2136`).
+> - **Not checked here:** the console removal, which is in another repository, and the scratch-database rehearsals; neither has a dated record here.
+
 Decision: 13 October 2026, explicit product-owner instruction. The pre-Phase-3
 agent-policy feature is removed, not migrated or exposed through a compatibility
 product. There are no customers requiring retention of this feature. Do not add
