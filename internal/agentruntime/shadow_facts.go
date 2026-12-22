@@ -33,6 +33,12 @@ type ShadowFacts struct {
 	// FactPolicyVersionID, FactSetAsDefault, FactGroupName). Kept out of
 	// RequestFacts, which the activity timeline and alert titles show.
 	Facts map[string]string
+	// RequestKeys: the sorted top-level requestParameters keys of an
+	// sts:AssumeRole (never their values); nil when the record has none.
+	// The poll exclusion (services/agent_poll_exclusion.go, AS-369) admits
+	// only roleArn, roleSessionName and durationSeconds: a session policy,
+	// tags, a source identity or an external id is never excluded.
+	RequestKeys []string
 }
 
 // setShadowFact sets the tracking-only fact k (empty values are skipped).
@@ -66,6 +72,15 @@ func setShadowFacts(e *Event, req map[string]json.RawMessage) {
 		}
 	case "guardduty.amazonaws.com":
 		e.Shadow.ResourceName = str("detectorId")
+	case "sts.amazonaws.com":
+		if e.EventName == "AssumeRole" {
+			keys := make([]string, 0, len(req))
+			for k := range req {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			e.Shadow.RequestKeys = keys
+		}
 	case "iam.amazonaws.com":
 		switch e.EventName {
 		case "CreateRole":
