@@ -150,6 +150,14 @@ type TrackingPrivilege struct {
 	// OngoingExposure (historical successful grants): still_admin,
 	// no_longer, unknown -- by today's inventory.
 	OngoingExposure string `json:"ongoing_exposure,omitempty"`
+	// tracking/3 (agent_tracking_policy3.go, Q4/Q5): the effect
+	// (configured, potentially_effective, confirmed_effective,
+	// not_effective), the severity and the table row it came from, and what
+	// an approved deployment established for the event.
+	Effect        string            `json:"effect,omitempty"`
+	Severity      string            `json:"severity,omitempty"`
+	SeverityBasis string            `json:"severity_basis,omitempty"`
+	Approval      *TrackingApproval `json:"approval,omitempty"`
 }
 
 // trackingLinkFacts is the run link a decision read (Q6, F's grading).
@@ -343,78 +351,7 @@ func trackingAdminish(c string) bool {
 	return c == agentruntime.PolicyAdminFull || c == agentruntime.PolicyAdminConditional || c == agentruntime.PolicyAdminBroad
 }
 
-// judge decides p's effective access and class (pure). allExplained: every
-// live finding of the event is explained by a proven approved deployment.
-func (p *TrackingPrivilege) judge(allExplained bool) {
-	p.EffectiveAccess, p.Class = "unknown", TrackingPrivNone
-	switch p.Outcome {
-	case "denied":
-		p.EffectiveAccess = "not_granted"
-		if trackingAdminish(p.Admin) {
-			p.Class = TrackingPrivPreventedAttempt
-		}
-		return
-	case "error":
-		p.EffectiveAccess = "not_granted"
-		return
-	}
-	if p.Admin == agentruntime.PolicyAdminNone {
-		p.EffectiveAccess = "not_granted"
-		return
-	}
-	operative := true // the document is in force on its holder(s)
-	switch p.Change {
-	case "policy_version_created":
-		if p.SetDefault == nil || !*p.SetDefault {
-			operative = false
-			p.EffectiveAccess = "inactive"
-		}
-	}
-	if operative && (p.Change == "policy_version_created" || p.Change == "policy_version_default") {
-		switch p.Attached {
-		case "no":
-			operative = false
-			p.EffectiveAccess = "not_attached"
-		case "unknown":
-			operative = false
-			p.EffectiveAccess = "unknown"
-		}
-	}
-	switch {
-	case p.Admin == "unknown" && p.Change == "policy_version_default":
-		// AWS made a version operative whose document no evidence shows:
-		// the uncertainty is kept.
-		p.Class, p.EffectiveAccess = TrackingPrivPotentialExposure, "unknown"
-	case p.Admin == "unknown":
-		p.Class = TrackingPrivUnverified
-	case p.Admin == agentruntime.PolicyAdminFull && operative:
-		p.EffectiveAccess = "granted"
-		p.Class = TrackingPrivS07
-		if allExplained {
-			p.Class = TrackingPrivApprovedIntent
-		}
-	case p.Admin == agentruntime.PolicyAdminConditional && operative:
-		p.Class, p.EffectiveAccess = TrackingPrivPotentialExposure, "conditional"
-	case p.Admin == agentruntime.PolicyAdminBroad && operative:
-		p.Class, p.EffectiveAccess = TrackingPrivPotentialExposure, "unknown"
-	default:
-		p.Class = TrackingPrivPotentialExposure
-	}
-}
-
-// potentialSeverity: high while an administrator document is (or may be)
-// in force, medium when it is not (an inactive version, a policy attached to
-// nothing, a broad document), low when the document is unknown.
-func (p *TrackingPrivilege) potentialSeverity() string {
-	switch {
-	case p.Admin == "unknown":
-		return "low"
-	case p.EffectiveAccess == "conditional",
-		p.Admin == agentruntime.PolicyAdminFull && p.EffectiveAccess == "unknown":
-		return "high"
-	}
-	return "medium"
-}
+// judge (tracking/3) is in agent_tracking_policy3.go.
 
 // trackingPolicyRow is one inventoried policy, its document classified and
 // dropped.
@@ -652,7 +589,11 @@ func trackingInterpOf(context []byte) string {
 		parts = append(parts, *m.Retrospective.Severity)
 	}
 	if m.Privilege != nil {
-		parts = append(parts, m.Privilege.Class, m.Privilege.EffectiveAccess, m.Privilege.OngoingExposure)
+		parts = append(parts, m.Privilege.Class, m.Privilege.EffectiveAccess, m.Privilege.OngoingExposure,
+			m.Privilege.Effect, m.Privilege.SeverityBasis)
+		if m.Privilege.Approval != nil {
+			parts = append(parts, m.Privilege.Approval.Status, m.Privilege.Approval.Deviation)
+		}
 	}
 	return strings.Join(parts, "|")
 }

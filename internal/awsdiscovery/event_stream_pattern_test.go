@@ -27,7 +27,7 @@ import (
 
 // testInvokeRoleARN stands for the stack's own invoke role: the value
 // CloudFormation gives `!GetAtt AuthSecEventInvokeRole.Arn` (AS-334).
-const testInvokeRoleARN = "arn:aws:iam::268257862962:role/AuthSec-Stream-AuthSecEventInvokeRole-1A2B3C4D5E6F"
+const testInvokeRoleARN = "arn:aws:iam::268257862962:role/StackSet-AuthSecEventStream--AuthSecEventInvokeRole-YgNLo8qgxY"
 
 // resolvePattern resolves Fn::If on ForwardAllCond, Ref MantleEventSource
 // (its default), Fn::GetAtt AuthSecEventInvokeRole.Arn (testInvokeRoleARN)
@@ -90,6 +90,34 @@ func eventPattern(t *testing.T, forwardAll bool) map[string]any {
 	m, ok := p.(map[string]any)
 	if !ok {
 		t.Fatalf("event pattern is not an object: %T", p)
+	}
+	if !forwardAll {
+		return m
+	}
+	// Forward-all mode adds AuthSecEventRuleAll (its own rule since the
+	// 2048-character EventPattern limit): what AuthSec receives is the union
+	// of both rules' branches (detail-type is the same in both).
+	all := rulePattern(t, "AuthSecEventRuleAll", true)
+	or, _ := enforcetest.Dig(m, "detail", "$or").([]any)
+	more, _ := enforcetest.Dig(all, "detail", "$or").([]any)
+	detail, _ := m["detail"].(map[string]any)
+	detail["$or"] = append(append([]any{}, more...), or...)
+	return m
+}
+
+// rulePattern is one rule's resolved EventPattern.
+func rulePattern(t *testing.T, rule string, forwardAll bool) map[string]any {
+	t.Helper()
+	tpl, err := enforcetest.ParseTemplate(awsdiscovery.AgentEventStreamTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mantle, _ := enforcetest.Dig(tpl, "Parameters", "MantleEventSource", "Default").(string)
+	raw := enforcetest.Dig(tpl, "Resources", rule, "Properties", "EventPattern")
+	p, _ := resolvePattern(raw, forwardAll, mantle)
+	m, ok := p.(map[string]any)
+	if !ok {
+		t.Fatalf("%s event pattern is not an object: %T", rule, p)
 	}
 	return m
 }
@@ -301,15 +329,23 @@ func TestEventStreamPatternInvokeRoleMatchedByExactArn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRule", "Properties", "EventPattern", "detail", "$or").([]any)
+	if c, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRuleAll", "Condition").(string); c != "ForwardAllCond" {
+		t.Errorf("AuthSecEventRuleAll condition %q, want ForwardAllCond", c)
+	}
+	for i, b := range enforcetest.Dig(tpl, "Resources", "AuthSecEventRule", "Properties", "EventPattern", "detail", "$or").([]any) {
+		if bm, _ := b.(map[string]any); bm["requestParameters"] != nil {
+			t.Errorf("AuthSecEventRule branch %d: a requestParameters filter outside the forward-all rule", i)
+		}
+	}
+	branches, _ := enforcetest.Dig(tpl, "Resources", "AuthSecEventRuleAll", "Properties", "EventPattern", "detail", "$or").([]any)
 	found := 0
 	for i, b := range branches {
 		bm, _ := b.(map[string]any)
 		rp, ok := bm["requestParameters"]
-		if !ok {
-			if args, isIf := bm["Fn::If"].([]any); isIf && len(args) == 3 {
-				inner, _ := args[1].(map[string]any)
-				if rp, ok = inner["requestParameters"]; ok {
+		if ok {
+			{
+				inner := bm
+				{
 					if inv, _ := enforcetest.Dig(inner, "userIdentity", "invokedBy").([]any); len(inv) != 1 || inv[0] != "events.amazonaws.com" {
 						t.Errorf("branch %d: requestParameters filter on a branch whose invokedBy is %v, want exactly [events.amazonaws.com]", i, inv)
 					}
@@ -318,8 +354,6 @@ func TestEventStreamPatternInvokeRoleMatchedByExactArn(t *testing.T) {
 					}
 				}
 			}
-		} else {
-			t.Errorf("branch %d: a requestParameters filter outside ForwardAllCond", i)
 		}
 		if !ok {
 			continue
@@ -434,15 +468,23 @@ func TestEventStreamPatternEveryBranchGuardsInvokedBy(t *testing.T) {
 	}
 }
 
-// PutRule's documented maximum for EventPattern is 4096 characters.
+// EventBridge refuses an EventPattern over 2048 characters ("Parameter
+// EventPattern ... exceeds limit of 2048": the UberX lab update of
+// 2026-12-21 rolled back on it at 2396). Each rule is checked on its own,
+// with the invoke role ARN at IAM's longest role name, and a margin.
 func TestEventStreamPatternFitsPutRule(t *testing.T) {
-	for _, forwardAll := range []bool{true, false} {
-		b, err := json.Marshal(eventPattern(t, forwardAll))
+	const limit, margin = 2048, 100
+	for _, c := range []struct {
+		rule       string
+		forwardAll bool
+	}{{"AuthSecEventRule", true}, {"AuthSecEventRule", false}, {"AuthSecEventRuleAll", true}} {
+		b, err := json.Marshal(rulePattern(t, c.rule, c.forwardAll))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(b) > 4096 {
-			t.Errorf("forwardAll=%v: event pattern is %d characters, over PutRule's 4096", forwardAll, len(b))
+		if len(b) > limit-margin {
+			t.Errorf("%s forwardAll=%v: event pattern is %d characters, over %d (EventBridge's %d less a %d margin)",
+				c.rule, c.forwardAll, len(b), limit-margin, limit, margin)
 		}
 	}
 }

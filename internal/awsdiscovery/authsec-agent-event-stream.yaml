@@ -564,6 +564,7 @@ Resources:
                 # The CloudTrail rule, and the GuardDuty rule when it exists.
                 aws:SourceArn:
                   - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecAgentRuntime-${ConnectorId}'
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecAgentRuntimeAll-${ConnectorId}'
                   - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
       Policies:
         - PolicyName: InvokeAuthSecApiDestination
@@ -611,6 +612,7 @@ Resources:
               ArnEquals:
                 aws:SourceArn:
                   - !GetAtt AuthSecEventRule.Arn
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecAgentRuntimeAll-${ConnectorId}'
                   - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/AuthSecGuardDuty-${ConnectorId}'
           - Sid: DenyInsecureTransport
             Effect: Deny
@@ -667,58 +669,6 @@ Resources:
           # branches after it admit by its exact value, all but the
           # assumption of this stack's invoke role.
           $or:
-            # Every management event of the account (evidence for every
-            # principal), unless ForwardAllManagementEvents is 'false'.
-            - !If
-              - ForwardAllCond
-              - eventCategory:
-                  - Management
-                userIdentity:
-                  invokedBy: [{exists: false}]
-              - !Ref AWS::NoValue
-            - !If
-              - ForwardAllCond
-              - eventCategory:
-                  - Management
-                userIdentity:
-                  invokedBy: [{anything-but: [apidestinations.events.amazonaws.com, events.amazonaws.com]}]
-              - !Ref AWS::NoValue
-            # Calls EventBridge itself makes (invokedBy events.amazonaws.com,
-            # template 2026-12-21, AS-334), every one but its assumption of
-            # THIS stack's invoke role, matched by that role's exact ARN: each
-            # delivery assumes it, so forwarded, each assumption is one more
-            # delivery. Another role EventBridge assumes (a customer's rule
-            # target, Scheduler) and every other call it makes are forwarded.
-            # The invokedBy value is exact, so the API destination service
-            # (AS-270) is never admitted here.
-            - !If
-              - ForwardAllCond
-              - eventCategory:
-                  - Management
-                userIdentity:
-                  invokedBy: [events.amazonaws.com]
-                eventName: [{anything-but: [AssumeRole]}]
-              - !Ref AWS::NoValue
-            - !If
-              - ForwardAllCond
-              - eventCategory:
-                  - Management
-                userIdentity:
-                  invokedBy: [events.amazonaws.com]
-                eventName: [AssumeRole]
-                requestParameters:
-                  roleArn: [{anything-but: [!GetAtt AuthSecEventInvokeRole.Arn]}]
-              - !Ref AWS::NoValue
-            - !If
-              - ForwardAllCond
-              - eventCategory:
-                  - Management
-                userIdentity:
-                  invokedBy: [events.amazonaws.com]
-                eventName: [AssumeRole]
-                requestParameters:
-                  roleArn: [{exists: false}]
-              - !Ref AWS::NoValue
             # Everything from the model endpoints and the low-volume sources
             # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities),
             # except EventBridge's own reads of the connection's secret.
@@ -810,6 +760,73 @@ Resources:
   # retry policy and dead-letter queue. A separate rule: findings are not
   # CloudTrail events, and the CloudTrail rule's state and pattern do not
   # apply to them.
+  AuthSecEventRuleAll:
+    # Forward-all mode only (ForwardAllManagementEvents=true): every management
+    # event, except EventBridge's own delivery activity (the API destinations
+    # service's calls, and EventBridge's AssumeRole of this stack's invoke role
+    # matched by its exact ARN). A rule of its own because EventBridge caps an
+    # EventPattern at 2048 characters: with the selection branches in one rule
+    # the pattern was 2396 (UberX lab, 2026-12-21, update rolled back). An
+    # event both rules match is delivered twice; the ingest stores it once.
+    Type: AWS::Events::Rule
+    Condition: ForwardAllCond
+    Properties:
+      Name: !Sub 'AuthSecAgentRuntimeAll-${ConnectorId}'
+      Description: AuthSec agent runtime - every CloudTrail management event of the account except EventBridge delivery activity
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        detail-type:
+          - AWS API Call via CloudTrail
+          - AWS Service Event via CloudTrail
+        detail:
+          $or:
+            # Every management event of the account (evidence for every
+            # principal), unless ForwardAllManagementEvents is 'false'.
+            - eventCategory:
+                - Management
+              userIdentity:
+                invokedBy: [{exists: false}]
+            - eventCategory:
+                - Management
+              userIdentity:
+                invokedBy: [{anything-but: [apidestinations.events.amazonaws.com, events.amazonaws.com]}]
+            # Calls EventBridge itself makes (invokedBy events.amazonaws.com,
+            # template 2026-12-21, AS-334), every one but its assumption of
+            # THIS stack's invoke role, matched by that role's exact ARN: each
+            # delivery assumes it, so forwarded, each assumption is one more
+            # delivery. Another role EventBridge assumes (a customer's rule
+            # target, Scheduler) and every other call it makes are forwarded.
+            # The invokedBy value is exact, so the API destination service
+            # (AS-270) is never admitted here.
+            - eventCategory:
+                - Management
+              userIdentity:
+                invokedBy: [events.amazonaws.com]
+              eventName: [{anything-but: [AssumeRole]}]
+            - eventCategory:
+                - Management
+              userIdentity:
+                invokedBy: [events.amazonaws.com]
+              eventName: [AssumeRole]
+              requestParameters:
+                roleArn: [{anything-but: [!GetAtt AuthSecEventInvokeRole.Arn]}]
+            - eventCategory:
+                - Management
+              userIdentity:
+                invokedBy: [events.amazonaws.com]
+              eventName: [AssumeRole]
+              requestParameters:
+                roleArn: [{exists: false}]
+      Targets:
+        - Id: AuthSecIngest
+          Arn: !GetAtt AuthSecEventApiDestination.Arn
+          RoleArn: !GetAtt AuthSecEventInvokeRole.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:
+            Arn: !GetAtt AuthSecEventDeadLetterQueue.Arn
+
   AuthSecGuardDutyRule:
     Type: AWS::Events::Rule
     Condition: GuardDutyCond
@@ -898,7 +915,7 @@ Resources:
       AccountId: !Ref 'AWS::AccountId'
       TemplateVersion: '2026-12-21'
       Regions: !Ref 'AWS::Region'
-      RuleArns: !GetAtt AuthSecEventRule.Arn
+      RuleArns: !If [ForwardAllCond, !Join [',', [!GetAtt AuthSecEventRule.Arn, !GetAtt AuthSecEventRuleAll.Arn]], !GetAtt AuthSecEventRule.Arn]
       GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
       ApiDestinationArns: !GetAtt AuthSecEventApiDestination.Arn
       ConnectionArns: !GetAtt AuthSecEventConnection.Arn

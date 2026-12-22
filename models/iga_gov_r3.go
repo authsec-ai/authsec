@@ -228,6 +228,19 @@ type IGAGovRuntimeBrokerRole struct {
 	TrustExclusiveFrom *time.Time      `json:"trust_exclusive_from,omitempty"`
 	TrustExclusiveTo   *time.Time      `json:"trust_exclusive_to,omitempty"`
 	TrustDriftAt       *time.Time      `json:"trust_drift_at,omitempty"`
+
+	// Suspension and conversion (migration 515, decisions Q2/Q3 round 2).
+	// SuspendedAt is set only on a dedicated binding whose trust drifted
+	// (confirmed by a successful read): new brokered sessions are refused
+	// until the trust reads exclusive again. SupersededBy is the dedicated
+	// binding that replaced this (disabled) legacy or shared one.
+	SuspendedAt     *time.Time      `json:"suspended_at,omitempty"`
+	SuspendedReason *string         `json:"suspended_reason,omitempty"`
+	SuspendedDetail json.RawMessage `json:"suspended_detail,omitempty" gorm:"type:jsonb;default:'{}'"`
+	RestoredAt      *time.Time      `json:"restored_at,omitempty"`
+	SupersededBy    *uuid.UUID      `json:"superseded_by,omitempty" gorm:"type:uuid"`
+	// Supersedes is the binding this one replaced (answer only, not stored).
+	Supersedes *uuid.UUID `json:"supersedes,omitempty" gorm:"-"`
 }
 
 func (IGAGovRuntimeBrokerRole) TableName() string { return "iga_gov_runtime_broker_role" }

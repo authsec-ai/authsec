@@ -33,8 +33,11 @@ import (
        at the event's time (a retired one explains history only);
      - the expected operation of that kind, on the exact recorded resource;
      - inside the stack's create or update window (-5 min, +1 h);
-     - for a trust or inline policy, the EXACT document of this build's
-       template (template_version must be this build's): every statement's
+     - the deployment's template version is a verified published version
+       (awsdiscovery.ManagedTemplateState, round 2 Q8): unknown or
+       unverifiable versions explain nothing;
+     - for a trust or inline policy, the EXACT document of THAT version's
+       template (awsdiscovery.ManagedRoleTrustShapeAt): every statement's
        effect, actions, resources, principals and conditions, resolved for
        the recorded stack (awsdiscovery.ManagedRoleTrustShape /
        ManagedRoleInlineShape). An action subset or a name is never enough;
@@ -47,15 +50,17 @@ import (
    TrackingIntegrity (precedence 3, S12) classifies a change to AuthSec's
    monitoring of the account (a recorded trail, rule, connection, API
    destination, detector, invoke role or stack, or a trail AuthSec reuses):
-     - planned_teardown: the integration was removed in AuthSec before it; or
-       CloudFormation deleting a recorded resource inside [deleted - 5 min,
-       deleted + 1 h] of a recorded DeleteStack of its stack (or of the
-       StackSet launcher for a member stack);
+     - planned_teardown: ONLY AuthSec's own disconnection before it: the
+       integration removed in AuthSec, or its event stream revoked in
+       AuthSec (round 2 Q9, tracking/3);
      - unexpected_loss: a DeleteStack of a recorded stack while the
-       integration is connected; a direct (not CloudFormation) change; a
-       CloudFormation change with no recorded stack deletion; a weakening of
-       a reused trail while connected; a trail named for this connector that
-       no provenance records;
+       integration is connected, even by the account owner; CloudFormation
+       deleting a recorded resource as part of such a stack deletion (inside
+       [deleted - 5 min, deleted + 1 h] of a recorded DeleteStack of its
+       stack, or of the StackSet launcher for a member stack); a direct (not
+       CloudFormation) change; a CloudFormation change with no recorded
+       stack deletion; a weakening of a reused trail while connected; a
+       trail named for this connector that no provenance records;
      - "": anything else (another trail, a failed or refused call).
    markStacksDeleted records stack_deleted_at (migration 480) for a
    DeleteStack of a recorded stack of a connected integration, before the
@@ -197,7 +202,11 @@ func (env *agentDetectEnv) approvedProvisioning(e agentruntime.Event) (detect.ID
 	}
 	at := e.EventTime
 	common := func(r *awsManagedResource) string {
+		state, _ := awsdiscovery.ManagedTemplateState(r.TemplateVersion, r.LogicalID)
 		switch {
+		case state != awsdiscovery.TemplateVerified:
+			// Q8: an unknown or unverifiable version explains nothing.
+			return "template_version_" + state
 		case !r.inWindow(at):
 			return "outside_deployment_window"
 		case !env.activeAt(r, at):
@@ -232,13 +241,15 @@ func (env *agentDetectEnv) approvedProvisioning(e agentruntime.Event) (detect.ID
 				note(w)
 				continue
 			}
-			if r.TemplateVersion != awsdiscovery.AgentEventStreamTemplateVersion {
-				note("template_version_not_this_build")
+			// Q8: the deployment's own published version, never this build's;
+			// an unknown or unverifiable version explains nothing.
+			if state, _ := awsdiscovery.ManagedTemplateState(r.TemplateVersion, r.LogicalID); state != awsdiscovery.TemplateVerified {
+				note("template_version_" + state)
 				continue
 			}
 			ctx := env.shapeContext(r)
 			if e.EventName == "PutRolePolicy" {
-				name, want, err := awsdiscovery.ManagedRoleInlineShape(r.LogicalID, ctx)
+				name, want, err := awsdiscovery.ManagedRoleInlineShapeAt(r.TemplateVersion, r.LogicalID, ctx)
 				if err != nil {
 					note("template_shape_unresolved")
 					continue
@@ -253,7 +264,7 @@ func (env *agentDetectEnv) approvedProvisioning(e agentruntime.Event) (detect.ID
 				}
 				return detect.D3, "approved_provisioning:" + r.Kind + ":PutRolePolicy"
 			}
-			want, err := awsdiscovery.ManagedRoleTrustShape(r.LogicalID, ctx)
+			want, err := awsdiscovery.ManagedRoleTrustShapeAt(r.TemplateVersion, r.LogicalID, ctx)
 			if err != nil {
 				note("template_shape_unresolved")
 				continue
@@ -351,6 +362,11 @@ func (env *agentDetectEnv) approvedProvisioning(e agentruntime.Event) (detect.ID
 			r := &env.managed[i]
 			if r.Kind == awsdiscovery.ManagedEventConnection && r.Region == e.Region && !env.activeAt(r, e.EventTime) {
 				return "", "not_proven:registration_not_active_at_event_time"
+			}
+			if r.Kind == awsdiscovery.ManagedEventConnection && r.Region == e.Region {
+				if state, _ := awsdiscovery.ManagedTemplateState(r.TemplateVersion, r.LogicalID); state != awsdiscovery.TemplateVerified {
+					return "", "not_proven:template_version_" + state
+				}
 			}
 		}
 		return detect.D1, "approved_provisioning:event_connection_secret_read"
@@ -478,8 +494,8 @@ func trackingIntegrity(env *agentDetectEnv, e agentruntime.Event) (string, strin
 		if len(env.stackRows(e.Shadow.StackName, e.Region)) == 0 {
 			return "", ""
 		}
-		if env.removedBy(at) {
-			return TrackingPlannedTeardown, "integration_removed_in_authsec"
+		if ok, why := env.disconnectedBy(at); ok {
+			return TrackingPlannedTeardown, why
 		}
 		return TrackingUnexpectedLoss, "authsec_stack_deleted_while_connected"
 	}
@@ -502,16 +518,20 @@ func trackingIntegrity(env *agentDetectEnv, e agentruntime.Event) (string, strin
 		}
 		return "", ""
 	}
-	if env.removedBy(at) {
-		return TrackingPlannedTeardown, "integration_removed_in_authsec"
+	if ok, why := env.disconnectedBy(at); ok {
+		return TrackingPlannedTeardown, why
 	}
 	if !byCloudFormation(e) {
 		return TrackingUnexpectedLoss, "direct_change_to_authsec_monitoring"
 	}
+	// Round 2 Q9: a stack deletion while the integration is expected to stay
+	// connected is an unexpected loss, even by the account owner, and so is
+	// every resource CloudFormation deletes with it. Only AuthSec's own
+	// disconnection (above) makes it a planned teardown.
 	for _, r := range rows {
 		for _, del := range env.deletionsOf(r) {
 			if !at.Before(del.Add(-teardownBefore)) && !at.After(del.Add(teardownAfter)) {
-				return TrackingPlannedTeardown, "part_of_recorded_stack_deletion"
+				return TrackingUnexpectedLoss, "part_of_stack_deletion_while_connected"
 			}
 		}
 	}

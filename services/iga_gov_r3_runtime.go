@@ -1144,6 +1144,7 @@ func (s *GovR3) BrokerSession(ctx context.Context, ws uuid.UUID, ag RuntimeAgent
 	var areq awsbroker.Request
 	var policyDoc string
 	var d *models.IGAGovRuntimeDecision
+	var suspended *models.IGAGovRuntimeBrokerRole
 	err := tenancy.InWorkspace(ctxW, s.db, ws, func(tx *gorm.DB) error {
 		var err error
 		d, err = s.loadAgentDecision(tx, ws, ag, id)
@@ -1176,6 +1177,13 @@ func (s *GovR3) BrokerSession(ctx context.Context, ws uuid.UUID, ag RuntimeAgent
 					map[string]any{"role_arn": tool.AWS.RoleARN})
 			}
 			return err
+		}
+		// Decision Q2 (round 2): a dedicated binding whose trust drifted
+		// takes no new session until its trust is verified again; refused
+		// before the decision is spent. Shared and legacy: unchanged.
+		if role.BindingKind == BrokerBindingDedicated && role.SuspendedAt != nil {
+			suspended = &role
+			return brokerSuspendedError(role)
 		}
 		dur := role.MaxSessionSeconds
 		if tool.AWS.MaxSeconds > 0 && tool.AWS.MaxSeconds < dur {
@@ -1221,6 +1229,9 @@ func (s *GovR3) BrokerSession(ctx context.Context, ws uuid.UUID, ag RuntimeAgent
 			"session_policy_hash": row.SessionPolicyHash})
 	})
 	if err != nil {
+		if suspended != nil {
+			s.recordBrokerSessionRefused(ctxW, ws, d, *suspended)
+		}
 		return nil, err
 	}
 	finish := func(state, msg string, creds *awsbroker.Credentials) error {

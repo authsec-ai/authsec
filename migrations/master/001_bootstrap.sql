@@ -19555,3 +19555,44 @@ CREATE INDEX IF NOT EXISTS idx_iga_gov_runtime_broker_role_trust_due
 
 COMMENT ON COLUMN public.iga_gov_runtime_broker_role.trust_state IS
     'Trust policy classification (broker-trust/1): exclusive, non_exclusive, requirements_unmet, unverified. Never the document.';
+
+-- ============================================================================
+-- 515: same objects as migrations/master/515_broker_role_suspension.sql.
+-- ============================================================================
+
+ALTER TABLE public.iga_gov_runtime_broker_role
+    ADD COLUMN IF NOT EXISTS suspended_at     timestamptz,
+    ADD COLUMN IF NOT EXISTS suspended_reason text,
+    ADD COLUMN IF NOT EXISTS suspended_detail jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS restored_at      timestamptz,
+    ADD COLUMN IF NOT EXISTS superseded_by    uuid;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iga_gov_rtbr_suspend_chk'
+                   AND conrelid = 'public.iga_gov_runtime_broker_role'::regclass) THEN
+        ALTER TABLE public.iga_gov_runtime_broker_role ADD CONSTRAINT iga_gov_rtbr_suspend_chk CHECK (
+            (suspended_at IS NULL) = (suspended_reason IS NULL)
+            AND (suspended_reason IS NULL OR suspended_reason IN ('trust_drift'))
+            AND (suspended_at IS NULL OR binding_kind = 'dedicated')
+            AND jsonb_typeof(suspended_detail) = 'object' AND pg_column_size(suspended_detail) <= 4096
+            AND (superseded_by IS NULL OR (state = 'disabled' AND binding_kind <> 'dedicated')));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'iga_gov_rtbr_superseded_fk'
+                   AND conrelid = 'public.iga_gov_runtime_broker_role'::regclass) THEN
+        ALTER TABLE public.iga_gov_runtime_broker_role ADD CONSTRAINT iga_gov_rtbr_superseded_fk
+            FOREIGN KEY (workspace_id, superseded_by) REFERENCES public.iga_gov_runtime_broker_role (workspace_id, id);
+    END IF;
+END $$;
+
+-- A binding's sessions (the suspension's live-session list, GET
+-- /runtime/broker-roles/:id/sessions).
+CREATE INDEX IF NOT EXISTS idx_iga_gov_runtime_broker_session_role
+    ON public.iga_gov_runtime_broker_session (workspace_id, broker_role_id, created_at DESC);
+
+-- The superseded_by key (FK lookups on delete).
+CREATE INDEX IF NOT EXISTS idx_iga_gov_runtime_broker_role_superseded
+    ON public.iga_gov_runtime_broker_role (workspace_id, superseded_by) WHERE superseded_by IS NOT NULL;
+
+COMMENT ON COLUMN public.iga_gov_runtime_broker_role.suspended_at IS
+    'Dedicated bindings only: new brokered sessions are refused (broker_role_trust_suspended) since a confirmed trust drift, until the trust reads exclusive again.';

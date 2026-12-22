@@ -1961,3 +1961,62 @@ Brief: wt/BRIEF-tracking-round2.md (Agent E), decisions Q9 and Q10 of wt/DECISIO
 ### Next
 - AS-324 template statement (Aditya/Ritam to approve, then bump and publish).
 - AS-326: the decisions' class read must call `trackingClassesOf`.
+
+## 2026-12-22: tracking policy v3 and noise checks (Agent I, local, shadow only)
+
+Brief: wt/BRIEF-tracking-round4.md (Agent I), decisions wt/DECISIONS-tracking-aditya-round2.md Q4-Q9. Nothing changes a live detection, suppression, alert, case or delivery.
+
+### Done
+- tracking/3 (`services/agent_tracking_policy3.go`): the privilege change's severity table with `effect`, `severity_basis` and an `approval` matched on operation, actor, resource, window and intent (AS-351).
+- `has_existing_finding` and `view=combined` on `/tracking/events` and `/tracking/replay`, `marks` on every item (AS-352).
+- Q7 shadow comparison of the live own-provisioning quiet with the exact template check: `context.own_setup_check`, `own_setup_shadow` in `/tracking/self-traffic` (AS-353, live unchanged).
+- Versioned template registry from git history (`internal/awsdiscovery/managed_template_registry.go`, `templatehistory/`), used by `TrackingExplains` (AS-354).
+- Stack deletion while connected is `unexpected_loss`, resources deleted with it too; AuthSec's own disconnection (integration removed, event stream revoked) is the only planned teardown (AS-355).
+
+### Checked
+- build, vet (services, awsdiscovery, controllers/platform), unit tests of awsdiscovery and controllers/platform (services: only this machine's existing sqlite/cgo failures), integration tests on scratch DB `trki_it` (own provenance, alerts, evidence, C4, L2, N1, F2, purge): pass; ratchet 72; migration and isolation checks. No migration.
+- Scratch program on `trki_demo` through `agentruntime.Dispatch` (evidence and alert sinks, the real CloudTrail parser): decisions p1-p7, e1-e6, h1-h2, d1-d3, the filters, replay, the self-traffic summary, workspace B isolation.
+
+### Next
+- Read `own_setup_shadow` on UberX; decide AS-353 (narrow live suppression).
+- AS-336 still blocks: publish templates 2026-12-21.
+## 2026-12-21: tracking explanation, keyed export refs, feature reconciliation (Agent K, local)
+
+Branch `feat/tracking-explain` (base `30cba227`) covers Aditya's round-2 decisions P0 (incident replay), Q10 and Q11. All of it is shadow and read only: nothing live changes. No migration.
+
+- **Explanation (AS-346).** `GET /api/iga/v1/agent-runtime/tracking/events/:event_ref/explain` answers:
+  - who initiated the event, and in which role session;
+  - what happened in the 30 minutes before and after (same session, else same principal);
+  - the target and its basis;
+  - why AWS refused: the error code is observed, and an explicit Deny is inferred from the configured policies (the document is never returned);
+  - why the candidate is what it is: the stored decision, rule S03, and sensitivity valid at the event;
+  - what High (S04) would need: a strong run link, a trusted execution id and a declared scope.
+
+  Every statement is `observed`, `inferred` or `unavailable`, with evidence refs. "Nothing after" is observed only with complete coverage. `/tracking/replay` also takes `session_issuer` + `session_name` + `session_created_at`.
+- **Keyed export refs (AS-347, AS-349).** `ws`, `ident` and `event_ref` are HMAC-SHA256 under a platform secret in Vault (`kv/data/secret/platform/tracking-export-ref`), derived per workspace and versioned (`meta.ref_key_version`, `ref_scheme`). Without a key the export answers 503 `export_ref_key_unavailable`; it never falls back to SHA-256. `GET /tracking/export/refs?event_id=` gives labs refs for joins. The key must be provisioned before deploy (AS-349).
+- **Reconciliation (AS-348).** `docs/tracking-features-reconciliation.md` compares `tracking_features/1` (44 features) with `aws_event/1` (65): 14 equivalent, 10 mapped, 20 only in tracking and 41 only in aws_event. Neither contract changed.
+- **Checked on scratch** (`trkk_explain`, dropped afterwards):
+  - The payroll scenario explains as expected: receipt read allowed 2 s before, payroll denied, crown-jewel tag observed 12:25:53Z, decision queue/medium.
+  - The other workspace's event, and the same ref under another workspace, are 404.
+  - Denial variants: explicit, conditional, implicit, allowed elsewhere, and first seen after the event.
+  - Exporting twice gives identical refs, with no raw id or key in the stream. The same event id gets different refs in two workspaces. A rotation changes the refs. A missing or short key, or no Vault, is 503.
+  - Gates: build, vet, `services` tracking tests, ratchet 72, migration and IGA isolation checks.
+- **Next:**
+  - Provision the Vault key (AS-349).
+  - Aditya and Aman to decide §8 of the reconciliation.
+  - The S04 evidence (execution id, scope declaration) is Agent J's design.
+## 2026-12-21: tracking broker suspension, conversion and execution attribution (Agent J, local)
+
+Brief: BRIEF-tracking-round4 (Agent J), decisions Q1, Q2, Q3 and P1 of DECISIONS-tracking-aditya-round2. Branch `feat/tracking-broker2` (base 30cba227). Migration 515, AS-342..345.
+
+### Done
+- **Q2** (AS-342): a confirmed trust drift on a DEDICATED broker binding suspends new brokered sessions (`services/iga_gov_r3_broker_suspend.go`, hooked into `recordBrokerTrust`); `BrokerSession` refuses with 409 `broker_role_trust_suspended` before the decision is spent and records `broker_session.refused`; existing sessions are listed in the suspension and on `GET /runtime/broker-roles/:id/sessions`, never revoked; an exclusive read restores (`broker_role.restored`), on the hourly worker or `POST /runtime/broker-roles/:id/verify-trust`. Shared and legacy bindings unchanged.
+- **Q3** (AS-343): `POST /runtime/broker-roles` with `dedicated: true` + `confirm_dedicated_conversion: true` (interactive administrator, exclusive trust now) replaces a live legacy/shared binding; the old row is kept disabled with `superseded_by`, its sessions stay on it.
+- **Q1/P1** (AS-344, AS-345): `docs/design/execution-attribution.md` (AWS telemetry alone vs the broker vs minimum changes vs SDK/runtime). Not built.
+- Scratch DB `trkj_main` (dropped): conversion refusals (409 unconfirmed, 403 automation, 422 non_exclusive, 404 other workspace's connector), conversion (legacy row disabled + superseded_by, dedicated row exclusive, max_session_seconds kept), session before drift issued, drift -> suspended with the live session listed, new session 409 and decision unspent, shared non-exclusive binding still issues, workspace A gets 404 on B's binding, verify after fix restores and the refused decision then brokers.
+
+### Checks
+build, vet, tier test, existing tests of touched packages (services' sqlite tests need cgo, unrelated), integration `TestP3T320*`, `TestP3R2R3RoutesAudited` (verify-trust added to the audit walk), `TestP3R3RuntimeControlsWorkspaceIsolation`, ratchet, migration and isolation checks, bootstrap parity (base 30cba227).
+
+### Next
+- Decide the design's open questions (execution lifetime, sub-agents, scope-violation evidence) before building steps 1-5.

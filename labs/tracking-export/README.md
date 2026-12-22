@@ -11,7 +11,8 @@ run's scenarios, and check that it is the manifest you expect. The manifest is
 - Permission `discovery:admin`; the workspace is the one in your token.
 - `from` and `to` are required, in UTC (`Z`), `from` before `to`, at most 31
   days apart; anything else is 400 `invalid_parameter`. Without the decisions
-  table (migration 475) the answer is 503 `decisions_unavailable`.
+  table (migration 475) the answer is 503 `decisions_unavailable`; without
+  the reference key in Vault it is 503 `export_ref_key_unavailable`.
 - The answer is NDJSON (`application/x-ndjson`), streamed. Line 1 is
   `{"meta": {...}}`; every other line is one event; a stream that failed part
   way ends with `{"error":{"code":"export_incomplete","rows":N}}`.
@@ -23,9 +24,11 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 tail -n 1 export.ndjson | grep -q '"export_incomplete"' && echo "INCOMPLETE: export again"
 ```
 
-Rows carry no raw identifiers: `ws`, `ident` and `event_ref` are the first 12
-hex digits of a SHA-256: `ws` of the workspace id; `ident` and `event_ref` of
-`<workspace id>:<identity id>` and `<workspace id>:<CloudTrail event id>`. `baseline` is AuthSec's stored shadow disposition, for comparison only: it
+Rows carry no raw identifiers: `ws`, `ident` and `event_ref` are keyed
+references (12 hex digits of HMAC-SHA256 under a per-workspace key derived
+from a platform secret AuthSec holds in Vault; `meta.ref_scheme`,
+`meta.ref_key_version`). They are stable across exports while the key version
+holds, and cannot be recomputed without the key. `baseline` is AuthSec's stored shadow disposition, for comparison only: it
 is not a feature and must not be used as one. `label` comes from analysts'
 alert outcomes at export time (`true_positive` -> `suspicious`, `benign` ->
 `notable`, `false_positive` -> `routine`, the highest when several); it is
@@ -60,12 +63,18 @@ assert all(len(r["x"]) == len(meta["names"]) for r in rows)
 ## 3. Join a lab run's scenarios
 
 `scenarios.yaml` (in this folder) is a TEMPLATE: copy it per lab run and fill
-`event_refs` with the refs of the run's events. Compute a ref from a
-CloudTrail eventID exactly as the export does (scoped by the workspace id):
+`event_refs` with the refs of the run's events. A ref cannot be computed
+outside AuthSec (it is keyed): ask AuthSec for the refs of the run's
+CloudTrail eventIDs (`discovery:admin`, 1 to 100 per call), and record the
+key version beside them:
 
 ```sh
-printf '%s:%s' "$WORKSPACE_ID" "$EVENT_ID" | sha256sum | cut -c1-12
+curl -sS -H "Authorization: Bearer $TOKEN"   "$AUTHSEC/api/iga/v1/agent-runtime/tracking/export/refs?event_id=$EVENT_ID_1&event_id=$EVENT_ID_2"
+# {"data":{"ref_scheme":"hmac-sha256/ws-derived/v1","ref_key_version":1,"ws":"...","event_refs":{"<id>":"<ref>"}}}
 ```
+
+Join only exports whose `meta.ref_key_version` equals the version the refs
+were taken under.
 
 Then join on `event_ref`:
 
@@ -90,6 +99,7 @@ own record. Never write raw event ids, ARNs, account ids or names into it.
   labelled; drop them from training.
 - `historical: true` rows are activity from before monitoring started; their
   AI label feature is `null` (it was decided after the event).
-- `event_ref` and `ident` are scoped by the workspace id (SHA-256 of
-  `<workspace id>:<id>`): the same CloudTrail event in two workspaces gets two
-  different refs, so exports of different workspaces cannot be joined.
+- `event_ref` and `ident` are keyed per workspace: the same CloudTrail event
+  in two workspaces gets two different refs, so exports of different
+  workspaces cannot be joined. A key rotation (a new `ref_key_version`)
+  changes every ref.

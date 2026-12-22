@@ -705,6 +705,13 @@ func stackUpdateURL(region, stackID string) string {
 }
 
 func templateUpdateAction(p planInput, e esStack) CompleteSetupAction {
+	// The integration layout nests the event stream launcher in the parent
+	// integration stack: the parent is updated, never the nested stack
+	// (CloudFormation reverts a nested stack's own update at the parent's
+	// next update, and the parent pins the child template versions).
+	if p.IntegrationRoot != "" && e.launcher {
+		return integrationTemplateUpdateAction(p, e)
+	}
 	variant := awsdiscovery.EventStreamVariantRegion
 	if e.launcher {
 		variant = awsdiscovery.EventStreamVariantStackSet
@@ -741,11 +748,56 @@ func templateUpdateAction(p planInput, e esStack) CompleteSetupAction {
 	}
 	return CompleteSetupAction{ID: CSUpdateTemplate, Component: "eventbridge", Reason: CSReasonTemplateOutdated,
 		Regions: []string{e.region}, Kind: CSKindStackUpdate,
-		Message: fmt.Sprintf("The event stream stack %s uses template %s, which forwards EventBridge's own reads of the connection secret back to AuthSec on every delivery: update it to template %s.",
+		Message: fmt.Sprintf("The event stream stack %s uses template %s, which forwards EventBridge's own delivery activity (its role assumptions and its reads of the connection secret) back to AuthSec on every delivery: update it to template %s.",
 			e.st.StackName, v, awsdiscovery.AgentEventStreamTemplateVersion),
 		StackUpdate: &CSStackUpdate{StackName: e.st.StackName, StackID: e.st.StackID, Region: e.region, Variant: variant,
 			ConsoleURL: stackConsoleURL(e.region, e.st.StackName, e.st.StackID), UpdateURL: stackUpdateURL(e.region, e.st.StackID),
 			TemplateURL: tplURL, Parameters: params, Steps: steps}}
+}
+
+// integrationTemplateUpdateAction is update_event_stream_template for the
+// integration layout: update the parent integration stack to the current
+// parent template (which pins the current event stream templates), keeping
+// every parameter's existing value.
+func integrationTemplateUpdateAction(p planInput, e esStack) CompleteSetupAction {
+	root := p.IntegrationRoot
+	region := e.region
+	if parts := strings.Split(root, ":"); len(parts) > 3 && parts[3] != "" {
+		region = parts[3]
+	}
+	name := root
+	if i := strings.Index(root, ":stack/"); i >= 0 {
+		rest := root[i+len(":stack/"):]
+		if j := strings.Index(rest, "/"); j > 0 {
+			name = rest[:j]
+		}
+	}
+	var tplURL *string
+	if u := p.Config.IntegrationTemplateURL(); u != "" {
+		tplURL = &u
+	}
+	tplText := "the current AuthSec integration template"
+	if tplURL != nil {
+		tplText = *tplURL
+	}
+	steps := []string{
+		"Open the integration stack's Update page in the CloudFormation console (update_url) and choose Update stack.",
+		"Choose \"Replace existing template\" and enter the Amazon S3 URL " + tplText + ".",
+		"Keep every parameter as it is (\"Use existing value\"); for EventSecret and every External ID keep the existing value -- do not paste new ones.",
+		"Acknowledge the IAM capabilities and CAPABILITY_AUTO_EXPAND, and submit. The parent updates its nested stacks; the StackSet then updates every region's stack.",
+		"Do not update the nested event stream stack " + e.st.StackName + " on its own: CloudFormation would revert it at the parent's next update.",
+	}
+	v := e.st.Outputs["TemplateVersion"]
+	if v == "" {
+		v = "unknown"
+	}
+	return CompleteSetupAction{ID: CSUpdateTemplate, Component: "eventbridge", Reason: CSReasonTemplateOutdated,
+		Regions: []string{e.region}, Kind: CSKindStackUpdate,
+		Message: fmt.Sprintf("The event stream (nested stack %s of the integration stack %s) uses template %s, which forwards EventBridge's own delivery activity (its role assumptions and its reads of the connection secret) back to AuthSec on every delivery: update the integration stack to template %s.",
+			e.st.StackName, name, v, awsdiscovery.IntegrationTemplateVersion),
+		StackUpdate: &CSStackUpdate{StackName: name, StackID: root, Region: region, Variant: awsdiscovery.EventStreamVariantStackSet,
+			ConsoleURL: stackConsoleURL(region, name, root), UpdateURL: stackUpdateURL(region, root),
+			TemplateURL: tplURL, Parameters: []CSStackParam{}, Steps: steps}}
 }
 
 func trailAction(p planInput, short, reason string, regions []string) CompleteSetupAction {

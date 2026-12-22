@@ -138,6 +138,11 @@ type agentDetectEnv struct {
 	connectorRemoved   bool
 	connectorRevokedAt *time.Time
 	reusedTrails       []string
+	// Tracking shadow only (round 2 Q9, agent_tracking_policy3.go): when the
+	// connector's event stream was revoked in AuthSec, read by the decision
+	// writer after the alert transaction, never by a live decision.
+	trackingStreamRevokedAt *time.Time
+	trackingStreamLoaded    bool
 }
 
 // authsecAWSPrincipal is AuthSec's AWS principal ARN, its account and its

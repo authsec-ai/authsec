@@ -33,8 +33,11 @@ import (
 // (Aditya's decisions of 2026-12-21, agent_tracking_policy2.go): S07 by
 // effective privilege change, history with retrospective severity, scoring
 // as metadata, mapping states, S04 only on a strong run link. A decision of
-// an earlier version is kept as it was written and still read.
-const TrackingPolicyVersion = "tracking/2"
+// an earlier version is kept as it was written and still read. tracking/3
+// (round 2, agent_tracking_policy3.go): the privilege change's severity
+// table with its effect and approval checks, the own-setup comparison, and
+// stack deletion while connected as unexpected loss.
+const TrackingPolicyVersion = "tracking/3"
 
 // Candidate dispositions (tracking/1). Only timeline and queue are mapped
 // in this version; urgent and immediate are reserved for S04, S07 and S12.
@@ -194,6 +197,11 @@ type TrackingItem struct {
 	// RunLink is how run_ref was established (agent_tracking_link.go);
 	// null when nothing AuthSec issued names the call.
 	RunLink *TrackingRunLink `json:"run_link"`
+
+	// Marks (round 2 Q6): actual_alert (an alert cites the event) and/or
+	// retrospective_recommendation (a historical decision that would have
+	// alerted; never notified).
+	Marks []string `json:"marks"`
 }
 
 // TrackingFilter is GET /agent-runtime/tracking/events' filter: the
@@ -205,6 +213,10 @@ type TrackingFilter struct {
 	// would have alerted (queue, urgent or immediate) had they been live
 	// (Q2). Never notified.
 	WouldHaveAlerted bool
+	// HasExistingFinding: only events an alert cites (an actual finding,
+	// historical or not); View "combined": either (round 2 Q6).
+	HasExistingFinding bool
+	View               string
 }
 
 type trackingRow struct {
@@ -291,12 +303,17 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		f.Outcome = "denied"
 		q += ` AND coalesce(body->>'target', '') <> ''`
 	}
-	if f.WouldHaveAlerted {
+	if err := TrackingView(f.View, f.WouldHaveAlerted, f.HasExistingFinding); err != nil {
+		return nil, "", err
+	}
+	if f.WouldHaveAlerted || f.HasExistingFinding || f.View != "" {
 		// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
-		if ok, _ := agentTrackingDecisionGate.status(s.db); !ok {
+		dec, _ := agentTrackingDecisionGate.status(s.db)
+		hist, ok := trackingHistoryFilterSQL("agent_evidence_event", f.WouldHaveAlerted, f.HasExistingFinding, f.View, dec, alerts)
+		if !ok {
 			return []TrackingItem{}, "", nil
 		}
-		q += ` AND ` + trackingWouldHaveAlertedSQL("agent_evidence_event")
+		q += hist
 	}
 	q, args = f.where(q, args)
 	if f.From != nil {
@@ -387,6 +404,8 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
 			continue
 		}
+		it.Marks = trackingMarks(it.Observed, it.Candidate.Retrospective != nil && it.Candidate.Retrospective.WouldHaveAlerted &&
+			it.Candidate.Historical != nil && *it.Candidate.Historical)
 		links[r.ID] = trackingLinkRecordOf(r.Body)
 		out = append(out, it)
 	}
@@ -424,6 +443,7 @@ func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []Track
 		Action: actionOf(r.EventSource, r.EventName), Outcome: r.Outcome, ErrorCode: r.ErrorCode,
 		Scope:        TrackingScope{Value: "unknown", Basis: "no_scope_declaration"},
 		LinkStrength: "unknown", Observed: obs, ObservedState: "read", Missing: map[string]string{},
+		Marks: []string{},
 	}
 	if len(it.DeliveryPaths) == 0 {
 		it.DeliveryPaths = []string{r.Source}

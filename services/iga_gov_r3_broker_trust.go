@@ -130,7 +130,12 @@ func brokerTrustDetail(v awsdiscovery.BrokerTrustVerdict, kind string) json.RawM
 // state or the document changed since the last successful check, a
 // broker_role.trust_drift event (the first successful check writes
 // broker_role.trust_checked).
-func recordBrokerTrust(tx *gorm.DB, ws, roleID uuid.UUID, v awsdiscovery.BrokerTrustVerdict, read bool, now time.Time) (drift bool, err error) {
+//
+// suspendable (migration 515 verified) turns on decision Q2 for a DEDICATED
+// binding: a confirmed loss of exclusive trust suspends new sessions and an
+// exclusive read restores them (applyBrokerSuspension). Shared and legacy
+// bindings are never suspended.
+func recordBrokerTrust(tx *gorm.DB, ws, roleID uuid.UUID, v awsdiscovery.BrokerTrustVerdict, read, suspendable bool, now time.Time) (drift bool, err error) {
 	var row models.IGAGovRuntimeBrokerRole
 	if err := tx.Where("workspace_id = ? AND id = ?", ws, roleID).Clauses(lockForUpdate()).Take(&row).Error; err != nil {
 		return false, err
@@ -168,12 +173,21 @@ func recordBrokerTrust(tx *gorm.DB, ws, roleID uuid.UUID, v awsdiscovery.BrokerT
 		"trust_state": v.State, "reasons": v.Reasons, "classifier": v.Classifier}
 	switch {
 	case first:
-		return false, appendGovEvent(tx, ws, GovEventBrokerRoleTrustChecked, models.GovActorSystem, runtimeSystemActor, govEventRefs{}, payload)
+		if err := appendGovEvent(tx, ws, GovEventBrokerRoleTrustChecked, models.GovActorSystem, runtimeSystemActor, govEventRefs{}, payload); err != nil {
+			return false, err
+		}
 	case drift:
 		payload["previous_trust_state"], payload["document_changed"] = row.TrustState, docChanged
-		return true, appendGovEvent(tx, ws, GovEventBrokerRoleTrustDrift, models.GovActorSystem, runtimeSystemActor, govEventRefs{}, payload)
+		if err := appendGovEvent(tx, ws, GovEventBrokerRoleTrustDrift, models.GovActorSystem, runtimeSystemActor, govEventRefs{}, payload); err != nil {
+			return false, err
+		}
 	}
-	return false, nil
+	if suspendable {
+		if err := applyBrokerSuspension(tx, ws, row, v, docChanged, now); err != nil {
+			return false, err
+		}
+	}
+	return drift, nil
 }
 
 // CheckBrokerRoleTrust reads, classifies and records one binding's trust.
@@ -185,10 +199,12 @@ func CheckBrokerRoleTrust(ctx context.Context, db *gorm.DB, ws, roleID uuid.UUID
 		return awsdiscovery.BrokerTrustVerdict{}, false, err
 	}
 	v, read := brokerTrustRead(ctx, CurrentRuntimeBrokerDeps(), ws, row.ConnectorID, row.RoleARN)
+	// TENANT-EXEMPT: the schema check reads the Postgres catalog only.
+	suspendable, _ := brokerSuspendGate.status(db)
 	var drift bool
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		var err error
-		drift, err = recordBrokerTrust(tx, ws, roleID, v, read, time.Now().UTC())
+		drift, err = recordBrokerTrust(tx, ws, roleID, v, read, suspendable, time.Now().UTC())
 		return err
 	})
 	if drift {

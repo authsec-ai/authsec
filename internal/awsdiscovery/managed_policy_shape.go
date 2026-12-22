@@ -78,7 +78,14 @@ func managedTemplateResource(logical string) (*yaml.Node, error) {
 // statement, agentruntime.CanonicalPolicyStatement) the template gives the
 // role logical, resolved with ctx.
 func ManagedRoleTrustShape(logical string, ctx ManagedShapeContext) ([]string, error) {
-	n, err := managedTemplateResource(logical)
+	return ManagedRoleTrustShapeAt(AgentEventStreamTemplateVersion, logical, ctx)
+}
+
+// ManagedRoleTrustShapeAt is ManagedRoleTrustShape for the published
+// template version (managed_template_registry.go): ErrTemplateVersion
+// unless that version's document is verified.
+func ManagedRoleTrustShapeAt(version, logical string, ctx ManagedShapeContext) ([]string, error) {
+	n, err := managedTemplateResourceAt(version, logical)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +95,13 @@ func ManagedRoleTrustShape(logical string, ctx ManagedShapeContext) ([]string, e
 // ManagedRoleInlineShape is the role's one inline policy: its name and
 // canonical statements, resolved with ctx.
 func ManagedRoleInlineShape(logical string, ctx ManagedShapeContext) (string, []string, error) {
-	n, err := managedTemplateResource(logical)
+	return ManagedRoleInlineShapeAt(AgentEventStreamTemplateVersion, logical, ctx)
+}
+
+// ManagedRoleInlineShapeAt is ManagedRoleInlineShape for the published
+// template version.
+func ManagedRoleInlineShapeAt(version, logical string, ctx ManagedShapeContext) (string, []string, error) {
+	n, err := managedTemplateResourceAt(version, logical)
 	if err != nil {
 		return "", nil, err
 	}
