@@ -1,5 +1,7 @@
 # Runbook: Stage A manual self-test of the AWS enforcement stack
 
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** covers template v1 (`2026-10-07`); new bindings get v2 while R2 is available (`authsec-aws-enforcement-role-v2.yaml`, `2026-12-18`, `internal/awsdiscovery/enforcement.go:56`), which keeps `DetachOnlyAuthSecBoundaries`. No transcript of this self-test is recorded in this repository; `.claude/specs/P3-EVIDENCE.md` does not exist here.
+
 **Spec:** `.claude/specs/SPEC-iga-phase3-policy.md` §3.6 (enforcement stack,
 permissions, self-test), §13.1 Stage A exit ("enforcement template written; its
 §3.6 self-test run by hand in the lab account, including the

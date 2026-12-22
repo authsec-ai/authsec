@@ -1,5 +1,11 @@
 # AWS onboarding: Quick Create with automatic callback (rev 4, final and authoritative)
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** onboarding sessions (`routes/routes.go:1767-1768`), the template's `AuthSecRegistration` resource, the Quick Create link (`internal/awsdiscovery/quickcreate.go:111`), the ResponseURL checks and the SQS callback worker (`services/cloud_aws_cfn_callback_worker.go:80`).
+> - **Built later:** a durable onboarding request that launches discovery, enforcement and remediation together (`migrations/master/450_aws_onboarding_request.sql`). "Migration: none" below covers sessions only.
+> - **Not recorded here:** the Part C spike findings. The SNS and SQS infrastructure is not in this repository, and frontend state was not checked.
+
 ## Goal
 Replace today's manual AWS IGA onboarding with Quick Create and an automatic callback. Today's steps are: download the YAML, upload it to CloudFormation, type in `AuthSecPrincipalArn` and `ExternalId`, wait, copy the `RoleArn` output, paste it back, and pick regions. After the change, the user picks their AWS Region(s), clicks **Launch in AWS**, ticks the IAM acknowledgement box, and clicks **Create stack**. AuthSec then finds out by itself and shows the status of each region.
 
@@ -614,9 +620,10 @@ deliberate:
 - **`aws_onb_invalid_request`** added, for a RoleArn in the callback that does not parse.
 - **Region-probe `region_disabled`** is inferred from `InvalidClientTokenId` on an
   opt-in region, pending spike S9; otherwise such a failure reads `blocked`.
-- **ResponseURL allow-list starts with one host form**, `…-{region no dashes}.s3-{region}.amazonaws.com`,
-  whose only fixture is AWS's documented us-west-2 example (marked `"captured": false`).
-  Spike S3 must replace it with captured URLs before merge.
+- **ResponseURL allow-list:** three host forms (`internal/awsdiscovery/cfn_callback.go:190`):
+  `.s3.{region}`, the us-east-1 global `.s3.amazonaws.com`, and the legacy `.s3-{region}`.
+  The fixtures for us-east-1 and ap-south-1 are marked `"captured": true` and dated
+  2026-09-24; the us-west-2 one is AWS's documented example (`"captured": false`).
 - **Onboard's own account cross-check** is recognised by its error text
   ("refusing to onboard"), because Onboard's body is deliberately unchanged.
 - The SNS topic policy, the infrastructure, the daily canary and the metrics are not

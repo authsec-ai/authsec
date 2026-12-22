@@ -1,9 +1,14 @@
 # SPEC: GitHub Agent Discovery
 
-> **Status:** Dormant. GitHub source semantics only — it is not in the current
-> milestone ([SPEC-iga-roadmap.md](SPEC-iga-roadmap.md)). The GitHub IGA provider
-> code is live (`services/iga_github_provider.go`, binding hardened at `3e93618`),
-> so this document describes a real integration; its implementation proposals need
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the `/api/iga/v1/integrations` routes and the HMAC webhook (`routes/iga_routes.go:36-57`), and the repo-scan channel `/authsec/discovery/github/*` that feeds `discovered_agents` (`routes/routes.go:1700-1731`).
+> - **Gated:** `/api/iga/v1` scans use the live GitHub client only with `IGA_GITHUB_LIVE=1` and Vault; otherwise they answer 503 `provider_unavailable` (`controllers/platform/iga_controller.go:75-98`). The repo-scan channel has no such flag.
+> - **Not demonstrated:** the live client's endpoint shapes are not confirmed against a real tenant (`controllers/platform/iga_controller.go:70-74`).
+> - **Proposed, not built as written:** the two-App split (§6), the §10.2 tables (the built schema is `migrations/master/004_agentic_iga.sql`) and the §11.4 routes. Ownership is off, so CODEOWNERS owners and approvers are vocabulary.
+
+> GitHub source semantics only — it is not in the current milestone
+> ([SPEC-iga-roadmap.md](SPEC-iga-roadmap.md)). Its implementation proposals need
 > a fresh review before GitHub work resumes.
 >
 > **Read §5 first if you only read one section.** It states what this integration
@@ -23,7 +28,7 @@
 | **In** | GitHub.com and GitHub Enterprise Cloud. Two GitHub Apps. Org-level enumeration, repo declaration parsing, GitHub-native NHI discovery, CODEOWNERS ownership. |
 | **Out** | GitHub Enterprise Server (self-hosted), GitLab, Bitbucket, Azure DevOps. AWS/GCP/Azure/Copilot Studio. The existing GitHub **Action Connector** — that is an agent acting *through* GitHub, not discovery (parent spec §5.0.1). |
 | **Repos touched** | `authsec` (backend, migrations), `Authsec-ui` (console) |
-| **New service** | None. Runs in the existing `authsec` binary, `worker` mode. |
+| **New service** | None. Runs in the existing `authsec` binary, as an in-process worker (`cmd/main.go:170-183`). |
 
 ---
 
@@ -153,8 +158,8 @@ flowchart TD
     MAP --> COV
 ```
 
-**One service, no new deployable.** Runs in the existing binary's `worker` mode,
-as everything else does — see [roadmap §2.1](SPEC-iga-roadmap.md).
+**One service, no new deployable.** Runs in the existing binary as an in-process
+worker, as the other scan workers do — see [roadmap §2.1](SPEC-iga-roadmap.md).
 
 ---
 
@@ -786,6 +791,8 @@ func (r *rateLimiter) Wait(ctx context.Context) error {
 ```
 
 ### 11.4 API surface
+
+Proposed. The built routes are the ones the status block lists.
 
 | Method | Path | Purpose |
 |---|---|---|

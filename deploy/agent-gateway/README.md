@@ -9,13 +9,15 @@ each call is allowed, enforces the answer, and forwards allowed calls with
 What reaches AuthSec: the agent's gateway id and selector attributes, the MCP
 server and tool name or the provider and model, a SHA-256 digest of the tool
 arguments, the tool definition hash, the decision, latency, HTTP status and
-token counts. Never prompts, completions, tool arguments or results, provider
-keys or MCP credentials.
+token counts. Never prompts, completions, tool arguments or results, or MCP
+credentials. Provider keys are held by AuthSec only when you add them there
+(the default `provider_keys: authsec`, section 2); with `provider_keys: local`
+they never leave your environment.
 
 ## 1. Register the gateway in AuthSec
 
 ```sh
-curl -X POST https://api.authsec.ai/authsec/api/iga/v1/agent-runtime/gateways \
+curl -X POST https://api.authsec.ai/api/iga/v1/agent-runtime/gateways \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"name":"prod-cluster-1"}'
 # -> data.credential = agw_...   (shown once; store it as a Secret)

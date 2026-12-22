@@ -1,5 +1,12 @@
 # SPEC: IGA roadmap — discovery, identity graph, policy enforcement
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built in the backend:** Phases 1 and 2 ([graph status](SPEC-iga-phase2-graph.md)), and Phase 3 R1a, R1b, R2 and R3 ([policy status](SPEC-iga-phase3-policy.md)).
+> - **Not built:** R1k. R1a's owner review (§4) does not run, because ownership is off (decision 2026-10-13, `cmd/main.go:292`).
+> - **Not demonstrated:** no phase exit gate (§4) has a recorded run in this repository. Console work is elsewhere and was not checked.
+> - §1 is a dated snapshot (15 September 2026), not a current audit.
+
 > **Phase numbering updated 1 October 2026.** Phase 1 is connect and collect;
 > Phase 2 is the complete scanning-to-declared-access-graph journey, including
 > entitlement relationships, traversal APIs and console; Phase 3 is policy
@@ -10,7 +17,7 @@
 > Phase 2 target: [SPEC-iga-phase2-graph.md](SPEC-iga-phase2-graph.md).
 > Phase 3 proposed customer requirements:
 > [Phase 3 policy requirements](SPEC-iga-phase3-policy-requirements.md).
-> Phase 3 R1a implementation spec (draft for review):
+> Phase 3 R1a implementation spec:
 > [SPEC-iga-phase3-policy.md](SPEC-iga-phase3-policy.md); R1b, R1k, R2 and R3
 > need their own specs. Phase 3 is an independent policy product (its own
 > `iga_gov_*` tables); it does not extend the Kubernetes agent-lifecycle
@@ -183,9 +190,10 @@ A database privilege boundary is not available: `discovered_agent_iga_links`
 channel to the correlated estate is the product feature. A role without a grant
 on `public` would forbid that join along with every careless one.
 
-The allowlist is empty today — `repository/iga_repository.go`,
-`services/iga_*.go` and `controllers/platform/iga_controller.go` reference no
-legacy table.
+The allowlist is `ALLOWED_SHARED` in `scripts/ci-iga-isolation-check.sh:51`:
+each shared table IGA code may name, with its access mode and the reason,
+starting with `discovered_agent_iga_links` and `cloud_scan_run`. A write to a
+read-only entry also needs a `WRITE_ALLOWED` pair.
 
 **Not covered.** One database, one pool, one process, one node. This stops
 coupling growing unreviewed; it gives no protection against a legacy incident.

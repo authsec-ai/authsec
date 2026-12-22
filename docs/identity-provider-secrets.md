@@ -1,19 +1,25 @@
 # Identity Provider Secret Storage
 
-The `identity_providers.config_ref` column is the **only** field on the
-workspace-owned IDP row. Everything else — SAML certificates, OIDC client
-secrets, AD service-account passwords — lives outside that row. This file
-documents what `config_ref` actually points at and the contract callers
-must follow when reading or writing provider configuration.
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** the dual-track model below is what the code does.
+> Built: pointers on `identity_providers` (`migrations/master/001_bootstrap.sql`), resolvers in `services/identity_provider_service.go:843-877`, AES-encrypted sync secrets (`controllers/admin/sync_config_controller.go:100-120`), OIDC secrets in Vault, hashed SCIM tokens.
+> Not built: the unified secret backend (`secret_ref`) under "Future direction".
+
+The workspace-owned `identity_providers` row holds no secrets, only pointers
+(`oidc_provider_id`, `saml_provider_id`, `config_ref`). Everything else — SAML
+certificates, OIDC client secrets, AD service-account passwords — lives outside
+that row. This file documents what those pointers reference and the contract
+callers must follow when reading or writing provider configuration.
 
 ## Resolution rules per `provider_type`
 
-| `provider_type` | `config_ref` is | Resolved by |
+| `provider_type` | Pointer | Resolved by |
 |---|---|---|
-| `saml` | `saml_providers.id` (UUID stringified) | `services.IdentityProviderService.ResolveSAMLConfig` |
-| `ad`, `entra` | `sync_configurations.id` (UUID stringified) | `services.IdentityProviderService.ResolveSyncConfig` |
-| `oidc`, `google` | `oidc_providers.provider_name` (platform-level) | direct lookup via `oidc_providers.provider_name` |
-| `scim` | `scim_connections.id` (UUID stringified) | direct lookup |
+| `saml` | `saml_provider_id` → `saml_providers.id` | `services.IdentityProviderService.ResolveSAMLConfig` |
+| `ad`, `entra` | `config_ref` = `sync_configurations.id` (UUID stringified) | `services.IdentityProviderService.ResolveSyncConfig` |
+| `oidc` | `oidc_provider_id` → `oidc_providers.id` | `services.IdentityProviderService.ResolveOIDCConfig` |
+| `scim` | `config_ref` = `scim_connections.id` (UUID stringified) | direct lookup |
+
+`provider_type` is limited to these five values (`identity_providers_type_chk`).
 
 The IDP row is the **product handle** — what the operator sees in the UI,
 what controls whether the provider is enabled or disabled. The legacy
@@ -37,14 +43,15 @@ Each downstream table follows its own secret-handling convention:
 - `entra_client_secret` (text) — Microsoft Graph API secret.
 
 Both are encrypted with `utils.Encrypt` / decrypted with `utils.Decrypt`
-(AES-GCM with a key derived from `AUTHSEC_ENCRYPTION_KEY`). Migration 066
-sets up the schema; the encryption is application-layer.
+(AES-256-GCM; the key is `SYNC_CONFIG_ENCRYPTION_KEY`, padded or cut to 32 bytes,
+with a built-in default when it is unset — `utils/encryption.go`). The columns are in
+`001_bootstrap.sql`; the encryption is application-layer.
 
 ### `oidc_providers`
 
-- `client_secret_vault_path` (text) — Vault KV2 path, e.g.
-  `secret/data/oidc/google/clientsecret`.
-- Resolved at runtime via `config.VaultClient.GetSecret(path)`. Requires
+- `client_secret_vault_path` (text) — Vault KV2 path; workspace providers use
+  `kv/data/idp/workspace/<workspace_id>/oidc/<provider>` (`config.WorkspaceIDPSecretPath`).
+- Resolved at runtime via `GetSecretFromVault(path)` (`services/oidc_service.go`). Requires
   Vault to be configured (`config.InitVault`).
 
 ### `scim_connections`
@@ -61,7 +68,7 @@ The reasoning:
 
 1. **SAML** has no secrets — keep certs in `saml_providers.certificate`.
 2. **AD / Entra** sync secrets stay AES-encrypted in `sync_configurations`.
-   The encryption key (`AUTHSEC_ENCRYPTION_KEY`) is the existing operational
+   The encryption key (`SYNC_CONFIG_ENCRYPTION_KEY`) is the existing operational
    contract; changing it would force a re-encryption pass across the fleet
    for no security gain.
 3. **OIDC** secrets stay in Vault under the existing `client_secret_vault_path`.
@@ -85,7 +92,7 @@ If we move to a unified secret backend later, the migration path is:
 3. Switch reads to consult `secret_ref` when set, falling back to the legacy
    path.
 
-For now `config_ref` is the only pointer and the legacy tables remain the
+For now these pointers are all there is, and the legacy tables remain the
 source of truth for both secrets and non-secret config.
 
 ## Implementation checklist for new IDP types
@@ -98,6 +105,6 @@ When adding a new `provider_type`:
    `IdentityProviderService` mirroring the SAML/sync helpers.
 3. Update the type-constant block at the top of
    [models/identity_provider.go](../models/identity_provider.go).
-4. Add the constant to the migration 117 CHECK constraint (or a follow-up
-   ALTER for existing deployments).
+4. Add the constant to the `identity_providers_type_chk` CHECK constraint in
+   `001_bootstrap.sql` and in a numbered migration for existing databases.
 5. Add a row to the table above.

@@ -22,7 +22,7 @@ Thank you for your interest in contributing to AuthSec! This guide explains how 
 
 ## Architecture
 
-authsec is a **single-tenant** authentication service. Multi-tenant functionality is handled by the separate **mt-plugin** gRPC microservice. When `MT_PLUGIN_GRPC_ADDR` is set, authsec connects to mt-plugin and multi-tenant registration is enabled. Without it, only one admin is allowed (HTTP 409 on second registration).
+authsec serves many workspaces from one PostgreSQL database. Workspace rows are scoped by `workspace_id`; there are no per-workspace databases. Sign-up creates a workspace; a second sign-up with the same e-mail or workspace domain gets HTTP 409.
 
 ## Code Style
 
@@ -35,7 +35,7 @@ authsec is a **single-tenant** authentication service. Multi-tenant functionalit
 
 ## Testing
 
-All test files live in `tests/unit/` and `tests/integration/`. Production packages contain no test files.
+Tests live under `tests/` and in `_test.go` files beside the code they test.
 
 ```bash
 # Unit tests — no DB required, fast
@@ -44,20 +44,27 @@ go test -short ./tests/unit/
 # Unit tests with race detector
 go test -short -race ./tests/unit/
 
-# Integration tests — requires a running PostgreSQL instance
-RUN_INTEGRATION=1 go test ./tests/unit/ ./tests/integration/...
+# All packages (DB-backed tests skip when no Postgres listens on :5432)
+make test
+
+# Integration flows — testcontainers starts its own Postgres (Docker required)
+make test-integration
+
+# DSN-gated integration suite — needs a database migrated with migrations/master
+IGA_TEST_DSN=postgres://user:pass@localhost:5432/authsec?sslmode=disable go test ./tests/integration/...
 ```
 
 **In CI (GitHub Actions):**
-- Unit tests run automatically on every PR.
+- Go CI runs on every PR: `go build ./...`, `go test ./...` against a migrated Postgres, the tenant-scoping and IGA isolation checks, the integration flows and the DB-gated suites.
+- PR Checks runs `go vet`, the unit tests and the migration hygiene checks; the Merge Gate job requires them.
 - Integration tests run when the PR has the `run-integration` label — a Postgres container is spun up automatically.
 
 ## Pull Request Process
 
-1. Fork the repository and create a feature branch from `main`.
+1. Fork the repository and create a feature branch from `authsec-staging`.
 2. Make your changes in focused, well-described commits.
 3. Ensure all unit tests pass and `go vet` is clean.
-4. Open a PR against `main` with a clear description of the change.
+4. Open a PR against `authsec-staging` with a clear description of the change. `authsec-staging` accepts changes only through pull requests with green Go CI and Merge Gate checks. A merge deploys to production (Jenkins, root `Jenkinsfile`, `DEPLOY_BRANCH`).
 5. Add the `run-integration` label if your change touches DB logic, migrations, or auth flows.
 6. At least one maintainer approval is required before merging.
 

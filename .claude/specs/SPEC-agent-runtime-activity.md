@@ -1,7 +1,12 @@
 # SPEC: Agent runtime activity timeline (P4, AWS)
 
-> **Status: revision 1, build started 2026-11-05 on `feat/agent-runtime-activity`**
-> (Ritam). Reviewer: Aditya Agarwal and his agents.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** `agent_activity_event` (migration 155), the CloudTrail sink (`services/agent_runtime_activity.go:349`), the AgentCore `aws/spans` read, the OTLP receiver (`routes/routes.go:1585`) and the §7 APIs (`controllers/platform/agent_runtime_activity_controller.go:72-79`).
+> - **Not built:** `authsec_decision` rows (the value is accepted, nothing writes it) and the other §2 deferrals.
+> - **Not demonstrated:** no live run is recorded here.
+>
+> Revision 1, 2026-11-05 (Ritam).
 >
 > Parent: [SPEC-agent-runtime-visibility.md](SPEC-agent-runtime-visibility.md)
 > (revision 2 deferred P4 to "a separate spec"; this is it). It reuses the

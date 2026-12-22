@@ -2,6 +2,9 @@
 
 > SCIM 2.0 user and group provisioning from an enterprise IdP (Okta, Azure AD, etc.)
 > into an AuthSec workspace. Users and groups are pushed by the IdP; AuthSec syncs them.
+>
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** served per connection at
+> `/authsec/uflow/scim/v2/c/:scim_connection_id/*` (`routes/routes.go:1229`).
 
 ## What SCIM does here
 
@@ -9,21 +12,23 @@ SCIM is **not** used for authentication — it's the provisioning channel. An en
 IdP uses SCIM to keep AuthSec's `users` and `groups` tables in sync with the corporate
 directory. This means:
 - New employees are auto-provisioned as workspace members.
-- Departing employees are deprovisioned (their workspace memberships and sessions revoked).
+- Departing employees are deprovisioned (user row deleted, workspace membership marked `left`).
 - Group memberships stay in sync (for group-based RBAC role bindings).
 
 ## Tables
 
 | Table | Purpose |
 |---|---|
-| `scim_connections` | One per workspace: the SCIM endpoint config (`bearer_token`, `enabled`, `idp_type`) |
-| `scim_events` | Log of every SCIM operation (create/update/delete user/group) |
-| `sync_configurations` | Sync settings per connection (field mappings, filters) |
-| `sync_runs` | Audit of each full sync run (status, count, errors) |
+| `scim_connections` | One per IdP connection (a workspace may have several): `token_hash`, the previous token during rotation, `status`, default client/project |
+| `scim_events` | Log of every SCIM operation (create/update/delete user/group), written by `middlewares.SCIMEventLogger` |
+
+`sync_configurations` and `sync_runs` belong to AD/Entra directory sync
+(`controllers/admin/admin_sync_controller.go`), not to SCIM.
 
 ## Endpoints (`controllers/platform/scim_controller.go`)
 
-AuthSec exposes the SCIM 2.0 server-side endpoints at `/scim/v2/`:
+AuthSec exposes the SCIM 2.0 server-side endpoints per connection at
+`/authsec/uflow/scim/v2/c/:scim_connection_id/`; the table abbreviates that prefix to `/scim/v2/`:
 
 | Endpoint | Operation |
 |---|---|
@@ -40,15 +45,16 @@ AuthSec exposes the SCIM 2.0 server-side endpoints at `/scim/v2/`:
 | `PATCH /scim/v2/Groups/:id` | Update group (members) |
 | `DELETE /scim/v2/Groups/:id` | Delete group |
 
-Authentication: the IdP presents a `Bearer <token>` — matched against
-`scim_connections.bearer_token` (hashed) for the workspace.
+Authentication: the IdP presents a `Bearer <token>` — `middlewares.SCIMConnectionAuth` loads the
+connection named in the path and checks the token against `scim_connections.token_hash`.
+Connections are minted, rotated and revoked at `/authsec/scim-connections`.
 
 ## User provisioning lifecycle
 
 1. IdP `POST /scim/v2/Users` → AuthSec creates `users` row + `workspace_memberships` row.
-2. `oidc_user_identities` row linked if `externalId` maps to an OIDC sub.
-3. IdP `DELETE /scim/v2/Users/:id` → user deprovisioned, `workspace_memberships` deleted,
-   active sessions revoked.
+2. `externalId` is stored on the user (`external_id`).
+3. IdP `DELETE /scim/v2/Users/:id` → `users` row deleted (no soft-delete column), `workspace_memberships` marked
+   `left`. The handler does not revoke sessions or tokens.
 
 ## Group → RBAC integration
 
@@ -58,11 +64,10 @@ SCIM, their effective RBAC scopes change automatically on next scope resolution.
 
 ## When you're building
 
-- **New SCIM attribute mapping?** Edit `sync_configurations` field mapping + the
-  `ScimController` attribute parser.
+- **New SCIM attribute mapping?** Edit the `SCIMController` attribute parser.
 - **New IdP integration?** SCIM is IdP-agnostic; test with the standard SCIM 2.0 test suite.
-- **Debugging a missed sync?** Check `scim_events` (per-operation log) + `sync_runs`
-  (per-run status). SCIM operations are logged even when AuthSec side-effects fail.
+- **Debugging a missed sync?** Check `scim_events` (per-operation log). SCIM operations are
+  logged even when AuthSec side-effects fail.
 
 ## Related
 
