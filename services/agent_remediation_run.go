@@ -686,9 +686,8 @@ func RunRemediationWorker(ctx context.Context, db *gorm.DB) {
 	}
 	for {
 		if ok, _ := RemediationStatus(db); ok {
-			var wss []uuid.UUID
-			// TENANT-EXEMPT: the worker runs across workspaces and lists workspace ids only; each is swept in its own workspace-bound transaction (tenancy.InWorkspace).
-			if err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil && ctx.Err() == nil {
+			wss, err := listWorkspaceIDs(ctx, db)
+			if err != nil && ctx.Err() == nil {
 				log.Printf("[remediation] list workspaces: %v", err)
 			}
 			svc := NewRemediationService(db)
