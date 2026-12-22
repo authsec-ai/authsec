@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -15,7 +16,8 @@ import (
 )
 
 /* agent_tracking_refs.go: the training export's references (Q10 of Aditya's
-   round-2 decisions, AS-347). No SQL.
+   round-2 decisions, AS-347; full digest AS-363). No SQL (the principal
+   lookup is agent_tracking_features.go's).
 
    An exported reference is HMAC-SHA256 under a platform secret held in Vault,
    never a plain hash: a plain SHA-256 of a workspace id or a CloudTrail event
@@ -28,8 +30,10 @@ import (
               "workspace" 0x00 <workspace id>): a workspace's refs come from
               its own derived key, so two workspaces' refs of the same id differ
               and one workspace's export cannot be joined to another's.
-     ref      first 12 hex of HMAC-SHA256(k_ws, <kind> 0x00 <id>), kind one of
-              workspace, identity, event.
+     ref      lowercase hex of the FULL 32-byte HMAC-SHA256(k_ws, <kind> 0x00
+              <id>) (64 characters, TrackingRefHexLen; Aditya 2026-12-22,
+              AS-363), kind one of workspace, identity, event. Scheme v1 was
+              its first 12 hex digits; v2-full is the whole digest.
      version  the key's version is the meta line's ref_key_version: refs are
               stable across exports while the version holds; a rotation (a new
               version and key) changes every ref, and the version says so.
@@ -42,8 +46,14 @@ import (
 // TrackingExportRefKeyPath is the Vault path of the export's reference key.
 const TrackingExportRefKeyPath = "kv/data/secret/platform/tracking-export-ref"
 
-// TrackingExportRefScheme names the reference construction (meta.ref_scheme).
-const TrackingExportRefScheme = "hmac-sha256/ws-derived/v1"
+// TrackingExportRefScheme names the reference construction (meta.ref_scheme):
+// the full digest (v2-full; v1 was 12 hex). No "/" in it: the aws_event/1
+// conformance pack refuses an extra meta value that looks like a path.
+const TrackingExportRefScheme = "hmac-sha256.ws-derived.v2-full"
+
+// TrackingRefHexLen is the length of every exported reference: the full
+// HMAC-SHA256 digest in lowercase hex. The ONE place the encoding is set.
+const TrackingRefHexLen = 2 * sha256.Size
 
 // trackingRefMinKeyBytes is the shortest key accepted.
 const trackingRefMinKeyBytes = 32
@@ -78,11 +88,12 @@ func trackingDeriveRefKey(secret []byte, version int, ws uuid.UUID) trackingRefK
 	return trackingRefKey{version: version, ws: ws, derived: m.Sum(nil)}
 }
 
-// ref is the reference of id of kind: 12 hex digits of the keyed MAC.
+// ref is the reference of id of kind: the keyed MAC in lowercase hex,
+// TrackingRefHexLen characters.
 func (k trackingRefKey) ref(kind, id string) string {
 	m := hmac.New(sha256.New, k.derived)
 	m.Write([]byte(kind + "\x00" + id))
-	return hex.EncodeToString(m.Sum(nil))[:12]
+	return hex.EncodeToString(m.Sum(nil))[:TrackingRefHexLen]
 }
 
 // workspaceRef is the export's ws field.
@@ -166,23 +177,39 @@ func (s *AgentEvidenceService) TrackingExportRefKey(ws uuid.UUID) (trackingRefKe
 }
 
 // TrackingExportRefs is GET /agent-runtime/tracking/export/refs: the export
-// references of the caller's workspace for provider event ids (a lab joins
-// its scenario file on them), and the key version they belong to.
+// references of the caller's workspace for provider event ids and for
+// principals (a lab joins its scenario and principals files on them), and
+// the key version they belong to.
 type TrackingExportRefs struct {
 	RefScheme     string            `json:"ref_scheme"`
 	RefKeyVersion int               `json:"ref_key_version"`
 	Workspace     string            `json:"ws"`
 	Events        map[string]string `json:"event_refs"`
+	// Idents: each principal asked (an ARN or an identity name) -> the ident
+	// refs of the identities it names; [] when none is known.
+	Idents map[string][]string `json:"idents"`
 }
 
-// TrackingExportRefsOf computes the references of eventIDs (1..100).
-func (s *AgentEvidenceService) TrackingExportRefsOf(ws uuid.UUID, eventIDs []string) (*TrackingExportRefs, error) {
-	if len(eventIDs) == 0 || len(eventIDs) > 100 {
-		return nil, GovBadParam("event_id", "Name 1 to 100 event_id parameters (provider event ids).")
+// TrackingExportRefsOf computes the references of eventIDs and principals
+// (0..100 each, at least one in all).
+func (s *AgentEvidenceService) TrackingExportRefsOf(ctx context.Context, ws uuid.UUID, eventIDs, principals []string) (*TrackingExportRefs, error) {
+	if len(eventIDs) == 0 && len(principals) == 0 {
+		return nil, GovBadParam("event_id", "Name 1 to 100 event_id parameters (provider event ids) or principal parameters (an ARN or an identity name).")
+	}
+	if len(eventIDs) > 100 {
+		return nil, GovBadParam("event_id", "Name at most 100 event_id parameters.")
+	}
+	if len(principals) > 100 {
+		return nil, GovBadParam("principal", "Name at most 100 principal parameters.")
 	}
 	for _, id := range eventIDs {
 		if strings.TrimSpace(id) == "" || len(id) > 256 {
 			return nil, GovBadParam("event_id", "Every event_id must be 1 to 256 characters.")
+		}
+	}
+	for _, p := range principals {
+		if strings.TrimSpace(p) == "" || len(p) > 2048 {
+			return nil, GovBadParam("principal", "Every principal must be 1 to 2048 characters.")
 		}
 	}
 	k, err := s.TrackingExportRefKey(ws)
@@ -190,9 +217,22 @@ func (s *AgentEvidenceService) TrackingExportRefsOf(ws uuid.UUID, eventIDs []str
 		return nil, err
 	}
 	out := &TrackingExportRefs{RefScheme: TrackingExportRefScheme, RefKeyVersion: k.version, Workspace: k.workspaceRef(),
-		Events: map[string]string{}}
+		Events: map[string]string{}, Idents: map[string][]string{}}
 	for _, id := range eventIDs {
 		out.Events[id] = k.eventRef(id)
+	}
+	if len(principals) > 0 {
+		ids, err := trackingPrincipalIdentities(ctx, s.db, ws, principals)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range principals {
+			refs := []string{}
+			for _, id := range ids[p] {
+				refs = append(refs, k.identityRef(id))
+			}
+			out.Idents[p] = refs
+		}
 	}
 	return out, nil
 }

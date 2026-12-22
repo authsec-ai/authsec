@@ -2020,3 +2020,17 @@ build, vet, tier test, existing tests of touched packages (services' sqlite test
 
 ### Next
 - Decide the design's open questions (execution lifetime, sub-agents, scope-violation evidence) before building steps 1-5.
+## 2026-12-22: aws_event/1 features and export (Agent M, local, shadow only)
+
+Brief: `wt/BRIEF-tracking-round5.md` Agent M with Aditya's decisions of 2026-12-22 (64-hex refs, run_ref null, sampling all, `full_inclusion`). AS-360..364, migration 525.
+
+- `internal/agentruntime/awsevent`: the 65 features (`Observe` before evaluation, `Complete` after), bucket, rules-1 scorer, keep reason; names checksum `53a4e7d3...1c0f` pinned.
+- Capture in `processIdentity` (in memory, shadow), stored on the decision row (525); crown jewel at event time in the writer; principal-less events over an empty baseline.
+- Export `?features=aws_event/1` in Aman's pack format; refs 64 hex in both exports and `/export/refs` (+ `principal=` lookup for principals.yaml).
+- Docs: `docs/aws-event-1-availability.md` (64 available, 1 derivable, 0 missing), `docs/tracking-features-v1.md`, `labs/tracking-export/`.
+
+### Checks
+build, vet, gofmt, `awsevent` and `detect` tests, services tests (new `TestAWSEventExportNoRawIdentifiers` in the existing export test file; checks acceptance vector A8), integration alert/C4/L2/N1/F2/P3T320 suites unchanged (`TestAgentRuntimePossibleAIWorkloadFromConfigHints` fails identically on 87e3ee00), ratchet, migration check, IGA isolation, bootstrap parity. Scratch DB `trkm_demo` (dropped): S03 payroll denial, S07 admin attach, crown jewel before/after its tag, an orphan, workspace B isolation (lookups answer []); Aman's validator: only HEX12 errors on the 64-hex export, RESULT OK on the 12-hex debug copy.
+
+### Next
+- Aman's updated pack (64 hex) for acceptance; his reconciliation CSV; principals.yaml from the lab workspace via `/export/refs?principal=`.

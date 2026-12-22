@@ -5,7 +5,9 @@
 # run's export. It is kept apart from the export: the export never carries a
 # scenario id, and nothing in AuthSec reads this file.
 #
-# event_ref = first 12 hex digits of SHA-256 of "<workspace id>:<CloudTrail
+# event_ref = the keyed reference the export writes (64 hex since 2026-12-22,
+# AS-363; ask /tracking/export/refs). The examples below predate it: formerly
+# the first 12 hex digits of SHA-256 of "<workspace id>:<CloudTrail
 # eventID>" (the same as the export's event_ref; see README.md). Write only event_refs
 # here, never raw event ids, ARNs, account ids or names.
 #

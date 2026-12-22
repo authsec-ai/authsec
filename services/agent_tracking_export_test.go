@@ -1,9 +1,12 @@
 package services
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +15,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/awsevent"
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
 
 // The training export's manifest (tracking_features/1) and its no-leakage
@@ -229,4 +234,83 @@ func trackingDerefX(x []*float64) []any {
 		}
 	}
 	return out
+}
+
+// TestAWSEventExportNoRawIdentifiers (AS-363, Aditya 2026-12-22 joint
+// acceptance): the aws_event/1 meta line and a row, built exactly as
+// TrackingExportAWSEvent builds them (awsEventExportMetaOf,
+// awsEventExportLine) from a vector the one feature function computed, carry
+// no ARN, account id, UUID, access key id, raw event id or raw name; the
+// references are 64 lowercase hex (the full HMAC digest); a NaN feature
+// leaves as JSON null and run_ref is null. The event is the payroll denial
+// while learning: acceptance vector A8 (rules-1 P 4, review, 0.3333).
+func TestAWSEventExportNoRawIdentifiers(t *testing.T) {
+	ws, ident, alert := uuid.New(), uuid.New(), uuid.New()
+	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	e := agentruntime.Event{EventID: "evt-RAW-aws-0001", EventSource: "ssm.amazonaws.com", EventName: "GetParameter",
+		EventType: "AwsApiCall", EventCategory: "Management", EventTime: at, AccountID: "123456789012", Region: "us-east-1",
+		PrincipalType: "AssumedRole", PrincipalARN: "arn:aws:sts::123456789012:assumed-role/PayrollRunner/s1",
+		SessionIssuerARN: "arn:aws:iam::123456789012:role/PayrollRunner", PrincipalAccountID: "123456789012",
+		AccessKeyID: "ASIAEXAMPLEKEY0000001", SourceIP: "203.0.113.7", UserAgent: "agent/1.0",
+		ErrorCode: "AccessDenied", AuthorizationDenied: true,
+		RequestFacts: map[string]string{agentruntime.FactParameter: "/hr/payroll/db-password"},
+		Target:       "arn:aws:ssm:us-east-1:123456789012:parameter/hr/payroll/db-password"}
+	b := detect.NewBaseline(at.Add(-time.Hour))
+	b.Know(detect.KindAction, "ssm:GetParameter")
+	x := detect.EvalContext{}
+	subj := agentruntime.Subject{IdentityID: ident, Label: agentruntime.LabelAIWorkload, Name: "PayrollRunner"}
+	v := awsevent.Observe(e, b, x, subj, detect.DefaultConfig(), at, nil)
+	awsevent.Complete(v, e, nil, nil, false)
+	if !awsevent.IsNaN(v[awsevent.IdxCrownJewel]) {
+		t.Fatalf("res.crown_jewel = %v without a crown-jewel set, want NaN", v[awsevent.IdxCrownJewel])
+	}
+	xs := make([]any, len(v))
+	for i, f := range v {
+		if !awsevent.IsNaN(f) {
+			xs[i] = f
+		}
+	}
+	features, _ := json.Marshal(xs)
+	observed, _ := json.Marshal(trackingObserved{State: "alerted", Detections: []*trackingLive{{Detection: "D5", Severity: "medium", AlertID: &alert}}})
+	dec := awsEventExportDecision{ID: uuid.New(), Provider: "aws", EventID: e.EventID, IdentityID: &ident, EventTime: at,
+		Observed: observed, Action: "ssm:GetParameter", Version: awsevent.Version, Bucket: awsevent.Bucket(e, x), Features: string(features)}
+	k := trackingDeriveRefKey(bytes.Repeat([]byte{9}, 32), 1, ws)
+	row, ok := awsEventExportLine(k, k.workspaceRef(), dec, [2]string{e.EventSource, e.EventName}, 3)
+	if !ok {
+		t.Fatal("row not built")
+	}
+	metaLine, _ := json.Marshal(map[string]any{"meta": awsEventExportMetaOf(k, at.Add(-time.Hour), at.Add(time.Hour), true)})
+	rowLine, _ := json.Marshal(row)
+
+	hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	for name, ref := range map[string]string{"ws": row.WS, "ident": row.Ident, "event_id_hash": row.EventIDHash} {
+		if !hex64.MatchString(ref) {
+			t.Errorf("%s %q is not 64 lowercase hex", name, ref)
+		}
+	}
+	for _, line := range [][]byte{metaLine, rowLine} {
+		for what, re := range map[string]*regexp.Regexp{
+			"an ARN":           regexp.MustCompile(`arn:`),
+			"an account id":    regexp.MustCompile(`(^|[^0-9a-f])[0-9]{12}([^0-9a-f]|$)`),
+			"a UUID":           regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`),
+			"an access key id": regexp.MustCompile(`(AKIA|ASIA)[A-Z0-9]{8,}`),
+		} {
+			if m := re.Find(line); m != nil {
+				t.Errorf("export line carries %s: %s", what, line)
+			}
+		}
+		for _, raw := range []string{e.EventID, "PayrollRunner", "payroll", "db-password", "203.0.113.7", "agent/1.0",
+			ws.String(), ident.String(), alert.String()} {
+			if bytes.Contains(line, []byte(raw)) {
+				t.Errorf("export line carries %q: %s", raw, line)
+			}
+		}
+	}
+	if !bytes.Contains(rowLine, []byte(`"run_ref":null`)) || row.X[awsevent.IdxCrownJewel] != nil || len(row.X) != awsevent.Dim() {
+		t.Errorf("run_ref or NaN not null, or x not %d values: %s", awsevent.Dim(), rowLine)
+	}
+	if row.Bucket != awsevent.BucketDenied || row.Level != awsevent.LevelReview || math.Abs(row.Attention-0.3333) > 1e-9 ||
+		row.KeptBecause != awsevent.KeptAttention || row.Label != "suspicious" || len(row.AlertDetections) != 1 {
+		t.Errorf("row %+v", row)
+	}
 }
