@@ -12,15 +12,22 @@ import (
 // (scripts/ci-iga-isolation-check.sh): a Go call here is a seam that survives
 // IGA moving to its own database, a table name in an IGA query is not.
 
-// listWorkspaceIDs lists every workspace id, in id order, for a background
-// worker that visits each workspace in turn (the coverage worker, the agent
-// identity sweep, the break-glass review worker, the daily history snapshot).
-// Ids only; every statement a worker runs afterwards runs in that
-// workspace's own workspace-bound transaction (tenancy.InWorkspace).
+// listWorkspaceIDs lists every tenant workspace id, in id order, for a
+// background worker that visits each workspace in turn (the coverage, agent
+// identity, remediation, exposure and operation sweeps, the break-glass
+// review worker, the daily history snapshot, the event-scan recovery). Ids
+// only; every statement a worker runs afterwards runs in that workspace's
+// own workspace-bound transaction (tenancy.InWorkspace).
+//
+// The system workspace (uuid.Nil; ADR-0001 §6.3, migration 112) stays in the
+// registry but is no tenant: tenancy.InWorkspace refuses it. Listed, it
+// failed every worker on every pass, and a worker that stops at its first
+// error (the event-scan recovery) never reached a real workspace, since it
+// sorts first.
 func listWorkspaceIDs(ctx context.Context, db *gorm.DB) ([]uuid.UUID, error) {
 	var ids []uuid.UUID
 	// TENANT-EXEMPT: background workers run across workspaces (no request tenant); this lists workspace ids from the tenant registry only, and each workspace is then read and written in its own workspace-bound transaction.
-	err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&ids).Error
+	err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces WHERE id <> ? ORDER BY id`, uuid.Nil).Scan(&ids).Error
 	return ids, err
 }
 

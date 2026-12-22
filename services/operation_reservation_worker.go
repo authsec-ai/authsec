@@ -6,7 +6,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -24,9 +23,8 @@ func RunOperationReservationWorker(ctx context.Context, db *gorm.DB) {
 	store := NewIGAOperations(db)
 	for {
 		if ok, _ := store.Status(); ok {
-			var wss []uuid.UUID
-			// TENANT-EXEMPT: the worker runs across workspaces and lists workspace ids only; each is swept in its own workspace-bound transaction (tenancy.InWorkspace).
-			if err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil && ctx.Err() == nil {
+			wss, err := listWorkspaceIDs(ctx, db)
+			if err != nil && ctx.Err() == nil {
 				log.Printf("[operations] list workspaces: %v", err)
 			}
 			for _, ws := range wss {
