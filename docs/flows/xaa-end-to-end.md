@@ -8,7 +8,7 @@
 > components talk to each other*, not how to install or configure anything.
 >
 > For deeper dives, see the linked primitives/flows at the bottom. If you haven't yet,
-> skim `docs/authsec-platform-overview.md` (token families, participants) and
+> skim `docs/primitives/token-engine.md` (token families) and
 > `docs/flows/xaa-idjag.md` (the token mechanics) first.
 
 ---
@@ -192,7 +192,9 @@ open ones.
 
 For XAA the agent must be a **confidential client** (it authenticates with a real credential
 — a client secret or, preferably, a private-key JWT), because in the redemption step it has
-to prove *its own* identity, not just the user's.
+to prove *its own* identity, not just the user's. DCR registers only public clients
+(`token_endpoint_auth_method=none`), so a DCR client cannot redeem; confidential agent
+clients come from `POST /authsec/agents` or service-account provisioning.
 
 The first time the agent tries to reach a new RS, AuthSec records the client↔RS connection.
 If it's cross-workspace (or otherwise not pre-approved) it lands in a **pending approval**
@@ -269,6 +271,7 @@ type, and naming the target `resource` (your RS's URI) and the `scope` it wants.
 
 - validates the presented subject token (it accepts a few token shapes here),
 - confirms the token really belongs to *this* agent (client binding),
+- applies the workspace's issuance brokering rules (an explicit `deny` blocks it),
 - and — importantly — does **not** yet check RS approval or resolve scopes. Issuance is
   intentionally light.
 
@@ -403,5 +406,3 @@ original login.*
   intersection (Step 4).
 - `docs/primitives/token-engine.md` — how native tokens are minted, signed, and verified.
 - `docs/primitives/identity-principals.md` — principal (user) vs actor (agent).
-- `docs/authsec-platform-overview.md` — the platform-wide overview (token families,
-  feature flags, participants).

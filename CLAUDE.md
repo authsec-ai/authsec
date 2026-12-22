@@ -52,8 +52,9 @@ Tenant isolation is a **security property**, not a feature. A cross-tenant data 
 
 | Repo | Path | Stack |
 |---|---|---|
-| Backend | `/home/sauron/k1/authsec/merger/authsec` (deployed branch `authsec-staging`; current work on `fix/p0-containment`) | Go 1.25, Gin; raw `database/sql` + `lib/pq` and GORM (no AutoMigrate); PostgreSQL 15+ (CI uses 16); Ory Hydra; Vault; optional SPIRE/Redis |
-| Frontend | `/home/sauron/k1/authsec/Authsec-ui` (deployed branch `authsec-staging`; current work on `feat/ui-voice-perf`) | React 19 + Vite + TypeScript; Redux Toolkit + RTK Query; react-router 6; Radix/shadcn + Tailwind; Vitest |
+| Backend | `authsec` (this repository; deployed branch `authsec-staging`) | Go 1.25, Gin; raw `database/sql` + `lib/pq` and GORM (no AutoMigrate); PostgreSQL 15+ (CI uses 16); Ory Hydra; Vault; optional SPIRE/Redis |
+| Frontend | `Authsec-ui` (CIAM console and legacy IGA screens; deployed branch `authsec-staging`) | React 19 + Vite + TypeScript; Redux Toolkit + RTK Query; react-router 6; Radix/shadcn + Tailwind; Vitest |
+| IGA console | `authsec-IGA` (the new IGA-only console; branch `main`) | React 19 + Vite + TypeScript; RTK Query; zod |
 
 Sibling repos: `../mt-plugin` (the extracted DB-per-tenant service, no longer used) and `../sharedmodels` (legacy structs).
 
@@ -125,6 +126,7 @@ Decided in [`docs/adr/0001-tenancy-model.md`](docs/adr/0001-tenancy-model.md) (a
 - **Don't guess.** If behavior is ambiguous, check the code, the tests, and git history, then ask.
 - **Never commit secrets.** Never print secret values in output.
 - **Keep docs in sync:** this file, `docs/ISSUES.md`, `docs/PROGRESS.md`, and the ADRs.
+- **Few docs.** Before writing a new doc, check §6 and the README's documentation map and extend an existing doc. Explanations belong in the conversation or the PR. Handoff notes, review logs, PR plans and test run sheets are not committed.
 
 ### Definition of done (per change)
 - [ ] Builds and lints cleanly (backend and frontend)
@@ -139,10 +141,13 @@ Decided in [`docs/adr/0001-tenancy-model.md`](docs/adr/0001-tenancy-model.md) (a
 
 | File | Purpose |
 |---|---|
-| `docs/AUDIT.md` | Phase 0 findings: architecture map, tenancy gaps, broken features |
+| `README.md` | Setup, configuration, and the documentation map: every doc and its status |
+| `.claude/specs/` | Designs. Each opens with a dated status block: built, partial, proposed. Code cites them by section; never renumber a cited section |
+| `docs/flows/`, `docs/primitives/` | How the authorization product's flows and building blocks work |
 | `docs/ISSUES.md` | Every known bug or gap, with an ID, severity, status, and owner repo |
 | `docs/PROGRESS.md` | Running log: what was done each session and what's next |
 | `docs/adr/` | Architecture Decision Records (tenancy model, auth, etc.) |
+| `docs/AUDIT.md`, `docs/audit/` | Phase 0 audit of 2026-10-06: a dated snapshot, the evidence behind early ISSUES rows |
 
 **Severity scale:** `P0` security or tenant leak · `P1` core flow broken · `P2` feature broken · `P3` minor or cosmetic
 

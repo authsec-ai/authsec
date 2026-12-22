@@ -16,7 +16,8 @@ POST /oauth/token
   scope=<requested scopes>
 ```
 
-**Nothing touches Hydra.** The entire grant runs natively inside AuthSec.
+**Nothing touches Hydra.** The entire grant runs natively inside AuthSec. It needs
+`XAA_M2M=true`; otherwise it answers `unsupported_grant_type`.
 
 ## Step-by-step (`tokenClientCredentialsGrant`)
 
@@ -31,25 +32,29 @@ POST /oauth/token
      verify SVID against SPIRE JWKS, map `sub` (SPIFFE ID) → `service_accounts.spiffe_id`
      → client.
 
-2. **Resolve RS** — look up `resource_servers` by `resource_uri` (`resource` param);
-   must be in the same workspace as the service account.
+2. **Resolve service account** — the `service_accounts` row linked to the authenticated
+   client; it must exist and be `active`.
 
-3. **Resolve service account** — look up `service_accounts` by `client_id`;
-   must belong to the RS's workspace.
+3. **Resolve RS** — look up `resource_servers` by `resource_uri` (`resource` param; when
+   omitted, inferred if the client has exactly one resource server).
 
-4. **Resolve scopes** — `ScopeResolver.ResolveGrantableScopes`:
-   `requested ∩ RS.scopes_supported ∩ SA_effective_scopes`. Fail-closed; empty result → `insufficient_scope`.
+4. **Registration gate** — the client's registration for the RS must be `approved`,
+   else `access_denied`.
 
-5. **PDP (optional)** — `evalPDP` in shadow or enforce mode.
+5. **Resolve scopes** — `ScopeResolver.ResolvePrincipalEffectiveScopes`:
+   `requested ∩ RS.scopes_supported ∩ SA_effective_scopes`. Fail-closed; no access-bearing
+   scope → `access_denied`.
 
-6. **Mint** — `NativeIssuer.Issue(ctx, NativeClaims{Family:"m2m", ...})`:
+6. **PDP** — `evalPDP` in shadow or enforce mode (`POLICY_ENGINE_MODE`, default `enforce`).
+
+7. **Mint** — `NativeIssuer.Issue(ctx, NativeClaims{Family:"m2m", ...})`, TTL 1 h:
    - `sub` = service_account.id, `SubjectType="service_account"`
    - `aud` = RS.resource_uri
    - `tf` = `"m2m"` (token family claim)
    - No `act` claim (no delegation)
    - Inserted into `native_tokens` atomically.
 
-7. **Response**: standard OAuth2 JSON (`access_token`, `token_type`, `expires_in`, `scope`).
+8. **Response**: standard OAuth2 JSON (`access_token`, `token_type`, `expires_in`, `scope`).
    No `refresh_token` (native tokens are non-refreshable).
 
 ## Token claims
@@ -70,11 +75,13 @@ POST /oauth/token
 
 ## Preconditions for success
 
-1. Service account exists in `service_accounts` with `workspace_id` matching the RS's workspace.
-2. Client has `client_credentials` in its registered `grant_types`.
+1. An active service account in `service_accounts` is linked to the client.
+2. The client's registration for the RS is `approved`.
 3. Client has at least one auth method in `oauth_client_secrets` (or `oauth_client_jwks`).
 4. RS has `scopes_supported` populated.
 5. SA has a `role_bindings` row → role → permission → scope mapping.
+
+The client's registered `grant_types` are not checked for this grant.
 
 ## Validation / introspect
 
@@ -83,7 +90,7 @@ Classifier sees `kid` starts with `native:` → `FamilyNative` → local verify 
 
 ## When you're building
 
-- **New auth method for M2M?** Add to `authenticateClient` in `services/client_auth.go` + a
+- **New auth method for M2M?** Add to `AuthenticateClient` in `services/client_auth.go` + a
   new `allowed_token_endpoint_auth_methods` value.
 - **New token claim for M2M?** Add to `NativeClaims` struct + `NativeIssuer.Issue`.
 - **New workspace-specific SA constraint?** Add the check in `tokenClientCredentialsGrant`

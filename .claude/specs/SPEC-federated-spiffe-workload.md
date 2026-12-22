@@ -1,23 +1,18 @@
 # SPEC: Federated (bring-your-own) SPIFFE workload onboarding
 
-> **Status:** Legacy-product feature, mostly blocked by the release lock on
-> `app.authsec.ai` — new endpoints, schema and UI are not permitted there until
-> cutover ([product spec §8](SPEC-agentic-access-management.md)).
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
 >
-> **One item is permitted now and should be split out:** the validator hardening
-> below — enforcing that the SVID's trust domain matches the provider's — closes a
-> decorative-field gap and is a security fix. The rest waits.
->
-> Unrelated to Agentic IGA.
+> - **Built:** `POST /authsec/applications/:id/access/federated-workload` (`routes/routes.go:492`), the match columns on `service_accounts`, and trust-domain enforcement (`services/client_auth.go:782-793`).
+> - **Not built:** prefix matching; the validator matches `spiffe_id` exactly.
+> - **Not checked here:** the console wizard, which is in another repository. This feature belongs to the authorization product, not to IGA.
 
 ## Summary
 
-AuthSec can register the **issuer** half of SPIFFE trust (`workload_identity_providers`)
-but has no path — UI or API — to register the **subject** half: a service account whose
-`spiffe_id` is an *external* SPIFFE ID issued by a customer's own SPIRE. Every workload
-path mints an internal `spiffe://authsec.local/...` ID via `spiffeIDFor()`. The validator
-already matches external IDs by string, but nothing can put one into the DB. This makes
-"bring your own SPIRE" impossible through the product even though the backend supports it.
+The gap this spec closes: AuthSec could register the **issuer** half of SPIFFE trust
+(`workload_identity_providers`) but had no path — UI or API — to register the **subject** half:
+a service account whose `spiffe_id` is an *external* SPIFFE ID issued by a customer's own SPIRE.
+The managed workload path mints an internal SPIFFE ID via `spiffeIDFor()`. The validator
+already matched external IDs by string, but nothing could put one into the DB.
 
 This spec adds **federated workload onboarding**: register an external SPIFFE workload
 against a registered trust-domain provider, exact-ID match (option A), with the schema
@@ -94,7 +89,7 @@ enforce the SVID `sub`'s trust domain equals `provider.trust_domain`. Reject oth
 - [ ] `POST .../access/federated-workload` with a valid external ID returns 201 and the SA has `spiffe_id` = external ID
 - [ ] Trust-domain mismatch (ID under a different domain than the provider) → 400
 - [ ] A real external SVID from that issuer authenticates at `/oauth/token` and returns an access token
-- [ ] Introspect shows the federated workload's token (tf, sub=external spiffe id)
+- [ ] Introspect shows the federated workload's token (tf=m2m; `sub` is the service account UUID, which maps to the external SPIFFE ID)
 - [ ] `go build ./... && go vet ./...` exit 0; `npx tsc --noEmit` exit 0 in Authsec-ui
 - [ ] After K3s deployment, `migration_logs` records the numbered migration and the two new columns have the correct defaults
 

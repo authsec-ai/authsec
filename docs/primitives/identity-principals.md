@@ -9,12 +9,12 @@
 | Kind | `SubjectType` | Auth method | `sub` claim value | Workspace relationship |
 |---|---|---|---|---|
 | **User** | `"user"` | OIDC login (`authorization_code`) | local user UUID | member via `workspace_memberships` |
-| **Service Account** | `"service_account"` | `client_secret_basic` or `private_key_jwt` | service account UUID | owned by the RS's workspace |
+| **Service Account** | `"service_account"` | `client_secret_basic` or `private_key_jwt` | service account UUID | its own `workspace_id`; reaches an RS through an approved client registration |
 | **Agent** | `"user"` | XAA (token-exchange → jwt-bearer) | the delegated user's UUID | the user's home workspace |
-| **Workload** | (SPIFFE) | SPIFFE JWT-SVID at `/oauth/token` | `spiffe://` URI | a SPIRE trust domain |
+| **Workload** | `"service_account"` | SPIFFE JWT-SVID at `/oauth/token` | service account UUID (the SVID's `spiffe://` sub maps to `service_accounts.spiffe_id`) | a SPIRE trust domain |
 
 **Agent tokens carry `sub = user UUID`** — the agent acts *on behalf of a user*. The
-actor (the agent client) is in the `act` claim: `{client_id, spiffe_id?}`. This lets
+actor (the agent client) is in the `act` claim: `{client_id}`. This lets
 downstream RS apply user-level RBAC while knowing the delegating party.
 
 ## `internal/tokens/principal.go`
@@ -34,8 +34,8 @@ type Actor struct {
 
 `Principal` is resolved **before any issuance** — the grant handler authenticates the
 client, looks up the subject, fills a `Principal`, then calls `NativeIssuer.Issue`. The
-`Actor` is also resolved in the grant handler (XAA/CIBA only) and packed into
-`NativeClaims.ActorClientID` / `ActorSpiffeID`.
+actor is set only by the XAA jwt-bearer handler, as `NativeClaims.ActorClientID`; no handler
+sets `ActorSpiffeID` today, and CIBA tokens carry no actor.
 
 ## Scope resolution entry point
 
@@ -69,9 +69,10 @@ A user's identity within a workspace:
 
 ## Service Account identity lifecycle
 
-1. Created via `POST /workspaces/:wsid/service-accounts`.
-2. Promoted to a confidential client via `POST /admin/service-accounts/:sa_id/credentials`
-   (mints `oauth_client_secrets` or `oauth_client_jwks` row + a Hydra client registration).
+1. Created via `POST /authsec/uflow/admin/service-accounts`.
+2. Promoted to a confidential client via `POST /authsec/uflow/admin/service-accounts/:sa_id/credentials`
+   (mints `oauth_client_secrets` or `oauth_client_jwks` row + an `mcp_oauth_clients` row that is
+   never synced to Hydra).
 3. M2M grant: authenticates with `client_secret_basic` or `private_key_jwt` at
    `/oauth/token` (grant_type=client_credentials).
 4. Scope resolution uses `resolveServiceAccountEffectiveScopes`.
@@ -85,7 +86,7 @@ See `services/service_account_service.go` for CRUD.
   are needed, add to the grant handler.
 - **Token `sub` claim** must always be a UUID string (`uuid.UUID.String()`). Never put
   an email or username in `sub` for native tokens.
-- **`act` claim** is set only in XAA / CIBA grant handlers. M2M tokens carry no `act`.
+- **`act` claim** is set only in the XAA jwt-bearer grant handler. M2M and CIBA tokens carry no `act`.
 - **Workspace scoping**: always resolve `workspaceID` before issuance — the `NativeClaims`
   struct requires it and it appears in the `native_tokens` row for audit.
 

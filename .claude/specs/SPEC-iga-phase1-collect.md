@@ -1,13 +1,18 @@
 # SPEC: Phase 1 — connect and collect
 
-> **The phase being implemented.** Everything needed to build it: scope, model,
-> schema, tasks with gates, and acceptance.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** P1-1 to P1-7 (P1-5 does not apply to AWS): the isolation check, scan runs and their worker (migration `020`, `cmd/main.go:348`), coverage states, `cloud_observation` (`022`) and `services/iga_membership.go`.
+> - **Not built as written:** the §3 tables `iga_scan_run` and `iga_scan_job`; AWS uses `cloud_scan_run` and `cloud_observation` instead (P1-4).
+> - **Not demonstrated:** the §5 acceptance run against a real account has no dated record. P1-8 is console work, not checked here.
+> - "Starting state" and §6 are the 2026-09-15 snapshot at `aac6f5a`, not the current state.
+
+> Everything needed to build this phase: scope, model, schema, tasks with gates,
+> and acceptance.
 >
 > Foundations, invariants and the other phases:
 > [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md). When this phase closes, this
 > document moves to `archive/` and a Phase 2 document replaces it.
->
-> **Verified 2026-09-15** against the tree at `aac6f5a` (PR #54 merged).
 
 ---
 
@@ -24,7 +29,7 @@ evidence rather than from the last response that happened to arrive.
 
 | # | Deliverable | Status |
 |---|---|---|
-| **P1-1** | The isolation CI check | **done** — `scripts/ci-iga-isolation-check.sh`. Passes with an empty allowlist on today's tree; fails on a deliberately added `JOIN public.workspaces`. Reads code, not comments |
+| **P1-1** | The isolation CI check | **done** — `scripts/ci-iga-isolation-check.sh`. Passes; its allowlist (`ALLOWED_SHARED`, `scripts/ci-iga-isolation-check.sh:51`) names shared tables, each with a reason. Fails on a deliberately added `JOIN public.workspaces`. Reads code, not comments |
 | **P1-2** | Durable scan execution | **done** — migration `020` `cloud_scan_run`, `CloudScanRunRepository`, `AWSScanWorker`, `GET /aws/scan-runs/:id`, worker started in `cmd/main.go` |
 | **P1-3** | Coverage per partition, with `unsupported` and `not_selected` | **done** — both states added; unselected regions and granted-but-uncollected surfaces are recorded; `Complete()` exempts them so recording them does not switch reconciliation off |
 | **P1-4** | Observations written by every cloud collector | **done** — migration `022` `cloud_observation`, anchored on `cloud_scan_run`. Identity, permission and workload collectors write evidence; redaction happens **before** hashing; an unchanged re-read writes nothing |
@@ -468,7 +473,9 @@ concurrent scans of overlapping scopes produce no duplicates and no deadlock.
 Introduce `MembershipAuthority` and inject it where IGA needs to know who exists,
 following the `InstallationVerifier` pattern in `NewIGAManager`.
 
-*Gate:* no IGA file names a legacy membership table (P1-1 enforces this);
+*Gate:* no IGA file names a legacy membership table (P1-1 enforces this,
+except the read-only `workspace_memberships` and `users` entries in its
+allowlist, used for human-decision checks, `scripts/ci-iga-isolation-check.sh:157-162`);
 mutations fail closed when the snapshot is unavailable or older than 60 minutes;
 a fake implementation drives the tests.
 
