@@ -143,6 +143,10 @@ type SelfTrafficReportResult struct {
 	// quiet decision against the exact-template check, from the persisted
 	// decisions of the window. Shadow only.
 	OwnSetupShadow *SelfTrafficOwnSetup `json:"own_setup_shadow"`
+	// PollExclusionPreview (AS-369): what the scheduled poll's exclusion of
+	// EventBridge's own invoke-role AssumeRole would leave out of this
+	// window, with every other event counted by why it is kept.
+	PollExclusionPreview PollExclusionPreview `json:"poll_exclusion_preview"`
 }
 
 type selfTrafficRow struct {
@@ -162,6 +166,13 @@ type selfTrafficRow struct {
 	SecretID      sql.NullString
 	TrailName     sql.NullString
 	PassedRole    sql.NullString
+	// The poll exclusion preview's inputs (AS-369).
+	ConnectorID   *uuid.UUID
+	EventType     sql.NullString
+	PrincipalType sql.NullString
+	SourceIP      sql.NullString
+	ErrorCode     sql.NullString
+	ReadOnly      sql.NullString
 }
 
 type selfTrafficIndex struct {
@@ -188,6 +199,8 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		LookalikeExamples: []SelfTrafficExample{}}
 	res.ProposedFilter.RetainedEventBridgeExamples = []SelfTrafficExample{}
 	res.ProposedFilter.RetainedExamples = []SelfTrafficExample{}
+	res.PollExclusionPreview = newPollExclusionPreview()
+	ownByConnector := map[uuid.UUID]ownInvokeRoles{}
 	res.ProposedFilter.Description = "AuthSecEventRule: add events.amazonaws.com to the ForwardAll branches' invokedBy anything-but " +
 		"list, and add a branch admitting invokedBy events.amazonaws.com except sts:AssumeRole of the stack's own invoke role " +
 		"(requestParameters.roleArn anything-but [!GetAtt AuthSecEventInvokeRole.Arn]). Proposed only."
@@ -202,12 +215,17 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		}
 		if hasManaged {
 			if err := tx.Raw(`SELECT connector_id, account_id, region, kind, physical_arn, stack_id, logical_id, stack_created_at,
-			                         stack_updated_at, source, template_version, expected
+			                         stack_updated_at, stack_deleted_at, source, template_version, expected
 			                    FROM aws_managed_resource WHERE workspace_id = ? ORDER BY physical_arn`, ws).Scan(&managed).Error; err != nil {
 				return err
 			}
 		}
 		res.Recorded.ProvenanceSet, res.Recorded.ManagedRows = hasManaged, len(managed)
+		for _, m := range managed {
+			if _, ok := ownByConnector[m.ConnectorID]; !ok {
+				ownByConnector[m.ConnectorID] = newOwnInvokeRoles(m.ConnectorID, managed)
+			}
+		}
 		for _, m := range managed {
 			switch {
 			case m.Kind == awsdiscovery.ManagedEventInvokeRole:
@@ -272,7 +290,9 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		return tx.Raw(`SELECT event_id, source, `+paths+` AS paths, account_id, region, event_source, event_name, principal,
 		                      session_issuer, event_time, body->>'invoked_by' AS invoked_by, body->'facts'->>'role_arn' AS role_arn,
 		                      body->'facts'->>'role_name' AS role_name, body->'facts'->>'secret_id' AS secret_id,
-		                      body->'facts'->>'trail_name' AS trail_name, body->'facts'->>'passed_role_arn' AS passed_role
+		                      body->'facts'->>'trail_name' AS trail_name, body->'facts'->>'passed_role_arn' AS passed_role,
+		                      connector_id, body->>'event_type' AS event_type, body->>'principal_type' AS principal_type,
+		                      body->>'source_ip' AS source_ip, NULLIF(error_code, '') AS error_code, body->>'read_only' AS read_only
 		                 FROM agent_evidence_event
 		                WHERE workspace_id = ? AND provider = 'aws' AND event_time >= ? AND event_time < ?
 		                ORDER BY event_time, id LIMIT ?`, ws, from.UTC(), to.UTC(), selfTrafficMaxRows+1).Scan(&rows).Error
@@ -284,13 +304,13 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		rows, res.Truncated = rows[:selfTrafficMaxRows], true
 	}
 	for i := range rows {
-		res.add(&rows[i], &idx)
+		res.add(&rows[i], &idx, ownByConnector)
 	}
 	res.ProposedFilter.StreamAfter = res.ProposedFilter.StreamBefore - res.ProposedFilter.Dropped
 	return res, nil
 }
 
-func (res *SelfTrafficReportResult) add(r *selfTrafficRow, idx *selfTrafficIndex) {
+func (res *SelfTrafficReportResult) add(r *selfTrafficRow, idx *selfTrafficIndex, own map[uuid.UUID]ownInvokeRoles) {
 	cat, version, lookalike := idx.classify(r)
 	op := strings.TrimSuffix(r.EventSource, ".amazonaws.com") + ":" + r.EventName
 	stream, poll := r.Source == "aws_stream", r.Source == "cloudtrail_poll" || r.Source == "trail_backfill"
@@ -303,6 +323,14 @@ func (res *SelfTrafficReportResult) add(r *selfTrafficRow, idx *selfTrafficIndex
 		}
 	}
 	res.Total++
+	var paths []string
+	if stream {
+		paths = append(paths, "aws_stream")
+	}
+	if poll {
+		paths = append(paths, "cloudtrail_poll")
+	}
+	res.PollExclusionPreview.add(r, cat, paths, own)
 	self := cat != SelfTrafficIndependent
 	count := func(m map[string]*SelfTrafficCount, k string) {
 		c := m[k]

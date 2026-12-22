@@ -152,12 +152,43 @@ type TrackingPrivilege struct {
 	OngoingExposure string `json:"ongoing_exposure,omitempty"`
 	// tracking/3 (agent_tracking_policy3.go, Q4/Q5): the effect
 	// (configured, potentially_effective, confirmed_effective,
-	// not_effective), the severity and the table row it came from, and what
+	// not_effective; tracking/4 adds restricted_by_known_controls and
+	// unknown), the severity and the table row it came from, and what
 	// an approved deployment established for the event.
 	Effect        string            `json:"effect,omitempty"`
 	Severity      string            `json:"severity,omitempty"`
 	SeverityBasis string            `json:"severity_basis,omitempty"`
 	Approval      *TrackingApproval `json:"approval,omitempty"`
+	// tracking/4 (agent_tracking_privilege.go): the restrictions checked on
+	// a successful administrator-class grant (boundary, SCP, explicit deny,
+	// conditions), which decide confirmed_effective vs
+	// potentially_effective vs restricted_by_known_controls.
+	Controls *TrackingPrivilegeControls `json:"controls,omitempty"`
+	// tracking/4 (Aditya 2026-12-22), independent of severity and effect:
+	// the administrative capability of the document and why; a conditional
+	// grant's condition class and "Operator:key" names (never a value); the
+	// holder status; the missing evidence; why confirmation is unavailable;
+	// and the evidence confidence (high, medium, low).
+	AdminCapability       string `json:"admin_capability,omitempty"`
+	AdminCapabilityReason string `json:"admin_capability_reason,omitempty"`
+	ConditionClass        string `json:"condition_class,omitempty"`
+	// ConditionResult: effective, ineffective or unknown (as a restriction
+	// of the grant), with a sanitised sentence why; ConditionEvidence: per
+	// key, its name, operator, classification, evaluation and a sentence
+	// (never a value). not_evaluable and proven_impossible stay distinct.
+	ConditionResult       string                      `json:"condition_result,omitempty"`
+	ConditionResultReason string                      `json:"condition_result_reason,omitempty"`
+	ConditionEvidence     []agentruntime.ConditionKey `json:"condition_evidence,omitempty"`
+	// EscalationReachable: the IAM escalation actions an administrative
+	// NotAction leaves reachable after the document's own denies.
+	EscalationReachable     []string `json:"escalation_reachable,omitempty"`
+	HolderStatus            string   `json:"holder_status,omitempty"`
+	MissingEvidence         []string `json:"missing_evidence,omitempty"`
+	ConfirmationUnavailable []string `json:"confirmation_unavailable,omitempty"`
+	EvidenceConfidence      string   `json:"evidence_confidence,omitempty"`
+	// conds: the parsed conditions, in memory only (pinned principal ARNs
+	// never leave the process).
+	conds *agentruntime.AdminConditions
 }
 
 // trackingLinkFacts is the run link a decision read (Q6, F's grading).
@@ -300,6 +331,9 @@ func trackingPrivilegeOf(e agentruntime.Event) *TrackingPrivilege {
 		if c := f[agentruntime.FactPolicyAdmin]; c != "" {
 			p.Admin, p.AdminBasis = c, "request_document"
 		}
+		// tracking/4: the parsed conditions (memory only) and the escalation
+		// actions a NotAction leaves reachable.
+		p.conds, p.EscalationReachable = e.Shadow.AdminConditions, e.Shadow.EscalationReachable
 	}
 	switch e.EventName {
 	case "AttachRolePolicy", "AttachUserPolicy", "AttachGroupPolicy":
@@ -590,7 +624,7 @@ func trackingInterpOf(context []byte) string {
 	}
 	if m.Privilege != nil {
 		parts = append(parts, m.Privilege.Class, m.Privilege.EffectiveAccess, m.Privilege.OngoingExposure,
-			m.Privilege.Effect, m.Privilege.SeverityBasis)
+			m.Privilege.Effect, m.Privilege.SeverityBasis, m.Privilege.ConditionClass, m.Privilege.AdminCapability)
 		if m.Privilege.Approval != nil {
 			parts = append(parts, m.Privilege.Approval.Status, m.Privilege.Approval.Deviation)
 		}

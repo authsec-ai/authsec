@@ -179,8 +179,15 @@ func (p *TrackingPrivilege) judge(a *TrackingApproval, suspicious bool) {
 		p.EffectiveAccess = "not_granted"
 		return
 	}
-	if p.Admin == agentruntime.PolicyAdminNone {
+	if p.Admin == agentruntime.PolicyAdminNone || p.Admin == agentruntime.PolicyAdminBroadLimited {
+		// tracking/4: a NotAction that excludes every IAM escalation action
+		// (PowerUserAccess) is below administrator: no administrative grant.
 		p.EffectiveAccess = "not_granted"
+		if p.Admin == agentruntime.PolicyAdminBroadLimited {
+			// Not an administrative grant: none of the five effects applies.
+			p.EffectiveAccess, p.Effect = "below_admin", ""
+		}
+		p.annotate(false)
 		return
 	}
 	// Where the document stands: in force on a known holder, the operative
@@ -212,37 +219,32 @@ func (p *TrackingPrivilege) judge(a *TrackingApproval, suspicious bool) {
 	switch {
 	case !inForce && !operative: // inactive or not attached
 		p.Effect = TrackingEffectConfigured
+		p.setCapability()
 		if p.Admin == "unknown" {
 			unknownDoc()
 		} else {
 			p.Severity, p.SeverityBasis = "medium", TrackingSevInactiveOrUnattached
 		}
 	case p.Admin == "unknown":
-		// AWS made a document operative that no evidence shows.
-		p.Effect, p.EffectiveAccess = TrackingEffectPotential, "unknown"
+		// AWS made a document operative that no evidence shows (tracking/4:
+		// effect unknown, low as before).
+		p.Effect, p.EffectiveAccess = TrackingEffectUnknown, "unknown"
+		p.setCapability()
+		p.EvidenceConfidence = trackingLevelLow
 		unknownDoc()
 	case approved:
+		// tracking/4: the effect is the controls' (confirmed only when every
+		// restriction is established and none limits it).
 		p.Class, p.Severity, p.SeverityBasis = TrackingPrivApprovedIntent, "low", TrackingSevApprovedDeployment
-		p.Effect = TrackingEffectPotential
-		if inForce && p.Admin == agentruntime.PolicyAdminFull {
-			p.Effect, p.EffectiveAccess = TrackingEffectConfirmed, "granted"
-		}
-	case p.Admin == agentruntime.PolicyAdminFull && inForce:
-		p.Class, p.Effect, p.EffectiveAccess = TrackingPrivS07, TrackingEffectConfirmed, "granted"
-		p.Severity, p.SeverityBasis = "critical", TrackingSevConfirmedGrant
-	case p.Admin == agentruntime.PolicyAdminFull:
-		// AWS made a full administrator version the default; who holds the
-		// policy is unknown.
-		p.Effect, p.Severity, p.SeverityBasis = TrackingEffectPotential, "high", TrackingSevPotentialSupported
-	default: // conditional or broad
-		p.Effect = TrackingEffectPotential
-		if p.Admin == agentruntime.PolicyAdminConditional {
-			p.EffectiveAccess = "conditional"
-		}
-		p.Severity, p.SeverityBasis = "medium", TrackingSevPotentialUnsupported
-		if inForce {
-			p.Severity, p.SeverityBasis = "high", TrackingSevPotentialSupported
-		}
+		p.Effect, p.EffectiveAccess = p.controlledEffect(inForce)
+		p.annotate(inForce)
+	default:
+		// tracking/4 (agent_tracking_privilege.go): confirmed critical only
+		// with every restriction established and none limiting; potentially
+		// effective high; restricted by a known control medium; operative
+		// with unknown holders high.
+		p.judgeEffective(inForce)
+		p.annotate(inForce)
 	}
 }
 

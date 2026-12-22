@@ -157,7 +157,11 @@ const (
 	// iam's groupName. Tracking only (tracking/2 S07): set in Event.Shadow.Facts,
 	// never in RequestFacts (the activity timeline and alert titles show those),
 	// never in the evidence record; the document itself is never kept anywhere.
-	FactPolicyAdmin     = "policy_admin"
+	FactPolicyAdmin = "policy_admin"
+	// FactPolicyDeny is the class of what the same document's Deny
+	// statements take away (PolicyDenyClass; tracking/4). Tracking only, in
+	// Event.Shadow.Facts, like FactPolicyAdmin.
+	FactPolicyDeny      = "policy_deny"
 	FactPolicyVersionID = "policy_version_id"
 	FactSetAsDefault    = "set_as_default"
 	FactGroupName       = "group_name"

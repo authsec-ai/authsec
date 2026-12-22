@@ -37,7 +37,12 @@ import (
 // (round 2, agent_tracking_policy3.go): the privilege change's severity
 // table with its effect and approval checks, the own-setup comparison, and
 // stack deletion while connected as unexpected loss.
-const TrackingPolicyVersion = "tracking/3"
+//
+// tracking/4 (2026-12-22, agent_tracking_privilege.go): effective privilege
+// states (configured, potentially_effective, confirmed_effective,
+// restricted_by_known_controls, unknown) from the restrictions AuthSec can
+// check (permissions boundary, SCP, explicit deny, conditions).
+const TrackingPolicyVersion = "tracking/4"
 
 // Candidate dispositions (tracking/1). Only timeline and queue are mapped
 // in this version; urgent and immediate are reserved for S04, S07 and S12.
