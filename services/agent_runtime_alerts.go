@@ -718,7 +718,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 			first = fmt.Errorf("agent alerts: identity %s: %w", t.subj.IdentityID, err)
 		}
 	}
-	s.trackingOrphans(ctx, workspaceID, connectorID, orphans) // shadow; never fails the batch
+	s.trackingOrphans(ctx, workspaceID, connectorID, orphans, env, settings.DetectConfig()) // shadow; never fails the batch
 	return first
 }
 
@@ -789,9 +789,11 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			}
 		}
 		for _, e := range fresh {
-			pre := trackingPreOf(cfg, b, e, now) // before evaluation teaches the baseline
+			pre := trackingPreOf(cfg, b, e, now)                   // before evaluation teaches the baseline
+			fv := trackingObserveAWSEvent(e, b, x, subj, cfg, now) // aws_event/1 features 0-49, before evaluation (shadow)
 			fs := st.applySeverity(mergeAgentAlertFindings(detect.EvaluateCtx(cfg, b, e, now, x)))
 			trk.add(e, pre, fs, now.Sub(e.EventTime) > agentAlertMaxEventAge && !env.historical(e), env.historical(e))
+			trk.trackingCompleteAWSEvent(fv, e, fs, env, subj.IdentityID) // 50-64, after evaluation (shadow, in memory)
 			if len(fs) == 0 || (now.Sub(e.EventTime) > agentAlertMaxEventAge && !env.historical(e)) {
 				continue
 			}

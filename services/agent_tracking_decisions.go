@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/awsevent"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/monitoring"
@@ -133,6 +134,10 @@ type trackingEventIn struct {
 	// GuardDuty: a sample finding, and the stored finding's row id.
 	sample    bool
 	guardDuty *uuid.UUID
+	// awsEvent: the aws_event/1 features (agent_tracking_features.go), nil
+	// when none were computed (a GuardDuty finding); awsBucket its bucket.
+	awsEvent  awsevent.Vector
+	awsBucket string
 }
 
 // trackingBatch is one identity's events of one alert transaction.
@@ -231,6 +236,9 @@ type trackingDecisionRow struct {
 	Context         []byte         `gorm:"column:context"`
 	Historical      bool           `gorm:"column:historical"`
 	Test            bool           `gorm:"column:test"`
+	// features, featuresBucket: the aws_event/1 vector as a real[] literal
+	// and its bucket (written only; never part of the interpretation).
+	features, featuresBucket *string
 }
 
 // sameInterpretation: a new revision is written only when this differs.
@@ -668,6 +676,8 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 	}
 	// TENANT-EXEMPT: the R3 broker schema check reads the Postgres catalog only.
 	broker, _ := trackingBrokerGate.status(db)
+	// TENANT-EXEMPT: the 525 schema check reads the Postgres catalog only.
+	withFeatures, _ := agentTrackingFeaturesGate.status(db)
 	written, unchanged := 0, 0
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		written, unchanged = 0, 0
@@ -732,6 +742,12 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		classes, err := trackingClassesOf(tx, ws, refs)
 		if err != nil {
 			return err
+		}
+		// aws_event/1: res.crown_jewel as classified at each event's time.
+		if withFeatures {
+			if err := trackingFillCrownJewels(tx, ws, batch); err != nil {
+				return err
+			}
 		}
 		var latest []trackingDecisionRow
 		if err := tx.Raw(`SELECT DISTINCT ON (provider, event_id) * FROM agent_tracking_decision
@@ -836,6 +852,12 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			} else {
 				row.EvidenceRefs = pq.StringArray{}
 			}
+			if withFeatures {
+				if row.features = trackingFeaturesLiteral(in.awsEvent); row.features != nil {
+					b := in.awsBucket
+					row.featuresBucket = &b
+				}
+			}
 			if p, ok := prev[in.e.EventID]; ok {
 				if p.sameInterpretation(row) {
 					unchanged++
@@ -853,16 +875,30 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			q := strings.Builder{}
 			q.WriteString(`INSERT INTO agent_tracking_decision (id, workspace_id, provider, event_id, evidence_id, connector_id,
 			        identity_id, event_time, decided_at, policy_version, revision, mode, disposition, severity, impact, suspicion,
-			        evidence_quality, reasons, evidence_refs, observed, context, historical, test) VALUES `)
-			args := make([]any, 0, len(chunk)*23)
+			        evidence_quality, reasons, evidence_refs, observed, context, historical, test`)
+			if withFeatures {
+				q.WriteString(`, features_aws_event, features_version, features_bucket`)
+			}
+			q.WriteString(`) VALUES `)
+			args := make([]any, 0, len(chunk)*25)
 			for k, row := range chunk {
 				if k > 0 {
 					q.WriteString(", ")
 				}
-				q.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?)`)
+				q.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?`)
 				args = append(args, row.ID, ws, row.Provider, row.EventID, row.EvidenceID, row.ConnectorID, row.IdentityID, row.EventTime,
 					row.DecidedAt, row.PolicyVersion, row.Revision, row.Mode, row.Disposition, row.Severity, row.Impact, row.Suspicion,
 					row.EvidenceQuality, row.Reasons, row.EvidenceRefs, string(row.Observed), string(row.Context), row.Historical, row.Test)
+				if withFeatures {
+					var version *string
+					if row.features != nil {
+						v := awsevent.Version
+						version = &v
+					}
+					q.WriteString(`, ?::real[], ?, ?`)
+					args = append(args, row.features, version, row.featuresBucket)
+				}
+				q.WriteString(`)`)
 			}
 			q.WriteString(` ON CONFLICT (workspace_id, provider, event_id, policy_version, revision) DO NOTHING`)
 			res := tx.Exec(q.String(), args...)
@@ -885,15 +921,20 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 
 // trackingOrphans decides the batch's events with no principal (an AWS
 // service's own events, unauthenticated Cognito calls): the alert pipeline
-// raises nothing for them, and they are still tracked.
-func (s *AgentAlertSink) trackingOrphans(ctx context.Context, ws, connectorID uuid.UUID, orphans []agentruntime.Event) {
+// raises nothing for them, and they are still tracked. Their aws_event/1
+// features read an empty baseline (AuthSec keeps none for them) and no
+// findings (none were raised).
+func (s *AgentAlertSink) trackingOrphans(ctx context.Context, ws, connectorID uuid.UUID, orphans []agentruntime.Event,
+	env *agentDetectEnv, cfg detect.Config) {
 	// TENANT-EXEMPT: no statement: without a database (unit tests) there is nothing to write.
 	if len(orphans) == 0 || s.db == nil {
 		return
 	}
 	b := newTrackingBatch(agentruntime.Subject{})
+	now := s.now().UTC()
 	for _, e := range orphans {
 		b.add(e, nil, nil, false, false)
+		b.trackingOrphanAWSEvent(e, env, cfg, now)
 	}
 	// TENANT-EXEMPT: not a statement here: the decisions are written in their own workspace transaction.
 	writeTrackingDecisions(ctx, s.db, ws, connectorID, nil, b, s.now().UTC())

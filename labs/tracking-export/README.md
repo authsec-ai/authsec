@@ -25,7 +25,8 @@ tail -n 1 export.ndjson | grep -q '"export_incomplete"' && echo "INCOMPLETE: exp
 ```
 
 Rows carry no raw identifiers: `ws`, `ident` and `event_ref` are keyed
-references (12 hex digits of HMAC-SHA256 under a per-workspace key derived
+references (the full HMAC-SHA256 as 64 lowercase hex digits -- 12 hex before
+2026-12-22, a deliberate change (AS-363) -- under a per-workspace key derived
 from a platform secret AuthSec holds in Vault; `meta.ref_scheme`,
 `meta.ref_key_version`). They are stable across exports while the key version
 holds, and cannot be recomputed without the key. `baseline` is AuthSec's stored shadow disposition, for comparison only: it
@@ -70,7 +71,14 @@ key version beside them:
 
 ```sh
 curl -sS -H "Authorization: Bearer $TOKEN"   "$AUTHSEC/api/iga/v1/agent-runtime/tracking/export/refs?event_id=$EVENT_ID_1&event_id=$EVENT_ID_2"
-# {"data":{"ref_scheme":"hmac-sha256/ws-derived/v1","ref_key_version":1,"ws":"...","event_refs":{"<id>":"<ref>"}}}
+# {"data":{"ref_scheme":"hmac-sha256.ws-derived.v2-full","ref_key_version":1,"ws":"...","event_refs":{"<id>":"<ref>"},"idents":{}}}
+#
+# principals.yaml (aws_event/1 lab): ask for the ident refs of the lab's
+# principals by ARN or identity name, and keep only the aliases and refs:
+#   .../tracking/export/refs?principal=<arn or name>&principal=...
+#   -> "idents": {"<principal>": ["<64-hex ident>"]}   ([] when unknown)
+# The aws_event/1 export (?features=aws_event/1) is described in
+# docs/aws-event-1-availability.md.
 ```
 
 Join only exports whose `meta.ref_key_version` equals the version the refs

@@ -235,8 +235,14 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 }
 
 // ExportTracking handles GET /agent-runtime/tracking/export?from=&to= (UTC,
-// at most 31 days): the training export (tracking_features/1), streamed as
-// NDJSON in pages. Read only; the workspace is the token's.
+// at most 31 days)&features=: the training export, streamed as NDJSON in
+// pages. features is tracking_features/1 (the default) or aws_event/1 (the
+// stored live vectors, AS-362): every event of the window with a vector
+// (meta sampling "all"); kept_because is the first of attention, finding,
+// denied, ai_subject, sample (the real fnv32a 2% hit), else full_inclusion
+// (the row is there only because every event is, never "sample"). References
+// are the full 64-hex HMAC-SHA256 (one key version per export, read before
+// streaming); run_ref is always null. Read only; the workspace is the token's.
 func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -254,8 +260,17 @@ func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
+	features := c.DefaultQuery("features", services.TrackingFeaturesVersion)
+	if features != services.TrackingFeaturesVersion && features != services.AWSEventFeaturesVersion {
+		govErrorOut(c, services.GovBadParam("features", "features must be "+strings.Join(services.TrackingExportFeatureVersions, " or ")+"."))
+		return
+	}
 	svc := services.NewAgentEvidenceService(ctl.db())
-	if err := svc.TrackingExportReady(); err != nil {
+	ready := svc.TrackingExportReady
+	if features == services.AWSEventFeaturesVersion {
+		ready = svc.TrackingAWSEventExportReady
+	}
+	if err := ready(); err != nil {
 		govErrorOut(c, err)
 		return
 	}
@@ -271,7 +286,11 @@ func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
 	c.Header("Content-Disposition", `attachment; filename="authsec-tracking-export-`+from.UTC().Format("20060102")+`.ndjson"`)
 	c.Header("Cache-Control", "no-store")
 	c.Status(http.StatusOK)
-	n, err := svc.TrackingExport(c.Request.Context(), ws, key, *from, *to, c.Writer, c.Writer.Flush)
+	export := svc.TrackingExport
+	if features == services.AWSEventFeaturesVersion {
+		export = svc.TrackingExportAWSEvent
+	}
+	n, err := export(c.Request.Context(), ws, key, *from, *to, c.Writer, c.Writer.Flush)
 	if err != nil {
 		// The status is already sent: the export ends with an error line, and
 		// the log says why (a class, never the text).
@@ -282,14 +301,17 @@ func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
 }
 
 // ExportTrackingRefs handles GET /agent-runtime/tracking/export/refs?event_id=
-// (1..100): the caller's workspace's export references of those provider
-// event ids and the key version (Q10). It reads nothing from the database.
+// &principal= (0..100 each, at least one): the caller's workspace's export
+// references of those provider event ids and of the identities those
+// principals (an ARN or an identity name) name, and the key version (Q10,
+// AS-363). The workspace is the token's; a principal the workspace does not
+// know answers [].
 func (ctl *AgentEvidenceController) ExportTrackingRefs(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	out, err := services.NewAgentEvidenceService(ctl.db()).TrackingExportRefsOf(ws, c.QueryArray("event_id"))
+	out, err := services.NewAgentEvidenceService(ctl.db()).TrackingExportRefsOf(c.Request.Context(), ws, c.QueryArray("event_id"), c.QueryArray("principal"))
 	if err != nil {
 		govErrorOut(c, err)
 		return

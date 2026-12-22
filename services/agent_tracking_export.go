@@ -525,6 +525,32 @@ func trackingLabelOf(outcome string) int {
 	return 0
 }
 
+// trackingExportLabels is the highest label class rank (1..3) of the alerts
+// citing each of ids, read in tx (both export versions). An alert cites an
+// event by its evidence array's event_id and cannot be seen before its first
+// event. Only analysts' resolutions label (never duplicate, not_recorded or a
+// system outcome).
+func trackingExportLabels(tx *gorm.DB, ws uuid.UUID, oldest time.Time, ids []string) (map[string]int, error) {
+	label := map[string]int{}
+	var ls []struct {
+		EventID string `gorm:"column:event_id"`
+		Outcome string `gorm:"column:outcome"`
+	}
+	if err := tx.Raw(`SELECT ref->>'event_id' AS event_id, a.outcome
+	                    FROM agent_alert a, jsonb_array_elements(
+	                         CASE WHEN jsonb_typeof(a.evidence) = 'array' THEN a.evidence ELSE '[]'::jsonb END) ref
+	                   WHERE a.workspace_id = ? AND a.state = 'resolved'
+	                     AND a.outcome IN ('true_positive', 'benign', 'false_positive')
+	                     AND a.last_seen >= ? AND ref->>'event_id' = ANY(?)`,
+		ws, oldest.Add(-time.Hour), pq.Array(ids)).Scan(&ls).Error; err != nil {
+		return nil, err
+	}
+	for _, l := range ls {
+		label[l.EventID] = max(label[l.EventID], trackingLabelOf(l.Outcome))
+	}
+	return label, nil
+}
+
 /* ------------------------------------------------------------------------- */
 /*                                  Export                                    */
 /* ------------------------------------------------------------------------- */
@@ -611,25 +637,9 @@ func (s *AgentEvidenceService) TrackingExport(ctx context.Context, ws uuid.UUID,
 				}
 			}
 			if labels {
-				var ls []struct {
-					EventID string `gorm:"column:event_id"`
-					Outcome string `gorm:"column:outcome"`
-				}
-				// An alert cites an event by its evidence array's event_id and
-				// cannot be seen before its first event. Only analysts'
-				// resolutions label (never duplicate, not_recorded or a
-				// system outcome).
-				if err := tx.Raw(`SELECT ref->>'event_id' AS event_id, a.outcome
-				                    FROM agent_alert a, jsonb_array_elements(
-				                         CASE WHEN jsonb_typeof(a.evidence) = 'array' THEN a.evidence ELSE '[]'::jsonb END) ref
-				                   WHERE a.workspace_id = ? AND a.state = 'resolved'
-				                     AND a.outcome IN ('true_positive', 'benign', 'false_positive')
-				                     AND a.last_seen >= ? AND ref->>'event_id' = ANY(?)`,
-					ws, oldest.Add(-time.Hour), pq.Array(ids)).Scan(&ls).Error; err != nil {
+				var err error
+				if label, err = trackingExportLabels(tx, ws, oldest, ids); err != nil {
 					return err
-				}
-				for _, l := range ls {
-					label[l.EventID] = max(label[l.EventID], trackingLabelOf(l.Outcome))
 				}
 			}
 			return nil
