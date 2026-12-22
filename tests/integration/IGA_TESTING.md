@@ -1,12 +1,15 @@
 # Testing the Agentic IGA flow
 
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** the automated tests use the fixture provider; on a running server, GitHub scans under `/api/iga/v1` answer 503 `provider_unavailable` unless `IGA_GITHUB_LIVE=1` and Vault are configured (`controllers/platform/iga_controller.go:75-98`).
+
 Two ways to exercise it: the automated integration test (fast, deterministic,
 no tenant needed) and a manual curl walkthrough against a running server.
 
-Neither touches a real GitHub tenant. The provider is an interface with a
-fixture-backed implementation, which is deliberate — the Stage-0 spike is what
-produces recorded response fixtures, and until it runs there is nothing
-verified to call.
+The automated test never touches a real GitHub tenant: it runs the provider
+interface's fixture-backed implementation. A running server has no fixture
+provider. Its live GitHub client is opt-in (`IGA_GITHUB_LIVE=1`, plus Vault and
+a GitHub App), and the code records its endpoint shapes as not confirmed
+against a real tenant (`controllers/platform/iga_controller.go:70-74`).
 
 ---
 
@@ -28,7 +31,7 @@ docker exec postgres psql -U authsec -d postgres \
 docker cp migrations/master/001_bootstrap.sql postgres:/tmp/bootstrap.sql
 docker exec postgres psql -U authsec -d iga_test -v ON_ERROR_STOP=1 -q -f /tmp/bootstrap.sql
 
-# expect 25
+# expect a non-zero count: bootstrap creates every iga_* table of the current schema
 docker exec postgres psql -U authsec -d iga_test -tAc \
   "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'iga_%';"
 ```
@@ -42,17 +45,24 @@ go test ./tests/integration/ -run TestIGA -v
 
 Without `IGA_TEST_DSN` the tests skip, so plain `go test ./...` stays green.
 
+`-run TestIGA` also matches five other tests in this package
+(`TestIGAAccessGraph`, `TestIGACheckpointsAndSurvivorship`,
+`TestIGACursorPagination`, `TestIGADeletionSafety`,
+`TestIGADeniedScopeIsNotEmptiedByAnotherScopesSuccess`).
+`.github/workflows/pr-checks.yml` records `TestIGACheckpointsAndSurvivorship` as
+a known failure.
+
 ### If the host cannot reach the container
 
-On this machine a native PostgreSQL service owns host port 5432, so Docker's
-published port never reaches the container. Symptom: `password authentication
+If a native PostgreSQL service owns host port 5432, Docker's published port
+never reaches the container. Symptom: `password authentication
 failed` from the host while `docker exec psql` works fine. Cross-compile the
 test and run it inside the Docker network instead:
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o /tmp/iga_test.bin ./tests/integration/
 
-docker run -d --name igarun --network onprem_authsec-net alpine sleep 1200
+docker run -d --name igarun --network <postgres-container-network> alpine sleep 1200
 docker cp /tmp/iga_test.bin igarun:/iga_test && docker exec igarun chmod +x /iga_test
 
 docker exec -e IGA_TEST_DSN="host=postgres port=5432 user=<u> password=<pw> dbname=iga_test sslmode=disable" \
@@ -61,7 +71,7 @@ docker exec -e IGA_TEST_DSN="host=postgres port=5432 user=<u> password=<pw> dbna
 docker rm -f igarun
 ```
 
-### What the four tests assert
+### What the four tests in `iga_flow_test.go` assert
 
 **`TestIGABindingSecurity`** — the two ways an installation could bind to the
 wrong tenant.
@@ -129,7 +139,8 @@ PASS
 
 Needs a running server, a bearer token, and a role holding `iga:admin`,
 `iga:read` and `iga:review`. The workspace comes from the token — it is never
-accepted from a body or query parameter.
+accepted from a body or query parameter. Verification needs Vault and the
+workspace's GitHub App; scans also need `IGA_GITHUB_LIVE=1` on the server.
 
 ```bash
 TOKEN="<bearer>"
@@ -153,14 +164,16 @@ curl -s "${H[@]}" -X POST $BASE/integrations -d '{
 
 ```bash
 curl -s "${H[@]}" -X POST $BASE/integrations/$IID/verify -d '{
-  "installation_id":"12345","account_native_id":"acme",
-  "authenticated_account_id":"acme",
-  "granted_permissions":{"contents":"read"}
+  "installation_id":"12345","account_native_id":"acme"
 }'
 ```
 
-Now try the spoof — the same call with `"authenticated_account_id":"attacker"`
-must return **403 `binding_failed`**.
+The server confirms the installation with GitHub through the workspace's App
+and records the permissions GitHub reports (`services/iga_service.go:288-328`).
+Now try the spoof — the same call with `"account_native_id":"attacker"`, or an
+installation id that is not one of the App's installations, must return
+**403 `binding_failed`**. Without Vault, every verification returns
+`binding_failed`.
 
 ### 3. Scan
 
@@ -168,7 +181,9 @@ must return **403 `binding_failed`**.
 curl -s "${H[@]}" -X POST "$BASE/integrations/$IID/scans?mode=full"
 ```
 
-Returns a report with separate counts and per-scope coverage.
+Returns a report with separate counts and per-scope coverage. Without
+`IGA_GITHUB_LIVE=1`, or with Vault unreachable, it returns **503
+`provider_unavailable`** with the reason.
 
 ### 4. Read the results — note they are separate routes
 
@@ -237,9 +252,9 @@ SELECT a.id, count(l.id) AS supporting
 
 ## What is NOT covered
 
-- **No live GitHub call anywhere.** The provider is a fixture. Real endpoints,
-  per-plan availability, rate-limit behaviour and token minting are Stage-0
-  work and cannot be tested without a tenant.
+- **No live GitHub call in these tests.** The provider is a fixture. Real
+  endpoints, per-plan availability, rate-limit behaviour and token minting are
+  Stage-0 work and cannot be tested without a tenant.
 - **The rule catalogue is v1.0.0 with 14 rules and 42 fixtures**
   (`docs/IGA_RULE_CATALOGUE.md`), but its precision is still UNMEASURED. Every
   rule has a true-positive, a near-miss and an adversarial fixture, and the
@@ -253,10 +268,13 @@ SELECT a.id, count(l.id) AS supporting
   (the per-directory fallback used when a tree truncates) is exercised only
   against the fixture provider, so its `<ref>:<path>` URL form is unverified
   until Stage-0.
-- **Nothing here runs in CI.** Every test in this directory skips unless
-  `IGA_TEST_DSN` is set, and no pipeline sets it (the Jenkinsfile's test stage
-  runs unit tests only) — so these assertions currently protect nothing
-  automatically. The catalogue fixtures and the redaction and staleness tests
-  were deliberately written as UNIT tests (`go test ./services/ ./models/`), and
-  the Jenkinsfile runs both packages before every deploy, so at least the
+- **These tests do not gate a merge.** Every test in this directory skips
+  unless `IGA_TEST_DSN` is set. The full suite runs only in the opt-in
+  `integration-tests` job of `.github/workflows/pr-checks.yml` (PR label
+  `run-integration`), which is not part of the merge gate;
+  `.github/workflows/go-ci.yml` sets `IGA_TEST_DSN` for two evidence-path tests
+  only, and the Jenkinsfile's test stage does not run `tests/integration`. The
+  catalogue fixtures and the redaction and staleness tests were deliberately
+  written as UNIT tests (`go test ./services/ ./models/`), and both Go CI and
+  the Jenkinsfile (`Jenkinsfile:95`) run both packages, so at least the
   coverage claim and the redaction guarantee are gated.

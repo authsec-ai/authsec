@@ -1,5 +1,12 @@
 # SPEC: AWS discovery to a working identity graph
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** migrations `027`–`036` (Kubernetes `038`–`046`), the schema gate and projection service (`cmd/main.go:213-219`, `services/iga_graph_projection.go`), projectors for AWS, Azure and GitHub and the Kubernetes sweep writer, and the §5.3 reads (`controllers/platform/iga_graph_read_routes.go:14-50`). `/api/iga/v1/capabilities` gives the reason until the schema verifies.
+> - **Not built:** the §5.7 read additions (proposed). Migration `037` sits in `migrations/contract/`, which the boot runner does not apply (`cmd/main.go:105-110`).
+> - **Not demonstrated:** §7.6 results date from 2026-09-23, before this build; no run of the §7.1 end-to-end gate or the §9 production-schema rehearsal is recorded here. The §2.14 console was not checked.
+> - The "Inspected, 2026-09-23" table below defines "Staging" and "Graph branch" for the dated text that uses them; it is not the current state.
+
 > The phase after [SPEC-iga-phase1-collect.md](SPEC-iga-phase1-collect.md).
 > Product context is
 > [SPEC-agentic-access-management.md](SPEC-agentic-access-management.md); the
@@ -1063,7 +1070,7 @@ keeps working (bookmarks, redirects and `?connector=` links included):
 The design — secondary screens, the interaction rule, redirects that carry
 their parameters, the removal contract for the legacy governance screens,
 the three summary compositions and the field-level backend dependencies —
-is [`SPEC-console-revamp.md`](SPEC-console-revamp.md). Object pages keep
+is the console revamp plan (not in this repository). Object pages keep
 their routes and are reached from Discovery.
 
 - **One breadcrumb**, the global one, using the sidebar's own labels, ending

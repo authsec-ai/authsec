@@ -1,7 +1,14 @@
 # SPEC: AuthSec Agent Identity Governance
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **What this is:** product direction.
+> - **Built in the backend:** the identity graph for AWS, Azure and Kubernetes (`controllers/platform/iga_graph_read_routes.go:14-50`), CloudTrail collection in the workload scan, Phase 3 policy and access policies (`/api/iga/v1/policy`). The old agent-policy feature is removed (migration `158`).
+> - **Vocabulary only:** ownership is off (decision 2026-10-13, `cmd/main.go:292`); the workspace admin owns everything, so sponsor, owner and attestation text is possible direction.
+> - **Proposed:** §7's steps after the console and §8's cutover gate.
+
 > **What the product is and why.** The delivery plan is
-> [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md); the phase in flight is
+> [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md); Phase 1 is
 > [SPEC-iga-phase1-collect.md](SPEC-iga-phase1-collect.md).
 >
 > **Category:** AI Agent Identity Governance and Administration (Agentic IGA).
@@ -132,17 +139,19 @@ The product as it actually exists, so this document opens with reality.
 | Surface | State |
 |---|---|
 | AWS discovery | **Working at a basic level.** Onboarding, connector create/verify/revoke, scan, and reads for identities, secrets, assume-edges, permissions, resources, workloads and usage — paginated and scoped to one connected account. Collectors cover IAM, Lambda, ECS, EC2, EKS, Bedrock and AgentCore, and coverage now reflects all three scan stages rather than IAM alone |
-| Identity graph | **Not built.** This is the current milestone — see the roadmap |
-| GitHub IGA provider | Present (`services/iga_github_provider.go`); binding hardened at `3e93618`. Not in the current milestone |
-| Kubernetes collector | `authsec-iga-agent` runs in `authsec-system`, resyncing every six hours. A second source, out of scope until AWS delivers one source end to end |
-| Governance and enforcement | Certification, agent policy, containment, eviction and destruction merged at `12cbaed`. Two known defects remain open (A4, A5 in the roadmap) |
-| Legacy AuthSec Production | OAuth/OIDC, XAA, CIBA, SPIFFE, Action Connectors, Agent Guard — serving customers, release-locked |
+| Identity graph | **Built in the backend**: projection behind a schema gate (`services/iga_graph_projection.go`, migrations `027`–`036`) and the graph reads under `/api/iga/v1`. See [SPEC-iga-phase2-graph.md](SPEC-iga-phase2-graph.md) |
+| GitHub IGA provider | Present (`services/iga_github_provider.go`); binding hardened at `3e93618`. Scans are refused unless `IGA_GITHUB_LIVE=1` (`controllers/platform/iga_controller.go:75-98`) |
+| Kubernetes collector | `authsec-iga-agent` runs in `authsec-system`, resyncing every six hours. A second source: its RBAC sweeps write the graph (`services/k8s_rbac_service.go`, migrations `038`–`046`) |
+| Governance and enforcement | Certification, containment, eviction and destruction merged at `12cbaed`. The agent-policy part is removed (migration `158`, [disposition plan](PLAN-existing-policy-code-disposition.md)). A4 and A5 (roadmap §1.3) were recorded open on 2026-09-15 and are not rechecked here |
+| Legacy AuthSec Production | OAuth/OIDC, XAA, CIBA, SPIFFE, Action Connectors, Agent Guard — serving customers; deployed with IGA from `authsec-staging` |
 
 **Honest limits of the discovery that exists.** No effective access — conditions
 are stored, never evaluated, and SCPs, permission boundaries and session policies
-are out of scope. No observed usage — no CloudTrail collector exists, so activity
-is Access-Advisor *attempts*, which include denied ones. No resource inventory —
-selectors are preserved, never enumerated.
+are out of scope. Observed usage is partial: Access Advisor reports *attempts*,
+which include denied ones, and the workload scan reads CloudTrail management
+events (`services/cloud_aws_workload_scan.go:476`). Resource inventory is partial —
+S3 buckets are listed (`internal/awsdiscovery/s3_public.go:169`); other
+selectors are preserved, not enumerated.
 
 ## 7. Where we are going
 
@@ -158,14 +167,22 @@ Delivery order — detail in [the roadmap](SPEC-iga-roadmap.md):
 1. **Foundations** — topology, membership authority, constraints, coverage
    manifest, query budgets. *Closed.*
 2. **Connect and collect** — durable, evidenced, idempotent collection.
-   *In flight.*
+   *Built in the backend.*
 3. **Objects and identity graph** — stable objects, workload-to-identity edges.
-4. **Entitlement graph** — statements, assignments, selectors.
+   *Built in the backend.*
+4. **Entitlement graph** — statements, assignments, selectors. *Built in the
+   backend.*
 5. **Traversal API** — bounded reads that admit what they could not see.
+   *Built in the backend.*
 6. **Console** — walk a real path, change the source, rescan, see the change.
+   *Outside this repository; not checked here.*
 
-Then, and only then: ownership attestation, access certification, and one
-constrained remediation with a confirming re-read.
+Then, as proposals: ownership attestation (ownership is off by decision
+2026-10-13), access certification, and one constrained remediation with a
+confirming re-read. Changes verified by re-reading the source exist in the
+backend as Phase 3 policy and access policies
+([SPEC-iga-phase3-policy.md](SPEC-iga-phase3-policy.md),
+[SPEC-access-policies.md](SPEC-access-policies.md)).
 
 **Other providers are integrations, not the organising principle.** The product
 is multi-provider and the canonical model must not become AWS-shaped — a model
@@ -179,10 +196,11 @@ is a design check, not a delivery dependency, and it does not gate AWS.
 AuthSec operates two product lines during the build.
 
 **Legacy AuthSec Production** (`app.authsec.ai`) remains the customer-serving
-product and is **release-locked**: security, data-integrity, availability and
-critical customer fixes only. Experimental IGA schema or API changes must never
-deploy through it. Existing customers stay on this line until an explicit
-migration window.
+product. IGA ships in the same backend image: Jenkins deploys every push or
+merge to `authsec-staging` (root `Jenkinsfile`, `DEPLOY_BRANCH`), and
+`authsec-staging` accepts changes only through pull requests with green Go CI
+and the merge gate, so an IGA schema or API change reaches production with its
+merge. Existing customers stay on this line until an explicit migration window.
 
 **Agentic IGA** runs inside the same service, database and `public` schema,
 keeping the `iga_*` prefix. Breaking API and schema changes are allowed; existing
@@ -190,7 +208,7 @@ code may be reused, replaced or deleted; existing implementation is not a design
 constraint. Development breakage must not mutate legacy production data,
 credentials, deployments or artifacts.
 
-That last clause rests on the release lock and on review, **not on
+That last clause rests on review and the merge gate, **not on
 infrastructure**: one database, one pool, one process, one node. Legacy coupling
 goes through a named bridge table and a CI check
 ([roadmap §2.1](SPEC-iga-roadmap.md)). Physical separation is a cutover
@@ -238,9 +256,9 @@ Agentic IGA evidence.
 |---|---|
 | [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md) | Delivery: current state, foundations, invariants, phases, gates |
 | [SPEC-iga-phase1-collect.md](SPEC-iga-phase1-collect.md) | Phase 1 — collect: schema, tasks, acceptance |
-| [SPEC-iga-phase2-graph.md](SPEC-iga-phase2-graph.md) | Phase 2 — the identity graph: model decision, migrations `024`–`029`, tasks, acceptance |
+| [SPEC-iga-phase2-graph.md](SPEC-iga-phase2-graph.md) | Phase 2 — the identity graph: model decision, migrations `027`–`036`, tasks, acceptance |
 | [SPEC-aws-discovery.md](SPEC-aws-discovery.md) | AWS domain semantics — what a role, trust policy or instance profile means |
-| [SPEC-github-discovery.md](SPEC-github-discovery.md) | GitHub source semantics; dormant |
-| [AuthSec-AWS-Discovery-Lab-Team-Brief.md](AuthSec-AWS-Discovery-Lab-Team-Brief.md) | Lab fixtures for validation |
+| [SPEC-github-discovery.md](SPEC-github-discovery.md) | GitHub source semantics; scans gated by `IGA_GITHUB_LIVE` |
+| [labs/aws-iga](../../labs/aws-iga/README.md) | Lab estate for validation |
 | [SPEC-connectors.md](SPEC-connectors.md) | Action Connectors — a different product |
 | [SPEC-deployment-k3s.md](SPEC-deployment-k3s.md) | Production deployment |

@@ -1,22 +1,15 @@
 # SPEC: AWS scheduled scans (automatic rediscovery)
 
-> Status: implemented 2026-10-16; builds, unit tests and the real-Postgres suite
-> (`tests/awsschedule`) pass. Ships dark (gate off). Items under "Unverified" are
-> not proven and must be before the default is turned on.
-> Built differently from the first draft below: the API offers every 6 hours
-> (360), daily (1440) and weekly (10080) only (the table accepts 360..10080; a
-> chosen time of day applies to daily and weekly only); a slot skipped because a
-> scan was already running is retried after 1 hour, not a whole interval later.
-> Since 2026-12-08 a newly connected account gets every 6 hours
-> (`models.ScanScheduleDefaultIntervalMinutes`); existing schedules keep theirs.
-> Event-triggered rescans built 2026-12-08 ("Trigger and audit" below): a
-> successful inventory-changing CloudTrail event on the live stream queues a
-> debounced scan of its connector. Exercised through the stream ingest on a
-> scratch Postgres; not yet run against a live AWS account.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the schedule table (migrations 139, 140), the scheduler (`services/cloud_aws_scan_schedule.go`, started at `cmd/main.go:355`, no environment switch), `GET|PUT /authsec/discovery/aws/connectors/:id/schedule`, and event-triggered rescans (`services/cloud_aws_event_rescan.go`).
+> - **Default:** since 2026-12-08 a new connection scans every 6 hours (`models.ScanScheduleDefaultIntervalMinutes`). Existing schedules keep theirs; reconnecting a removed connector turns its schedule back on.
+> - **Differs from the draft below:** intervals are every 6 hours, daily or weekly only; a time of day applies to daily and weekly; a slot skipped because a scan was running is retried after 1 hour.
+> - **Not demonstrated:** event-triggered rescans ran on a scratch Postgres, not a live AWS account. The "Unverified" list below still stands.
 
 ## Summary
 
-Today an AWS connector is scanned only when a person clicks **Scan now**
+Without a schedule or the event stream, an AWS connector is scanned only when a person clicks **Scan now**
 (`POST /discovery/aws/connectors/:id/scan`, which enqueues a `cloud_scan_run`
 with trigger `"manual"`). This feature lets a connected account rescan itself on
 a schedule, so the inventory, change feed and governance findings stay current
@@ -84,7 +77,7 @@ Manual scan stays unchanged.
   The scheduler does not need to know; jitter keeps it from piling up.
 - Background workers are started in `cmd/main.go` behind env switches
   (`AUTHSEC_DISABLE_AWS_SCAN_WORKER`, Vault required). The scheduler starts in the
-  same block, only if the scan worker starts and the new gate is on.
+  same block, only if the scan worker starts.
 - The tenant ratchet applies: a cross-workspace statement needs a `TENANT-EXEMPT`
   reason (as the scan claim has); per-workspace writes go through
   `tenancy.InWorkspace`.
@@ -131,7 +124,7 @@ runs (see algorithm), so it cannot drift from the run history.
 Also update `001_bootstrap.sql` to the same final state, then run
 `scripts/schema-parity.sh`. No row means "never scheduled" (same as `enabled=false`).
 
-### Scheduler algorithm (`services/cloud_aws_scan_scheduler.go`)
+### Scheduler algorithm (`services/cloud_aws_scan_schedule.go`)
 
 Tick every 60s (injectable clock, like `AWSScanWorker.WithClock`). Each tick:
 
@@ -170,9 +163,10 @@ A connector whose `status` is `error` (its last verify failed) is still scanned,
 because the scan is the thing that will prove or disprove it.
 
 **Revoke and re-onboard.** `RevokeConnector` also sets the schedule
-`enabled = false` (same request, audited). Re-onboarding therefore never silently
-resumes an old schedule; the admin turns it on again. The scheduler additionally
-skips any connector whose status is `revoked`.
+`enabled = false` (same request, audited). Reconnecting a removed connector turns
+its schedule back on with its interval and time kept (`ReEnableScanSchedule`,
+`services/cloud_aws_onboarding.go:545`). The scheduler additionally skips any
+connector whose status is `revoked`.
 
 **Tenant layer (check-tenant-exempt.sh).** The main baseline is 0, so every
 unscoped statement in the new files needs a `TENANT-EXEMPT: <reason>` comment or
@@ -188,8 +182,8 @@ statement (`ClaimDue`) carries its `TENANT-EXEMPT` reason.
 
 There is no environment switch (envs reset on a Helm upgrade and there are already
 too many). The scheduler starts with the scan worker and reads what to scan from the
-database: a connection has no schedule until an administrator turns Auto-scan on, so
-with none on it finds nothing due. If the scan worker is disabled or has no Vault the
+database: a new connection gets the default schedule (every 6 hours); one with
+Auto-scan turned off is never due. If the scan worker is disabled or has no Vault the
 loop does not start; the schedule endpoints still read and write but the response says
 `scheduler_active: false` and the UI says nothing will run yet.
 
@@ -337,7 +331,7 @@ projection job lag, queue age, runs ending `failed`, and how many connectors pau
 
 ## Related docs
 
-- `AWS-AUTO-ONBOARDING.md`, `SPEC-aws-quick-create-onboarding.md`
+- `SPEC-aws-quick-create-onboarding.md`
 - `SPEC-iga-phase1-collect.md` (SCAN_SCHEDULE model), `SPEC-iga-phase2-graph.md` (scan worker, barrier, "scheduled scans" deferral)
 
 ## Addendum: choosing a time of day (migration 140)

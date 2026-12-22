@@ -2,7 +2,7 @@
 
 # AuthSec tenant-isolation audit: data access (workspace_id scoping)
 
-- Repo `/home/sauron/k1/authsec/merger/authsec`, branch `multitenacyV2` @ e25d76f, 2026-10-06. Read-only audit.
+- Repo `authsec`, branch `multitenacyV2` @ e25d76f, 2026-10-06. Read-only audit.
 - Tenant boundary: `workspace_id` in one shared Postgres. `ConnectionManager.GetWorkspaceDB` / `config.DB` always return the shared DB. So older code written for DB-per-tenant, with bare `WHERE id=$1`, no longer has any isolation.
 
 ## Sources merged

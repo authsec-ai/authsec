@@ -1,5 +1,7 @@
 # Flow: Connectors — identity-aware outbound action broker
 
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** both planes are served (`routes/routes.go:1438`, `:2161`); typed actions have adapters for Slack and GitHub only (`internal/connectoradapters/`; GitHub via OAuth or GitHub App installation tokens).
+
 > AuthSec is an outbound **action broker** for AI agents. A caller authenticates,
 > names a connector + a typed action, and AuthSec — after authorizing on
 > Principal + Actor + assignments — injects the credential server-side, performs
@@ -14,7 +16,7 @@
 | **Provider** | catalog entry (Google, HubSpot, Mixpanel) | `connector_providers` |
 | **Connector** | a workspace's configured instance of a Provider | `connectors` |
 | **Connection** | a credential binding (workspace- or user-scoped) + lifecycle | `connector_connections` |
-| **Action** | the only invocable unit; a typed provider call | `connector_actions` (P2) |
+| **Action** | the only invocable unit; a typed provider call | `connector_actions` |
 | **Assignment** | which client may use which connector + action | `connector_assignments` |
 
 ## Two planes
@@ -22,7 +24,7 @@
 - **Control plane** `/authsec/connectors/*` — interactive admin session
   (`AuthMiddleware` + `Require("connector", …)`). CRUD, non-secret `/config`,
   connection management, assignments. **No credential-vending route.**
-- **Data plane** `/broker/connectors/*` — runtime. The caller presents a native
+- **Data plane** `/broker/connectors/*` (and `/broker/mcp/*`, the same actions as MCP tools) — runtime. The caller presents a native
   AuthSec access token whose audience is the **workspace Connector Broker RS**.
   The broker controller verifies the token itself (no standard auth middleware)
   via the shared `services.VerifyProtectedResourceToken` and runs the policy
@@ -48,7 +50,7 @@ native AuthSec token (aud = workspace Connector Broker RS)
   → connector enabled AND agent_accessible            (else 404, obscured)
   → connector_assignments allows (ClientID, connector, action)   (else 403)
   → matching Connection (user-bound by token.sub when delegated; else workspace)
-  → [P2] refresh-under-lock → typed adapter injects credential → provider call
+  → refresh-under-lock → typed adapter injects credential → provider call
   → redacted result + action-audit
 ```
 
@@ -62,12 +64,12 @@ only tell the audit log how the caller arrived.
 |---|---|
 | Credential exfiltration | No vending endpoint/SDK. `vault_path` is `json:"-"` — never serialized. Secrets live only in Vault + broker-side. |
 | Confused deputy / token redirect | Runtime tokens must be `aud`-bound to the broker RS (RFC 8707); the verifier re-checks `native_tokens.aud == rs.resource_uri`. A token minted for another resource is rejected. |
-| SSRF / arbitrary egress | Typed actions only (P2) — fixed provider base URL + method; no caller-supplied URL; egress allowlist. |
+| SSRF / arbitrary egress | Typed actions only — adapter-fixed endpoint + method; no caller-supplied URL. There is no separate network egress allowlist. |
 | Over-privilege | Per-(client, connector, action) assignments + action-required scopes + RBAC. |
 | Replay | Existing ID-JAG one-shot replay cache preserved; the broker is a consumer, not an issuer. |
 | Disabled/revoked still works | Policy chain checks `enabled` + Connection status; disabled connector / revoked connection → fail closed. `/config` 404s when disabled. |
 | Vault path / secret leakage | `vault_path` stripped from all JSON; no `Credentials()` method on the manager. |
-| Audit gaps | Every action execution (allow + deny) writes an audit event (P2). |
+| Audit gaps | Every action execution (allow + deny) writes an audit event and a `connector_action_audit` row (best-effort). |
 
 ## When you're building
 

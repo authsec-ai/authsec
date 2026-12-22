@@ -2,7 +2,7 @@
 
 # Part B: tenant-isolation audit of `services/` (non-test .go)
 
-Scope: `/home/sauron/k1/authsec/merger/authsec/services/*.go` (99 non-test files, ~49.5k LOC). This was a read-only review.
+Scope: `authsec/services/*.go` (99 non-test files, ~49.5k LOC). This was a read-only review.
 
 Method:
 - I extracted statements with a Go-AST walker (`scratchpad/sqlx_b/main.go`). It records every outermost GORM/`database/sql` terminal call (First/Find/Take/Count/Pluck/Scan/Create/Save/Update(s)/Delete/Exec/Raw/Query/QueryRow/FirstOrCreate) together with its whole chain and enclosing function.
