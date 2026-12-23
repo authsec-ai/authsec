@@ -32,6 +32,7 @@ type AdminAuthController struct {
 	otpRepo            *database.OTPRepository
 	pendingRepo        *database.PendingRegistrationRepository
 	antiReplayService  *services.AntiReplayService
+	passwordReset      *services.AdminPasswordReset
 }
 
 // RegisterInput represents the input for admin user registration
@@ -57,7 +58,22 @@ type ResetPasswordInput struct {
 	// WorkspaceDomain names the workspace when the email is an admin in more
 	// than one (AS-038). Optional otherwise.
 	WorkspaceDomain string `json:"workspace_domain,omitempty"`
-} // NewAdminAuthController creates a new admin auth controller
+}
+
+// maxResetPassword is the longest password bcrypt hashes, in bytes.
+const maxResetPassword = 72
+
+// CompletePasswordResetInput is the emailed code with the new password.
+type CompletePasswordResetInput struct {
+	Email       string `json:"email" binding:"required,email"`
+	OTP         string `json:"otp" binding:"required"`
+	NewPassword string `json:"new_password" binding:"required"`
+	// WorkspaceDomain names the workspace when the email is an admin in more
+	// than one (AS-038). Optional otherwise.
+	WorkspaceDomain string `json:"workspace_domain,omitempty"`
+}
+
+// NewAdminAuthController creates a new admin auth controller
 func NewAdminAuthController() (*AdminAuthController, error) {
 	db := config.GetDatabase()
 	if db == nil {
@@ -75,6 +91,7 @@ func NewAdminAuthController() (*AdminAuthController, error) {
 		otpRepo:            database.NewOTPRepository(db),
 		pendingRepo:        database.NewPendingRegistrationRepository(db),
 		antiReplayService:  services.NewAntiReplayService(redisClient),
+		passwordReset:      services.NewAdminPasswordReset(db),
 	}, nil
 }
 
@@ -582,7 +599,8 @@ func (aac *AdminAuthController) AdminForgotPassword(c *gin.Context) {
 	//     return
 	// }
 
-	entry, _, err := aac.otpRepo.IssueOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email, 30*time.Minute, utils.GenerateOTP)
+	// The code is this one account's: its workspace is part of it.
+	entry, _, err := aac.otpRepo.IssueOTP(adminResetScope(adminUser), input.Email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
 		log.Printf("AdminForgotPassword: failed to issue OTP for %s: %v", input.Email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
@@ -622,15 +640,18 @@ func (aac *AdminAuthController) AdminVerifyOTP(c *gin.Context) {
 
 	input.Email = strings.ToLower(input.Email)
 
-	otpEntry, err := aac.otpRepo.GetValidOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email, input.OTP)
-	if err != nil {
-		log.Printf("AdminVerifyOTP: OTP validation failed for %s: %v", input.Email, err)
+	// Its time must not tell whether the email has a code.
+	floor := time.Now().Add(time.Second)
+	defer func() { time.Sleep(time.Until(floor)) }()
+
+	err := aac.passwordReset.VerifyCode(c.Request.Context(), input.Email, input.OTP)
+	if errors.Is(err, services.ErrResetCodeInvalid) {
+		log.Printf("AdminVerifyOTP: OTP validation failed for %s", input.Email)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired OTP"})
 		return
 	}
-
-	if err := aac.otpRepo.VerifyOTP(otpEntry.ID); err != nil {
-		log.Printf("AdminVerifyOTP: Failed to mark OTP as verified for %s: %v", input.Email, err)
+	if err != nil {
+		log.Printf("AdminVerifyOTP: Failed to verify OTP for %s: %v", input.Email, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify OTP"})
 		return
 	}
@@ -660,7 +681,7 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 	input.Email = strings.ToLower(input.Email)
 
 	// Check if there's a verified OTP for this email
-	_, err := aac.otpRepo.GetVerifiedOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email)
+	_, err := aac.otpRepo.GetVerifiedOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset, AnyWorkspace: true}, input.Email)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "No verified reset code found. Please request a new password reset"})
 		return
@@ -675,6 +696,13 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Admin user not found"})
+		return
+	}
+
+	// The verified code must be this account's, not the same email's in
+	// another workspace.
+	if _, err := aac.otpRepo.GetVerifiedOTP(adminResetScope(adminUser), input.Email); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "No verified reset code found. Please request a new password reset"})
 		return
 	}
 
@@ -702,9 +730,73 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 	}
 
 	// Clean up the used OTP
-	aac.otpRepo.DeleteOTPsByEmail(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset}, input.Email)
+	if err := aac.otpRepo.DeleteOTPsByEmail(adminResetScope(adminUser), input.Email); err != nil {
+		log.Printf("AdminResetPassword: failed to delete the used code: %v", err)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Password reset successfully"})
+}
+
+// adminResetScope selects the password-reset codes issued for this account.
+func adminResetScope(admin *models.AdminUser) database.OTPScope {
+	ws := uuid.Nil
+	if admin.WorkspaceID != nil {
+		ws = *admin.WorkspaceID
+	}
+	return database.OTPScopeFor(database.OTPPurposeAdminPasswordReset, ws)
+}
+
+// AdminCompletePasswordReset sets a new password with the emailed code
+// @Summary Complete an admin password reset
+// @Description Sets a new password if the emailed code is valid. The code is used once, in the same transaction as the change; it is not verified beforehand. Every failed proof gets the same 401.
+// @Tags Admin Authentication
+// @Accept json
+// @Produce json
+// @Param input body CompletePasswordResetInput true "Email, emailed code and new password"
+// @Success 200 {object} map[string]string "Password reset"
+// @Failure 400 {object} map[string]string "invalid_body"
+// @Failure 401 {object} map[string]string "reset_code_invalid"
+// @Failure 422 {object} map[string]string "password_policy"
+// @Router /authsec/uflow/auth/admin/forgot-password/complete [post]
+func (aac *AdminAuthController) AdminCompletePasswordReset(c *gin.Context) {
+	var input CompletePasswordResetInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email, otp and new_password are required", "code": "invalid_body"})
+		return
+	}
+	// Before the account is looked at, so it says nothing about it.
+	policyErr := utils.ValidatePassword(input.NewPassword)
+	if policyErr == nil && len(input.NewPassword) > maxResetPassword {
+		policyErr = fmt.Errorf("password exceeds maximum length of %d bytes", maxResetPassword)
+	}
+	if policyErr != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "The password does not meet the policy.", "code": "password_policy",
+			"reason": policyErr.Error(),
+			"password_policy": gin.H{"min_length": 10, "max_length": maxResetPassword,
+				"requires": []string{"upper", "lower", "number", "symbol"}},
+		})
+		return
+	}
+	// One floor for every answer below: its time must not tell whether the
+	// account exists.
+	floor := time.Now().Add(time.Second)
+	defer func() { time.Sleep(time.Until(floor)) }()
+
+	email := strings.ToLower(strings.TrimSpace(input.Email))
+	done, err := aac.passwordReset.Complete(c.Request.Context(), email, input.WorkspaceDomain,
+		strings.TrimSpace(input.OTP), input.NewPassword)
+	if errors.Is(err, services.ErrResetCodeInvalid) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "The code is wrong or has expired.", "code": "reset_code_invalid"})
+		return
+	}
+	if err != nil {
+		log.Printf("AdminCompletePasswordReset: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
+		return
+	}
+	auditSignIn(c, done.WorkspaceID, done.UserID, "password_reset", true, "")
+	c.JSON(http.StatusOK, gin.H{"message": "Password reset. Sign in with the new password."})
 }
 
 // AdminCompleteRegistration handles admin registration completion after OTP verification
