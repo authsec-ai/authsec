@@ -1,0 +1,49 @@
+name: Go caches
+description: >-
+  Restore the Go module and build caches that the "Go build cache" workflow
+  saves from authsec-staging and main. Jobs only restore; that workflow alone
+  saves.
+  GitHub lets a pull request read caches of its base branch but not another
+  pull request's, so a cache saved under a pull request's ref helps no other
+  pull request and pushes the shared caches out of the repository's 10 GB.
+  Call after actions/setup-go (with cache: false).
+inputs:
+  same-deps-only:
+    description: >-
+      Restore only a cache made for this go.sum. The save workflow sets it, so
+      a dependency change starts a fresh cache: Go trims old build entries by
+      itself but never removes old module versions.
+    default: "false"
+outputs:
+  key:
+    description: The key to save under, used by the save workflow
+    value: ${{ steps.key.outputs.key }}
+  path:
+    description: The cache paths, one per line
+    value: ${{ steps.paths.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      run: |
+        {
+          echo "prefix=go-${RUNNER_OS}-$(go env GOVERSION)-"
+          echo "path<<EOF"
+          go env GOMODCACHE
+          go env GOCACHE
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+    - id: key
+      shell: bash
+      run: echo "key=${{ steps.paths.outputs.prefix }}${{ hashFiles('go.sum') }}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+    # The newest cache for this go.sum, else (for the checks) the newest for
+    # this Go version. Go's caches are keyed by content, so an older one is
+    # never wrong; at worst a job compiles what changed since.
+    - uses: actions/cache/restore@v5
+      with:
+        path: ${{ steps.paths.outputs.path }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.paths.outputs.prefix }}${{ hashFiles('go.sum') }}-
+          ${{ inputs.same-deps-only != 'true' && steps.paths.outputs.prefix || '' }}

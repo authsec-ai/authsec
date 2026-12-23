@@ -1,6 +1,6 @@
 # SPEC: AuthSec production deployment on K3s
 
-> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+> **Status** (checked 2026-12-23 against the `authsec-staging` pipeline files and the Jenkins jobs' recent builds)
 >
 > - **Built:** the root `Jenkinsfile` tests, builds, deploys and verifies every push or merge to `authsec-staging`. This is the only deployment path for `app.authsec.ai` and `prod.api.authsec.ai`. GitHub workflows run checks and build no image.
 > - **Not checkable from this repository:** the cluster topology, the branch ruleset and the Jenkins jobs, which stand as recorded here (ruleset 2026-12-21).
@@ -92,9 +92,15 @@ green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
   1. **Tests run on the pull request, on GitHub's runners, and gate the
      merge.** They are not first run on the production node.
      - `authsec`: `PR Checks` (job `Merge Gate`: vet, unit tests, migration and
-       published-template hygiene) and `Go CI` (job `go-build-and-test`: the
-       whole suite against PostgreSQL, the tenant ratchet, the IGA isolation
-       check, the integration flows). A ruleset on `authsec-staging` requires
+       published-template hygiene) and `Go CI` (job `go-build-and-test`, a
+       gate over three jobs that run at the same time: build and the whole
+       suite against PostgreSQL with the tenant ratchet and the IGA isolation
+       check; the integration flows; the self-migrating database suites).
+       Every job restores the Go module and build caches that the
+       `Go build cache` workflow saves on each push to `authsec-staging` or
+       `main`; no
+       pull request job saves one, because GitHub shows a pull request only
+       its base branch's caches. A ruleset on `authsec-staging` requires
        both, on a branch that is up to date with `authsec-staging`, and forbids
        force pushes and deletion. Organisation admins can bypass it only by
        merging a pull request, so nobody pushes to the branch directly; GitHub
@@ -119,7 +125,8 @@ green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
 
      A push to that branch runs a last check (the backend's unit tests, the
      console's `verify`; `open-agent-identity` has none), builds and pushes
-     `<image>:<full sha>`, (backend only) `pg_dump`s to the PostgreSQL PVC
+     `<image>:<full sha>` (the backend runs its check and the image build at
+     the same time and pushes only when both passed), (backend only) `pg_dump`s to the PostgreSQL PVC
      before the new pods can migrate, points the deployment at the SHA tag,
      and fails unless the version endpoint reports that commit. A crashed
      rollout or a wrong commit rolls back to the digest that was running;
@@ -201,7 +208,9 @@ attempts rollback only after its `kubectl set image` ran.
    `authsec-staging`.
 2. For a schema-bearing change, run the rehearsal above before merging.
 3. Merge. The `authsec-backend` job runs the root `Jenkinsfile`: `go vet` and
-   unit tests, build and push `authsec:<full sha>`, `pg_dump`,
+   unit tests (the Dockerfile's `test` stage) and the image build at the same
+   time, on Go caches kept in the dind daemon between builds; then push
+   `authsec:<full sha>`, `pg_dump`,
    `kubectl set image` on `deploy/prod-authsec`, wait for the rollout, check
    that `/authsec/uflow/version` reports the commit, then move `:production`.
 4. Verify, below. Release a dependent UI only after the backend passes.

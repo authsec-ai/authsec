@@ -1,14 +1,36 @@
 name: Go CI
 
+# go-build-and-test, the check the authsec-staging ruleset requires, is a gate
+# over three jobs that run at the same time; it passes only when all three
+# passed. Every job restores the Go caches that the "Go build cache" workflow
+# saves from authsec-staging and main, and none saves
+# (.github/actions/go-cache).
 on:
   pull_request:
   push:
     branches:
       - main
 
+# A newer push to a pull request cancels its older run.
+concurrency:
+  group: go-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DB_HOST: localhost
+  DB_PORT: "5432"
+  DB_NAME: authsec
+  DB_USER: postgres
+  DB_PASSWORD: postgres
+  DB_SSL_MODE: disable
+  # A fixed, public test value (64 hex chars = 32 bytes, the format
+  # config/webauthn_config.go requires). The old non-hex value made every
+  # package that loads config exit at init ("encoding/hex: invalid byte").
+  TOTP_ENCRYPTION_KEY: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+
 jobs:
-  build-and-test:
-    name: go-build-and-test
+  test:
+    name: Build and test
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -24,25 +46,18 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-    env:
-      DB_HOST: localhost
-      DB_PORT: "5432"
-      DB_NAME: authsec
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      DB_SSL_MODE: disable
-      # A fixed, public test value (64 hex chars = 32 bytes, the format
-      # config/webauthn_config.go requires). The old non-hex value made every
-      # package that loads config exit at init ("encoding/hex: invalid byte").
-      TOTP_ENCRYPTION_KEY: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
 
       - name: Build
         run: go build ./...
@@ -70,21 +85,78 @@ jobs:
       - name: IGA isolation
         run: scripts/ci-iga-isolation-check.sh
 
-      # Auth, onboarding and cross-tenant isolation flows. Testcontainers
-      # starts its own Postgres; -p 1 avoids reaper name races.
-      - name: Integration flows (incl. cross-tenant isolation)
-        run: go test -tags integration -p 1 ./tests/integration/flows/ ./tests/integration/onboarding/ ./tests/integration/flagsoff/ -count=1
-
       # The DB-gated suites SKIP unless their DSN env var is set -- so plain
       # `go test ./...` above prints ok while running none of them. That is
       # exactly how the Phase 2 evidence defect shipped once: the tests that
-      # would have caught it never ran. These steps point the suites at the
-      # postgres service so they actually execute on every PR.
+      # would have caught it never ran.
+      - name: Evidence path tests (real scanner -> real projector)
+        env:
+          IGA_TEST_DSN: postgres://postgres:postgres@localhost:5432/authsec?sslmode=disable
+        run: |
+          # The database was migrated before the Test step (all of master).
+          # Just the two tests that prove the qualified-subject evidence path.
+          # The full integration suite runs in the opt-in job in pr-checks.yml,
+          # which carries one known-failing, unrelated checkpoint test.
+          go test ./tests/integration/ -count=1 \
+            -run 'TestPermissionEvidenceSubjectKeyIsQualified|TestObservationDedupeUpgradesUnqualifiedKey'
+
+  integration:
+    name: Integration flows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
+
+      # Auth, onboarding and cross-tenant isolation flows. Testcontainers
+      # starts its own Postgres (internal/testsupport sets DB_* to it), so this
+      # job needs no database service; -p 1 avoids reaper name races.
+      - name: Integration flows (incl. cross-tenant isolation)
+        run: go test -tags integration -p 1 ./tests/integration/flows/ ./tests/integration/onboarding/ ./tests/integration/flagsoff/ -count=1
+
+  db-suites:
+    name: Self-migrating database suites
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: authsec
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d authsec"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
+
+      # Each suite drops and rebuilds the public schema of its own database
+      # from migrations, so each gets a dedicated database whose name contains
+      # "test" (they refuse others) and never the one other suites use.
       - name: Graph projection tests (self-migrating, isolated DB)
         env:
-          # A DEDICATED database: the igagraph suite DROPs and rebuilds its
-          # public schema from migrations, so it must never share the DB the
-          # rest of go test uses.
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/iga_graph_test?sslmode=disable
         run: |
           PGPASSWORD=postgres psql -h localhost -U postgres -d authsec \
@@ -92,8 +164,6 @@ jobs:
             -c "CREATE DATABASE iga_graph_test;"
           go test ./tests/igagraph/... -count=1
 
-      # Two more suites that rebuild their own schema from migrations, each on
-      # a dedicated database whose name contains "test" (they refuse others).
       - name: AWS auto-scan scheduler tests (self-migrating, isolated DB)
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/aws_schedule_test?sslmode=disable
@@ -112,13 +182,19 @@ jobs:
             -c "CREATE DATABASE iga_gov_schema_test;"
           go test ./tests/igagovschema/... -count=1
 
-      - name: Evidence path tests (real scanner -> real projector)
+  build-and-test:
+    name: go-build-and-test
+    runs-on: ubuntu-latest
+    needs: [test, integration, db-suites]
+    if: always()
+    steps:
+      - name: Every Go CI job must pass
         env:
-          IGA_TEST_DSN: postgres://postgres:postgres@localhost:5432/authsec?sslmode=disable
+          TEST: ${{ needs.test.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          DB_SUITES: ${{ needs.db-suites.result }}
         run: |
-          # The database was migrated before the Test step (all of master).
-          # Just the two tests that prove the qualified-subject evidence path.
-          # The full integration suite runs in the opt-in job in pr-checks.yml,
-          # which carries one known-failing, unrelated checkpoint test.
-          go test ./tests/integration/ -count=1 \
-            -run 'TestPermissionEvidenceSubjectKeyIsQualified|TestObservationDedupeUpgradesUnqualifiedKey'
+          echo "Build and test: $TEST"
+          echo "Integration flows: $INTEGRATION"
+          echo "Self-migrating database suites: $DB_SUITES"
+          [ "$TEST" = success ] && [ "$INTEGRATION" = success ] && [ "$DB_SUITES" = success ]

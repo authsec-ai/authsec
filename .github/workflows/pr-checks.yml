@@ -5,10 +5,10 @@ on:
     types: [opened, synchronize, reopened, labeled]
     branches: [main, authsec-dev, authsec-staging, authsec-prod]
 
-env:
-  GOPRIVATE: github.com/authsec-ai/*
-  GONOSUMDB: github.com/authsec-ai/*
-  GONOPROXY: github.com/authsec-ai/*
+# A newer push to a pull request cancels its older run.
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   # ── Unit tests (always run, no DB required) ─────────────────────────────────
@@ -35,12 +35,12 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
 
-      - name: Configure private module access
-        env:
-          TOKEN: ${{ secrets.GH_PAT }}
-        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
+      # The caches the "Go build cache" workflow saves from authsec-staging
+      # and main; this job saves none (.github/actions/go-cache).
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
 
       - name: Download dependencies
         run: go mod download
@@ -112,12 +112,12 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
 
-      - name: Configure private module access
-        env:
-          TOKEN: ${{ secrets.GH_PAT }}
-        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
+      # The caches the "Go build cache" workflow saves from authsec-staging
+      # and main; this job saves none (.github/actions/go-cache).
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
 
       - name: Download dependencies
         run: go mod download

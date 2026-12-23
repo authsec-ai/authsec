@@ -1,0 +1,59 @@
+name: Go build cache
+
+# Saves the Go module and build caches that every job of Go CI and PR Checks
+# restores (.github/actions/go-cache). Only this workflow saves them, and only
+# from the branches pull requests target (authsec-staging, and main for
+# promotions): a pull request can read its base branch's caches. A job
+# with nothing to restore compiles the whole module cold (about 6 minutes for
+# go vet or go build on a GitHub runner, against under one with the cache).
+on:
+  push:
+    branches:
+      - authsec-staging
+      - main
+  workflow_dispatch:
+
+# Never cancel a running save: merges that come faster than a save finishes
+# would otherwise leave no cache at all. GitHub keeps only the newest pending run.
+concurrency:
+  group: go-build-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  save:
+    name: Save Go caches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go caches
+        id: cache
+        uses: ./.github/actions/go-cache
+        with:
+          same-deps-only: "true"
+
+      # Everything the checks compile, in the configurations they compile it:
+      # the build, vet, every test package, the integration-tagged packages and
+      # the race-instrumented unit tests. `-exec true` links each test binary
+      # and runs none of them, so no TestMain starts a database or a container,
+      # and -count=1 keeps test results out of the cache.
+      - name: Compile everything the checks compile
+        run: |
+          go build ./...
+          go vet ./...
+          go test -count=1 -exec true ./... > /dev/null
+          go test -count=1 -exec true -tags integration ./tests/integration/... > /dev/null
+          go test -count=1 -exec true -race ./tests/unit/ > /dev/null
+
+      - name: Save Go caches
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ steps.cache.outputs.key }}
