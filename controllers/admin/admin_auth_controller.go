@@ -60,6 +60,9 @@ type ResetPasswordInput struct {
 	WorkspaceDomain string `json:"workspace_domain,omitempty"`
 }
 
+// maxResetPassword is the longest password bcrypt hashes, in bytes.
+const maxResetPassword = 72
+
 // CompletePasswordResetInput is the emailed code with the new password.
 type CompletePasswordResetInput struct {
 	Email       string `json:"email" binding:"required,email"`
@@ -637,6 +640,10 @@ func (aac *AdminAuthController) AdminVerifyOTP(c *gin.Context) {
 
 	input.Email = strings.ToLower(input.Email)
 
+	// Its time must not tell whether the email has a code.
+	floor := time.Now().Add(time.Second)
+	defer func() { time.Sleep(time.Until(floor)) }()
+
 	err := aac.passwordReset.VerifyCode(c.Request.Context(), input.Email, input.OTP)
 	if errors.Is(err, services.ErrResetCodeInvalid) {
 		log.Printf("AdminVerifyOTP: OTP validation failed for %s", input.Email)
@@ -758,10 +765,16 @@ func (aac *AdminAuthController) AdminCompletePasswordReset(c *gin.Context) {
 		return
 	}
 	// Before the account is looked at, so it says nothing about it.
-	if err := utils.ValidatePassword(input.NewPassword); err != nil {
+	policyErr := utils.ValidatePassword(input.NewPassword)
+	if policyErr == nil && len(input.NewPassword) > maxResetPassword {
+		policyErr = fmt.Errorf("password exceeds maximum length of %d bytes", maxResetPassword)
+	}
+	if policyErr != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error": "The password does not meet the policy.", "code": "password_policy",
-			"reason": err.Error(), "password_policy": invitationPasswordPolicy,
+			"reason": policyErr.Error(),
+			"password_policy": gin.H{"min_length": 10, "max_length": maxResetPassword,
+				"requires": []string{"upper", "lower", "number", "symbol"}},
 		})
 		return
 	}

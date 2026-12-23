@@ -56,6 +56,7 @@ func Test_AdminPasswordReset_OneStep(t *testing.T) {
 
 	// A weak password is refused before the code is touched.
 	assertStatus(t, env.Do("POST", resetBase+"/complete", body(code, "short"), ""), http.StatusUnprocessableEntity)
+	assertStatus(t, env.Do("POST", resetBase+"/complete", body(code, resetPass+strings.Repeat("x", 60)), ""), http.StatusUnprocessableEntity)
 	wrong := env.Do("POST", resetBase+"/complete", body(wrongCode(code), resetPass), "")
 	assertStatus(t, wrong, http.StatusUnauthorized)
 	// Without the code nothing resets.
