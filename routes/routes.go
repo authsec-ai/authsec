@@ -866,6 +866,7 @@ func SetupRoutes(
 				adminAuth.POST("/forgot-password", adminAuthController.AdminForgotPassword)
 				adminAuth.POST("/forgot-password/verify-otp", adminAuthController.AdminVerifyOTP)
 				adminAuth.POST("/forgot-password/reset", adminAuthController.AdminResetPassword)
+				adminAuth.POST("/forgot-password/complete", adminAuthController.AdminCompletePasswordReset)
 				// Invitation links (public; the workspace is the invitation's).
 				adminAuth.POST("/invitations/validate", membersController.ValidateInvitation)
 				adminAuth.POST("/invitations/accept", membersController.AcceptInvitation)

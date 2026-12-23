@@ -373,6 +373,7 @@ This is the canonical MCP protected-resource admin API.
 | `POST` | `/authsec/uflow/auth/admin/forgot-password` | Initiate password reset |
 | `POST` | `/authsec/uflow/auth/admin/forgot-password/verify-otp` | Verify OTP |
 | `POST` | `/authsec/uflow/auth/admin/forgot-password/reset` | Reset password |
+| `POST` | `/authsec/uflow/auth/admin/forgot-password/complete` | Reset password with the emailed code, in one step |
 
 #### End-User Authentication (`/authsec/uflow/auth/enduser`)
 

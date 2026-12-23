@@ -364,6 +364,30 @@ Set a new password after OTP verification.
 
 ---
 
+#### `POST /forgot-password/complete`
+
+Set a new password with the emailed code, in one step. New clients use this
+instead of `verify-otp` then `reset`: the code is used once, in the transaction
+that changes the password, and the account's sessions end. Second factors stay.
+
+**Request body** (`workspace_domain` is needed only when the email is an admin
+in more than one workspace; send the same one to `/forgot-password`)
+```json
+{
+  "email": "admin@example.com",
+  "otp": "123456",
+  "new_password": "New-password-123",
+  "workspace_domain": "acme.example.com"
+}
+```
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 401 | `reset_code_invalid` | The code is wrong, expired, used or locked after too many tries, or there is no one account for the email. Never says which |
+| 422 | `password_policy` | The password does not meet `password_policy`; the code is still usable |
+
+---
+
 ### End-User Authentication
 
 **Base:** `/authsec/uflow/auth/enduser`  
