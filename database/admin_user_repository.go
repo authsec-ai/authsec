@@ -406,14 +406,20 @@ func (aur *AdminUserRepository) GetAdminUserByEmail(email string) (*models.Admin
 }
 
 // GetAdminUserByEmailAndWorkspaceDomain retrieves an active console admin by
-// email within the workspace that owns workspaceDomain (case-insensitive).
+// email within the one workspace whose own domain, or one of whose verified
+// custom domains, is workspaceDomain (case-insensitive): the rule sign-in uses
+// (resolveWorkspaceIDByDomain), so a domain sign-in answers works here too.
 func (aur *AdminUserRepository) GetAdminUserByEmailAndWorkspaceDomain(email, workspaceDomain string) (*models.AdminUser, error) {
 	// TENANT-EXEMPT: pre-auth sign-in; the workspace is chosen by its domain.
 	query := adminLoginColumns + activeConsoleAdmin + `
 		  AND LOWER(u.email) = LOWER($1)
-		  AND LOWER(u.workspace_domain) = LOWER($2)`
+		  AND u.workspace_id = (
+			SELECT CASE WHEN COUNT(*) = 1 THEN MIN(d.id::text)::uuid END FROM (
+				SELECT id FROM workspaces WHERE LOWER(workspace_domain) = LOWER($2)
+				UNION
+				SELECT workspace_id FROM workspace_domains WHERE LOWER(domain) = LOWER($2) AND is_verified = true) d)`
 	return scanAdminUser(func(dest ...interface{}) error {
-		return aur.db.QueryRow(query, email, workspaceDomain).Scan(dest...)
+		return aur.db.QueryRow(query, email, strings.TrimSpace(workspaceDomain)).Scan(dest...)
 	})
 }
 

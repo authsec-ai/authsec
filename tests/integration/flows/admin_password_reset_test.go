@@ -132,6 +132,27 @@ func Test_AdminPasswordReset_ScopedToTheAccount(t *testing.T) {
 	}
 }
 
+// Sign-in answers a workspace's verified custom domain; the reset takes it too,
+// and never one that is not verified.
+func Test_AdminPasswordReset_TakesAVerifiedCustomDomain(t *testing.T) {
+	testsupport.Get(t)
+	n := emailSafeNonce()
+	ws := seedWorkspace(t, n)
+	domain := "login-" + n + ".example.test"
+	mustExec(t, `INSERT INTO workspace_domains (workspace_id, domain, kind, is_primary, is_verified, verification_token)
+		VALUES ($1, $2, 'custom', false, false, 'tok')`, ws.WorkspaceID, domain)
+	code := requestResetCode(t, ws)
+	svc := services.NewAdminPasswordReset(config.GetDatabase())
+	ctx, email := context.Background(), strings.ToLower(ws.AdminEmail)
+	if _, err := svc.Complete(ctx, email, domain, code, resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
+		t.Fatalf("an unverified domain: %v", err)
+	}
+	mustExec(t, `UPDATE workspace_domains SET is_verified = true WHERE domain = $1`, domain)
+	if _, err := svc.Complete(ctx, email, strings.ToUpper(domain), code, resetPass); err != nil {
+		t.Fatalf("a verified domain: %v", err)
+	}
+}
+
 // Of parallel uses of one code exactly one succeeds.
 func Test_AdminPasswordReset_ParallelUseWinsOnce(t *testing.T) {
 	testsupport.Get(t)
