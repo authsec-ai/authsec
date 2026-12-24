@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — AS-405..409: honest stop proof for data-plane agents, data-event refusals, held stops on close
+
+Branch `fix/stop-proof-dataplane` from `review/tracking-round4` `52b9ac9f` (Agent X). No migration.
+
+- Live: an older-sessions stop on a Lambda agent's role was applied and confirmed in AWS and AWS refused the agent naming the stop's policy, but the refused call was a DynamoDB GetItem (a data event), the agent crashed before any management call, and the stop stayed "Applied, not verified" until its window ended, then "Inconclusive".
+- The C7 rule is unchanged (a refusal from the scope, after the cutoff, of an action that succeeded before, naming the stop's own policy). New: past the cutoff, once events after it were received, an identity or sessions_before stop whose scope last performed no action successfully before the stop is `cannot_verify` with `reason_code` `scope_activity_not_observable`, the actions and what would make it verifiable (`internal/agentcontain/observability.go`, `containScopeObservabilityTx`, the job's `observabilityVerdict`). An observable scope is recorded once (`scope_observability.observable`) and keeps the old path. A later qualifying refusal still proves the stop.
+- API for the console: `stop_state.summary` ("Applied and confirmed in AWS. No refusal observable for this scope. Not proven by activity."), `stop_state.effect.confirmed_in_aws`/`confirmed_at`, `stop_state.proof.proof_state`/`reason_code`/`observability`, `scope.reason_code`; `containment.unverifiable` events carry `reason_code`. The scope result stays `inconclusive` (the overview already counts `cannot_verify` as inconclusive).
+- Data events: the parser and `ScopedProof` already keep and accept data events; tests now pin that a DynamoDB GetItem data-event refusal naming the policy proves a stop and one not naming it does not.
+- Case close: `POST /cases/:id/close` answers `held_stops` and the export bundle carries `held_stops` (each with its `release` step, `release_hold` or `release_stop`); closing still releases nothing (L4-3).
+- Tests: `TestScopedProofDataEventRefusal`, `TestJudgeScopeObservability`, `TestAS405StopSummaryKeepsEffectAndProofApart`, `TestAS407HeldStopsNameTheReleaseStep` (unit), `TestC7DataEventRefusalNamingThePolicyProvesTheStop`, `TestC7ScopeWithoutObservableActivityCannotVerify` (integration), `TestL4CaseCloseBlocksOnPendingApprovalsAndFixes` extended (held stop in the close answer and the export).
+- Not done: model, chain and source_identity levels are not judged (AS-408); S3 data-event refusals may not name the policy (AS-409, unverified).
+
 ## 2026-12-24 — AS-373: a case's timeline shows every call its alerts cite
 
 Branch `fix/case-timeline-cited-calls` from `authsec-staging`. No migration.
