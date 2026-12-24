@@ -318,6 +318,9 @@ type AgentCase struct {
 	// PendingSuggestions counts the suggested links (286) waiting for an
 	// operator's decision to add an alert to this case.
 	PendingSuggestions int `json:"pending_suggestions" gorm:"column:pending_suggestions"`
+	// Match is the cited call a list's q found the case by; absent when it
+	// was found by its number or title, or nothing was searched.
+	Match *AgentCaseTimelineEntry `json:"match,omitempty" gorm:"-"`
 }
 
 // AgentCaseAlert is an alert of a case with its membership: how it joined
@@ -1033,10 +1036,15 @@ type AgentCaseFilter struct {
 	Unassigned bool
 	// Agent: an identity or workload of one of the case's alerts.
 	Agent *uuid.UUID
+	// Q: a number ("#10"), or text of the title, an alert or a cited call.
+	Q string
 }
 
 // Validate checks the filter's values.
 func (f AgentCaseFilter) Validate() error {
+	if err := validateAgentCaseQuery(f.Q); err != nil {
+		return err
+	}
 	switch f.State {
 	case "", AgentCaseOpen, AgentCaseClosed:
 	default:
@@ -1085,6 +1093,9 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		                     AND m.indicators && ?::text[])`
 		args = append(args, pq.StringArray{"identity:" + f.Agent.String(), "workload:" + f.Agent.String()})
 	}
+	qWhere, qArgs := agentCaseQueryWhere(ws, f.Q)
+	q += qWhere
+	args = append(args, qArgs...)
 	if cursor != "" {
 		t, id, err := decodeAgentAlertCursor(cursor)
 		if err != nil {
@@ -1097,7 +1108,10 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	args = append(args, limit+1)
 	var rows []AgentCase
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(q, args...).Scan(&rows).Error
+		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		return setAgentCaseMatches(tx, ws, f.Q, rows)
 	}); err != nil {
 		return nil, "", err
 	}

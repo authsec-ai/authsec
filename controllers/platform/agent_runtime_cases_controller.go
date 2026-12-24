@@ -194,13 +194,14 @@ func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 	return true
 }
 
-// ListCases handles GET /cases.
+// ListCases handles GET /cases. q finds a case by number, title, an alert's
+// title or a call its alerts cite; meta.searched says so when q was applied.
 func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity")}
+	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity"), Q: strings.TrimSpace(c.Query("q"))}
 	switch v := c.Query("assignee"); v {
 	case "":
 	case "none":
@@ -235,7 +236,11 @@ func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
+	meta := gin.H{"next_cursor": next}
+	if f.Q != "" {
+		meta["searched"] = []string{"number", "title", "alert_titles", "cited_calls"}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": meta})
 }
 
 // GetCase handles GET /cases/:id.
