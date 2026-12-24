@@ -22,13 +22,13 @@ import (
    part of the interpretation that makes a revision, and alerting never reads
    it.
 
-   	no model in the build (gbm/model.bin empty)  -> not_configured, exactly as before
-   	model refused (features version, names,
-   	classes, meta, thresholds or gates)          -> refused, model_id, ml_reason
-   	no vector captured for the event             -> unavailable (no_aws_event_vector)
-   	the model could not score the vector         -> unavailable / failed
-   	accepted model                               -> available, ml_score = P(suspicious),
-   	                                                ml_level, model_id
+	no model in the build (gbm/model.bin empty)  -> not_configured, exactly as before
+	model refused (features version, names,
+	classes, meta, thresholds or gates)          -> refused, model_id, ml_reason
+	no vector captured for the event             -> unavailable (no_aws_event_vector)
+	the model could not score the vector         -> unavailable / failed
+	accepted model                               -> available, ml_score = P(suspicious),
+	                                                ml_level, model_id
 
    Receiving a model: spec §11 (CLAUDE.md §7, 2026-12-24). */
 
