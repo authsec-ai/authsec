@@ -20,6 +20,9 @@ import (
 type completeSetupBody struct {
 	Consent      services.CompleteSetupConsent `json:"consent"`
 	LaunchRegion string                        `json:"launch_region"`
+	// DNSQueryLogGroupArns (AS-396): set DnsQueryLogGroupArns on the
+	// integration stack (log-group ARNs in the connector's account).
+	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns"`
 }
 
 // GetCompleteSetup handles GET .../aws/connectors/:id/complete-setup.
@@ -32,11 +35,12 @@ func (ctl *AgentRuntimeIngestController) PostCompleteSetup(c *gin.Context) {
 	var body completeSetupBody
 	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&body); err != nil {
-			awsP2Error(c, http.StatusBadRequest, "invalid_body", "the body must be {\"consent\": {\"create_trail\": bool, \"enable_guardduty\": bool}, \"launch_region\": string}", nil)
+			awsP2Error(c, http.StatusBadRequest, "invalid_body", "the body must be {\"consent\": {\"create_trail\": bool, \"enable_guardduty\": bool}, \"launch_region\": string, \"dns_query_log_group_arns\": [string]}", nil)
 			return
 		}
 	}
-	ctl.completeSetup(c, services.CompleteSetupInput{Refresh: queryTrue(c, "refresh"), LaunchRegion: body.LaunchRegion, Consent: body.Consent}, true)
+	ctl.completeSetup(c, services.CompleteSetupInput{Refresh: queryTrue(c, "refresh"), LaunchRegion: body.LaunchRegion, Consent: body.Consent,
+		DNSQueryLogGroups: body.DNSQueryLogGroupArns}, true)
 }
 
 func (ctl *AgentRuntimeIngestController) completeSetup(c *gin.Context, in services.CompleteSetupInput, audit bool) {
@@ -56,7 +60,8 @@ func (ctl *AgentRuntimeIngestController) completeSetup(c *gin.Context, in servic
 		switch {
 		case services.IsCompleteSetupNotFound(err):
 			awsP2Error(c, http.StatusNotFound, "not_found", "connector not found", nil)
-		case errors.As(err, &ge) && (ge.Code == services.CSCodeTrailNotNeeded || ge.Code == services.CSCodeDetectorNotNeeded):
+		case errors.As(err, &ge) && (ge.Code == services.CSCodeTrailNotNeeded || ge.Code == services.CSCodeDetectorNotNeeded ||
+			ge.Code == services.CSCodeDNSNeedsIntegration || ge.Code == services.CSCodeInvalidParameter):
 			awsP2Error(c, ge.Status, ge.Code, ge.Message, gin.H(ge.Detail))
 		default:
 			eventStreamError(c, err)
@@ -66,7 +71,8 @@ func (ctl *AgentRuntimeIngestController) completeSetup(c *gin.Context, in servic
 	if audit {
 		// What was handed out: the consented links (no secret is in any).
 		auditAdminMutation(c, ws.String(), "aws_complete_setup_links", "cloud_connector", id.String(), http.StatusOK, nil,
-			gin.H{"consent": in.Consent, "launch_region": plan.LaunchRegion, "actions": actionIDs(plan)})
+			gin.H{"consent": in.Consent, "launch_region": plan.LaunchRegion, "actions": actionIDs(plan),
+				"dns_query_log_groups": len(in.DNSQueryLogGroups)})
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": plan, "meta": gin.H{"as_of": time.Now().UTC()}})

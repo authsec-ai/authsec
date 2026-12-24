@@ -195,14 +195,14 @@ func TestIntegrationChildParametersDeclared(t *testing.T) {
 		awsdiscovery.IntegrationParamMonitoringRegions, awsdiscovery.IntegrationParamCreateTrailIfMissing,
 		awsdiscovery.IntegrationParamForwardGuardDuty, awsdiscovery.IntegrationParamEnableGuardDutyIfMissing,
 		awsdiscovery.IntegrationParamEnableEnforcement, awsdiscovery.IntegrationParamEnableRemediation,
-		awsdiscovery.IntegrationParamHistoryDays,
+		awsdiscovery.IntegrationParamHistoryDays, awsdiscovery.IntegrationParamDnsQueryLogGroupArns,
 	} {
 		if _, ok := parentParams[p]; !ok {
 			t.Errorf("the parent does not declare %s", p)
 		}
 	}
-	if len(parentParams) != 21 {
-		t.Errorf("the parent declares %d parameters, want the contract's 21", len(parentParams))
+	if len(parentParams) != 22 {
+		t.Errorf("the parent declares %d parameters, want the contract's 21 and DnsQueryLogGroupArns", len(parentParams))
 	}
 	// The discovery role is named after the request's suffix.
 	if got := sv(enforcetest.Dig(tpl, "Resources", "Discovery", "Properties", "Parameters", "RoleName")); got != subPrefix+"AuthSecCloudDiscovery-${NameSuffix}" ||
@@ -784,8 +784,84 @@ func TestIntegrationQuickCreateURL(t *testing.T) {
 		t.Error("no base URL, no template URL")
 	}
 	declared, noEcho := awsdiscovery.IntegrationTemplateParameters()
-	if _, ok := noEcho["EventSecret"]; !ok || len(noEcho) != 1 || len(declared) != 21 {
+	if _, ok := noEcho["EventSecret"]; !ok || len(noEcho) != 1 || len(declared) != 22 {
 		t.Errorf("declared %d, NoEcho %v", len(declared), noEcho)
+	}
+	// AS-396: the DNS query log groups ride in the link like any parameter.
+	params["DnsQueryLogGroupArns"] = "arn:aws:logs:us-east-1:111111111111:log-group:/dns/a:*,arn:aws:logs:eu-west-1:111111111111:log-group:/dns/b:*"
+	delete(params, "EventSecret")
+	link, err = awsdiscovery.IntegrationQuickCreateURL("us-east-1", tplURL, "AuthSec-Integration-ab12cd34", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, _ = url.ParseQuery(link[strings.Index(link, "#/stacks/create/review?")+len("#/stacks/create/review?"):])
+	if q.Get("param_DnsQueryLogGroupArns") != params["DnsQueryLogGroupArns"] {
+		t.Errorf("DnsQueryLogGroupArns in the link: %q", q.Get("param_DnsQueryLogGroupArns"))
+	}
+}
+
+// AS-396: the parent takes optional DnsQueryLogGroupArns (a
+// CommaDelimitedList defaulting to empty, which changes nothing) and hands it
+// to Discovery, whose template declares the same parameter.
+func TestIntegrationPassesDnsQueryLogGroupsToDiscovery(t *testing.T) {
+	tpl := integrationTemplate(t)
+	p := enforcetest.Dig(tpl, "Parameters", awsdiscovery.IntegrationParamDnsQueryLogGroupArns)
+	if enforcetest.Dig(p, "Type") != "CommaDelimitedList" || enforcetest.Dig(p, "Default") != "" || enforcetest.Dig(p, "NoEcho") != nil {
+		t.Errorf("parent DnsQueryLogGroupArns %v", p)
+	}
+	passed := enforcetest.Dig(tpl, "Resources", awsdiscovery.IntegrationChildDiscovery, "Properties", "Parameters", "DnsQueryLogGroupArns")
+	join, _ := enforcetest.Dig(passed, "Fn::Join").([]any)
+	if len(join) != 2 || join[0] != "," || sv(join[1]) != "ref:DnsQueryLogGroupArns" {
+		t.Errorf("Discovery DnsQueryLogGroupArns = %v, want !Join [',', !Ref DnsQueryLogGroupArns]", passed)
+	}
+	disc := mustParse(t, "discovery", awsdiscovery.CloudFormationTemplate)
+	if enforcetest.Dig(disc, "Parameters", "DnsQueryLogGroupArns", "Type") != "CommaDelimitedList" {
+		t.Error("the discovery template must declare DnsQueryLogGroupArns as a CommaDelimitedList")
+	}
+	// Placed in the console's parameter groups.
+	found := false
+	for _, g := range enforcetest.Dig(tpl, "Metadata", "AWS::CloudFormation::Interface", "ParameterGroups").([]any) {
+		for _, n := range svList(enforcetest.Dig(g, "Parameters")) {
+			found = found || n == "DnsQueryLogGroupArns"
+		}
+	}
+	if !found {
+		t.Error("DnsQueryLogGroupArns is in no parameter group")
+	}
+}
+
+// AS-396: what a request or Complete setup may hand to DnsQueryLogGroupArns.
+func TestValidateDNSQueryLogGroupARNs(t *testing.T) {
+	a := "arn:aws:logs:us-east-1:111122223333:log-group:/aws/route53/resolver-queries:*"
+	b := "arn:aws:logs:eu-west-1:111122223333:log-group:dns_logs.v2#x"
+	got, err := awsdiscovery.ValidateDNSQueryLogGroupARNs([]string{" " + a + " ", "", b, a}, "")
+	if err != nil || !reflect.DeepEqual(got, []string{a, b}) {
+		t.Fatalf("valid list: %v %v", got, err)
+	}
+	if got, err := awsdiscovery.ValidateDNSQueryLogGroupARNs(nil, "111122223333"); err != nil || len(got) != 0 {
+		t.Errorf("empty: %v %v", got, err)
+	}
+	for name, c := range map[string]struct {
+		arns    []string
+		account string
+	}{
+		"not an ARN":          {[]string{"/aws/route53/resolver-queries"}, ""},
+		"another service":     {[]string{"arn:aws:s3:::dns-logs"}, ""},
+		"a log stream":        {[]string{"arn:aws:logs:us-east-1:111122223333:log-group:dns:log-stream:x"}, ""},
+		"two accounts":        {[]string{a, "arn:aws:logs:us-east-1:444455556666:log-group:dns:*"}, ""},
+		"not the connector's": {[]string{a}, "444455556666"},
+		"wildcard name":       {[]string{"arn:aws:logs:us-east-1:111122223333:log-group:*"}, ""},
+	} {
+		if _, err := awsdiscovery.ValidateDNSQueryLogGroupARNs(c.arns, c.account); err == nil {
+			t.Errorf("%s: accepted %v", name, c.arns)
+		}
+	}
+	many := make([]string, awsdiscovery.MaxDNSQueryLogGroupARNs+1)
+	for i := range many {
+		many[i] = "arn:aws:logs:us-east-1:111122223333:log-group:dns-" + strings.Repeat("x", i+1)
+	}
+	if _, err := awsdiscovery.ValidateDNSQueryLogGroupARNs(many, ""); err == nil {
+		t.Error("more than the maximum must be refused")
 	}
 }
 

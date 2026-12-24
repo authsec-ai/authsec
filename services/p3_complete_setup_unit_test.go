@@ -149,6 +149,65 @@ func healthyShape() planInput {
 	return p
 }
 
+// AS-396: DNS query log groups named in Complete setup set the integration
+// stack's DnsQueryLogGroupArns: on the parent update the plan already holds,
+// else as an update of the parent alone, every other parameter kept.
+func TestCompleteSetupSetsDNSQueryLogGroupsOnTheIntegrationStack(t *testing.T) {
+	root := "arn:aws:cloudformation:us-east-1:" + uberAccount + ":stack/AuthSec-Integration-ab12cd34/9f8e7d6c"
+	groups := []string{"arn:aws:logs:us-east-1:" + uberAccount + ":log-group:/dns/vpc-a:*"}
+
+	// Healthy integration: the parent update is the only action.
+	p := healthyShape()
+	p.IntegrationRoot, p.DNSQueryLogGroups = root, groups
+	plan := planCompleteSetup(p)
+	a := findAction(plan.Actions, CSSetDNSQueryLogGroups)
+	if a == nil || plan.NothingToDo || len(plan.Actions) != 1 || a.Kind != CSKindStackUpdate || a.StackUpdate == nil {
+		t.Fatalf("set_dns_query_log_groups %+v (plan %+v)", a, plan)
+	}
+	su := a.StackUpdate
+	if su.StackID != root || su.StackName != "AuthSec-Integration-ab12cd34" || su.Region != "us-east-1" ||
+		su.TemplateURL == nil || !strings.HasSuffix(*su.TemplateURL, "/aws/integration/"+awsdiscovery.IntegrationTemplateVersion+"/authsec-aws-integration.yaml") {
+		t.Errorf("parent update %+v", su)
+	}
+	if len(su.Parameters) != 1 || !hasParam(su.Parameters, "DnsQueryLogGroupArns", groups[0], false) {
+		t.Errorf("only DnsQueryLogGroupArns may change: %+v", su.Parameters)
+	}
+	if steps := strings.Join(su.Steps, " "); !strings.Contains(steps, "Keep every other parameter") || !strings.Contains(steps, groups[0]) {
+		t.Errorf("steps %v", su.Steps)
+	}
+
+	// An outdated nested event stream: one parent update carries both.
+	p = uberShape(CompleteSetupConsent{})
+	launcher := awsdiscovery.StackStatus{Region: "us-east-1", State: awsdiscovery.StackFound, StackName: "AuthSec-Integration-ab12cd34-Monitoring-X",
+		StackStatus: "CREATE_COMPLETE", StackID: "arn:aws:cloudformation:us-east-1:" + uberAccount + ":stack/AuthSec-Integration-ab12cd34-Monitoring-X/1",
+		Outputs: map[string]string{"TemplateVersion": "2026-12-18"}}
+	sr := p.Stacks["us-east-1"]
+	sr.Status.Launcher = &launcher
+	p.Stacks["us-east-1"] = sr
+	p.IntegrationRoot, p.DNSQueryLogGroups = root, groups
+	plan = planCompleteSetup(p)
+	if findAction(plan.Actions, CSSetDNSQueryLogGroups) != nil {
+		t.Errorf("a second parent update was offered")
+	}
+	var parent *CompleteSetupAction
+	for i := range plan.Actions {
+		if plan.Actions[i].ID == CSUpdateTemplate && plan.Actions[i].StackUpdate.StackID == root {
+			parent = &plan.Actions[i]
+		}
+	}
+	if parent == nil || !hasParam(parent.StackUpdate.Parameters, "DnsQueryLogGroupArns", groups[0], false) ||
+		!strings.Contains(strings.Join(parent.StackUpdate.Steps, " "), "Set DnsQueryLogGroupArns") {
+		t.Fatalf("the parent update must carry the log groups: %+v", parent)
+	}
+
+	// Nothing named: nothing changes.
+	p = healthyShape()
+	p.IntegrationRoot = root
+	if plan := planCompleteSetup(p); !plan.NothingToDo {
+		t.Errorf("no log groups, no action: %+v", plan.Actions)
+	}
+}
+
 func TestCompleteSetupHealthyNothingToDo(t *testing.T) {
 	plan := planCompleteSetup(healthyShape())
 	if !plan.NothingToDo || len(plan.Actions) != 0 || len(plan.Optional) != 0 || len(plan.Undecided) != 0 {

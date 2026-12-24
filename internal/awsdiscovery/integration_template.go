@@ -2,6 +2,9 @@ package awsdiscovery
 
 import (
 	_ "embed"
+	"fmt"
+	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -32,7 +35,7 @@ var IntegrationCloudFormationTemplate string
 // IntegrationTemplateVersion identifies the parent template. Must match its
 // Metadata.AuthSec.TemplateVersion and TemplateVersion output (the template
 // test checks both).
-const IntegrationTemplateVersion = "2026-12-21"
+const IntegrationTemplateVersion = "2026-12-24"
 
 // AWSIntegrationTemplateVersion is IntegrationTemplateVersion (the brief's
 // name for it).
@@ -72,7 +75,54 @@ const (
 	IntegrationParamEnableEnforcement        = "EnableEnforcement"
 	IntegrationParamEnableRemediation        = "EnableRemediation"
 	IntegrationParamHistoryDays              = "HistoryDays"
+	// IntegrationParamDnsQueryLogGroupArns is handed to Discovery (2026-12-24,
+	// AS-396): comma separated, validated by ValidateDNSQueryLogGroupARNs.
+	IntegrationParamDnsQueryLogGroupArns = "DnsQueryLogGroupArns"
 )
+
+// MaxDNSQueryLogGroupARNs bounds DnsQueryLogGroupArns (the DNS read queries
+// at most 10 log groups per region per scan; IAM policy size bounds the
+// rest).
+const MaxDNSQueryLogGroupARNs = 20
+
+// dnsLogGroupARN is a CloudWatch Logs log-group ARN as the console shows it
+// (with or without the trailing ":*"). Log group names: letters, digits and
+// _ - / . # (CloudWatch Logs CreateLogGroup), 1 to 512 characters.
+var dnsLogGroupARN = regexp.MustCompile(`^arn:aws[a-z-]*:logs:[a-z]{2}(-[a-z]+)+-[0-9]+:([0-9]{12}):log-group:[A-Za-z0-9_\-/.#]{1,512}(:\*)?$`)
+
+// ValidateDNSQueryLogGroupARNs checks the log groups a customer names for
+// DNS query logs (AS-396): each a CloudWatch Logs log-group ARN, all in ONE
+// account, that account when account is not "" (the connector's), at most
+// MaxDNSQueryLogGroupARNs. It returns them trimmed, without blanks and
+// duplicates, in the order given. An ARN in another account would grant the
+// discovery role nothing and the DNS read never queries it.
+func ValidateDNSQueryLogGroupARNs(arns []string, account string) ([]string, error) {
+	out := make([]string, 0, len(arns))
+	seen := map[string]bool{}
+	acct := strings.TrimSpace(account)
+	for _, a := range arns {
+		a = strings.TrimSpace(a)
+		if a == "" || seen[a] {
+			continue
+		}
+		m := dnsLogGroupARN.FindStringSubmatch(a)
+		if m == nil {
+			return nil, fmt.Errorf("%q is not a CloudWatch Logs log group ARN (arn:aws:logs:<region>:<account>:log-group:<name>:*)", a)
+		}
+		switch {
+		case acct == "":
+			acct = m[2]
+		case m[2] != acct:
+			return nil, fmt.Errorf("%q is in account %s, not %s: every log group must be in the connected account", a, m[2], acct)
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	if len(out) > MaxDNSQueryLogGroupARNs {
+		return nil, fmt.Errorf("at most %d log groups may be named, got %d", MaxDNSQueryLogGroupARNs, len(out))
+	}
+	return out, nil
+}
 
 // The discovery registration's answer Data keys the discovery template reads
 // as outputs (contract §B.3-§B.4), for a request-bound stack only.

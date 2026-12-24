@@ -595,6 +595,49 @@ func TestAWSUnifiedOnboardingRefusals(t *testing.T) {
 	}
 }
 
+// AS-396: a request may name the DNS query log groups; they are validated,
+// kept on the request, shown in its view and handed to the integration
+// stack's DnsQueryLogGroupArns in the launch link. A request without them
+// launches exactly as before.
+func TestAWSUnifiedOnboardingDNSQueryLogGroups(t *testing.T) {
+	l := newUOLab(t)
+	a := l.workspace(t, "uo-dns")
+	groupA := "arn:aws:logs:us-east-1:" + testAccount + ":log-group:/dns/vpc-a:*"
+	groupB := "arn:aws:logs:us-east-1:" + testAccount + ":log-group:/dns/vpc-b"
+
+	body := uoBody(false, false)
+	body["dns_query_log_group_arns"] = []string{groupA, " " + groupB + " ", groupA}
+	id, _, params := l.create(t, a, body)
+	if got := params.Get("param_DnsQueryLogGroupArns"); got != groupA+","+groupB {
+		t.Fatalf("link DnsQueryLogGroupArns %q", got)
+	}
+	code, out := l.call(t, a, "GET", "/"+id.String(), nil, nil)
+	groups, _ := dig(out, "data", "dns_query_log_group_arns").([]any)
+	if code != http.StatusOK || len(groups) != 2 || groups[0] != groupA || groups[1] != groupB {
+		t.Fatalf("view %d %v", code, dig(out, "data", "dns_query_log_group_arns"))
+	}
+
+	// None named: the link carries no such parameter, the view an empty list.
+	plain, _, params := l.create(t, a, uoBody(false, false))
+	if _, ok := params["param_DnsQueryLogGroupArns"]; ok {
+		t.Errorf("a request without log groups sets DnsQueryLogGroupArns: %v", params)
+	}
+	_, out = l.call(t, a, "GET", "/"+plain.String(), nil, nil)
+	if g, ok := dig(out, "data", "dns_query_log_group_arns").([]any); !ok || len(g) != 0 {
+		t.Errorf("empty view %v", dig(out, "data", "dns_query_log_group_arns"))
+	}
+
+	// Refused: not a log-group ARN, or two accounts.
+	for _, bad := range [][]string{{"/dns/vpc-a"}, {groupA, "arn:aws:logs:us-east-1:999999999999:log-group:/dns/x:*"}} {
+		body := uoBody(false, false)
+		body["dns_query_log_group_arns"] = bad
+		code, out := l.call(t, a, "POST", "", body, nil)
+		if code != http.StatusBadRequest || dig(out, "detail", "parameter") != "dns_query_log_group_arns" {
+			t.Errorf("%v: %d %v", bad, code, out)
+		}
+	}
+}
+
 // A Delete of the discovery registration while the request is being set up
 // (a rollback) fails it and removes the connector it created.
 func TestAWSUnifiedOnboardingRollbackDelete(t *testing.T) {
