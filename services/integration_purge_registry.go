@@ -96,6 +96,7 @@ var IntegrationPurgeRules = map[string]string{
 	"exposure":                          "delete",
 	"exposure_scan_state":               "delete",
 	"source_heartbeat":                  "delete",
+	"agent_poll_exclusion":              "delete: the poll's left-out counts (535)",
 	"agent_join_setting":                "redact: its flow-log groups leave the settings",
 	"responder_group_scope":             "delete: account scope and its deleted agents",
 	"agent_hygiene_finding":             "delete: of its agents, keys and connector",

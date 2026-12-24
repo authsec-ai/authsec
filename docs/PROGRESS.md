@@ -2167,3 +2167,19 @@ Branch `fix/own-principal-xaccount` from `origin/authsec-staging` 9039e8ee. Two 
 ### Not done
 - The tracking queue view (`queue=true`) still selects only records whose STORED target is set, so a queued candidate on a name-matched target is listed in the main view but not the queue view.
 - A name is matched against today's inventory at read time; the decision writer matches at decision time (near the event). A secret deleted and recreated under the same name before the read resolves to the new ARN.
+
+## 2026-12-22: poll exclusion of EventBridge's own invoke-role AssumeRole (Agent O, local)
+
+Brief: Aditya's conditions on narrowing the scheduled poll (wt/TRACKING-VERIFICATION-2026-12-22.md §2). Branch `feat/poll-self-traffic` from 87e3ee00.
+
+### Done
+- Commit A (preview, no behaviour change): `ownEventBridgeInvocation` (`services/agent_poll_exclusion.go`), `Event.Shadow.RequestKeys` for sts AssumeRole, `poll_exclusion_preview` in `GET /tracking/self-traffic` (AS-369).
+- Commit B (activation): the poll leaves those events out before `Dispatch`; `agent_poll_exclusion` (535), `agent_poll_excluded_total{reason}`, `excluded_own_eventbridge_invocations` in `GET /coverage/sources` (AS-370).
+
+### Checked
+- build, vet, gofmt, the classifier table test, focused services/monitoring/agentruntime tests, integration tests on scratch DB (purge every last bit, own provenance, RLS flows): pass; ratchet 72; migration, isolation and bootstrap parity checks.
+- Scratch DB `trko_demo` (dropped), 47 UberX-shaped records through the real parser and evidence sink: before 47 stored; after 17 stored, 30 left out, every kept class stored (see AS-370).
+
+### Next
+- AS-372: read the preview on UberX, then deploy commit B.
+- AS-371: backfill and older stream stacks.

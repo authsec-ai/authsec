@@ -19625,6 +19625,39 @@ COMMENT ON COLUMN public.agent_tracking_decision.features_version IS
 COMMENT ON COLUMN public.agent_tracking_decision.features_bucket IS
     'The event''s aws_event/1 bucket (spec 6.1), computed live; NULL with features_aws_event.';
 
+-- ============================================================================
+-- 535: same objects as migrations/master/535_agent_poll_exclusion.sql.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.agent_poll_exclusion (
+    workspace_id     uuid        NOT NULL,
+    connector_id     uuid        NOT NULL,
+    source_ref       text        NOT NULL,
+    reason           text        NOT NULL,
+    total_count      bigint      NOT NULL DEFAULT 0,
+    last_run_seen    integer     NOT NULL DEFAULT 0,
+    last_run_at      timestamptz NOT NULL,
+    last_excluded_at timestamptz,
+    last_event_at    timestamptz,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT agent_poll_exclusion_pkey PRIMARY KEY (workspace_id, connector_id, source_ref, reason),
+    CONSTRAINT agent_poll_exclusion_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_poll_exclusion_reason_chk CHECK (reason IN ('own_eventbridge_invocation')),
+    CONSTRAINT agent_poll_exclusion_ref_chk CHECK (length(source_ref) BETWEEN 1 AND 300),
+    CONSTRAINT agent_poll_exclusion_counts_chk CHECK (total_count >= 0 AND last_run_seen >= 0)
+);
+
+COMMENT ON TABLE public.agent_poll_exclusion IS
+    'Events the scheduled CloudTrail poll left out (only EventBridge''s own AssumeRole of the connector''s recorded invoke role), per connector, region and reason: counts and times only.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_poll_exclusion');
+    END IF;
+END $$;
+
 -- 555: one alert per workload pattern (AS-390).
 
 ALTER TABLE public.agent_alert

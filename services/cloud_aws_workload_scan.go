@@ -179,6 +179,10 @@ type WorkloadSnapshot struct {
 	// read once per scan (trackedKnown) before any region writes.
 	trackedFrom  *time.Time
 	trackedKnown bool
+	// pollOwn: the connector's recorded event stream invoke roles, read once
+	// per scan (pollOwnKnown) for the poll exclusion (AS-370).
+	pollOwn      ownInvokeRoles
+	pollOwnKnown bool
 	// DNSTrafficFindings counts the ai_network_traffic findings opened or
 	// refreshed from Route 53 Resolver query logs (§11), across regions.
 	DNSTrafficFindings int
@@ -845,6 +849,23 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 		}
 		normalised = append(normalised, rec.Event)
 	}
+	// AS-370: EventBridge's own AssumeRole of THIS connector's recorded
+	// invoke role (exact ARN; ownEventBridgeInvocation) is left out here,
+	// before any sink: not stored, not evaluated, counted in
+	// agent_poll_exclusion. The stream drops it at the source. Nothing
+	// recorded, or a failed read: nothing is left out.
+	sourceRef := HeartbeatRef(snapshot.ConnectorID) + "/region/" + region
+	if s.db != nil && !out.pollOwnKnown {
+		own, oerr := loadOwnInvokeRoles(ctx, s.db, workspaceID, snapshot.ConnectorID)
+		if oerr != nil {
+			log.Printf("aws workload scan: poll exclusion: reading recorded invoke roles: %v; nothing is left out", oerr)
+		}
+		out.pollOwn, out.pollOwnKnown = own, true
+	}
+	if s.db != nil {
+		normalised = excludeOwnPollInvocations(ctx, s.db, workspaceID, snapshot.ConnectorID, sourceRef, out.pollOwn,
+			normalised, time.Now().UTC())
+	}
 	// A sink that panics must not take the scan down with it (the dispatch is
 	// bonus evidence, never a reason to fail one).
 	func() {
@@ -854,7 +875,7 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 			}
 		}()
 		dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryCloudTrailPoll,
-			Ref: HeartbeatRef(snapshot.ConnectorID) + "/region/" + region})
+			Ref: sourceRef})
 		if derr := agentruntime.Dispatch(dctx, workspaceID, snapshot.ConnectorID, normalised); derr != nil {
 			warn("agent-runtime dispatch: %v", derr)
 		}

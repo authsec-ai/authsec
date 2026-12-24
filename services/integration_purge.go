@@ -801,6 +801,7 @@ var secopsPurgeSteps = []purgeStep{
 	   AND capability_state_id = ANY(CAST(@capstates AS uuid[]))`},
 	{"agent_capability_state", `DELETE FROM agent_capability_state WHERE workspace_id = @ws AND id = ANY(CAST(@capstates AS uuid[]))`},
 	{"source_heartbeat", `DELETE FROM source_heartbeat WHERE workspace_id = @ws AND connector_id = @conn`},
+	{"agent_poll_exclusion", `DELETE FROM agent_poll_exclusion WHERE workspace_id = @ws AND connector_id = @conn`},
 	// Who decides for the account; hygiene findings about its keys.
 	{"responder_group_scope", `DELETE FROM responder_group_scope WHERE workspace_id = @ws AND scope_kind = 'account' AND scope_ref = @acct`},
 	{"agent_hygiene_finding", `DELETE FROM agent_hygiene_finding h WHERE h.workspace_id = @ws
