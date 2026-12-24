@@ -32,6 +32,10 @@ type EvalContext struct {
 	// DiscoveryAssume matches only the platform caller opening this connector's
 	// discovery role. It applies to R-XACCOUNT alone, before baseline learning.
 	DiscoveryAssume func(agentruntime.Event) bool
+	// ConnectorRoleAssume matches only the platform caller opening one of the
+	// roles this connector's bindings record (enforcement, self-test,
+	// remediation) by exact ARN (AS-385). It applies to R-XACCOUNT alone.
+	ConnectorRoleAssume func(agentruntime.Event) bool
 	// OwnSetupWrite matches only CloudFormation building one of this
 	// connector's own AuthSec roles from AuthSec's template (the account
 	// owner deploying the Quick Create, enforcement or remediation stack). It
@@ -1189,7 +1193,8 @@ func callerAccount(e agentruntime.Event) string {
 // has no learning period. A call that shares a resource with another account
 // raises it every time.
 func (r *ruleRun) xAccount() {
-	if r.e.EventName == "AssumeRole" && r.e.EventSource == "sts.amazonaws.com" && r.x.DiscoveryAssume != nil && r.x.DiscoveryAssume(r.e) {
+	if r.e.EventName == "AssumeRole" && r.e.EventSource == "sts.amazonaws.com" &&
+		((r.x.DiscoveryAssume != nil && r.x.DiscoveryAssume(r.e)) || (r.x.ConnectorRoleAssume != nil && r.x.ConnectorRoleAssume(r.e))) {
 		return
 	}
 	e := r.e

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 )
 
 /* agent_tracking_explain_text.go: the explanation's statements, built in
@@ -259,8 +261,15 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			"resources":                " AWS's record names it.",
 			"request_field":            " The request names it.",
 			"validated_error_resource": " AWS's error names it, and the request agrees.",
+			agentruntime.TargetFromInventoryName: " The request names the secret only by name; it is the one secret of that name AuthSec's inventory holds" +
+				" in this account and region.",
 		}[it.Target.Basis]
-		s := TrackingExplainStatement{Question: "target", Status: TrackingObservedFact, Basis: "target_" + it.Target.Basis,
+		status := TrackingObservedFact
+		if it.Target.Basis == agentruntime.TargetFromInventoryName {
+			// AS-386: matched by a stated rule, never named by the record.
+			status = TrackingInferredFact
+		}
+		s := TrackingExplainStatement{Question: "target", Status: status, Basis: "target_" + it.Target.Basis,
 			Statement: "Target: " + *it.Target.Ref + "." + desc,
 			Facts:     map[string]any{"target": *it.Target.Ref, "basis": it.Target.Basis}, EvidenceRefs: []string{evRef}}
 		if in.resourceID != nil {

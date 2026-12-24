@@ -19624,3 +19624,34 @@ COMMENT ON COLUMN public.agent_tracking_decision.features_version IS
     'The feature contract of features_aws_event (aws_event/1); NULL with it.';
 COMMENT ON COLUMN public.agent_tracking_decision.features_bucket IS
     'The event''s aws_event/1 bucket (spec 6.1), computed live; NULL with features_aws_event.';
+
+-- 555: one alert per workload pattern (AS-390).
+
+ALTER TABLE public.agent_alert
+    ADD COLUMN IF NOT EXISTS grouped_by          text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS grouped_workload_id uuid,
+    ADD COLUMN IF NOT EXISTS group_key           text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS grouped_runs        integer NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'agent_alert_grouped_chk'
+                   AND conrelid = 'public.agent_alert'::regclass) THEN
+        ALTER TABLE public.agent_alert ADD CONSTRAINT agent_alert_grouped_chk CHECK (
+            grouped_by IN ('', 'workload_pattern')
+            AND (grouped_by = '') = (group_key = '')
+            AND (grouped_by = '') = (grouped_workload_id IS NULL)
+            AND grouped_runs >= 0
+            AND length(group_key) <= 128);
+    END IF;
+END $$;
+
+-- The open grouped alert of a pattern (upsertAgentAlert's workload lookup).
+CREATE INDEX IF NOT EXISTS idx_agent_alert_group_key_open
+    ON public.agent_alert (workspace_id, group_key, last_seen DESC)
+    WHERE group_key <> '' AND state <> 'resolved';
+
+COMMENT ON COLUMN public.agent_alert.grouped_by IS
+    'Why runs share this alert: workload_pattern (a recognised workload''s repeated runs of the same detection on the same target, AS-390), or empty (one credential''s alert, C5-1).';
+COMMENT ON COLUMN public.agent_alert.grouped_runs IS
+    'Credentials (runs) a workload_pattern alert gathers; 0 when not grouped.';

@@ -76,3 +76,95 @@ func TestDiscoveryAssumeBoundary(t *testing.T) {
 		t.Error("unconfigured caller")
 	}
 }
+
+// AS-385: AuthSec's own principal opening this connector's enforcement,
+// self-test or remediation role (the self-test right after connect, before
+// any provenance) is quiet; a different unique id, a customer role, a
+// lookalike name or another connector's role still raise R-XACCOUNT.
+func TestConnectorRoleAssumeBoundary(t *testing.T) {
+	const src = "111111111111"
+	const dst = "222222222222"
+	const enforce = "arn:aws:iam::222222222222:role/authsec/AuthSecEnforcement-ab12cd34"
+	const selftest = "arn:aws:iam::222222222222:role/authsec/AuthSecSelfTest-ab12cd34"
+	const remediate = "arn:aws:iam::222222222222:role/authsec/remediation/AuthSecRemediation-ab12cd34"
+	env := &agentDetectEnv{
+		connectorAccount: dst, principalAccount: src,
+		principalARN: "arn:aws:iam::111111111111:user/authsec-discovery", principalID: "AIDAEXAMPLE",
+		discoveryRole: "arn:aws:iam::222222222222:role/AuthSecDiscovery", discoverySession: "authsec-discovery-0123456789abcdef",
+		connectorActuators: map[string]bool{
+			// Stored lower-cased, as loadAgentDetectEnv keeps them.
+			"arn:aws:iam::222222222222:role/authsec/authsecenforcement-ab12cd34":              true,
+			"arn:aws:iam::222222222222:role/authsec/authsecselftest-ab12cd34":                 true,
+			"arn:aws:iam::222222222222:role/authsec/remediation/authsecremediation-ab12cd34":  true,
+			"arn:aws:iam::333333333333:role/authsec/remediation/authsecremediation-elsewhere": true,
+		},
+	}
+	now := time.Now().UTC()
+	assume := func(role, pid string) agentruntime.Event {
+		return agentruntime.Event{
+			EventTime: now, EventID: "assume-" + role + pid, EventType: "AwsApiCall",
+			EventSource: "sts.amazonaws.com", EventName: "AssumeRole",
+			PrincipalType: "AWSAccount", PrincipalAccountID: src, PrincipalID: pid, AccountID: dst,
+			RequestFacts: map[string]string{
+				agentruntime.FactRoleARN: role, agentruntime.FactTargetAccount: dst,
+				agentruntime.FactRoleSessionName: "authsec-selftest-0123456789abcdef",
+			},
+		}
+	}
+	x := env.evalContext(agentruntime.Subject{Label: AgentAlertLabelUnresolved}, false, false)
+	fires := func(e agentruntime.Event) bool {
+		t.Helper()
+		for _, f := range detect.EvaluateCtx(detect.Config{}, detect.NewBaseline(now), e, now, x) {
+			if f.Detection == detect.RXAccount {
+				return true
+			}
+		}
+		return false
+	}
+	for _, role := range []string{enforce, selftest, remediate} {
+		if fires(assume(role, env.principalID)) {
+			t.Errorf("own principal assuming %s raised R-XACCOUNT", role)
+		}
+		// The same with a session suffix on the unique id (AROA...:session).
+		if fires(assume(role, env.principalID+":authsec-session")) {
+			t.Errorf("own principal session assuming %s raised R-XACCOUNT", role)
+		}
+		if !fires(assume(role, "AIDAOTHER")) {
+			t.Errorf("another unique id assuming %s stayed quiet", role)
+		}
+	}
+	for _, role := range []string{
+		"arn:aws:iam::222222222222:role/CustomerAdmin",                                 // a customer role
+		"arn:aws:iam::222222222222:role/AuthSecRemediation-ab12cd34",                   // lookalike name, other path
+		"arn:aws:iam::222222222222:role/authsec/remediation/AuthSecRemediation-zz99",   // lookalike suffix
+		"arn:aws:iam::222222222222:role/authsec/remediation/AuthSecRemediation-ab12cd", // prefix of the real one
+	} {
+		if !fires(assume(role, env.principalID)) {
+			t.Errorf("own principal assuming %s stayed quiet", role)
+		}
+	}
+	// Another account's binding role named into this connector's account.
+	other := assume("arn:aws:iam::333333333333:role/authsec/remediation/AuthSecRemediation-elsewhere", env.principalID)
+	other.RequestFacts[agentruntime.FactTargetAccount] = "333333333333"
+	if x.ConnectorRoleAssume(other) {
+		t.Error("a role outside the connector's account matched")
+	}
+	// Without a unique id configured, cross-account assumptions teach nothing.
+	noID := *env
+	noID.principalID = ""
+	if noID.connectorRoleAssume(assume(remediate, env.principalID)) {
+		t.Error("unconfigured principal id matched")
+	}
+	// A refused assumption is not AuthSec's own success.
+	refused := assume(remediate, env.principalID)
+	refused.ErrorCode = "AccessDenied"
+	if x.ConnectorRoleAssume(refused) {
+		t.Error("refused assumption matched")
+	}
+	// No bindings: nothing to exempt, the hook is not set.
+	bare := *env
+	bare.connectorActuators = nil
+	if bx := bare.evalContext(agentruntime.Subject{Label: AgentAlertLabelUnresolved}, false, false); bx.ConnectorRoleAssume != nil {
+		t.Error("hook set without bindings")
+	}
+}

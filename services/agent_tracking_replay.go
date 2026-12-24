@@ -258,8 +258,13 @@ func trackingReadItems(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, g tracking
 			oldest = rows[i].EventTime
 		}
 	}
+	// AS-386: a secret read by name, resolved against the inventory.
+	named, more, err := trackingNameMatchedRecords(tx, ws, rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	targets = append(targets, more...)
 	if len(targets) > 0 {
-		var err error
 		if classes, err = trackingClassesOf(tx, ws, targets); err != nil {
 			return nil, nil, err
 		}
@@ -281,7 +286,7 @@ func trackingReadItems(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, g tracking
 	items := make([]TrackingItem, 0, len(rows))
 	links := map[uuid.UUID]trackingLinkRecord{}
 	for _, r := range rows {
-		items = append(items, trackingItemOf(r, classes, observed[r.EventID], g.alerts))
+		items = append(items, trackingItemOfNamed(r, named, classes, observed[r.EventID], g.alerts))
 		links[r.ID] = trackingLinkRecordOf(r.Body)
 	}
 	if err := applyTrackingLinks(tx, ws, items, links, g.broker); err != nil {

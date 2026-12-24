@@ -143,7 +143,7 @@ func TestTrackingFeaturesNoLeakage(t *testing.T) {
 	in := &trackingEventIn{e: e, pre: &trackingPre{ActionSeen: true},
 		live: []*trackingLive{{Detection: "D3", Severity: "high"}}}
 	f := trackingFacts{target: TrackingTarget{Basis: "not_tracked"}, label: agentruntime.LabelAIWorkload,
-		scoring: trackingScoringOf(nil), privilege: trackingPrivilegeOf(e), link: trackingLinkFacts{Strength: TrackingLinkWeak}}
+		scoring: trackingScoringOf(nil, ""), privilege: trackingPrivilegeOf(e), link: trackingLinkFacts{Strength: TrackingLinkWeak}}
 	row := trackingDecide(in, f)
 	row.PolicyVersion, row.EventID, row.EventTime = TrackingPolicyVersion, e.EventID, at
 	ident := uuid.New()

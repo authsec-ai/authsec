@@ -11,6 +11,18 @@ Branch `fix/case-timeline-cited-calls` from `authsec-staging`. No migration.
 - D5 cites denials from every session of the role; the case timeline selected only the alerts' own keys and sessions, so a "10 denied calls" case showed 1 cited call.
 - `agentCaseScope` now reads the citations once (`agentCaseCitations`) and `agentCaseScopeWhere` ORs `event_id = ANY(cited) AND connector_id = ANY(alerts' connectors)` beside the pinned calls (at most 500 ids; DECISION C5-6a). The window widens to the cited refs' times. A case whose alerts name no credential but cite calls shows them (no `reason`). The case's keys and sessions are unchanged, so correlation, impact activity and replay are too (they keep the credential reason, `credReason`). Reach reads the cited records' principals as well.
 - Tests: `TestAgentCaseScopeWhereAlwaysSelectsCitedCalls` (unit, ran), `TestCaseTimelineHoldsEveryCitedCall` (DB, skips without `IGA_TEST_DSN`).
+## 2026-12-24 — One alert per workload pattern (AS-390..AS-394)
+
+Branch `feat/incident-workload-grouping` from `authsec-staging` `9039e8ee`. Migration 555.
+
+- The flood: a lab with 6 Lambda agents on 15-minute schedules made 30 incidents in about 40 minutes. Every run's execution session is a new credential, so every run's secret read (D1) opened an alert (C5-1) and a case (strong-only joining).
+- Now a recognised workload execution session extends the open alert of the same workspace, connector, identity, detection, workload, call and target inside the alert's dedupe window (`services/agent_alert_workload_grouping.go`, called from `upsertAgentAlert`). The alert's `event_count`, `last_seen` and `grouped_runs` grow, the run's key goes into `access_key_ids` (the newest 50 on a grouped alert), and no new case opens.
+- Recognised means: the identity has exactly one workload (`Subject.WorkloadIDs`, not `Subject.SharedRole`), its `cloud_workload` row (a Lambda function or an ECS task definition) runs as that identity in the connector, and the event is an assumed-role session of that role named after the function (Lambda) or a 32-hex task id (ECS), not placed outside AWS by the address ranges.
+- Only rules that are one call on one object group (D1, D2, D3, D4, D7), and only with a known target; a run reading two secrets has two alerts. Behavioural rules, IAM users, people, console/CLI sessions, other roles and shared roles stay per credential (C5). Historical alerts, suppressions (same class only), the daily cap and declared automations are unchanged; a resolved alert is never extended.
+- Migration 555: `agent_alert.grouped_by` ('' | 'workload_pattern'), `grouped_workload_id`, `group_key`, `grouped_runs`, a CHECK and a partial index; in `001_bootstrap.sql`. The alert schema gate needs 555.
+- Console: alert reads carry `grouped_by`, `grouped_workload_id`, `grouped_runs` (AS-394, UI open).
+- Tests: `TestAS390*` (integration: five runs -> one alert and one case; shared role; two secrets; IAM user and console session; workspace isolation; a resolved alert is not extended) and `TestAgentAlertWorkload*` (unit). C4, C5, L2, N1, F2 and AgentRuntimeAlert suites pass. `TestAgentLiveDiscovery` fails the same way on `9039e8ee` (an R-MODEL-THEN-ACT alert beside the D1 it expects); not caused by this change.
+- Not done: a grouped alert open for days keeps only its newest 50 keys in `access_key_ids` (AS-393).
 
 ---
 
@@ -2113,3 +2125,33 @@ Changed from the first tracking/4 run (075d92b5): L high -> none (below admin); 
 
 ### Next
 - Milestone 2 (proposal first): Organizations discovery, attachment history with stream IAM updates, per-holder assessment (AS-368).
+
+## 2026-12-24: aws_event/1 triage model receiver (Agent P, local, shadow only)
+
+Task 6 of Aman's handover, approved by Aditya. Branch `feat/triage-gbm-receiver` from `origin/authsec-staging` `9039e8ee`. AS-380..384, no migration.
+
+- `internal/agentruntime/triage/gbm`: agent-detector's GBM engine copied verbatim (`internal/model` at v0.8.1 `0460494`, unchanged at `4632036`; only the package and provenance lines differ), `embed.go` as spec §4.3, empty `model.bin`, `model.meta.json` `{}`. No model embedded.
+- `internal/agentruntime/awsevent/model.go`: `NamesSHA256()`, `CheckModel` (spec §6.4 checks), `Model.Score` (P(suspicious), level from the meta's thresholds), `EmbeddedModel()` (checked once).
+- `services/agent_tracking_scorer.go`: `trackingScorer` now scores the captured aws_event/1 vector of the alert step (the one stored on the decision row), never the event; states not_configured (no model, unchanged), available, refused, unavailable, failed in `context.scoring` (new omitempty fields `ml_level`, `model_id`, `ml_reason`).
+- `labs/event-triage/cmd/triagecheck`: `manifest`, `info`, `parity`, `rules`.
+
+### Checks
+build, vet, gofmt; tests: `awsevent` (model accept/refuse/score, no embedded model), `triagecheck` (parity PASS and FAIL, manifest, info, rules A1-A8), services `TestTrackingScoringStates` and `TestTrackingScorerIsShadow` (same decision with and without a model except scoring; no revision); the rest of the services package passes except the 7 sqlite tests that need cgo (environment). Ratchet 72, migration check, IGA isolation.
+
+### Next
+- When Aman delivers a package and Aditya approves: spec §11 "Receiving a model" (CLAUDE.md §7, 2026-12-24).
+- AS-384: the rest of the triage spec if Aditya asks.
+## 2026-12-24: E2E fixes, own principal R-XACCOUNT and Secrets Manager name targets (Agent Q, local)
+
+Branch `fix/own-principal-xaccount` from `origin/authsec-staging` 9039e8ee. Two bugs found in end-to-end testing on 2026-12-24, both approved.
+
+### Done
+- AS-385: AuthSec's own principal assuming THIS connector's enforcement, self-test or remediation role no longer raises R-XACCOUNT. `EvalContext.ConnectorRoleAssume` (`connectorRoleAssume` in `services/agent_runtime_detect_context.go`) uses `assumedByAuthSec`'s strict caller test and matches the target by exact ARN in the connector's account against the connector's own binding rows (`cloud_enforcement_binding.role_arn`/`selftest_role_arn`, AWS `cloud_remediation_binding.role_arn`), which exist from connect, so the self-test right after connect is covered before any provenance. Any other role, another unique id, a lookalike name or another connector's role still alerts.
+- AS-386: tracking resolves a Secrets Manager read made by secret NAME to the secret's ARN from the inventory (`services/agent_tracking_secret_names.go`): `cloud_resource` kind `secretsmanager_secret` and the connector's latest ListSecrets reading (`cloud_resource_policy_observation`), strictly in the event's workspace, connector, account and region, by exact name, and only when exactly one secret matches (else `name_not_in_inventory` / `name_ambiguous`). Basis `inventory_name_match`; sensitivity then follows `trackingClassesOf`. Shadow only: the parser, the stored evidence, Resources, RequestFacts and every live rule are unchanged.
+
+### Checked
+- `go build ./...`, `go vet` (services, agentruntime), unit tests of the touched code, the new DB test against scratch `trkq_a` (port 55250), the related integration tests (`TestC4*`, `TestAgentRuntimeAlertsPerWorkspaceAndIsolation`, `TestAgentRuntimeAlertBackfillGroupedPerBatch`), ratchet 72, migration check, IGA isolation check. No migration.
+
+### Not done
+- The tracking queue view (`queue=true`) still selects only records whose STORED target is set, so a queued candidate on a name-matched target is listed in the main view but not the queue view.
+- A name is matched against today's inventory at read time; the decision writer matches at decision time (near the event). A secret deleted and recreated under the same name before the read resolves to the new ARN.

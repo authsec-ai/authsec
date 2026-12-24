@@ -125,6 +125,7 @@ services/agent_runtime_inference.go
 services/agent_runtime_suggest.go
 controllers/platform/agent_runtime_alerts_controller.go
 services/agent_runtime_alerts.go
+services/agent_alert_workload_grouping.go
 services/agent_runtime_alert_delivery.go
 services/agent_runtime_alert_siem.go
 services/agent_runtime_alert_rules.go
@@ -297,3 +298,4 @@ services/agent_tracking_export.go
 services/agent_tracking_policy3.go
 services/agent_tracking_features.go
 services/agent_tracking_privilege.go
+services/agent_tracking_secret_names.go
