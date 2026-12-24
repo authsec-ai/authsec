@@ -2201,3 +2201,22 @@ Branch `fix/poll-complete-read` from `review/tracking-round4` 52b9ac9f. AS-400..
 ### Next
 - Deploy, then watch "What the last scan read" on the two lab accounts: `catching up` while the 90-day history drains (it lapses past 90 days where the budget cannot keep up), then reached.
 - AS-402..404 (residuals).
+## 2026-12-24: DNS read, DNS parameter, DynamoDB stream, unresolved refs (Agent V, local, AS-395..398)
+
+Found in the end-to-end lab test (uberx-lab-2): a VPC Lambda's lookups of `api.openai.com` were in the Route 53 query log, but AuthSec's first read failed.
+
+- AS-395: DNS query-log reads start at the log group's creation time; `not_yet_logged` instead of "access denied" for a new group.
+- AS-396: integration template 2026-12-24 passes `DnsQueryLogGroupArns` to Discovery; onboarding request `dns_query_log_group_arns`; Complete setup can set it.
+- AS-397: event stream 2026-12-24 forwards DynamoDB events, data events included; parser accepts them.
+- AS-398: the export-reference lookup finds roles AuthSec never inventoried, through the sink's own key function.
+
+### Template publication list (NOT published; Aditya's rule: new versions only, list first)
+Publish in this order, parent last, to `<AUTHSEC_AWS_TEMPLATE_BASE_URL>`:
+1. `aws/agent-runtime/2026-12-24/authsec-agent-event-stream.yaml` (member)
+2. `aws/agent-runtime/2026-12-24/authsec-agent-event-stream-stackset.yaml` (launcher, pins the member 2026-12-24)
+3. `aws/integration/2026-12-24/authsec-aws-integration.yaml` (parent: Discovery stays `aws/2026-12-21/`, Monitoring 2026-12-24, Enforcement and Remediation pins unchanged)
+
+Then run `scripts/check-published-templates.sh` and update an existing account through Complete setup (parent update, every parameter kept).
+
+### Checks
+build, vet, `internal/awsdiscovery` and `internal/agentruntime` tests (pattern sizes, invokedBy rule, parent pins), services DNS/complete-setup/onboarding tests, `TestTrackingPrincipalIdentitiesFindsUnresolvedRoles` on scratch Postgres.
