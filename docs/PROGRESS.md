@@ -2135,3 +2135,11 @@ Branch `fix/own-principal-xaccount` from `origin/authsec-staging` 9039e8ee. Two 
 
 ### Done
 - AS-385: AuthSec's own principal assuming THIS connector's enforcement, self-test or remediation role no longer raises R-XACCOUNT. `EvalContext.ConnectorRoleAssume` (`connectorRoleAssume` in `services/agent_runtime_detect_context.go`) uses `assumedByAuthSec`'s strict caller test and matches the target by exact ARN in the connector's account against the connector's own binding rows (`cloud_enforcement_binding.role_arn`/`selftest_role_arn`, AWS `cloud_remediation_binding.role_arn`), which exist from connect, so the self-test right after connect is covered before any provenance. Any other role, another unique id, a lookalike name or another connector's role still alerts.
+- AS-386: tracking resolves a Secrets Manager read made by secret NAME to the secret's ARN from the inventory (`services/agent_tracking_secret_names.go`): `cloud_resource` kind `secretsmanager_secret` and the connector's latest ListSecrets reading (`cloud_resource_policy_observation`), strictly in the event's workspace, connector, account and region, by exact name, and only when exactly one secret matches (else `name_not_in_inventory` / `name_ambiguous`). Basis `inventory_name_match`; sensitivity then follows `trackingClassesOf`. Shadow only: the parser, the stored evidence, Resources, RequestFacts and every live rule are unchanged.
+
+### Checked
+- `go build ./...`, `go vet` (services, agentruntime), unit tests of the touched code, the new DB test against scratch `trkq_a` (port 55250), the related integration tests (`TestC4*`, `TestAgentRuntimeAlertsPerWorkspaceAndIsolation`, `TestAgentRuntimeAlertBackfillGroupedPerBatch`), ratchet 72, migration check, IGA isolation check. No migration.
+
+### Not done
+- The tracking queue view (`queue=true`) still selects only records whose STORED target is set, so a queued candidate on a name-matched target is listed in the main view but not the queue view.
+- A name is matched against today's inventory at read time; the decision writer matches at decision time (near the event). A secret deleted and recreated under the same name before the read resolves to the new ARN.

@@ -344,6 +344,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	classes := map[string]trackingClass{}
 	observed := map[string][]TrackingObservedAlert{}
 	persisted := map[string]trackingDecisionRow{}
+	var named map[uuid.UUID]agentruntime.EvidenceRecord
 	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
 	decisions, _ := agentTrackingDecisionGate.status(s.db)
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
@@ -361,9 +362,15 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 				oldest = rows[i].EventTime
 			}
 		}
+		// AS-386: a secret read by name, resolved against the inventory.
+		var err error
+		var more []string
+		if named, more, err = trackingNameMatchedRecords(tx, ws, rows); err != nil {
+			return err
+		}
+		targets = append(targets, more...)
 		// Current inventory only: a removed integration's resources do not
 		// classify anything.
-		var err error
 		if classes, err = trackingClassesOf(tx, ws, targets); err != nil {
 			return err
 		}
@@ -402,7 +409,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	out := make([]TrackingItem, 0, len(rows))
 	links := map[uuid.UUID]trackingLinkRecord{}
 	for _, r := range rows {
-		it := trackingItemOf(r, classes, observed[r.EventID], alerts)
+		it := trackingItemOfNamed(r, named, classes, observed[r.EventID], alerts)
 		if d, ok := persisted[r.EventID]; ok && r.Provider == d.Provider {
 			it.applyPersisted(d)
 		}
@@ -440,7 +447,22 @@ func recordTarget(body json.RawMessage) agentruntime.EvidenceRecord {
 
 // trackingItemOf builds one item and its tracking/1 candidate.
 func trackingItemOf(r trackingRow, classes map[string]trackingClass, obs []TrackingObservedAlert, alertsRead bool) TrackingItem {
-	rec := recordTarget(r.Body)
+	return trackingItemOfRecord(r, recordTarget(r.Body), classes, obs, alertsRead)
+}
+
+// trackingItemOfNamed is trackingItemOf with the record's target resolved
+// from the inventory when named holds the row (AS-386,
+// trackingNameMatchedRecords).
+func trackingItemOfNamed(r trackingRow, named map[uuid.UUID]agentruntime.EvidenceRecord, classes map[string]trackingClass,
+	obs []TrackingObservedAlert, alertsRead bool) TrackingItem {
+	if rec, ok := named[r.ID]; ok {
+		return trackingItemOfRecord(r, rec, classes, obs, alertsRead)
+	}
+	return trackingItemOf(r, classes, obs, alertsRead)
+}
+
+// trackingItemOfRecord builds one item from r and its record rec.
+func trackingItemOfRecord(r trackingRow, rec agentruntime.EvidenceRecord, classes map[string]trackingClass, obs []TrackingObservedAlert, alertsRead bool) TrackingItem {
 	it := TrackingItem{
 		EventRef: r.ID, EventID: r.EventID, Provider: r.Provider, ConnectorID: r.ConnectorID,
 		AccountID: r.AccountID, Region: r.Region, Source: r.Source, DeliveryPaths: []string(r.DeliveryPaths),

@@ -366,7 +366,9 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 		reasons = append(reasons, "attribution_missing")
 	}
 	switch f.target.Basis {
-	case "validated_error_resource":
+	case "validated_error_resource", agentruntime.TargetFromInventoryName:
+		// AS-386: a target matched by name in the inventory is no stronger
+		// than one AWS's error names.
 		if row.EvidenceQuality == trackingLevelHigh {
 			row.EvidenceQuality = trackingLevelMedium
 		}
@@ -718,6 +720,7 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			Target       string     `gorm:"column:target"`
 			TargetBasis  string     `gorm:"column:target_basis"`
 			TargetReason string     `gorm:"column:target_reason"`
+			SecretID     string     `gorm:"column:secret_id"`
 			RecordClass  string     `gorm:"column:record_class"`
 			Issuer       string     `gorm:"column:session_issuer"`
 			Session      string     `gorm:"column:session_name"`
@@ -726,7 +729,7 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		var evs []evRow
 		if err := tx.Raw(`SELECT id, event_id, connector_id, coalesce(body->>'target', '') AS target,
 		                         coalesce(body->>'target_basis', '') AS target_basis, coalesce(body->>'target_reason', '') AS target_reason,
-		                         record_class, coalesce(session_issuer, '') AS session_issuer, coalesce(session_name, '') AS session_name,
+		                         coalesce(body->'facts'->>'secret_id', '') AS secret_id, record_class, coalesce(session_issuer, '') AS session_issuer, coalesce(session_name, '') AS session_name,
 		                         jsonb_build_object('session_created_at', body->'session_created_at',
 		                                            'source_identity', body->'source_identity')::text AS body
 		                    FROM agent_evidence_event WHERE workspace_id = ? AND provider = ? AND event_id = ANY(?)`,
@@ -737,9 +740,38 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		for _, r := range evs {
 			evidence[r.EventID] = r
 		}
-		// The target, exactly as the evidence record (and the read path) has it.
+		// The target, exactly as the evidence record (and the read path) has
+		// it; a secret read by name is resolved against the inventory as the
+		// read path resolves it (AS-386).
 		targets := make([]TrackingTarget, len(batch.events))
 		var refs []string
+		nameQ := map[int]trackingSecretName{}
+		var nameQs []trackingSecretName
+		for i, in := range batch.events {
+			if in.guardDuty != nil {
+				continue
+			}
+			basis, reason, secretID := in.e.TargetBasis, in.e.TargetReason, agentruntime.RedactFact(agentruntime.FactSecretID, in.e.RequestFacts[agentruntime.FactSecretID])
+			conn := &connectorID
+			if r, ok := evidence[in.e.EventID]; ok {
+				basis, reason, secretID = r.TargetBasis, r.TargetReason, r.SecretID
+				if r.ConnectorID != nil {
+					conn = r.ConnectorID
+				}
+			}
+			if q, ok := trackingSecretNameOf(in.e.EventSource, in.e.EventName, conn, in.e.AccountID, in.e.Region, basis, reason,
+				map[string]string{agentruntime.FactSecretID: secretID}); ok {
+				nameQ[i] = q
+				nameQs = append(nameQs, q)
+			}
+		}
+		var nameMatches map[trackingSecretName]trackingSecretMatch
+		if len(nameQs) > 0 {
+			var err error
+			if nameMatches, err = trackingResolveSecretNames(tx, ws, nameQs); err != nil {
+				return err
+			}
+		}
 		for i, in := range batch.events {
 			basis, reason, target := in.e.TargetBasis, in.e.TargetReason, ""
 			if in.e.Target != "" {
@@ -747,6 +779,9 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			}
 			if r, ok := evidence[in.e.EventID]; ok {
 				basis, reason, target = r.TargetBasis, r.TargetReason, r.Target
+			}
+			if q, ok := nameQ[i]; ok {
+				target, basis, reason = applySecretMatch(nameMatches[q])
 			}
 			t := TrackingTarget{Basis: basis, UnknownReason: reason}
 			switch {

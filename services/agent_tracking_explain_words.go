@@ -89,8 +89,12 @@ var trackingTargetUnknownWords = map[string]string{
 	agentruntime.TargetReasonNameOnly:     "the record gives a name but not the full ARN",
 	agentruntime.TargetReasonCallerARN:    "the only ARN in the record is the caller's",
 	agentruntime.TargetReasonActionDiffer: "the error names another operation than the call",
-	"not_recorded":                        "this record was stored before AuthSec kept targets",
-	"not_tracked":                         "AuthSec doesn't extract a target for this operation",
+	agentruntime.TargetReasonNameNotInInventory: "the request names the secret only by name, and AuthSec's inventory holds no secret of that name" +
+		" in this account and region",
+	agentruntime.TargetReasonNameAmbiguous: "the request names the secret only by name, and AuthSec's inventory holds more than one secret of that name" +
+		" in this account and region",
+	"not_recorded": "this record was stored before AuthSec kept targets",
+	"not_tracked":  "AuthSec doesn't extract a target for this operation",
 }
 
 // trackingSensitivityUnknownWords says why the target's sensitivity at the

@@ -210,6 +210,41 @@ func resolveTarget(e *Event, errorMessage string) {
 	}
 }
 
+// TargetFromInventoryName is the basis tracking records (services side, never
+// this parser) when a Secrets Manager read named its secret only by name and
+// exactly one current secret of that name, in the event's workspace,
+// connector, account and region, is in AuthSec's inventory (AS-386). It is
+// weaker than every parser basis: the record never named the ARN.
+const TargetFromInventoryName = "inventory_name_match"
+
+// Reasons a name-only secret target stays unknown after the inventory match.
+const (
+	TargetReasonNameNotInInventory = "name_not_in_inventory"
+	TargetReasonNameAmbiguous      = "name_ambiguous"
+)
+
+// SecretNameOfARN is the secret name of a full Secrets Manager secret ARN
+// ("arn:<p>:secretsmanager:<region>:<account>:secret:<name>-<6 alphanumerics>").
+// ok is false for anything else: a partial ARN, a wildcard pattern, another
+// service.
+func SecretNameOfARN(arn string) (string, bool) {
+	parts := strings.SplitN(arn, ":", 7)
+	if len(parts) != 7 || parts[0] != "arn" || parts[2] != "secretsmanager" || parts[5] != "secret" ||
+		strings.ContainsAny(arn, "*?") {
+		return "", false
+	}
+	res := parts[6]
+	if len(res) < 8 || res[len(res)-7] != '-' {
+		return "", false
+	}
+	for _, c := range res[len(res)-6:] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return "", false
+		}
+	}
+	return res[:len(res)-7], true
+}
+
 // secretARNNames reports whether a secret ARN names the secret name (its
 // resource is "secret:<name>-<6 characters>").
 func secretARNNames(arn, name string) bool {

@@ -297,3 +297,4 @@ services/agent_tracking_export.go
 services/agent_tracking_policy3.go
 services/agent_tracking_features.go
 services/agent_tracking_privilege.go
+services/agent_tracking_secret_names.go
