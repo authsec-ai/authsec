@@ -142,6 +142,7 @@ services/agent_case_from_call.go
 services/agent_case_auto_close.go
 services/agent_case_impact.go
 services/agent_case_search.go
+services/agent_case_held_stops.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
 services/agent_runtime_live.go

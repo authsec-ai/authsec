@@ -1819,6 +1819,10 @@ type AgentCaseBundle struct {
 	Notes            []AgentCaseNote          `json:"notes"`
 	Links            []AgentCaseLink          `json:"links"`
 	Log              []AgentCaseLogEntry      `json:"log"`
+	// HeldStops are the case's stops still in force, each with its release
+	// step (AS-407: closing a case releases none of them). Left out when
+	// none, so a bundle without held stops is unchanged.
+	HeldStops []AgentCaseHeldStop `json:"held_stops,omitempty"`
 }
 
 // AgentCaseExport is POST /cases/:id/export. SHA256 (hex) is over the
@@ -1871,9 +1875,14 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 		if err != nil {
 			return err
 		}
+		held, err := readAgentCaseHeldStops(tx, ws, id, append([]AgentCaseStop{}, v.Stops...))
+		if err != nil {
+			return err
+		}
 		raw, err := json.Marshal(AgentCaseBundle{Format: AgentCaseExportFormat, Case: v.AgentCase, Attribution: v.Attribution,
 			Alerts: v.Alerts, Evidence: v.Evidence, Records: records, RecordsScope: scope, RecordsTruncated: more,
-			Asks: v.Asks, Stops: v.Stops, Suggestions: v.Suggestions, Fixes: v.Fixes, Notes: v.Notes, Links: v.Links, Log: v.Log})
+			Asks: v.Asks, Stops: v.Stops, Suggestions: v.Suggestions, Fixes: v.Fixes, Notes: v.Notes, Links: v.Links, Log: v.Log,
+			HeldStops: held})
 		if err != nil {
 			return err
 		}

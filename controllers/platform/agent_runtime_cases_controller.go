@@ -562,7 +562,7 @@ func (ctl *AgentRuntimeCasesController) CloseCase(c *gin.Context) {
 			"revision": res.Case.Revision, "expected_revision": rev, "alert_ids": res.Changed.AlertIDs,
 			"alert_outcome": res.Changed.AlertOutcome, "ask_ids": res.Changed.AskIDs})
 	agentCaseETag(c, res.Case)
-	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact})
+	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact, "held_stops": res.HeldStops})
 }
 
 type agentCaseReasonBody struct {
