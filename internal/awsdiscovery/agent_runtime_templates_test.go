@@ -82,6 +82,8 @@ func TestAgentEventStreamTemplate(t *testing.T) {
 		"logs.amazonaws.com",
 		// SecOps C4: Cognito (R-COGNITO-CHAIN, D2's unauthenticated identities).
 		"cognito-idp.amazonaws.com", "cognito-identity.amazonaws.com",
+		// AS-397: DynamoDB, data events included (template 2026-12-24).
+		"dynamodb.amazonaws.com",
 	}
 	sort.Strings(got)
 	sort.Strings(want)

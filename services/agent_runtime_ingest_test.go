@@ -107,6 +107,33 @@ func TestClassifyAgentEvent_AccountFromTheConnectorOnly(t *testing.T) {
 	}
 }
 
+// AS-397: the stream ingest accepts a DynamoDB data event (eventCategory
+// Data, as template 2026-12-24 forwards it) like any other CloudTrail event,
+// with the account checked the same way.
+func TestClassifyAgentEvent_DynamoDBDataEvent(t *testing.T) {
+	const acct = "220171243705"
+	raw := `{"version":"0","id":"d-1","detail-type":"AWS API Call via CloudTrail","source":"aws.dynamodb",
+		"account":"` + acct + `","time":"2026-12-24T09:30:00Z","region":"eu-west-1",
+		"detail":{"eventVersion":"1.09","eventID":"ddb-1","eventTime":"2026-12-24T09:30:00Z",
+		"eventSource":"dynamodb.amazonaws.com","eventName":"PutItem","eventType":"AwsApiCall","eventCategory":"Data",
+		"readOnly":false,"recipientAccountId":"` + acct + `","awsRegion":"eu-west-1",
+		"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::` + acct + `:assumed-role/app/fn",
+		"sessionContext":{"sessionIssuer":{"type":"Role","arn":"arn:aws:iam::` + acct + `:role/app","principalId":"AROAEXAMPLE"}}},
+		"requestParameters":{"tableName":"orders","item":{"id":{"S":"value-never-kept"}}},
+		"resources":[{"type":"AWS::DynamoDB::Table","ARN":"arn:aws:dynamodb:eu-west-1:` + acct + `:table/orders"}]}}`
+	e, region, reason := classifyAgentEventRegion(json.RawMessage(raw), acct)
+	if reason != "" || region != "eu-west-1" || e.EventID != "ddb-1" || e.EventCategory != "Data" ||
+		len(e.Resources) != 1 || !strings.HasSuffix(e.Resources[0], ":table/orders") {
+		t.Fatalf("data event: reason %q region %q event %+v", reason, region, e)
+	}
+	if b, _ := json.Marshal(e); strings.Contains(string(b), "value-never-kept") {
+		t.Fatalf("an item value reached the event: %s", b)
+	}
+	if _, _, reason := classifyAgentEventRegion(json.RawMessage(raw), "111122223333"); reason != agentEventRejectAccount {
+		t.Fatalf("another account's data event: %q", reason)
+	}
+}
+
 func TestStreamSilence(t *testing.T) {
 	created := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
 	after := 6 * time.Hour

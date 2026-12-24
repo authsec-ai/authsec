@@ -51,8 +51,10 @@ Description: >-
 # VERSION 2026-12-24 (AS-396): the optional DnsQueryLogGroupArns parameter
 # is handed to Discovery, so a stack connected this way can name the
 # CloudWatch Logs log groups its Route 53 Resolver query logging writes to
-# (DNS-based detection). Empty, as before: no log group can be queried. The
-# child versions are unchanged.
+# (DNS-based detection). Empty, as before: no log group can be queried.
+# Monitoring moves to 2026-12-24 (the event stream forwards DynamoDB's
+# events, data events included, AS-397). Discovery stays at 2026-12-21,
+# Enforcement and Remediation at 2026-12-18.
 
 Metadata:
   AuthSec:
@@ -415,12 +417,12 @@ Resources:
           ignore_checks:
             - W3005
     Properties:
-      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream-stackset.yaml'
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream-stackset.yaml'
       Parameters:
         EndpointUrl: !Ref EndpointUrl
         EventSecret: !Ref EventSecret
         ConnectorId: !Ref ConnectorId
-        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream.yaml'
+        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream.yaml'
         Regions: !Ref MonitoringRegions
         CreateTrail: !If [TrailConsentCond, !GetAtt Discovery.Outputs.CreateTrail, 'false']
         EnableGuardDutyDetector: !If [DetectorConsentCond, !GetAtt Discovery.Outputs.EnableGuardDutyDetector, 'false']
