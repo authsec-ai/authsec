@@ -73,30 +73,29 @@ type AgentCaseSuggestion struct {
 	Direction       string         `json:"direction" gorm:"-"`
 }
 
-// AgentCaseSuggestionReason is the suggestion's reason in words.
+// AgentCaseSuggestionReason is the suggestion's reason in words: what the two
+// share, and why AuthSec did not join them itself. It names no incident: the
+// same suggestion is read on both.
 func AgentCaseSuggestionReason(matched []string) string {
-	var parts []string
+	var same []string
+	differs := "no session or key in common"
 	for _, m := range matched {
 		switch {
 		case strings.HasPrefix(m, agentCaseIndIdentity):
-			parts = append(parts, "the same identity")
+			same = append(same, "same identity")
 		case strings.HasPrefix(m, agentCaseIndIP):
-			parts = append(parts, "the same source IP "+strings.TrimPrefix(m, agentCaseIndIP))
+			same = append(same, "same source IP "+strings.TrimPrefix(m, agentCaseIndIP))
 		case strings.HasPrefix(m, agentCaseIndUA):
-			parts = append(parts, "the same user-agent family "+strings.TrimPrefix(m, agentCaseIndUA))
+			same = append(same, "same client "+strings.TrimPrefix(m, agentCaseIndUA))
+		case m == agentCaseIndOtherCredential:
+			differs = "a different session or key"
 		}
 	}
-	what := strings.Join(parts, ", ")
-	if what == "" {
-		what = "a medium indicator"
+	what := "partial match"
+	if len(same) > 0 {
+		what = strings.Join(same, ", ")
 	}
-	for _, m := range matched {
-		if m == agentCaseIndOtherCredential {
-			what += ", from a different credential (another session or key of the identity)"
-			break
-		}
-	}
-	return truncateRunes("Medium confidence, not joined: "+what+". Accept to add the alert to this case, or reject.", 2000)
+	return truncateRunes(strings.ToUpper(what[:1])+what[1:]+", but "+differs+", so AuthSec didn't join them.", 2000)
 }
 
 // suggestAgentCaseLink records that alertID (placed in alertCase) is tied to
@@ -159,6 +158,11 @@ func readAgentCaseSuggestions(tx *gorm.DB, ws, id uuid.UUID, state string) ([]Ag
 		}
 		if rows[i].Indicators == nil {
 			rows[i].Indicators = pq.StringArray{}
+		}
+		// Said from the indicators, so a suggestion stored in an earlier
+		// release's words reads like a new one.
+		if len(rows[i].Indicators) > 0 {
+			rows[i].Reason = AgentCaseSuggestionReason(rows[i].Indicators)
 		}
 	}
 	if rows == nil {

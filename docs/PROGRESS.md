@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — AS-395: a call's explanation claims only what was read
+
+Branch `fix/call-panel-truth` from `authsec-staging`. No migration.
+
+- `coverage` of `GET /agent-runtime/tracking/{replay,events/:event_ref/explain}` and of the case timeline's `tracking` block: a region with an unfinished CloudTrail read (`not_polled`, `read_failed`, `not_read_yet`, `window_start_not_read`, `partial_read`) is `gap` even when events arrived from it. It read `receiving`, so the explanation said "Every monitored region was read for the whole window" beside a recorded gap. A silent or never-seen stream alone is noted in `gaps` and is not a `gap` when CloudTrail was read to the end (`trackingRegionState`).
+- `GET /cases/:id/suggestions` and the case's `suggestions`: `reason` is built from the stored indicators on every read, so suggestions stored earlier read in today's words. It no longer says "this case": one suggestion is read on both incidents.
+- When only AuthSec's guess exists for a target's sensitivity, the explanation says so ("Going by its service, AuthSec guesses low"); `valid_at_event` stays `unknown`.
+- Tests: `TestTrackingRegionState`, `TestTrackingSensitivityGuess`, `TestAgentCaseSuggestionReason`, `TestN3*` (stored text).
+- Release before the console that shows a gap from `state` alone.
+
+---
+
 ## 2026-12-24 — AS-373: a case's timeline shows every call its alerts cite
 
 Branch `fix/case-timeline-cited-calls` from `authsec-staging`. No migration.
