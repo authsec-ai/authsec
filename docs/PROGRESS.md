@@ -2183,3 +2183,21 @@ Brief: Aditya's conditions on narrowing the scheduled poll (wt/TRACKING-VERIFICA
 ### Next
 - AS-372: read the preview on UberX, then deploy commit B.
 - AS-371: backfill and older stream stacks.
+
+## 2026-12-24: CloudTrail poll reads completely over successive scans (Agent W, local)
+
+Branch `fix/poll-complete-read` from `review/tracking-round4` 52b9ac9f. AS-400..404, no new migration (535 is the ported one).
+
+### Done
+- AS-401: e4ff6361 (poll exclusion of EventBridge's own invoke-role AssumeRole, AS-370) ported; conflicts were docs, the bootstrap and the RLS file list only. The AS-372 validation is recorded as passed.
+- AS-400: `ReadWindow` keeps what a read could not reach as a backlog on the cursor (`window_from`/`covered_from` while partial) and the next scan continues it after its own window, in the backlog's time slice, newest first; one budget per stream and read (400 pages). The general pass no longer re-reads the last 48 hours from a mark (`LegacyReached` asks the cursor). The cloudtrail-events surface says `catching up: ...` with the unread range and its span while a backlog remains, reached once caught up; `backlog_from`/`backlog_to` let R1b and the canary gates keep their 48-hour claim (`TrailWindowWhole`). Counting, seen events, the store's concurrency check and usage coverage (`behind` transient, `partial` sticky for lost gaps) follow the backlog.
+- Composition: a left-out own invocation is still read (cursor and coverage); one taken from the backlog counts as new in `agent_poll_exclusion`.
+
+### Checked
+- build, vet, gofmt; `internal/awsdiscovery`, `models`, `internal/igagov` unit tests pass; `services` unit tests pass except the 7 resource-server tests that need cgo sqlite (environment, unrelated). New window tests are in the existing test file; `TestLegacyTrailCoverage` is rewritten for the new surface.
+- Integration on scratch DB `trkw_poll`: P1a (incl. new `TestP1aBacklogIsReadOnTheNextScan`), P3 T3.04 attribution, CloudTrail surfaces, DNS traffic, purge every last bit, `Test_RLS_*` flows.
+- Gates: ratchet 72, migration check, IGA isolation check, bootstrap parity.
+
+### Next
+- Deploy, then watch "What the last scan read" on the two lab accounts: `catching up` while the 90-day history drains (it lapses past 90 days where the budget cannot keep up), then reached.
+- AS-402..404 (residuals).

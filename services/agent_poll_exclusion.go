@@ -297,9 +297,12 @@ func loadOwnInvokeRoles(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 // ownEventBridgeInvocation matches, and records what it left out
 // (agent_poll_exclusion, agent_poll_excluded_total). With nothing recorded
 // it returns events unchanged. A failure to record is logged and never
-// changes what is dispatched.
+// changes what is dispatched. backlog (may be nil) reports whether an event
+// time lies in the part of the poll's backlog this read read (AS-400): never
+// read before, so counted however old it is. A left-out event is still read:
+// the read's cursor and coverage count it like any other.
 func excludeOwnPollInvocations(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, sourceRef string,
-	own ownInvokeRoles, events []agentruntime.Event, now time.Time) []agentruntime.Event {
+	own ownInvokeRoles, events []agentruntime.Event, backlog func(time.Time) bool, now time.Time) []agentruntime.Event {
 	if own.empty() || len(events) == 0 {
 		return events
 	}
@@ -315,7 +318,7 @@ func excludeOwnPollInvocations(ctx context.Context, db *gorm.DB, ws, connectorID
 	if len(times) == 0 {
 		return events
 	}
-	n, err := recordPollExclusion(ctx, db, ws, connectorID, sourceRef, PollExclusionOwnInvocation, times, now)
+	n, err := recordPollExclusion(ctx, db, ws, connectorID, sourceRef, PollExclusionOwnInvocation, times, backlog, now)
 	if err != nil {
 		log.Printf("[poll-exclusion] recording %d left-out events for connector %s: %v", len(times), connectorID, err)
 	}
@@ -326,9 +329,10 @@ func excludeOwnPollInvocations(ctx context.Context, db *gorm.DB, ws, connectorID
 // recordPollExclusion upserts the counts of one read and returns how many
 // were new: events newer than the newest one counted before (the poll
 // re-reads an hour of overlap; an event counted once is never counted
-// again, at the cost of a late one inside the overlap).
+// again, at the cost of a late one inside the overlap), and events the
+// read took from its backlog (backlog, may be nil: AS-400).
 func recordPollExclusion(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, sourceRef, reason string,
-	times []time.Time, now time.Time) (int, error) {
+	times []time.Time, backlog func(time.Time) bool, now time.Time) (int, error) {
 	if db == nil {
 		return 0, errors.New("no database")
 	}
@@ -350,7 +354,7 @@ func recordPollExclusion(ctx context.Context, db *gorm.DB, ws, connectorID uuid.
 		var newest time.Time
 		fresh = 0
 		for _, t := range times {
-			if len(prev) == 0 || t.After(prev[0]) {
+			if len(prev) == 0 || t.After(prev[0]) || (backlog != nil && backlog(t)) {
 				fresh++
 			}
 			if t.After(newest) {
@@ -444,4 +448,16 @@ func readPollExclusions(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.UU
 			LastRunAt: r.LastRunAt.UTC(), LastExcludedAt: utcPtr(r.LastExcludedAt), LastEventAt: utcPtr(r.LastEventAt)})
 	}
 	return out, nil
+}
+
+// pollBacklogFresh is excludeOwnPollInvocations' backlog test for a general
+// read: the part of the backlog it read, less the boundary second (an earlier
+// capped read already returned some events of that second, and may have
+// counted them).
+func pollBacklogFresh(read awsdiscovery.TrailWindowRead) func(time.Time) bool {
+	if !read.BacklogRead {
+		return nil
+	}
+	edge := read.BacklogReadTo.Add(-time.Second)
+	return func(t time.Time) bool { return read.InBacklogRead(t) && t.Before(edge) }
 }
