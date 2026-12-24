@@ -36,6 +36,13 @@ import (
 //     issue time (the record's session_created_at). A case whose alerts name
 //     no credential has an empty timeline (scope.reason says so): identity
 //     alone is not the attacker (§6.6 weak).
+//   - C5-6a: every call one of the case's alerts cites (its evidence refs and
+//     the case's pins with an alert) is always in the timeline, whatever
+//     session or key made it, as a person's pinned calls are. A rule that
+//     counts across an identity's sessions (D5's denials) cites calls the
+//     alerts' own credentials do not name; the timeline used to drop them.
+//     Only the cited records are added: the scope's keys and sessions (and
+//     so case correlation) are unchanged.
 //   - C5-7: reach identities come from the case's evidence and alerts: an IAM
 //     user by its ARN, a role session by its issuer (the role) ARN, matched
 //     to the published graph's identity by its source key. A long-term key
@@ -55,9 +62,12 @@ const (
 
 	agentCaseTimelineMaxKeys     = 100
 	agentCaseTimelineMaxSessions = 50
-	agentCaseReachMaxSubjects    = 10
-	agentCaseTimelineDefault     = 100
-	agentCaseTimelineMax         = 500
+	// agentCaseTimelineMaxCited bounds the cited calls a timeline adds
+	// (each alert's evidence is bounded by detect.MaxCites already).
+	agentCaseTimelineMaxCited = 500
+	agentCaseReachMaxSubjects = 10
+	agentCaseTimelineDefault  = 100
+	agentCaseTimelineMax      = 500
 )
 
 /* ------------------------------------------------------------------------- */
@@ -291,7 +301,23 @@ type AgentCaseTimelineScope struct {
 	Reason *string `json:"reason"`
 	// calls are the calls a person pinned to the case: always in the timeline.
 	calls []agentCasePinnedCall
+	// cites maps each event id the case's alerts cite to those alerts
+	// (agentCaseCitations); cited (at most agentCaseTimelineMaxCited of its
+	// ids, sorted) are always in the timeline (DECISION C5-6a), matched only
+	// on the alerts' connectors.
+	cites          map[string][]AgentCaseAlert
+	cited          []string
+	citeConnectors []uuid.UUID
+	// credReason is the reason the scope's credentials select nothing (the
+	// case holds no alert, or its alerts name no key or complete session and
+	// no call is pinned), whatever the alerts cite: readers that select by
+	// credential only (impact activity, replay) keep reporting it.
+	credReason *string
 }
+
+// agentCaseNoCredentialReason is the reason a case's alerts select no record
+// by credential.
+const agentCaseNoCredentialReason = "the case's alerts name no access key or complete session"
 
 // AgentCaseTimelineEntry is one §5.1 record of the timeline: the stored,
 // redacted record (body, raw_hash over it) with its typed columns, the call's
@@ -372,14 +398,53 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 			last = c.EventTime
 		}
 	}
+	// The calls the alerts cite (DECISION C5-6a), and their times as the
+	// evidence refs state them, so the window shows them too.
+	if sc.cites, err = agentCaseCitations(tx, ws, id, members); err != nil {
+		return nil, nil, err
+	}
+	for ev := range sc.cites {
+		sc.cited = append(sc.cited, ev)
+	}
+	sort.Strings(sc.cited)
+	if len(sc.cited) > agentCaseTimelineMaxCited {
+		sc.cited = sc.cited[:agentCaseTimelineMaxCited]
+	}
+	conns := map[uuid.UUID]bool{}
+	for _, a := range members {
+		if a.ConnectorID != uuid.Nil && !conns[a.ConnectorID] {
+			conns[a.ConnectorID] = true
+			sc.citeConnectors = append(sc.citeConnectors, a.ConnectorID)
+		}
+		var refs []AgentAlertEventRef
+		if len(a.Evidence) == 0 || json.Unmarshal(a.Evidence, &refs) != nil {
+			continue
+		}
+		for _, r := range refs {
+			if r.Time.IsZero() || strings.TrimSpace(r.EventID) == "" {
+				continue
+			}
+			if first.IsZero() || r.Time.Before(first) {
+				first = r.Time
+			}
+			if r.Time.After(last) {
+				last = r.Time
+			}
+		}
+	}
 	switch {
 	case len(calls) > 0:
 	case len(alerts) == 0:
 		r := "the case holds no alert"
-		sc.Reason = &r
+		sc.credReason = &r
 	case len(sc.AccessKeys) == 0 && len(sc.Sessions) == 0:
-		r := "the case's alerts name no access key or complete session"
-		sc.Reason = &r
+		r := agentCaseNoCredentialReason
+		sc.credReason = &r
+	}
+	// Cited calls are in the timeline even when no credential selects a
+	// record, as pinned calls are.
+	if sc.credReason != nil && (len(sc.cited) == 0 || len(sc.citeConnectors) == 0) {
+		sc.Reason = sc.credReason
 	}
 	if !first.IsZero() {
 		f, t := first.Add(-AgentCaseTimelinePad).UTC(), last.Add(AgentCaseTimelinePad).UTC()
@@ -395,21 +460,40 @@ func agentCaseScopeWhere(sc *AgentCaseTimelineScope) (string, []any) {
 		return "", nil
 	}
 	cred, args := agentCaseCredentialWhere(sc)
-	pinned := make([]string, 0, len(sc.calls))
-	for _, c := range sc.calls {
-		pinned = append(pinned, c.ID.String())
+	// always: the pinned calls (by record id) and the cited calls (by event
+	// id, on the citing alerts' connectors only, so another provider's or
+	// account's id can never match), outside the window and credentials.
+	var always []string
+	var alwaysArgs []any
+	if len(sc.calls) > 0 {
+		pinned := make([]string, 0, len(sc.calls))
+		for _, c := range sc.calls {
+			pinned = append(pinned, c.ID.String())
+		}
+		always = append(always, `id = ANY(?::uuid[])`)
+		alwaysArgs = append(alwaysArgs, pq.StringArray(pinned))
+	}
+	if len(sc.cited) > 0 && len(sc.citeConnectors) > 0 {
+		conns := make([]string, 0, len(sc.citeConnectors))
+		for _, c := range sc.citeConnectors {
+			conns = append(conns, c.String())
+		}
+		// provider IN (...) lets the (workspace_id, provider, event_id)
+		// unique key serve the lookup, as agentCasePinSQL's join does.
+		always = append(always, `(provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[]))`)
+		alwaysArgs = append(alwaysArgs, pq.StringArray(sc.cited), pq.StringArray(conns))
 	}
 	switch {
-	case cred == "" && len(pinned) == 0:
+	case cred == "" && len(always) == 0:
 		return "", nil
 	case cred == "":
-		return ` AND id = ANY(?::uuid[])`, []any{pq.StringArray(pinned)}
+		return ` AND (` + strings.Join(always, " OR ") + `)`, alwaysArgs
 	}
 	where, args := ` event_time >= ? AND event_time <= ? AND `+cred, append([]any{*sc.From, *sc.To}, args...)
-	if len(pinned) == 0 {
+	if len(always) == 0 {
 		return ` AND` + where, args
 	}
-	return ` AND ((` + where + `) OR id = ANY(?::uuid[]))`, append(args, pq.StringArray(pinned))
+	return ` AND ((` + where + `) OR ` + strings.Join(always, " OR ") + `)`, append(args, alwaysArgs...)
 }
 
 // agentCaseCredentialWhere is the parenthesised condition selecting the
@@ -493,7 +577,7 @@ func agentCaseTimelineEntry(r AgentEvidenceEvent, cites map[string][]AgentCaseAl
 // first) in a transaction under RLS for ws; more reports whether others follow.
 func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, cursorAt *time.Time, cursorID uuid.UUID, limit int) (
 	[]AgentCaseTimelineEntry, *AgentCaseTimelineScope, bool, error) {
-	sc, alerts, err := agentCaseScope(tx, ws, id)
+	sc, _, err := agentCaseScope(tx, ws, id)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -518,10 +602,7 @@ func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, cursorAt *time.Time, c
 	if more {
 		rows = rows[:limit]
 	}
-	cites, err := agentCaseCitations(tx, ws, id, alerts)
-	if err != nil {
-		return nil, nil, false, err
-	}
+	cites := sc.cites
 	pinned := map[uuid.UUID]bool{}
 	for _, c := range sc.calls {
 		pinned[c.ID] = true

@@ -147,8 +147,10 @@ func readAgentCaseActivity(tx *gorm.DB, ws, id uuid.UUID) (AgentCaseImpactActivi
 		t := since.UTC()
 		out.Since = &t
 	}
-	if sc.Reason != nil {
-		out.Reason = *sc.Reason
+	// Activity selects by credential only (never the cited calls), so it
+	// keeps the credential reason (DECISION C5-6a).
+	if sc.credReason != nil {
+		out.Reason = *sc.credReason
 		return out, nil
 	}
 	cred, args := agentCaseCredentialWhere(sc)

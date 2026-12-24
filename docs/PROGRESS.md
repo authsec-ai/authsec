@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — AS-373: a case's timeline shows every call its alerts cite
+
+Branch `fix/case-timeline-cited-calls` from `authsec-staging`. No migration.
+
+- D5 cites denials from every session of the role; the case timeline selected only the alerts' own keys and sessions, so a "10 denied calls" case showed 1 cited call.
+- `agentCaseScope` now reads the citations once (`agentCaseCitations`) and `agentCaseScopeWhere` ORs `event_id = ANY(cited) AND connector_id = ANY(alerts' connectors)` beside the pinned calls (at most 500 ids; DECISION C5-6a). The window widens to the cited refs' times. A case whose alerts name no credential but cite calls shows them (no `reason`). The case's keys and sessions are unchanged, so correlation, impact activity and replay are too (they keep the credential reason, `credReason`). Reach reads the cited records' principals as well.
+- Tests: `TestAgentCaseScopeWhereAlwaysSelectsCitedCalls` (unit, ran), `TestCaseTimelineHoldsEveryCitedCall` (DB, skips without `IGA_TEST_DSN`).
+
+---
+
 ## 2026-12-24 — A case from a recorded call no alert cites
 
 Branch `feat/case-from-call` from `authsec-staging`. No migration.
