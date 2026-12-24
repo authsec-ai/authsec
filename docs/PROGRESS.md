@@ -2113,3 +2113,19 @@ Changed from the first tracking/4 run (075d92b5): L high -> none (below admin); 
 
 ### Next
 - Milestone 2 (proposal first): Organizations discovery, attachment history with stream IAM updates, per-holder assessment (AS-368).
+
+## 2026-12-24: aws_event/1 triage model receiver (Agent P, local, shadow only)
+
+Task 6 of Aman's handover, approved by Aditya. Branch `feat/triage-gbm-receiver` from `origin/authsec-staging` `9039e8ee`. AS-380..384, no migration.
+
+- `internal/agentruntime/triage/gbm`: agent-detector's GBM engine copied verbatim (`internal/model` at v0.8.1 `0460494`, unchanged at `4632036`; only the package and provenance lines differ), `embed.go` as spec §4.3, empty `model.bin`, `model.meta.json` `{}`. No model embedded.
+- `internal/agentruntime/awsevent/model.go`: `NamesSHA256()`, `CheckModel` (spec §6.4 checks), `Model.Score` (P(suspicious), level from the meta's thresholds), `EmbeddedModel()` (checked once).
+- `services/agent_tracking_scorer.go`: `trackingScorer` now scores the captured aws_event/1 vector of the alert step (the one stored on the decision row), never the event; states not_configured (no model, unchanged), available, refused, unavailable, failed in `context.scoring` (new omitempty fields `ml_level`, `model_id`, `ml_reason`).
+- `labs/event-triage/cmd/triagecheck`: `manifest`, `info`, `parity`, `rules`.
+
+### Checks
+build, vet, gofmt; tests: `awsevent` (model accept/refuse/score, no embedded model), `triagecheck` (parity PASS and FAIL, manifest, info, rules A1-A8), services `TestTrackingScoringStates` and `TestTrackingScorerIsShadow` (same decision with and without a model except scoring; no revision); the rest of the services package passes except the 7 sqlite tests that need cgo (environment). Ratchet 72, migration check, IGA isolation.
+
+### Next
+- When Aman delivers a package and Aditya approves: spec §11 "Receiving a model" (CLAUDE.md §7, 2026-12-24).
+- AS-384: the rest of the triage spec if Aditya asks.

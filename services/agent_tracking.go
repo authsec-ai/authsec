@@ -585,7 +585,7 @@ func actionOf(source, name string) string {
 // A denial is never read as a successful access.
 func trackingCandidate(it TrackingItem) (c TrackingCandidate) {
 	c = TrackingCandidate{Mode: "shadow", Evaluation: "read_time", PolicyVersion: TrackingPolicyVersion,
-		EvidenceRefs: []string{it.EventRef.String()}, Scoring: trackingScoringOf(nil)}
+		EvidenceRefs: []string{it.EventRef.String()}, Scoring: trackingScoringOf(nil, "")}
 	defer func() { c.Mapping = trackingReadTimeMapping(it, c) }()
 	medium := "medium"
 	switch {

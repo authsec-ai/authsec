@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/awsevent"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -53,6 +54,7 @@ const (
 	TrackingMLUnavailable    = "unavailable"
 	TrackingMLIncompatible   = "incompatible"
 	TrackingMLFailed         = "failed"
+	TrackingMLRefused        = "refused"
 	trackingNotificationNone = "none"
 )
 
@@ -88,11 +90,20 @@ func TrackingWindows() map[string]string {
 		"recent": TrackingWindowRecent.String(), "context": TrackingWindowContext.String(), "basis": "event_time"}
 }
 
-// TrackingScoring is a decision's scoring metadata (Q3).
+// TrackingScoring is a decision's scoring metadata (Q3). The model fields
+// (agent_tracking_scorer.go) are set only when a triage model is embedded;
+// without one the block is exactly {engine, ml_status not_configured,
+// ml_score null}.
 type TrackingScoring struct {
 	Engine   string   `json:"engine"`    // rules-1
-	MLStatus string   `json:"ml_status"` // not_configured, available, unavailable, incompatible, failed
-	MLScore  *float64 `json:"ml_score"`
+	MLStatus string   `json:"ml_status"` // not_configured, available, unavailable, refused, incompatible, failed
+	MLScore  *float64 `json:"ml_score"`  // P(suspicious), only when available
+	// MLLevel: investigate, review or record from the model's thresholds.
+	MLLevel string `json:"ml_level,omitempty"`
+	// ModelID: the embedded model's id (also when refused).
+	ModelID string `json:"model_id,omitempty"`
+	// MLReason: why the model gave no score (refused, unavailable, failed).
+	MLReason string `json:"ml_reason,omitempty"`
 }
 
 // TrackingFinding is one finding of an event and its interpretation ("" when
@@ -215,25 +226,15 @@ func trackingS04(outcome string, sens TrackingSensitivity, strength, scope strin
 	return (outcome == "denied" || outcome == "success") && sens.Verified && strength == TrackingLinkStrong && scope == "out_of_scope"
 }
 
-// trackingScoringOf is the scoring metadata of e (nil: a read-time
-// candidate, which is never scored). The model, when one is wired, never
-// changes the rules' decision.
-func trackingScoringOf(e *agentruntime.Event) TrackingScoring {
-	s := TrackingScoring{Engine: TrackingEngine, MLStatus: TrackingMLNotConfigured}
+// trackingScoringOf is the scoring metadata of an event's captured
+// aws_event/1 vector v and its bucket (nil v: none was captured, or a
+// read-time candidate, which is never scored). The model, when one is
+// embedded, never changes the rules' decision (agent_tracking_scorer.go).
+func trackingScoringOf(v awsevent.Vector, bucket string) TrackingScoring {
 	if trackingScorer == nil {
-		return s
+		return TrackingScoring{Engine: TrackingEngine, MLStatus: TrackingMLNotConfigured}
 	}
-	if e == nil {
-		s.MLStatus = TrackingMLUnavailable
-		return s
-	}
-	score, ok := trackingScorer(*e)
-	if !ok {
-		s.MLStatus = TrackingMLUnavailable
-		return s
-	}
-	s.MLStatus, s.MLScore = TrackingMLAvailable, &score
-	return s
+	return trackingScorer(v, bucket)
 }
 
 // trackingMappingOf counts fs (Q5). No finding at all: mapped (nothing is

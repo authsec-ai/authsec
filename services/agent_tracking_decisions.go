@@ -97,11 +97,12 @@ const trackingInsertChunk = 200
 // agentTrackingDecisionGate: migration 475. Without it nothing is written.
 var agentTrackingDecisionGate = &agentSchemaGate{head: "475", relations: []string{"agent_tracking_decision"}}
 
-// trackingScorer is the risk model, when one is wired: nil today (S14,
-// ml_status not_configured). ok false: the model could not score the event
-// (ml_status unavailable). Its score is metadata: it never changes the rules'
-// decision.
-var trackingScorer func(e agentruntime.Event) (score float64, ok bool)
+// trackingScorer scores an event's aws_event/1 vector as captured in the
+// alert step (nil when none was captured) with the build's embedded triage
+// model; nil when the build ships none (S14, ml_status not_configured). Set
+// once at start-up by agent_tracking_scorer.go. Its result is metadata: it
+// never changes the rules' decision and nothing live reads it.
+var trackingScorer func(v awsevent.Vector, bucket string) TrackingScoring
 
 // trackingLive is one live finding of an event and what the pipeline did
 // with it. Never the finding's detail text.
@@ -799,7 +800,7 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			f := trackingFacts{target: targets[i], unresolved: batch.subj.Label == AgentAlertLabelUnresolved,
 				label: storedSubjectLabel(batch.subj.Label), explained: hooks[i].explained,
 				explainedReason: hooks[i].explainedReason, integrity: hooks[i].integrity,
-				integrityReason: hooks[i].integrityWhy, scoring: trackingScoringOf(&in.e),
+				integrityReason: hooks[i].integrityWhy, scoring: trackingScoringOf(in.awsEvent, in.awsBucket),
 				recordClass: evidenceRecordClass(in.e), ownSetup: owns[i]}
 			f.sensitivity = trackingSensitivityOf(f.target.Ref, in.e.EventTime.UTC(), classes)
 			r, hasEv := evidence[in.e.EventID]
