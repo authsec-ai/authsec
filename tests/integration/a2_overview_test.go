@@ -62,6 +62,20 @@ var contractA2CoverageSources = contractObj(
 				contractReq("region", contractNonEmpty), contractReq("expected", contractBool),
 				contractReq("sources", contractArrMin(3, contractA2CoverageSource)),
 			))),
+			// What the scheduled poll left out (AS-401): null before
+			// migration 535, an object (zeros included) after it.
+			contractReq("excluded_own_eventbridge_invocations", contractNullable(contractObj(
+				contractReq("reason", contractEnum("own_eventbridge_invocation")),
+				contractReq("total_count", contractInt),
+				contractReq("last_excluded_at", contractNullable(contractTime)),
+				contractReq("last_event_at", contractNullable(contractTime)),
+				contractReq("regions", contractArr(contractObj(
+					contractReq("region", contractNonEmpty), contractReq("total_count", contractInt),
+					contractReq("last_run_seen", contractInt), contractReq("last_run_at", contractTime),
+					contractReq("last_excluded_at", contractNullable(contractTime)),
+					contractReq("last_event_at", contractNullable(contractTime)),
+				))),
+			))),
 		))),
 		contractReq("truncated", contractBool), contractReq("note", contractNonEmpty),
 	)),
