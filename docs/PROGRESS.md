@@ -11,6 +11,18 @@ Branch `fix/case-timeline-cited-calls` from `authsec-staging`. No migration.
 - D5 cites denials from every session of the role; the case timeline selected only the alerts' own keys and sessions, so a "10 denied calls" case showed 1 cited call.
 - `agentCaseScope` now reads the citations once (`agentCaseCitations`) and `agentCaseScopeWhere` ORs `event_id = ANY(cited) AND connector_id = ANY(alerts' connectors)` beside the pinned calls (at most 500 ids; DECISION C5-6a). The window widens to the cited refs' times. A case whose alerts name no credential but cite calls shows them (no `reason`). The case's keys and sessions are unchanged, so correlation, impact activity and replay are too (they keep the credential reason, `credReason`). Reach reads the cited records' principals as well.
 - Tests: `TestAgentCaseScopeWhereAlwaysSelectsCitedCalls` (unit, ran), `TestCaseTimelineHoldsEveryCitedCall` (DB, skips without `IGA_TEST_DSN`).
+## 2026-12-24 — One alert per workload pattern (AS-390..AS-394)
+
+Branch `feat/incident-workload-grouping` from `authsec-staging` `9039e8ee`. Migration 555.
+
+- The flood: a lab with 6 Lambda agents on 15-minute schedules made 30 incidents in about 40 minutes. Every run's execution session is a new credential, so every run's secret read (D1) opened an alert (C5-1) and a case (strong-only joining).
+- Now a recognised workload execution session extends the open alert of the same workspace, connector, identity, detection, workload, call and target inside the alert's dedupe window (`services/agent_alert_workload_grouping.go`, called from `upsertAgentAlert`). The alert's `event_count`, `last_seen` and `grouped_runs` grow, the run's key goes into `access_key_ids` (the newest 50 on a grouped alert), and no new case opens.
+- Recognised means: the identity has exactly one workload (`Subject.WorkloadIDs`, not `Subject.SharedRole`), its `cloud_workload` row (a Lambda function or an ECS task definition) runs as that identity in the connector, and the event is an assumed-role session of that role named after the function (Lambda) or a 32-hex task id (ECS), not placed outside AWS by the address ranges.
+- Only rules that are one call on one object group (D1, D2, D3, D4, D7), and only with a known target; a run reading two secrets has two alerts. Behavioural rules, IAM users, people, console/CLI sessions, other roles and shared roles stay per credential (C5). Historical alerts, suppressions (same class only), the daily cap and declared automations are unchanged; a resolved alert is never extended.
+- Migration 555: `agent_alert.grouped_by` ('' | 'workload_pattern'), `grouped_workload_id`, `group_key`, `grouped_runs`, a CHECK and a partial index; in `001_bootstrap.sql`. The alert schema gate needs 555.
+- Console: alert reads carry `grouped_by`, `grouped_workload_id`, `grouped_runs` (AS-394, UI open).
+- Tests: `TestAS390*` (integration: five runs -> one alert and one case; shared role; two secrets; IAM user and console session; workspace isolation; a resolved alert is not extended) and `TestAgentAlertWorkload*` (unit). C4, C5, L2, N1, F2 and AgentRuntimeAlert suites pass. `TestAgentLiveDiscovery` fails the same way on `9039e8ee` (an R-MODEL-THEN-ACT alert beside the D1 it expects); not caused by this change.
+- Not done: a grouped alert open for days keeps only its newest 50 keys in `access_key_ids` (AS-393).
 
 ---
 

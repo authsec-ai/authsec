@@ -53,6 +53,10 @@ import (
 //     access_key_ids, a case. Over the rate cap (C4-12) an event of another
 //     session is still counted on the newest alert, but its key and address
 //     are not added to that alert's credentials.
+//     AS-390 (migration 555) amends this for a recognised workload's runs:
+//     the same detection on the same target by later runs (new credentials)
+//     of the identity's one workload extends one alert, every run's key in
+//     its access_key_ids (agent_alert_workload_grouping.go).
 //   - C5-2 (revised by N3-1): two alerts that each name a credential (an
 //     access key or a complete session) and share none are different
 //     sessions: they never JOIN on identity, address or user agent. They are

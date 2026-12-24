@@ -97,6 +97,11 @@ import (
 //   - An acknowledged alert is still extended (the same incident); a
 //     resolved one never is: the next finding opens a new alert.
 //   - Severity of an extended alert rises to the highest finding seen.
+//   - AS-390 (migration 555): a recognised workload execution session (a
+//     scheduled Lambda's or ECS task's run, a new credential every time)
+//     extends the open alert of the same workload, detection, call and target
+//     inside the window instead of opening one per credential
+//     (agent_alert_workload_grouping.go).
 
 // Sink and alert states.
 const (
@@ -245,6 +250,14 @@ type AgentAlert struct {
 	// same recurring pattern counted here instead of new alerts.
 	Historical      bool `json:"historical" gorm:"column:historical"`
 	RecurrenceCount int  `json:"recurrence_count" gorm:"column:recurrence_count"`
+	// Migration 555 (AS-390). GroupedBy: why runs share this alert --
+	// "workload_pattern" (a recognised workload's repeated runs of the same
+	// detection on the same target) or "" (one credential's alert).
+	// GroupedWorkloadID: that workload (cloud_workload id); GroupedRuns: how
+	// many runs (credentials) the alert gathers.
+	GroupedBy         string     `json:"grouped_by" gorm:"column:grouped_by"`
+	GroupedWorkloadID *uuid.UUID `json:"grouped_workload_id" gorm:"column:grouped_workload_id"`
+	GroupedRuns       int        `json:"grouped_runs" gorm:"column:grouped_runs"`
 }
 
 // AgentAlertTransition is one agent_alert_transition row.
@@ -739,6 +752,11 @@ type agentAlertHit struct {
 	// historical: the event happened before AuthSec started watching the
 	// account (agentDetectEnv.historical).
 	historical bool
+	// wl and groupKey: the event is a run of the identity's one workload and
+	// the finding names one call on one target (AS-390,
+	// agent_alert_workload_grouping.go); "" groupKey: one credential's alert.
+	wl       *agentAlertWorkload
+	groupKey string
 }
 
 func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj agentruntime.Subject, st AgentAlertSettings,
@@ -769,6 +787,11 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			return err
 		}
 		x := env.evalContext(subj, own, own && len(events) > 0 && env.isActuator(events[0]))
+		// AS-390: the one workload this identity's sessions may be runs of.
+		wl, err := loadAgentAlertWorkload(tx, ws, subj)
+		if err != nil {
+			return err
+		}
 		var hits []agentAlertHit
 		// Hits kept from delivery: per suppression, and quiet per automation
 		// declaration (counted, never dropped silently).
@@ -850,8 +873,15 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			// Activity before AuthSec started watching the account (the
 			// 90 days a first read takes): history, not a fresh incident.
 			h.historical = env.historical(h.e)
+			if !h.historical && agentAlertWorkloadSession(wl, h.e) {
+				h.wl, h.groupKey = wl, agentAlertWorkloadGroupKey(wl, h.f, h.e)
+			}
 			old := now.Sub(h.e.EventTime) > agentAlertBackfillAge || h.historical
 			bk := string(h.f.Detection) + "|" + detect.SessionKey(h.e)
+			if h.groupKey != "" {
+				// A workload pattern's runs: one alert per pattern (AS-390).
+				bk = string(h.f.Detection) + "|" + h.groupKey
+			}
 			if h.historical {
 				// One historical alert per detection for the batch.
 				bk = string(h.f.Detection) + "|historical"
@@ -1193,7 +1223,19 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	sessKey := truncate(detect.SessionKey(h.e), 2600)
 	evStrong := AgentCaseStrongSession(sessKey)
 	var open []agentAlertOpenRow
-	if into != nil {
+	// grouped: the alert extended is the hit's workload pattern's (AS-390).
+	grouped := false
+	if into != nil && h.groupKey != "" && !h.historical {
+		// The batch's backfill alert of this workload pattern.
+		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
+		                   WHERE workspace_id = ? AND id = ? AND dedupe_key = ? AND group_key = ?
+		                     AND state <> 'resolved' AND NOT historical
+		                     AND `+agentAlertSameClassSQL+`
+		                   FOR UPDATE`, ws, *into, key, h.groupKey, h.sup, h.auto).Scan(&open).Error; err != nil {
+			return uuid.Nil, err
+		}
+		grouped = len(open) == 1
+	} else if into != nil {
 		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 		                   WHERE workspace_id = ? AND id = ? AND dedupe_key = ? AND state <> 'resolved' AND historical = ?
 		                     AND (? OR NOT ? OR session_key = ? OR NOT `+agentAlertStrongSessionSQL+`)
@@ -1216,7 +1258,9 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 			return uuid.Nil, err
 		}
 	}
-	if len(open) == 0 && !h.historical {
+	// A workload run's hit is the pattern's (below), never another target's
+	// alert of the same session (AS-390: a different target is a new alert).
+	if len(open) == 0 && !h.historical && h.groupKey == "" {
 		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 		                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved' AND NOT historical
 		                     AND last_seen >= ? AND first_seen <= ?
@@ -1226,6 +1270,23 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 			ws, key, at.Add(-window), at.Add(window), evStrong, sessKey, h.sup, h.auto).Scan(&open).Error; err != nil {
 			return uuid.Nil, err
 		}
+	}
+	if len(open) == 0 && !h.historical && h.groupKey != "" {
+		// AS-390: a later run of the same workload firing the same detection
+		// on the same target, inside the dedupe window, extends the pattern's
+		// open alert (of the hit's own class) whatever its credential.
+		if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
+		                   WHERE workspace_id = ? AND connector_id = ? AND dedupe_key = ? AND group_key = ?
+		                     AND grouped_by = ? AND grouped_workload_id = ?
+		                     AND state <> 'resolved' AND NOT historical
+		                     AND last_seen >= ? AND first_seen <= ?
+		                     AND `+agentAlertSameClassSQL+`
+		                   ORDER BY last_seen DESC LIMIT 1 FOR UPDATE`,
+			ws, subj.ConnectorID, key, h.groupKey, agentAlertGroupedByWorkload, h.wl.ID,
+			at.Add(-window), at.Add(window), h.sup, h.auto).Scan(&open).Error; err != nil {
+			return uuid.Nil, err
+		}
+		grouped = len(open) == 1
 	}
 	recurring := false
 	recurKey := ""
@@ -1264,8 +1325,14 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		cur := open[0]
 		// Over the cap, another session's event is counted on the newest
 		// alert without adding its key or address to the alert (C5-1).
-		if evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
+		if !grouped && evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
 			keyID, ip = "", ""
+		}
+		// A grouped run's credential: counted as a run when the alert does not
+		// hold it yet, and kept among the newest agentAlertGroupedKeyCap keys.
+		cred := keyID
+		if cred == "" {
+			cred = sessKey
 		}
 		refs, err := agentAlertCitedRefs(tx, ws, h)
 		if err != nil {
@@ -1289,18 +1356,22 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if err := tx.Exec(`UPDATE agent_alert SET last_seen = GREATEST(last_seen, ?), first_seen = LEAST(first_seen, ?),
 		                       event_count = event_count + 1, over_cap_count = over_cap_count + ?,
 		                       recurrence_count = recurrence_count + ?, severity = ?, evidence = ?::jsonb,
+		                       grouped_runs = grouped_runs + CASE WHEN ?::bool AND NOT (?::text = ANY(access_key_ids))
+		                                                          AND session_key <> ?::text THEN 1 ELSE 0 END,
 		                       workload_ids = ?::jsonb,
 		                       subject_label = ?, subject_name = ?, subject_ai = ?,
-		                       access_key_ids = CASE WHEN ? = '' OR ? = ANY(access_key_ids) OR cardinality(access_key_ids) >= 50
-		                                             THEN access_key_ids ELSE array_append(access_key_ids, ?::text) END,
+		                       access_key_ids = CASE WHEN ? = '' OR ? = ANY(access_key_ids) THEN access_key_ids
+		                                             WHEN cardinality(access_key_ids) < 50 THEN array_append(access_key_ids, ?::text)
+		                                             WHEN ?::bool THEN array_append(access_key_ids[cardinality(access_key_ids) - ?::int + 2:cardinality(access_key_ids)], ?::text)
+		                                             ELSE access_key_ids END,
 		                       source_ips = CASE WHEN ? = '' OR ? = ANY(source_ips) OR cardinality(source_ips) >= 50
 		                                         THEN source_ips ELSE array_append(source_ips, ?::text) END,
 		                       evidence_result = CASE WHEN evidence_result = 'succeeded' OR ? = 'succeeded' THEN 'succeeded'
 		                                              WHEN evidence_result = '' THEN ? ELSE evidence_result END,
 		                       title = CASE WHEN ? = 'succeeded' AND evidence_result <> 'succeeded' THEN ? ELSE title END
 		                 WHERE workspace_id = ? AND id = ?`,
-			at, at, capInc, recurInc, sev, string(ev), string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
-			keyID, keyID, keyID, ip, ip, ip, result, result, result, agentAlertTitleFor(tx, ws, subj, h, background), ws, cur.ID).Error; err != nil {
+			at, at, capInc, recurInc, sev, string(ev), grouped, cred, sessKey, string(wl), label, truncate(subj.Name, 300), AgentAlertLabels[subj.Label],
+			keyID, keyID, keyID, grouped, agentAlertGroupedKeyCap, keyID, ip, ip, ip, result, result, result, agentAlertTitleFor(tx, ws, subj, h, background), ws, cur.ID).Error; err != nil {
 			return uuid.Nil, err
 		}
 		// The alert extended is of the hit's own suppression and declaration
@@ -1331,20 +1402,30 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	if principalARN == "" {
 		principalARN = h.e.PrincipalARN
 	}
+	// AS-390: the first run of a workload pattern opens its grouped alert.
+	groupedBy, groupedRuns := "", 0
+	var groupedWorkload *uuid.UUID
+	if h.groupKey != "" && !h.historical {
+		groupedBy, groupedRuns, groupedWorkload = agentAlertGroupedByWorkload, 1, &h.wl.ID
+	} else {
+		h.groupKey = ""
+	}
 	var ids []uuid.UUID
 	if err := tx.Raw(`INSERT INTO agent_alert (workspace_id, connector_id, identity_id, workload_ids, subject_label, subject_name,
 	                         detection, severity, title, dedupe_key, first_seen, last_seen, event_count, evidence, state, created_at,
 	                         suppressed_by, subject_ai, principal_type, principal_arn, access_key_id, access_key_ids, session_key,
 	                         source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason, automation, automation_id,
-	                         historical, recurrence_key)
-	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	                         historical, recurrence_key, grouped_by, grouped_workload_id, group_key, grouped_runs)
+	                  VALUES (?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?::jsonb, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+	                          ?, ?, ?, ?)
 	                  RETURNING id`,
 		ws, subj.ConnectorID, subj.IdentityID, string(wl), label, truncate(subj.Name, 300),
 		string(h.f.Detection), h.f.Severity, agentAlertTitleFor(tx, ws, subj, h, background), key, at, at, string(ev), now,
 		suppressedBy, AgentAlertLabels[subj.Label], truncate(h.e.PrincipalType, 64),
 		truncate(agentruntime.RedactPrincipalARN(principalARN), 2048), keyID, pq.StringArray(keys),
 		sessKey, ip, pq.StringArray(ips), truncate(agentruntime.RedactFree(h.e.UserAgent), 512),
-		result, cov.State, cov.Reason, truncate(h.f.Automation, 64), h.auto, h.historical, recurKey).Scan(&ids).Error; err != nil {
+		result, cov.State, cov.Reason, truncate(h.f.Automation, 64), h.auto, h.historical, recurKey,
+		groupedBy, groupedWorkload, h.groupKey, groupedRuns).Scan(&ids).Error; err != nil {
 		return uuid.Nil, err
 	}
 	if len(ids) != 1 {
@@ -1366,6 +1447,9 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 	}
 	if h.historical {
 		payload["historical"] = true
+	}
+	if groupedBy != "" {
+		payload["grouped_by"], payload["grouped_workload_id"] = groupedBy, *groupedWorkload
 	}
 	if err := appendGovEvent(tx, ws, GovEventAgentAlertOpened, models.GovActorSystem, AgentAlertSinkName, govEventRefs{}, payload); err != nil {
 		return uuid.Nil, err
@@ -1475,7 +1559,7 @@ const agentAlertColumns = `id, workspace_id, connector_id, identity_id, workload
 	reason, created_at, acknowledged_by, acknowledged_at, resolved_by, resolved_at, outcome, reopened_by, reopened_at,
 	reopen_count, suppressed_by, subject_ai, principal_type, principal_arn, access_key_id, access_key_ids, session_key,
 	source_ip, source_ips, user_agent, evidence_result, coverage_state, coverage_reason, over_cap_count, automation, automation_id,
-	historical, recurrence_count`
+	historical, recurrence_count, grouped_by, grouped_workload_id, grouped_runs`
 
 // List is GET /alerts: newest first (created_at, id), limit 1..200.
 func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlertFilter, cursor string, limit int) ([]AgentAlert, string, error) {
