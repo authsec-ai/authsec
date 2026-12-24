@@ -556,6 +556,19 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 	return res, err
 }
 
+// usageWorkloadName is the workload's name in the inventory, its id when the
+// inventory has none.
+func usageWorkloadName(tx *gorm.DB, ws, id uuid.UUID) (string, error) {
+	var names []string
+	if err := tx.Raw(`SELECT name FROM cloud_workload WHERE workspace_id = ? AND id = ? AND name <> ''`, ws, id).Scan(&names).Error; err != nil {
+		return "", err
+	}
+	if len(names) == 0 {
+		return id.String(), nil
+	}
+	return names[0], nil
+}
+
 // raiseUsageAlert opens (or keeps fresh) the USAGE-02 / USAGE-03 alert of a
 // key (outside use) or a workload / provider (bypass). One open alert per
 // dedupe key (uq_agent_alert_usage_open); a detection switched off in the
@@ -600,7 +613,11 @@ func raiseUsageAlert(tx *gorm.DB, ws uuid.UUID, km *usageKeyMinute, label string
 		if len(workloads) == 1 {
 			identity = workloads[0]
 			dedupe += "/" + workloads[0].String()
-			subjectName = "workload " + workloads[0].String() + " to " + km.provider
+			name, err := usageWorkloadName(tx, ws, workloads[0])
+			if err != nil {
+				return false, uuid.Nil, err
+			}
+			subjectName = "workload " + name + " to " + km.provider
 		}
 		title = "Model provider reached around the gateway: " + subjectName
 		detail = "estate lookup or flow to the provider with no gateway call in the minute"

@@ -179,14 +179,14 @@ func TestAgentAlertOutcomeByEvidenceResult(t *testing.T) {
 // N3-3: an operator's decision is named in the why.
 func TestAgentCaseMemberWhyNamesTheOperator(t *testing.T) {
 	op := uuid.NewString()
-	if w := AgentCaseMemberWhy("manual", []string{"identity:x"}, op); !strings.Contains(w, "An operator put") ||
+	if w := AgentCaseMemberWhy("manual", []string{"identity:x"}, op); !strings.Contains(w, "A person added") ||
 		!strings.Contains(w, "the same identity") || !strings.Contains(w, op) {
 		t.Error(w)
 	}
-	if w := AgentCaseMemberWhy("manual", nil, op); !strings.Contains(w, "no indicator") {
+	if w := AgentCaseMemberWhy("manual", nil, op); !strings.Contains(w, "nothing tying it") {
 		t.Error(w)
 	}
-	if w := AgentCaseMemberWhy("medium", []string{"identity:x", "ip:198.51.100.1", "other_credential"}, op); !strings.Contains(w, "operator accepted") ||
+	if w := AgentCaseMemberWhy("medium", []string{"identity:x", "ip:198.51.100.1", "other_credential"}, op); !strings.Contains(w, "a person accepted") ||
 		!strings.Contains(w, "different credential") || !strings.Contains(w, op) {
 		t.Error(w)
 	}

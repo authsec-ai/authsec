@@ -94,6 +94,10 @@ type StopScopeOption struct {
 	NotCovered       string   `json:"not_covered"`
 	NeedsWide        bool     `json:"needs_emergency"`
 	InconclusiveWhen string   `json:"inconclusive_when"`
+	// MissingPermission is the permission the person reading lacks to take
+	// this option ("" none), as POST .../stops decides it. The controller
+	// sets it; absent when the caller is not a workspace member.
+	MissingPermission *string `json:"missing_permission,omitempty"`
 }
 
 // StopScopes is GET .../stop-scopes.

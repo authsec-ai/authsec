@@ -1,11 +1,13 @@
 package services
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 )
 
 func TestDiscoveryAssumeBoundary(t *testing.T) {
@@ -166,5 +168,77 @@ func TestConnectorRoleAssumeBoundary(t *testing.T) {
 	bare.connectorActuators = nil
 	if bx := bare.evalContext(agentruntime.Subject{Label: AgentAlertLabelUnresolved}, false, false); bx.ConnectorRoleAssume != nil {
 		t.Error("hook set without bindings")
+	}
+}
+
+// An older alert on AuthSec's own principal opening its discovery role says
+// so; the same principal opening any other role never does.
+func TestCaseSaysWhenAuthSecOpenedItsOwnRole(t *testing.T) {
+	const src, dst, role = "111111111111", "222222222222", "arn:aws:iam::222222222222:role/Reader"
+	env := &agentDetectEnv{connectorAccount: dst, principalAccount: src, principalARN: "arn:aws:iam::111111111111:user/scanner",
+		principalID: "AIDAEXAMPLE", discoveryRole: role, discoverySession: "authsec-0123"}
+	assume := func(principal, opened string) agentruntime.Event {
+		return agentruntime.Event{EventTime: time.Now(), EventSource: "sts.amazonaws.com", EventName: "AssumeRole", PrincipalType: "AWSAccount",
+			PrincipalAccountID: src, PrincipalID: principal, AccountID: dst, RequestFacts: map[string]string{
+				agentruntime.FactRoleARN: opened, agentruntime.FactTargetAccount: dst, agentruntime.FactRoleSessionName: "authsec-0123"}}
+	}
+	own := assume(env.principalID, role)
+	for name, tc := range map[string]struct {
+		records map[string]agentruntime.Event
+		want    bool
+	}{
+		"its own role":      {map[string]agentruntime.Event{"a": own, "b": own}, true},
+		"another role too":  {map[string]agentruntime.Event{"a": own, "b": assume(env.principalID, role+"Other")}, false},
+		"another principal": {map[string]agentruntime.Event{"a": own, "b": assume("AIDAOTHER", role)}, false},
+		"a record is gone":  {map[string]agentruntime.Event{"a": own}, false},
+	} {
+		v := &AgentCaseView{Alerts: []AgentCaseAlert{{AgentAlert: AgentAlert{Evidence: json.RawMessage(`[{"event_id":"a"},{"event_id":"b"}]`)}}}}
+		got := false
+		for _, r := range agentCaseHarmless(v, &caseSummaryFacts{records: tc.records}, env) {
+			got = got || r.Code == CaseHarmlessAuthSecOwn
+		}
+		if got != tc.want {
+			t.Errorf("%s: says it is AuthSec's own: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// Refused calls CloudFormation made with a role AuthSec's stack is recorded
+// to have created say so; a lookalike role, or a call made directly, doesn't.
+func TestCaseSaysWhenAuthSecsStackMadeTheCalls(t *testing.T) {
+	const acct, role = "222222222222", "arn:aws:iam::222222222222:role/AuthSecStreamExec-0123"
+	env := &agentDetectEnv{connectorAccount: acct, managed: []awsManagedResource{{Kind: awsdiscovery.ManagedStackSetExecRole, AccountID: acct, PhysicalARN: role}}}
+	call := func(issuer, invokedBy string) agentruntime.Event {
+		return agentruntime.Event{EventTime: time.Now(), EventSource: "iam.amazonaws.com", EventName: "ListRolePolicies", ErrorCode: "AccessDenied",
+			PrincipalType: "AssumedRole", SessionIssuerARN: issuer, AccountID: acct, InvokedBy: invokedBy}
+	}
+	for name, tc := range map[string]struct {
+		event agentruntime.Event
+		want  bool
+	}{
+		"the recorded role":  {call(role, "cloudformation.amazonaws.com"), true},
+		"a role named alike": {call(role+"4", "cloudformation.amazonaws.com"), false},
+		"a direct call":      {call(role, ""), false},
+	} {
+		v := &AgentCaseView{Alerts: []AgentCaseAlert{{AgentAlert: AgentAlert{Evidence: json.RawMessage(`[{"event_id":"a"}]`)}}}}
+		got := false
+		for _, r := range agentCaseHarmless(v, &caseSummaryFacts{records: map[string]agentruntime.Event{"a": tc.event}}, env) {
+			got = got || r.Code == CaseHarmlessAuthSecStack
+		}
+		if got != tc.want {
+			t.Errorf("%s: says AuthSec's stack made it: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestShortNameKeepsAModelsVersion(t *testing.T) {
+	for arn, want := range map[string]string{
+		"arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.amazon.nova-lite-v1:0": "us.amazon.nova-lite-v1:0",
+		"arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0":                 "amazon.nova-lite-v1:0",
+		"arn:aws:lambda:us-east-1:111122223333:function:menu-writer":                        "menu-writer",
+	} {
+		if got := agentTitleShortName(arn); got != want {
+			t.Errorf("%s: %q, want %q", arn, got, want)
+		}
 	}
 }

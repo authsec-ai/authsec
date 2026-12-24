@@ -365,14 +365,14 @@ func agentCaseStrengthRank(s string) int {
 func AgentCaseWhy(joinStrength string, matched []string) string {
 	switch joinStrength {
 	case AgentCaseJoinOpened:
-		return "This alert opened the case."
+		return "This alert opened the incident."
 	case AgentCaseJoinManual:
 		// DECISION N3-3: a person's move is an operator decision; matched
 		// holds what the alert shared with the case when it was moved in.
 		if what := agentCaseMatchedWords(matched); what != "" {
-			return "An operator put this alert in the case (it shares " + what + " with the case's other alerts)."
+			return "A person added this alert to the incident (it shares " + what + " with the incident's other alerts)."
 		}
-		return "An operator put this alert in the case; correlation found no indicator tying it to the case's other alerts."
+		return "A person added this alert to the incident; AuthSec found nothing tying it to the incident's other alerts."
 	case "", AgentCaseJoinUnrecorded:
 		return "Placed before correlation strength was recorded (shared identity or workload)."
 	}
@@ -381,7 +381,7 @@ func AgentCaseWhy(joinStrength string, matched []string) string {
 		what = "a shared indicator"
 	}
 	if joinStrength == AgentCaseJoinMedium {
-		return fmt.Sprintf("Joined with medium confidence, a suggested link an operator accepted: %s.", what)
+		return fmt.Sprintf("Joined with medium confidence, a suggested link a person accepted: %s.", what)
 	}
 	return fmt.Sprintf("Joined on a strong indicator: %s.", what)
 }
@@ -404,7 +404,7 @@ func agentCaseMatchedWords(matched []string) string {
 		case strings.HasPrefix(m, agentCaseIndAccessKey):
 			parts = append(parts, "the same access key "+strings.TrimPrefix(m, agentCaseIndAccessKey))
 		case strings.HasPrefix(m, agentCaseIndCall):
-			parts = append(parts, "it cites the call this case was opened on")
+			parts = append(parts, "it cites the call this incident was opened on")
 		case strings.HasPrefix(m, agentCaseIndSession):
 			parts = append(parts, "the same session "+strings.TrimPrefix(m, agentCaseIndSession))
 		case strings.HasPrefix(m, agentCaseIndIdentity):

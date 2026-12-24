@@ -588,6 +588,9 @@ func TestW6UsageReconciliationLabelsAndAlerts(t *testing.T) {
 	usage(a.ws, connA, "key_out", m(50))
 	// bypass with a key: usage and an estate lookup in the minute.
 	workload := uuid.New()
+	p3exec(t, db, `INSERT INTO cloud_workload (id, workspace_id, connector_id, runtime_kind, native_id, name, region)
+		VALUES (?, ?, ?, 'lambda_function', ?, 'menu-writer', 'us-east-1')`, workload, a.ws, a.conn,
+		"arn:aws:lambda:us-east-1:111111111111:function:menu-writer-"+workload.String())
 	usage(a.ws, connA, "key_byp", m(40))
 	lookup := func(ws uuid.UUID, provider string, at time.Time, holder *uuid.UUID) {
 		p3exec(t, db, `INSERT INTO agent_dns_lookup (workspace_id, connector_id, source, observed_at, src_ip, query_name, host_kind, provider,
@@ -646,6 +649,12 @@ func TestW6UsageReconciliationLabelsAndAlerts(t *testing.T) {
 	if len(al) != 3 || al[0].Detection != "USAGE-02" || al[0].Severity != "high" || al[0].SubjectLabel != "provider_key" ||
 		al[1].Detection != "USAGE-03" || al[2].Detection != "USAGE-03" {
 		t.Fatalf("alerts %+v", al)
+	}
+	var named int64
+	db.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND title = 'Model provider reached around the gateway: workload menu-writer to openai'`,
+		a.ws).Scan(&named)
+	if named != 1 {
+		t.Fatalf("the bypass alert names its workload: %d", named)
 	}
 	if services.AgentAlertOutcomeClass("USAGE-02") != services.AgentAlertClassSignal ||
 		services.AgentAlertOutcomeClass("USAGE-03") != services.AgentAlertClassSignal {

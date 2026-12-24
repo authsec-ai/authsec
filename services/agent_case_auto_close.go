@@ -198,7 +198,7 @@ func autoCloseAgentCaseTx(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (int, st
 	if why != "" {
 		return c.Number, why, nil
 	}
-	reason := fmt.Sprintf("Every identity in this case was deleted in AWS; the scan on %s confirmed it.",
+	reason := fmt.Sprintf("Every identity in this incident was deleted in AWS; the scan on %s confirmed it.",
 		confirmed.UTC().Format("2 Jan 2006, 15:04 UTC"))
 	_, err = closeAgentCaseTx(tx, ws, c, agentCaseCloseSpec{outcome: AgentCaseOutcomeSubjectDeleted, reason: reason, system: true},
 		caseAutoCloseActor, now)

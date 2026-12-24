@@ -495,6 +495,63 @@ func TestC7StopsFromAlertAndCaseWithExplicitScope(t *testing.T) {
 	}
 }
 
+// AS-414: each scope says which permission the reader lacks, exactly as
+// starting that stop would refuse them.
+func TestC7StopScopesSayWhichPermissionIsMissing(t *testing.T) {
+	w := c7Setup(t, "c7-perm")
+	l, a := w.l, w.a
+	user, _, _ := c7KeyTenant(t, w)
+	alert := c7Alert(t, w, user, "identity", "AKIAC7LEAKED00000001", []string{"AKIAC7LEAKED00000001"})
+	e := &agEnv{t: t, db: l.db, api: p3NewOwnersAPI(t, l.db)}
+	path := "/api/iga/v1/agent-runtime/alerts/" + alert.String()
+	member := w5Membership(t, l.db, a.g.ws, a.g.author)
+	missing := func(tok string) string {
+		t.Helper()
+		code, out := e.call("GET", path+"/stop-scopes", tok, nil)
+		if code != http.StatusOK {
+			t.Fatalf("stop-scopes: %d %v", code, out)
+		}
+		var said []string
+		for _, o := range out["data"].(map[string]any)["options"].([]any) {
+			opt := o.(map[string]any)
+			m, ok := opt["missing_permission"].(string)
+			if !ok {
+				t.Fatalf("a member's option says nothing about permission: %v", opt)
+			}
+			said = append(said, opt["scope"].(string)+"="+m)
+		}
+		return strings.Join(said, " ")
+	}
+	block := func(tok string) int {
+		code, _ := e.call("POST", path+"/stops", tok, map[string]any{"scope": "identity", "reason": "x"})
+		return code
+	}
+
+	reader := e.api.token(a.g.ws, a.g.author, member, "governance:read")
+	if got := missing(reader); got != "key=governance:enforce sessions_before=governance:enforce identity=governance:enforce" {
+		t.Errorf("a reader: %s", got)
+	}
+	enforcer := e.api.token(a.g.ws, a.g.author, member, "governance:read governance:enforce")
+	if got := missing(enforcer); got != "key= sessions_before= identity=governance:emergency" {
+		t.Errorf("an enforcer without emergency: %s", got)
+	}
+	if code := block(enforcer); code != http.StatusForbidden {
+		t.Errorf("blocking the identity without emergency: %d, want 403", code)
+	}
+	e.grant(a.g, a.g.author, "governance:emergency")
+	if got := missing(enforcer); got != "key= sessions_before= identity=" {
+		t.Errorf("an enforcer with emergency: %s", got)
+	}
+	if code := block(enforcer); code == http.StatusForbidden {
+		t.Error("the identity block is still refused after the scopes said nothing is missing")
+	}
+	b := l.tenant("c7-perm-b")
+	other := e.api.token(b.g.ws, b.g.author, w5Membership(t, l.db, b.g.ws, b.g.author), "governance:read governance:enforce")
+	if code, _ := e.call("GET", path+"/stop-scopes", other, nil); code != http.StatusNotFound {
+		t.Errorf("another workspace reading the alert's scopes: %d, want 404", code)
+	}
+}
+
 func TestC7EvidenceOfAnotherWorkspaceNeverProvesAStop(t *testing.T) {
 	w := c7Setup(t, "c7-iso-a")
 	l, a, ctx := w.l, w.a, context.Background()

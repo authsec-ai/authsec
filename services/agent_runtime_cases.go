@@ -325,6 +325,10 @@ type AgentCase struct {
 	// first; absent when there are none or more than AgentCaseCitedMax, so a
 	// partial set is never taken for the whole.
 	CitedCalls []AgentCaseTimelineEntry `json:"cited_calls,omitempty" gorm:"-"`
+	// SecretsRead names, in a list and on GET /cases/:id, the Secrets
+	// Manager secrets the cited calls read, first read first and at most AgentCaseSecretsMax. The
+	// title says only "a secret", because an alert's title leaves AuthSec.
+	SecretsRead []string `json:"secrets_read,omitempty" gorm:"-"`
 }
 
 // AgentCaseAlert is an alert of a case with its membership: how it joined
@@ -1129,6 +1133,9 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 			return err
 		}
+		if err := setAgentCaseSecretsRead(tx, ws, rows); err != nil {
+			return err
+		}
 		if err := setAgentCaseCitedCalls(tx, ws, rows); err != nil {
 			return err
 		}
@@ -1153,8 +1160,16 @@ func (s *AgentCaseService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentCas
 	var out *AgentCaseView
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		v, err := readAgentCaseView(tx, ws, id, false)
+		if err != nil {
+			return err
+		}
+		row := []AgentCase{v.AgentCase}
+		if err := setAgentCaseSecretsRead(tx, ws, row); err != nil {
+			return err
+		}
+		v.SecretsRead = row[0].SecretsRead
 		out = v
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, err

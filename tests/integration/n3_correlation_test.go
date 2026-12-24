@@ -130,7 +130,7 @@ func TestN3MediumSuggestionForReassumedRoleAndCIStaysWeak(t *testing.T) {
 		t.Fatalf("confidence with an accepted suggestion: %q", v.Confidence)
 	}
 	for _, x := range v.Alerts {
-		if x.ID == a2 && (!strings.Contains(x.Why, "operator accepted") || !strings.Contains(x.Why, g.author.String()) ||
+		if x.ID == a2 && (!strings.Contains(x.Why, "a person accepted") || !strings.Contains(x.Why, g.author.String()) ||
 			!strings.Contains(x.Why, "different credential")) {
 			t.Fatalf("why of the accepted alert: %q", x.Why)
 		}
@@ -149,7 +149,7 @@ func TestN3MediumSuggestionForReassumedRoleAndCIStaysWeak(t *testing.T) {
 		t.Fatalf("confidence after a manual move: %q", v.Confidence)
 	}
 	for _, x := range v.Alerts {
-		if x.ID == ci && (x.JoinStrength != "manual" || !strings.Contains(x.Why, "An operator put this alert") ||
+		if x.ID == ci && (x.JoinStrength != "manual" || !strings.Contains(x.Why, "A person added this alert") ||
 			!strings.Contains(x.Why, "the same identity") || !strings.Contains(x.Why, g.author.String())) {
 			t.Fatalf("why of the moved alert: %+v %q", x.Matched, x.Why)
 		}

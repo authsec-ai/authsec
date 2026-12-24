@@ -4,6 +4,20 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — AS-414..417: what an incident says before anyone contains it
+
+Branch `fix/containment-permission-truth` from `authsec-staging`. No migration.
+
+- `GET /agent-runtime/{cases,alerts}/:id/stop-scopes`: each option carries `missing_permission` for the caller (AS-414). It is what the stop itself would refuse; it grants nothing.
+- `GET /cases` and `GET /cases/:id`: `secrets_read` names the secrets the cited calls read (AS-415). Alert titles, exports and notifications still never name one.
+- Titles: a Bedrock model or inference profile keeps its whole id, and a workload that went around the model gateway is named (AS-416). Stored titles stay as they were.
+- `summary.likely_harmless`: AuthSec's principal opening its own recorded roles, and CloudFormation using a role AuthSec's own stack created (AS-417). Both need every cited call's record to say so. No alert is suppressed.
+- Sentences the console shows say "incident", as the console does. Routes, fields, codes and event names are unchanged.
+- Tests: `TestC7StopScopesSayWhichPermissionIsMissing`, `TestC5CaseCorrelationTimelineExportThroughTheStream` and `TestW6UsageReconciliationLabelsAndAlerts` extended (integration); `TestCaseSaysWhenAuthSecOpenedItsOwnRole`, `TestCaseSaysWhenAuthSecsStackMadeTheCalls`, `TestShortNameKeepsAModelsVersion` (unit).
+- The console reads all of this when present and keeps working without it, so either can be released first.
+
+---
+
 ## 2026-12-24 — AS-405..409: honest stop proof for data-plane agents, data-event refusals, held stops on close
 
 Branch `fix/stop-proof-dataplane` from `review/tracking-round4` `52b9ac9f` (Agent X). No migration.

@@ -451,7 +451,7 @@ func TestC5CaseFromCallStaysOneCase(t *testing.T) {
 			why = digs(x, "why")
 		}
 	}
-	if code != http.StatusOK || !strings.Contains(why, "it cites the call this case was opened on") {
+	if code != http.StatusOK || !strings.Contains(why, "it cites the call this incident was opened on") {
 		t.Fatalf("why it joined: %d %q", code, why)
 	}
 }
