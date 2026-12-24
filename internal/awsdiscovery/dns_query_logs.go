@@ -60,6 +60,14 @@ type LogsInsightsAPI interface {
 	StopQuery(ctx context.Context, in *cloudwatchlogs.StopQueryInput, opts ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.StopQueryOutput, error)
 }
 
+// LogGroupDescriberAPI reads a log group's creation time and retention
+// (logs:DescribeLogGroups; the discovery role has it through SecurityAudit's
+// logs:Describe*). Optional: a Logs client without it (a test fake) reads
+// the window as before, unclamped (AS-395).
+type LogGroupDescriberAPI interface {
+	DescribeLogGroups(ctx context.Context, in *cloudwatchlogs.DescribeLogGroupsInput, opts ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.DescribeLogGroupsOutput, error)
+}
+
 // NetworkInterfaceAPI resolves a private address to the interface holding it.
 type NetworkInterfaceAPI interface {
 	DescribeNetworkInterfaces(ctx context.Context, in *ec2.DescribeNetworkInterfacesInput, opts ...func(*ec2.Options)) (*ec2.DescribeNetworkInterfacesOutput, error)
@@ -566,7 +574,14 @@ type DNSQueryRead struct {
 	// Truncated: the row limit was reached, so groups may be missing.
 	Truncated bool
 	// Settled: the query completed; a failed read claims nothing.
-	Settled                                      bool
+	Settled bool
+	// NotYetLogged: the window ends before the log group existed (or before
+	// anything it still keeps), so there was nothing to query: no query ran,
+	// the read is not settled and its mark does not move; the next scan reads
+	// from the group's creation (AS-395). Never a refusal.
+	NotYetLogged bool
+	// LogGroupCreated is the group's creation time when it was read.
+	LogGroupCreated                              time.Time
 	RecordsScanned, RecordsMatched, BytesScanned float64
 }
 
@@ -578,7 +593,121 @@ var (
 	// ErrDNSQueryIncomplete: Logs Insights did not finish the query (failed,
 	// cancelled, timed out, or still running at our deadline).
 	ErrDNSQueryIncomplete = errors.New("the Logs Insights query did not complete")
+	// ErrDNSWindowNotLogged: Logs Insights refused the query's time range
+	// (MalformedQueryException: before the log group's creation time or
+	// beyond its retention). A window problem, never a refusal (AS-395).
+	ErrDNSWindowNotLogged = errors.New("the query window is outside what the log group holds (before its creation or beyond its retention)")
 )
+
+// dnsRetentionMargin keeps a clamped query clear of the retention edge: the
+// window is computed before the query runs and AWS measures retention from
+// its own clock.
+const dnsRetentionMargin = time.Hour
+
+// dnsDescribePages bounds the DescribeLogGroups prefix listing that finds
+// one log group by name.
+const dnsDescribePages = 5
+
+// logGroupBounds is what DescribeLogGroups says about one log group.
+type logGroupBounds struct {
+	Created       time.Time
+	RetentionDays int32
+}
+
+// logGroupNameOf is the name in a log-group ARN (with or without ":*"), or
+// the identifier itself when it is not an ARN.
+func logGroupNameOf(id string) string {
+	id = strings.TrimSuffix(id, ":*")
+	if i := strings.Index(id, ":log-group:"); i >= 0 && strings.HasPrefix(id, "arn:") {
+		return id[i+len(":log-group:"):]
+	}
+	return id
+}
+
+// describeLogGroup reads the group's creation time and retention. ok is
+// false when the client cannot describe, the call fails, or the group is not
+// listed: the caller then reads the window unclamped, as before.
+func (r *DNSQueryLogReader) describeLogGroup(ctx context.Context, logGroup string) (logGroupBounds, bool) {
+	d, ok := r.logs.(LogGroupDescriberAPI)
+	if !ok {
+		return logGroupBounds{}, false
+	}
+	name := logGroupNameOf(logGroup)
+	if name == "" {
+		return logGroupBounds{}, false
+	}
+	var next *string
+	for page := 0; page < dnsDescribePages; page++ {
+		out, err := d.DescribeLogGroups(ctx, &cloudwatchlogs.DescribeLogGroupsInput{
+			LogGroupNamePrefix: aws.String(name), NextToken: next})
+		if err != nil || out == nil {
+			return logGroupBounds{}, false
+		}
+		for _, g := range out.LogGroups {
+			if aws.ToString(g.LogGroupName) != name {
+				continue
+			}
+			b := logGroupBounds{RetentionDays: aws.ToInt32(g.RetentionInDays)}
+			if ms := aws.ToInt64(g.CreationTime); ms > 0 {
+				b.Created = time.UnixMilli(ms).UTC()
+			}
+			return b, true
+		}
+		if aws.ToString(out.NextToken) == "" {
+			break
+		}
+		next = out.NextToken
+	}
+	return logGroupBounds{}, false
+}
+
+// clampDNSWindow fits a window to what the log group holds: nothing before
+// its creation, nothing older than its retention (seen from now). It returns
+// the window to read, the event-time start of the query, and whether there
+// is anything to read at all. Moving From up past a previous mark leaves a
+// gap ([Since, From) unread: Lapsed); moving it up on a first read claims
+// nothing that was there.
+func clampDNSWindow(w DNSWindow, b logGroupBounds, now time.Time) (DNSWindow, time.Time, bool) {
+	start := w.From.Add(-DNSLateArrival)
+	floor := b.Created
+	if b.RetentionDays > 0 {
+		kept := now.Add(-time.Duration(b.RetentionDays)*24*time.Hour + dnsRetentionMargin)
+		if kept.After(floor) {
+			floor = kept
+		}
+	}
+	if floor.IsZero() {
+		return w, start, true
+	}
+	if start.Before(floor) {
+		start = floor
+	}
+	if w.From.Before(floor) {
+		w.From = floor.Truncate(time.Second)
+		if !w.Since.IsZero() && w.Since.Before(w.From) {
+			w.Lapsed = true
+		}
+	}
+	if !w.From.Before(w.To) || start.Unix() > w.To.Unix()-1 {
+		return w, start, false
+	}
+	return w, start, true
+}
+
+// isDNSWindowError reports Logs Insights refusing a query's time range:
+// MalformedQueryException naming the log group's creation time or retention.
+func isDNSWindowError(err error) (string, bool) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "MalformedQueryException" {
+		return "", false
+	}
+	msg := apiErr.ErrorMessage()
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "creation time") || strings.Contains(lower, "retention") {
+		return msg, true
+	}
+	return "", false
+}
 
 // ReadModelEndpointLookups runs ModelEndpointQuery over one log group for one
 // window and returns the aggregates. A query still running at the deadline is
@@ -592,16 +721,33 @@ func (r *DNSQueryLogReader) ReadModelEndpointLookups(ctx context.Context, logGro
 		read.Settled = true
 		return read, nil
 	}
+	// Event time: from DNSLateArrival before the window (late lines) to its
+	// end; the query keeps only lines that ARRIVED in [From, To). Clamped to
+	// the group's creation and retention: Logs Insights refuses a range that
+	// starts before the group existed (AS-395).
+	eventStart := w.From.Add(-DNSLateArrival)
+	if b, ok := r.describeLogGroup(ctx, logGroup); ok {
+		read.LogGroupCreated = b.Created
+		var readable bool
+		w, eventStart, readable = clampDNSWindow(w, b, w.To.Add(DNSIngestDelay))
+		read.Window = w
+		if !readable {
+			read.NotYetLogged = true
+			return read, nil
+		}
+	}
 	start, err := r.logs.StartQuery(ctx, &cloudwatchlogs.StartQueryInput{
 		LogGroupIdentifiers: []string{logGroup},
-		// Event time: from DNSLateArrival before the window (late lines) to
-		// its end; the query keeps only lines that ARRIVED in [From, To).
-		StartTime:   aws.Int64(w.From.Add(-DNSLateArrival).Unix()),
-		EndTime:     aws.Int64(w.To.Unix() - 1),
-		QueryString: aws.String(LookupQueryFor(w, r.egress)),
-		Limit:       aws.Int32(DNSResultLimit),
+		StartTime:           aws.Int64(eventStart.Unix()),
+		EndTime:             aws.Int64(w.To.Unix() - 1),
+		QueryString:         aws.String(LookupQueryFor(w, r.egress)),
+		Limit:               aws.Int32(DNSResultLimit),
 	})
 	if err != nil {
+		if msg, ok := isDNSWindowError(err); ok {
+			return read, &namedCallError{call: "logs:StartQuery", raw: err,
+				classified: fmt.Errorf("%w: %s", ErrDNSWindowNotLogged, msg)}
+		}
 		return read, logsErr("logs:StartQuery", err)
 	}
 	id := aws.ToString(start.QueryId)

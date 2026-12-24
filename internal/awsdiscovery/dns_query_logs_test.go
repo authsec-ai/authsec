@@ -322,6 +322,106 @@ func TestDNSReadTruncatedAndIncomplete(t *testing.T) {
 	}
 }
 
+// describingInsights is fakeInsights that also answers DescribeLogGroups.
+type describingInsights struct {
+	fakeInsights
+	groups    []cwltypes.LogGroup
+	describes int
+	prefix    string
+}
+
+func (f *describingInsights) DescribeLogGroups(_ context.Context, in *cloudwatchlogs.DescribeLogGroupsInput, _ ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.DescribeLogGroupsOutput, error) {
+	f.describes++
+	f.prefix = aws.ToString(in.LogGroupNamePrefix)
+	return &cloudwatchlogs.DescribeLogGroupsOutput{LogGroups: f.groups}, nil
+}
+
+// AS-395: a new query-log group is read from its creation, never before
+// it; a window that ends before it existed is not_yet_logged (no query, no
+// refusal); retention clamps the same way; and Logs Insights refusing the
+// time range is a window problem, not "access denied".
+func TestDNSReadClampsToLogGroupCreationAndRetention(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	arn := "arn:aws:logs:us-east-1:111122223333:log-group:/dns/new-vpc"
+	group := func(created time.Time, retention int32) cwltypes.LogGroup {
+		g := cwltypes.LogGroup{LogGroupName: aws.String("/dns/new-vpc"), CreationTime: aws.Int64(created.UnixMilli())}
+		if retention > 0 {
+			g.RetentionInDays = aws.Int32(retention)
+		}
+		return g
+	}
+	// A group whose name merely starts with ours is not it.
+	other := cwltypes.LogGroup{LogGroupName: aws.String("/dns/new-vpc-2"), CreationTime: aws.Int64(now.Add(-90 * 24 * time.Hour).UnixMilli())}
+	first := DNSWindowFor(time.Time{}, now)
+
+	// Created five minutes ago: the window ends (now - DNSIngestDelay)
+	// before the group existed.
+	fresh := &describingInsights{groups: []cwltypes.LogGroup{other, group(now.Add(-5*time.Minute), 0)}}
+	read, err := NewDNSQueryLogReader(nil, fresh).WithSleep(noSleep).ReadModelEndpointLookups(context.Background(), arn, first)
+	if err != nil || !read.NotYetLogged || read.Settled || fresh.start != nil {
+		t.Fatalf("a window before the group existed must be not_yet_logged with no query: %+v err %v start %+v", read, err, fresh.start)
+	}
+	if fresh.prefix != "/dns/new-vpc" || !read.LogGroupCreated.Equal(now.Add(-5*time.Minute).Truncate(time.Millisecond)) {
+		t.Errorf("described %q created %s", fresh.prefix, read.LogGroupCreated)
+	}
+
+	// Created three hours ago: the first read starts at its creation, event
+	// time and ingestion window alike.
+	created := now.Add(-3 * time.Hour)
+	young := &describingInsights{groups: []cwltypes.LogGroup{group(created, 0)}}
+	read, err = NewDNSQueryLogReader(nil, young).WithSleep(noSleep).ReadModelEndpointLookups(context.Background(), arn, first)
+	if err != nil || !read.Settled || read.NotYetLogged {
+		t.Fatalf("young group: %+v err %v", read, err)
+	}
+	if aws.ToInt64(young.start.StartTime) != created.Unix() || aws.ToInt64(young.start.EndTime) != first.To.Unix()-1 ||
+		!read.Window.From.Equal(created) || read.Window.Lapsed {
+		t.Errorf("young group query %d..%d window %+v", aws.ToInt64(young.start.StartTime), aws.ToInt64(young.start.EndTime), read.Window)
+	}
+	if aws.ToString(young.start.QueryString) != ModelEndpointQueryFor(read.Window) {
+		t.Errorf("the ingestion filter must use the clamped window")
+	}
+
+	// An old group with one day of retention: nothing older than a day
+	// (plus the margin) is asked for.
+	kept := &describingInsights{groups: []cwltypes.LogGroup{group(now.Add(-60*24*time.Hour), 1)}}
+	read, err = NewDNSQueryLogReader(nil, kept).WithSleep(noSleep).ReadModelEndpointLookups(context.Background(), arn, first)
+	floor := now.Add(-24*time.Hour + dnsRetentionMargin)
+	if err != nil || !read.Settled || aws.ToInt64(kept.start.StartTime) != floor.Unix() || !read.Window.From.Equal(floor) || read.Window.Lapsed {
+		t.Errorf("retention clamp: %+v start %d err %v", read.Window, aws.ToInt64(kept.start.StartTime), err)
+	}
+	// After a previous read, a clamp past the mark is a gap (Lapsed).
+	since := now.Add(-DNSIngestDelay - 30*time.Hour)
+	next := DNSWindowFor(since, now)
+	kept.start = nil
+	read, _ = NewDNSQueryLogReader(nil, kept).WithSleep(noSleep).ReadModelEndpointLookups(context.Background(), arn, next)
+	if !read.Window.Lapsed || !read.Window.Since.Equal(since) {
+		t.Errorf("a clamp past the previous mark must read as lapsed: %+v", read.Window)
+	}
+
+	// An existing old group with no retention: the window is unchanged.
+	old := &describingInsights{groups: []cwltypes.LogGroup{group(now.Add(-60*24*time.Hour), 0)}}
+	read, _ = NewDNSQueryLogReader(nil, old).WithSleep(noSleep).ReadModelEndpointLookups(context.Background(), arn, first)
+	if aws.ToInt64(old.start.StartTime) != first.From.Add(-DNSLateArrival).Unix() || !read.Window.From.Equal(first.From) {
+		t.Errorf("an old group's window must not move: %+v", read.Window)
+	}
+
+	// No DescribeLogGroups (or it failed): AWS's refusal of the range is a
+	// window problem, named on its call, never a denial.
+	malformed := &fakeInsights{err: &smithy.GenericAPIError{Code: "MalformedQueryException",
+		Message: "Query's end date and time is either before the log groups creation time or exceeds the log groups log retention settings"}}
+	_, err = NewDNSQueryLogReader(nil, malformed).ReadModelEndpointLookups(context.Background(), arn, first)
+	if !errors.Is(err, ErrDNSWindowNotLogged) || errors.Is(err, ErrCallDenied) || CallName(err) != "logs:StartQuery" ||
+		AWSErrorCode(err) != "MalformedQueryException" {
+		t.Fatalf("time-range refusal: %v (call %q code %q)", err, CallName(err), AWSErrorCode(err))
+	}
+	// Any other malformed query stays what it was.
+	syntax := &fakeInsights{err: &smithy.GenericAPIError{Code: "MalformedQueryException", Message: "unexpected symbol"}}
+	_, err = NewDNSQueryLogReader(nil, syntax).ReadModelEndpointLookups(context.Background(), arn, first)
+	if errors.Is(err, ErrDNSWindowNotLogged) {
+		t.Fatalf("a syntax error is not a window problem: %v", err)
+	}
+}
+
 /* --------------------------------- attribution ------------------------------ */
 
 type fakeENI struct {
