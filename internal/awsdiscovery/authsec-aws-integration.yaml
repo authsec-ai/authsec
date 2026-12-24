@@ -48,12 +48,12 @@ Description: >-
 # forwards EventBridge assuming its own invoke role). Enforcement and
 # Remediation stay at 2026-12-18.
 #
-# VERSION 2026-12-24 (AS-396): the optional DnsQueryLogGroupArns parameter
+# VERSION 2026-12-24 (AS-411): the optional DnsQueryLogGroupArns parameter
 # is handed to Discovery, so a stack connected this way can name the
 # CloudWatch Logs log groups its Route 53 Resolver query logging writes to
 # (DNS-based detection). Empty, as before: no log group can be queried.
 # Monitoring moves to 2026-12-24 (the event stream forwards DynamoDB's
-# events, data events included, AS-397). Discovery stays at 2026-12-21,
+# events, data events included, AS-412). Discovery stays at 2026-12-21,
 # Enforcement and Remediation at 2026-12-18.
 
 Metadata:
@@ -228,7 +228,7 @@ Parameters:
       Chosen in AuthSec: how many days of earlier activity AuthSec reads.
       Informational here; AuthSec applies its own record of your choice.
 
-  # Handed to Discovery as is (template 2026-12-24, AS-396): IAM grants Logs
+  # Handed to Discovery as is (template 2026-12-24, AS-411): IAM grants Logs
   # Insights StartQuery on these log groups only.
   DnsQueryLogGroupArns:
     Type: CommaDelimitedList

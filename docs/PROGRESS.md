@@ -15,6 +15,17 @@ Branch `fix/stop-proof-dataplane` from `review/tracking-round4` `52b9ac9f` (Agen
 - Case close: `POST /cases/:id/close` answers `held_stops` and the export bundle carries `held_stops` (each with its `release` step, `release_hold` or `release_stop`); closing still releases nothing (L4-3).
 - Tests: `TestScopedProofDataEventRefusal`, `TestJudgeScopeObservability`, `TestAS405StopSummaryKeepsEffectAndProofApart`, `TestAS407HeldStopsNameTheReleaseStep` (unit), `TestC7DataEventRefusalNamingThePolicyProvesTheStop`, `TestC7ScopeWithoutObservableActivityCannotVerify` (integration), `TestL4CaseCloseBlocksOnPendingApprovalsAndFixes` extended (held stop in the close answer and the export).
 - Not done: model, chain and source_identity levels are not judged (AS-408); S3 data-event refusals may not name the policy (AS-409, unverified).
+## 2026-12-24 — AS-395: a call's explanation claims only what was read
+
+Branch `fix/call-panel-truth` from `authsec-staging`. No migration.
+
+- `coverage` of `GET /agent-runtime/tracking/{replay,events/:event_ref/explain}` and of the case timeline's `tracking` block: a region with an unfinished CloudTrail read (`not_polled`, `read_failed`, `not_read_yet`, `window_start_not_read`, `partial_read`) is `gap` even when events arrived from it. It read `receiving`, so the explanation said "Every monitored region was read for the whole window" beside a recorded gap. A silent or never-seen stream alone is noted in `gaps` and is not a `gap` when CloudTrail was read to the end (`trackingRegionState`).
+- `GET /cases/:id/suggestions` and the case's `suggestions`: `reason` is built from the stored indicators on every read, so suggestions stored earlier read in today's words. It no longer says "this case": one suggestion is read on both incidents.
+- When only AuthSec's guess exists for a target's sensitivity, the explanation says so ("Going by its service, AuthSec guesses low"); `valid_at_event` stays `unknown`.
+- Tests: `TestTrackingRegionState`, `TestTrackingSensitivityGuess`, `TestAgentCaseSuggestionReason`, `TestN3*` (stored text).
+- Release before the console that shows a gap from `state` alone.
+
+---
 
 ## 2026-12-24 — AS-373: a case's timeline shows every call its alerts cite
 
@@ -2201,14 +2212,14 @@ Branch `fix/poll-complete-read` from `review/tracking-round4` 52b9ac9f. AS-400..
 ### Next
 - Deploy, then watch "What the last scan read" on the two lab accounts: `catching up` while the 90-day history drains (it lapses past 90 days where the budget cannot keep up), then reached.
 - AS-402..404 (residuals).
-## 2026-12-24: DNS read, DNS parameter, DynamoDB stream, unresolved refs (Agent V, local, AS-395..398)
+## 2026-12-24: DNS read, DNS parameter, DynamoDB stream, unresolved refs (Agent V, local, AS-410..413)
 
 Found in the end-to-end lab test (uberx-lab-2): a VPC Lambda's lookups of `api.openai.com` were in the Route 53 query log, but AuthSec's first read failed.
 
-- AS-395: DNS query-log reads start at the log group's creation time; `not_yet_logged` instead of "access denied" for a new group.
-- AS-396: integration template 2026-12-24 passes `DnsQueryLogGroupArns` to Discovery; onboarding request `dns_query_log_group_arns`; Complete setup can set it.
-- AS-397: event stream 2026-12-24 forwards DynamoDB events, data events included; parser accepts them.
-- AS-398: the export-reference lookup finds roles AuthSec never inventoried, through the sink's own key function.
+- AS-410: DNS query-log reads start at the log group's creation time; `not_yet_logged` instead of "access denied" for a new group.
+- AS-411: integration template 2026-12-24 passes `DnsQueryLogGroupArns` to Discovery; onboarding request `dns_query_log_group_arns`; Complete setup can set it.
+- AS-412: event stream 2026-12-24 forwards DynamoDB events, data events included; parser accepts them.
+- AS-413: the export-reference lookup finds roles AuthSec never inventoried, through the sink's own key function.
 
 ### Template publication list (NOT published; Aditya's rule: new versions only, list first)
 Publish in this order, parent last, to `<AUTHSEC_AWS_TEMPLATE_BASE_URL>`:

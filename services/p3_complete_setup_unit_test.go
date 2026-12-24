@@ -149,7 +149,7 @@ func healthyShape() planInput {
 	return p
 }
 
-// AS-396: DNS query log groups named in Complete setup set the integration
+// AS-411: DNS query log groups named in Complete setup set the integration
 // stack's DnsQueryLogGroupArns: on the parent update the plan already holds,
 // else as an update of the parent alone, every other parameter kept.
 func TestCompleteSetupSetsDNSQueryLogGroupsOnTheIntegrationStack(t *testing.T) {

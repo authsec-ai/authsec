@@ -84,6 +84,10 @@ func TestN3MediumSuggestionForReassumedRoleAndCIStaysWeak(t *testing.T) {
 	if case1 == uuid.Nil || case2 == uuid.Nil || caseCI == uuid.Nil || case2 == case1 || caseCI == case1 || caseCI == case2 {
 		t.Fatalf("medium and weak never join: cases %s %s %s", case1, case2, caseCI)
 	}
+	// A suggestion stored in an earlier release's words reads in today's.
+	if err := db.Exec(`UPDATE agent_case_suggestion SET reason = 'Accept to add the alert to this case, or reject.' WHERE workspace_id = ?`, g.ws).Error; err != nil {
+		t.Fatal(err)
+	}
 	svc := services.NewAgentCaseService(db)
 	sgs, err := svc.Suggestions(ctx, g.ws, case1, "")
 	if err != nil {
@@ -98,7 +102,7 @@ func TestN3MediumSuggestionForReassumedRoleAndCIStaysWeak(t *testing.T) {
 			sid = s.ID
 			ind := strings.Join(s.Indicators, ",")
 			if s.Strength != "medium" || !strings.Contains(ind, "ip:203.0.113.66") || !strings.Contains(ind, "other_credential") ||
-				!strings.Contains(s.Reason, "different credential") {
+				!strings.Contains(s.Reason, "a different session or key") || strings.Contains(s.Reason, "this case") {
 				t.Fatalf("the re-assumed role's suggestion: %+v", s)
 			}
 		}

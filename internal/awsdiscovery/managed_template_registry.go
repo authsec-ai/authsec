@@ -48,7 +48,7 @@ import (
                                                            -> that role unverifiable
      2026-12-17, 2026-12-18, 2026-12-21: every role equals today's
      2026-12-24  this build's (AgentEventStreamTemplateVersion; only the
-                 rule's pattern changed, AS-397)                           */
+                 rule's pattern changed, AS-412)                           */
 
 // Template registry states.
 const (

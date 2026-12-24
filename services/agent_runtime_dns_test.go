@@ -272,7 +272,7 @@ func TestDNSCoverage(t *testing.T) {
 	}
 }
 
-// AS-395: a log group that is not logging yet is named, never "access
+// AS-410: a log group that is not logging yet is named, never "access
 // denied"; a time range Logs Insights refused is partial, never denied.
 func TestDNSCoverageNotYetLoggedAndWindowErrors(t *testing.T) {
 	g := func(n string) dnsLogGroup { return dnsLogGroup{ARN: n} }

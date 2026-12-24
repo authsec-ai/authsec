@@ -249,7 +249,7 @@ func (r *awsOnbRequest) caps() AWSReqCapabilities {
 }
 
 // awsReqStoredCaps is the capabilities column: the capabilities and,
-// beside them, the discovery stack's DNS query log groups (AS-396; no
+// beside them, the discovery stack's DNS query log groups (AS-411; no
 // column of their own).
 type awsReqStoredCaps struct {
 	AWSReqCapabilities
@@ -585,7 +585,7 @@ type AWSReqCreateInput struct {
 	HistoryDays      *int               `json:"history_days"`
 	DisplayName      string             `json:"display_name"`
 	Capabilities     AWSReqCapabilities `json:"capabilities"`
-	// DNSQueryLogGroupArns (optional, AS-396): the CloudWatch Logs log
+	// DNSQueryLogGroupArns (optional, AS-411): the CloudWatch Logs log
 	// groups Route 53 Resolver query logging writes to, handed to the
 	// discovery stack's DnsQueryLogGroupArns (ValidateDNSQueryLogGroupARNs:
 	// log-group ARNs, one account).
@@ -1161,7 +1161,7 @@ type AWSReqView struct {
 	Next             AWSReqNext                 `json:"next"`
 	Version          int                        `json:"version"`
 	// DNSQueryLogGroupArns: the log groups handed to the discovery stack's
-	// DnsQueryLogGroupArns (AS-396); [] for none.
+	// DnsQueryLogGroupArns (AS-411); [] for none.
 	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns"`
 }
 

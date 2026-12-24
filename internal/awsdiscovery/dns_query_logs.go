@@ -63,7 +63,7 @@ type LogsInsightsAPI interface {
 // LogGroupDescriberAPI reads a log group's creation time and retention
 // (logs:DescribeLogGroups; the discovery role has it through SecurityAudit's
 // logs:Describe*). Optional: a Logs client without it (a test fake) reads
-// the window as before, unclamped (AS-395).
+// the window as before, unclamped (AS-410).
 type LogGroupDescriberAPI interface {
 	DescribeLogGroups(ctx context.Context, in *cloudwatchlogs.DescribeLogGroupsInput, opts ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.DescribeLogGroupsOutput, error)
 }
@@ -578,7 +578,7 @@ type DNSQueryRead struct {
 	// NotYetLogged: the window ends before the log group existed (or before
 	// anything it still keeps), so there was nothing to query: no query ran,
 	// the read is not settled and its mark does not move; the next scan reads
-	// from the group's creation (AS-395). Never a refusal.
+	// from the group's creation (AS-410). Never a refusal.
 	NotYetLogged bool
 	// LogGroupCreated is the group's creation time when it was read.
 	LogGroupCreated                              time.Time
@@ -595,7 +595,7 @@ var (
 	ErrDNSQueryIncomplete = errors.New("the Logs Insights query did not complete")
 	// ErrDNSWindowNotLogged: Logs Insights refused the query's time range
 	// (MalformedQueryException: before the log group's creation time or
-	// beyond its retention). A window problem, never a refusal (AS-395).
+	// beyond its retention). A window problem, never a refusal (AS-410).
 	ErrDNSWindowNotLogged = errors.New("the query window is outside what the log group holds (before its creation or beyond its retention)")
 )
 
@@ -724,7 +724,7 @@ func (r *DNSQueryLogReader) ReadModelEndpointLookups(ctx context.Context, logGro
 	// Event time: from DNSLateArrival before the window (late lines) to its
 	// end; the query keeps only lines that ARRIVED in [From, To). Clamped to
 	// the group's creation and retention: Logs Insights refuses a range that
-	// starts before the group existed (AS-395).
+	// starts before the group existed (AS-410).
 	eventStart := w.From.Add(-DNSLateArrival)
 	if b, ok := r.describeLogGroup(ctx, logGroup); ok {
 		read.LogGroupCreated = b.Created

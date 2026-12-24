@@ -76,7 +76,7 @@ const (
 	IntegrationParamEnableRemediation        = "EnableRemediation"
 	IntegrationParamHistoryDays              = "HistoryDays"
 	// IntegrationParamDnsQueryLogGroupArns is handed to Discovery (2026-12-24,
-	// AS-396): comma separated, validated by ValidateDNSQueryLogGroupARNs.
+	// AS-411): comma separated, validated by ValidateDNSQueryLogGroupARNs.
 	IntegrationParamDnsQueryLogGroupArns = "DnsQueryLogGroupArns"
 )
 
@@ -91,7 +91,7 @@ const MaxDNSQueryLogGroupARNs = 20
 var dnsLogGroupARN = regexp.MustCompile(`^arn:aws[a-z-]*:logs:[a-z]{2}(-[a-z]+)+-[0-9]+:([0-9]{12}):log-group:[A-Za-z0-9_\-/.#]{1,512}(:\*)?$`)
 
 // ValidateDNSQueryLogGroupARNs checks the log groups a customer names for
-// DNS query logs (AS-396): each a CloudWatch Logs log-group ARN, all in ONE
+// DNS query logs (AS-411): each a CloudWatch Logs log-group ARN, all in ONE
 // account, that account when account is not "" (the connector's), at most
 // MaxDNSQueryLogGroupARNs. It returns them trimmed, without blanks and
 // duplicates, in the order given. An ARN in another account would grant the

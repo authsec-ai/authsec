@@ -20,7 +20,7 @@ import (
 type completeSetupBody struct {
 	Consent      services.CompleteSetupConsent `json:"consent"`
 	LaunchRegion string                        `json:"launch_region"`
-	// DNSQueryLogGroupArns (AS-396): set DnsQueryLogGroupArns on the
+	// DNSQueryLogGroupArns (AS-411): set DnsQueryLogGroupArns on the
 	// integration stack (log-group ARNs in the connector's account).
 	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns"`
 }

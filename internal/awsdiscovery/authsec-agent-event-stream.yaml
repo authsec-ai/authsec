@@ -95,7 +95,7 @@ Description: >-
 # as before. With ForwardAllManagementEvents 'false' those assumptions were
 # never forwarded (the STS branches admit only calls without invokedBy).
 #
-# DYNAMODB (2026-12-24, AS-397): every dynamodb.amazonaws.com event
+# DYNAMODB (2026-12-24, AS-412): every dynamodb.amazonaws.com event
 # CloudTrail delivers is forwarded, management and data events alike (with
 # the same EventBridge delivery exclusion as every branch). CloudTrail logs
 # DynamoDB data events (GetItem, PutItem, Query, Scan...) only for a trail
@@ -682,7 +682,7 @@ Resources:
             # Everything from the model endpoints and the low-volume sources
             # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities),
             # except EventBridge's own reads of the connection's secret.
-            # DynamoDB (template 2026-12-24, AS-397): every event CloudTrail
+            # DynamoDB (template 2026-12-24, AS-412): every event CloudTrail
             # delivers, data events (GetItem, PutItem, Query...) included
             # when your trail logs them, so a stop on a DynamoDB call can be
             # proven by its refusal. AuthSecEventRuleAll admits Management

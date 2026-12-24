@@ -44,7 +44,7 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // every other events.amazonaws.com call is forwarded as before. The StackSet
 // launcher is unchanged but for its version (it deploys the member by
 // version).
-// 2026-12-24 (AS-397): the region stack's rule also forwards every
+// 2026-12-24 (AS-412): the region stack's rule also forwards every
 // dynamodb.amazonaws.com event CloudTrail delivers, data events included
 // (GetItem, PutItem, Query... when the trail logs them), in the low-volume
 // pair with the same invokedBy exclusion. The StackSet launcher is unchanged

@@ -538,7 +538,7 @@ func awsEventExportRowOf(wsRef string, r awsEventExportDecision, name [2]string,
 const trackingUnresolvedRowLimit = 2000
 
 // trackingUnresolvedIdentities are the unresolved identities (the alert
-// sink's derived ids, unresolvedSubject) whose decisions an ARN names (AS-398).
+// sink's derived ids, unresolvedSubject) whose decisions an ARN names (AS-413).
 //
 // The sink keys an unresolved principal with unresolvedPrincipalKey over the
 // event: "arn:" + the session issuer (the IAM role ARN, path included, as

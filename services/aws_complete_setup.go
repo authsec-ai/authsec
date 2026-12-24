@@ -60,7 +60,7 @@ const (
 	CSLaunchEventStream = "launch_event_stream"
 	CSSetUpEnforcement  = "set_up_enforcement"
 	CSSetUpRemediation  = "set_up_remediation"
-	// CSSetDNSQueryLogGroups sets the integration stack's DnsQueryLogGroupArns (AS-396).
+	// CSSetDNSQueryLogGroups sets the integration stack's DnsQueryLogGroupArns (AS-411).
 	CSSetDNSQueryLogGroups = "set_dns_query_log_groups"
 )
 
@@ -85,7 +85,7 @@ const (
 	CSCodeTrailNotNeeded    = "trail_not_needed"
 	CSCodeDetectorNotNeeded = "detector_not_needed"
 	// CSCodeDNSNeedsIntegration: DNS query log groups were given for a
-	// connection without the integration stack (AS-396).
+	// connection without the integration stack (AS-411).
 	CSCodeDNSNeedsIntegration = "dns_query_log_groups_need_integration_stack"
 	// CSCodeInvalidParameter: a body value failed validation.
 	CSCodeInvalidParameter = "invalid_parameter"
@@ -109,7 +109,7 @@ type CompleteSetupInput struct {
 	Refresh      bool
 	LaunchRegion string
 	Consent      CompleteSetupConsent
-	// DNSQueryLogGroups (optional, AS-396): set DnsQueryLogGroupArns on the
+	// DNSQueryLogGroups (optional, AS-411): set DnsQueryLogGroupArns on the
 	// integration stack (ValidateDNSQueryLogGroupARNs, the connector's account).
 	DNSQueryLogGroups []string
 }
@@ -702,7 +702,7 @@ func planCompleteSetup(p planInput) CompleteSetupPlan {
 		}
 	}
 
-	// 3b. DNS query log groups the person named (AS-396).
+	// 3b. DNS query log groups the person named (AS-411).
 	withDNSQueryLogGroups(&plan, p)
 
 	// 4. Enforcement and remediation: the existing flows.
@@ -834,7 +834,7 @@ func integrationRootNameRegion(root, fallback string) (name, region string) {
 }
 
 // dnsQueryLogGroupsParam is the parent stack update parameter that sets
-// DnsQueryLogGroupArns (AS-396).
+// DnsQueryLogGroupArns (AS-411).
 func dnsQueryLogGroupsParam(groups []string) CSStackParam {
 	return CSStackParam{Name: awsdiscovery.IntegrationParamDnsQueryLogGroupArns, Value: strings.Join(groups, ",")}
 }
@@ -846,7 +846,7 @@ func dnsQueryLogGroupsStep(groups []string) string {
 }
 
 // withDNSQueryLogGroups sets DnsQueryLogGroupArns on the integration stack
-// (AS-396): on the parent update the plan already holds, else as its own
+// (AS-411): on the parent update the plan already holds, else as its own
 // update of the parent to the current template, every other parameter kept.
 func withDNSQueryLogGroups(plan *CompleteSetupPlan, p planInput) {
 	if len(p.DNSQueryLogGroups) == 0 || p.IntegrationRoot == "" {

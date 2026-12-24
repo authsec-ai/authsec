@@ -107,7 +107,7 @@ func TestClassifyAgentEvent_AccountFromTheConnectorOnly(t *testing.T) {
 	}
 }
 
-// AS-397: the stream ingest accepts a DynamoDB data event (eventCategory
+// AS-412: the stream ingest accepts a DynamoDB data event (eventCategory
 // Data, as template 2026-12-24 forwards it) like any other CloudTrail event,
 // with the account checked the same way.
 func TestClassifyAgentEvent_DynamoDBDataEvent(t *testing.T) {

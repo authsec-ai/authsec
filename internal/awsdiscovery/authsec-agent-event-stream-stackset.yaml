@@ -60,7 +60,7 @@ Description: >-
 # once per delivery. This stack is unchanged but for its version: update it
 # with MemberTemplateUrl pointing at the 2026-12-21 region template.
 #
-# VERSION 2026-12-24 (AS-397). The region stack's rule also forwards every
+# VERSION 2026-12-24 (AS-412). The region stack's rule also forwards every
 # DynamoDB event CloudTrail delivers, its data events included when the trail
 # logs them. This stack is unchanged but for its version: update it with
 # MemberTemplateUrl pointing at the 2026-12-24 region template.

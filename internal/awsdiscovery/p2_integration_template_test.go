@@ -787,7 +787,7 @@ func TestIntegrationQuickCreateURL(t *testing.T) {
 	if _, ok := noEcho["EventSecret"]; !ok || len(noEcho) != 1 || len(declared) != 22 {
 		t.Errorf("declared %d, NoEcho %v", len(declared), noEcho)
 	}
-	// AS-396: the DNS query log groups ride in the link like any parameter.
+	// AS-411: the DNS query log groups ride in the link like any parameter.
 	params["DnsQueryLogGroupArns"] = "arn:aws:logs:us-east-1:111111111111:log-group:/dns/a:*,arn:aws:logs:eu-west-1:111111111111:log-group:/dns/b:*"
 	delete(params, "EventSecret")
 	link, err = awsdiscovery.IntegrationQuickCreateURL("us-east-1", tplURL, "AuthSec-Integration-ab12cd34", params)
@@ -800,7 +800,7 @@ func TestIntegrationQuickCreateURL(t *testing.T) {
 	}
 }
 
-// AS-396: the parent takes optional DnsQueryLogGroupArns (a
+// AS-411: the parent takes optional DnsQueryLogGroupArns (a
 // CommaDelimitedList defaulting to empty, which changes nothing) and hands it
 // to Discovery, whose template declares the same parameter.
 func TestIntegrationPassesDnsQueryLogGroupsToDiscovery(t *testing.T) {
@@ -830,7 +830,7 @@ func TestIntegrationPassesDnsQueryLogGroupsToDiscovery(t *testing.T) {
 	}
 }
 
-// AS-396: what a request or Complete setup may hand to DnsQueryLogGroupArns.
+// AS-411: what a request or Complete setup may hand to DnsQueryLogGroupArns.
 func TestValidateDNSQueryLogGroupARNs(t *testing.T) {
 	a := "arn:aws:logs:us-east-1:111122223333:log-group:/aws/route53/resolver-queries:*"
 	b := "arn:aws:logs:eu-west-1:111122223333:log-group:dns_logs.v2#x"

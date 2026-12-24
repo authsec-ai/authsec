@@ -336,7 +336,7 @@ func (f *describingInsights) DescribeLogGroups(_ context.Context, in *cloudwatch
 	return &cloudwatchlogs.DescribeLogGroupsOutput{LogGroups: f.groups}, nil
 }
 
-// AS-395: a new query-log group is read from its creation, never before
+// AS-410: a new query-log group is read from its creation, never before
 // it; a window that ends before it existed is not_yet_logged (no query, no
 // refusal); retention clamps the same way; and Logs Insights refusing the
 // time range is a window problem, not "access denied".

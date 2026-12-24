@@ -595,7 +595,7 @@ func TestAWSUnifiedOnboardingRefusals(t *testing.T) {
 	}
 }
 
-// AS-396: a request may name the DNS query log groups; they are validated,
+// AS-411: a request may name the DNS query log groups; they are validated,
 // kept on the request, shown in its view and handed to the integration
 // stack's DnsQueryLogGroupArns in the launch link. A request without them
 // launches exactly as before.

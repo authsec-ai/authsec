@@ -468,7 +468,7 @@ func TestEventStreamPatternEveryBranchGuardsInvokedBy(t *testing.T) {
 	}
 }
 
-// AS-397: DynamoDB events reach AuthSec in both modes, data events
+// AS-412: DynamoDB events reach AuthSec in both modes, data events
 // included (eventCategory Data, which AuthSecEventRuleAll never admits),
 // with the same EventBridge delivery exclusion as every branch.
 func TestEventStreamPatternForwardsDynamoDBDataEvents(t *testing.T) {

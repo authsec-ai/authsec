@@ -243,7 +243,7 @@ func TestTrackingResolveSecretNames(t *testing.T) {
 	}
 }
 
-// AS-398: the export-reference lookup finds an unresolved principal (a role
+// AS-413: the export-reference lookup finds an unresolved principal (a role
 // that never reached the inventory) whose decisions carry the alert sink's
 // derived id. Each event goes through the sink's own key function
 // (unresolvedPrincipalKey -> unresolvedSubject); the lookup is asked with the

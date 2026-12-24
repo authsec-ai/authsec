@@ -346,7 +346,7 @@ func dnsCoverage(reads []dnsLogGroupRead, skipped []dnsLogGroup, writeErr error)
 		case r.Err != nil:
 			failed = append(failed, r)
 		case r.Read.NotYetLogged:
-			// AS-395: nothing to read yet, which is not a refusal and not a gap.
+			// AS-410: nothing to read yet, which is not a refusal and not a gap.
 			notYet = append(notYet, dnsNotYetLoggedNote(r))
 		default:
 			read++
@@ -396,7 +396,7 @@ func dnsCoverage(reads []dnsLogGroupRead, skipped []dnsLogGroup, writeErr error)
 
 // dnsReadFailureCoverage is one failed log-group read as coverage. A query
 // window Logs Insights refused (before the group's creation or beyond its
-// retention) is partial, never denied: nothing was refused (AS-395).
+// retention) is partial, never denied: nothing was refused (AS-410).
 func dnsReadFailureCoverage(err error) models.SurfaceCoverage {
 	cov := surfaceResult(0, err)
 	if errors.Is(err, awsdiscovery.ErrDNSWindowNotLogged) {
@@ -1176,7 +1176,7 @@ func (st dnsEvidenceStore) Record(ctx context.Context, w dnsWrite) (dnsWriteResu
 
 			// 4. Move the settled cursors; record failed attempts.
 			for _, r := range w.Reads {
-				// Not yet logged (AS-395): no query ran, the mark stays.
+				// Not yet logged (AS-410): no query ran, the mark stays.
 				if r.Skipped || r.Read.NotYetLogged {
 					continue
 				}

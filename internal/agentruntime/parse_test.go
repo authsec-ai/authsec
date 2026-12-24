@@ -94,7 +94,7 @@ func TestParseEventBridge(t *testing.T) {
 	}
 }
 
-// AS-397: a DynamoDB data event as EventBridge delivers it (template
+// AS-412: a DynamoDB data event as EventBridge delivers it (template
 // 2026-12-24 forwards them): parsed like an S3 GetObject data event, with
 // its category, caller and table, and never the item's key or values.
 const dynamoGetItemEvent = `{"version":"0","id":"d-1","detail-type":"AWS API Call via CloudTrail","source":"aws.dynamodb",
