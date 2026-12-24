@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -144,6 +145,121 @@ func w5AutomationToken(t *testing.T, ws, user, membership uuid.UUID, scope strin
 }
 
 const w5Scopes = "governance:read governance:author governance:approve governance:enforce governance:emergency discovery:read"
+
+// Each item names what it acts on (never only an id) and the value it changes,
+// read in the item's own workspace: a reference to another workspace's object
+// has no name.
+func TestApprovalsInboxNamesWhatEachItemActsOn(t *testing.T) {
+	a1ContainOn(t)
+	e := agSetup(t)
+	a, b := e.gov("w5-names-a"), e.gov("w5-names-b")
+	e.grant(a, a.approver, "governance:approve")
+	tokA := e.api.token(a.ws, a.approver, w5Membership(t, e.db, a.ws, a.approver), w5Scopes)
+
+	fixOf := func(ws, by uuid.UUID, kind, provider, targetKind, ref string) uuid.UUID {
+		id := uuid.New()
+		p3exec(t, e.db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, mode, reason, requested_by)
+			VALUES (?, ?, ?, ?, ?, ?, 'write', 'x', ?)`, id, ws, kind, provider, targetKind, ref, by)
+		return id
+	}
+	fix := func(ws, by uuid.UUID, ref string) uuid.UUID {
+		return fixOf(ws, by, "remove_grant", "aws", "iam_role", ref)
+	}
+	change := func(kind, target, payload string) string {
+		id := uuid.New()
+		p3exec(t, e.db, `INSERT INTO pending_change (id, workspace_id, kind, target_ref, payload, reason, requested_by, expires_at)
+			VALUES (?, ?, ?, ?, ?::jsonb, 'x', ?, now() + interval '7 days')`, id, a.ws, kind, target, payload, a.author)
+		return id.String()
+	}
+	gateway, agent, resource, identity, hold := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	p3exec(t, e.db, `INSERT INTO agent_gateway (id, workspace_id, name, credential_hash, credential_prefix, created_by)
+		VALUES (?, ?, 'eu-gateway', ?, 'agw_x', ?)`, gateway, a.ws, strings.Repeat("b", 64), a.author)
+	p3exec(t, e.db, `INSERT INTO agent (id, workspace_id, display_name, kind, state) VALUES (?, ?, 'billing-agent', 'agent', 'active')`, agent, a.ws)
+	contain := w5Containment(t, e.db, a.ws, a.author)
+	var stopped struct {
+		IdentityARN string    `gorm:"column:identity_arn"`
+		ConnectorID uuid.UUID `gorm:"column:connector_id"`
+	}
+	if err := e.db.Raw(`SELECT identity_arn, connector_id FROM agent_containment WHERE id = ?`, contain).Scan(&stopped).Error; err != nil {
+		t.Fatal(err)
+	}
+	p3exec(t, e.db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name)
+		VALUES (?, ?, ?, 'iam_role', 'arn:aws:iam::111111111111:role/noisy', 'noisy-role')`, identity, a.ws, stopped.ConnectorID)
+	p3exec(t, e.db, `INSERT INTO cloud_resource (id, workspace_id, connector_id, kind, native_id, name)
+		VALUES (?, ?, ?, 's3_bucket', 'arn:aws:s3:::ledger', 'ledger')`, resource, a.ws, stopped.ConnectorID)
+	p3exec(t, e.db, `INSERT INTO audit_legal_hold (id, workspace_id, from_ts, to_ts, reason, created_by)
+		VALUES (?, ?, now() - interval '9 days', now(), 'Case 42 subpoena', ?)`, hold, a.ws, a.author)
+
+	const role = "arn:aws:iam::111111111111:role/app"
+	want := map[string]services.ApprovalSubject{
+		change("remediation.apply", "agent_remediation:"+fix(a.ws, a.author, role).String(), `{}`): {Name: role, Kind: "remove_grant"},
+		change("remediation.delete_old_key", "agent_remediation:"+fix(a.ws, a.author, "AKIAOLD").String()+":old_key", `{}`): {
+			Name: "AKIAOLD", Kind: "remove_grant"},
+		change("remediation.apply", "agent_remediation:"+fix(b.ws, b.author, "theirs").String(), `{}`):                                  {},
+		change("agent_gateway.runtime", "agent_gateway:"+gateway.String(), `{"from":{"fail_mode":"closed"},"to":{"fail_mode":"open"}}`): {Name: "eu-gateway", From: "closed", To: "open"},
+		change("agent_automation.declare", "automation:iac:x||", `{"kind":"iac","principal_pattern":"`+role+`","d3_effect":"quiet"}`):   {Name: role, Kind: "iac", To: "quiet"},
+		change("agent_label_override", "ai_label:"+stopped.ConnectorID.String()+":"+role+"#AROA",
+			`{"op":"set","identity_arn":"`+role+`","label":"not_ai_workload","prev_label":"ai_workload"}`): {
+			Name: role, Kind: "set", From: "ai_workload", To: "not_ai_workload"},
+		change("remediation.apply", "agent_remediation:"+fixOf(a.ws, a.author, "retire_agent", "authsec", "agent", agent.String()).String(), `{}`): {
+			Name: "billing-agent", Kind: "retire_agent"},
+		change("agent_ask_policy", "agent_ask_policy", `{}`): {},
+	}
+	insert := func(s services.ApprovalSubject, q string, args ...any) {
+		id := uuid.New()
+		p3exec(t, e.db, q, append([]any{id, a.ws, a.author}, args...)...)
+		want[id.String()] = s
+	}
+	insert(services.ApprovalSubject{Name: `"Read a secret" is off; Alerts are kept for 30 days, not 90`, To: "1"},
+		`INSERT INTO agent_detection_rule_version (id, workspace_id, version_no, state, proposed_by, proposed_at, reason, loosening)
+		 VALUES (?, ?, 1, 'proposed', ?, now(), 'x', '["D1: disabled","retention_days lowered from 90 to 30"]')`)
+	insert(services.ApprovalSubject{Name: "noisy-role", Kind: detect.Name("D5"), To: "30"},
+		`INSERT INTO agent_alert_suppression (id, workspace_id, requested_by, identity_id, detection, reason, duration_days, state)
+		 VALUES (?, ?, ?, ?, 'D5', 'x', 30, 'proposed')`, identity)
+	insert(services.ApprovalSubject{Name: "standard", From: "365", To: "90"},
+		`INSERT INTO audit_governance_change (id, workspace_id, requested_by, kind, target, payload, reason, expires_at)
+		 VALUES (?, ?, ?, 'retention_shorten', 'standard', '{"from_days":365,"to_days":90}', 'x', now() + interval '7 days')`)
+	insert(services.ApprovalSubject{Name: "Case 42 subpoena"},
+		`INSERT INTO audit_governance_change (id, workspace_id, requested_by, kind, target, reason, expires_at)
+		 VALUES (?, ?, ?, 'legal_hold_release', ?, 'x', now() + interval '7 days')`, hold.String())
+	var email string
+	if err := e.db.Raw(`SELECT email FROM users WHERE id = ?`, a.approver).Scan(&email).Error; err != nil || email == "" {
+		t.Fatalf("approver's email: %q %v", email, err)
+	}
+	insert(services.ApprovalSubject{Name: email},
+		`INSERT INTO audit_governance_change (id, workspace_id, requested_by, kind, target, reason, expires_at)
+		 VALUES (?, ?, ?, 'operator_unsuspend', ?, 'x', now() + interval '7 days')`, a.approver.String())
+	state := uuid.New()
+	p3exec(t, e.db, `INSERT INTO agent_capability_state (id, workspace_id, estate_scope, scope_kind, capability, state, gap_kind)
+		VALUES (?, ?, 'aws:111111111111', 'account', 'C3', 'off', 'broken')`, state, a.ws)
+	insert(services.ApprovalSubject{Name: "aws:111111111111", Kind: "DNS lookups"},
+		`INSERT INTO agent_capability_declaration (id, workspace_id, requested_by, capability_state_id, reason)
+		 VALUES (?, ?, ?, ?, 'x')`, state)
+	insert(services.ApprovalSubject{Name: "billing-agent", From: "high", To: "low"},
+		`INSERT INTO agent_pending_change (id, workspace_id, requested_by, kind, subject_id, payload, reason)
+		 VALUES (?, ?, ?, 'agent_risk_class_lower', ?, '{"previous":"high","risk_class":"low"}', 'x')`, agent)
+	insert(services.ApprovalSubject{Name: "ledger", From: "high, crown_jewel", To: "low"},
+		`INSERT INTO agent_pending_change (id, workspace_id, requested_by, kind, subject_id, payload, reason)
+		 VALUES (?, ?, ?, 'resource_classification_lower', ?,
+		 '{"sensitivity":"low","crown_jewel":false,"previous":{"sensitivity":"high","crown_jewel":true}}', 'x')`, resource)
+	insert(services.ApprovalSubject{Name: stopped.IdentityARN, Kind: "model"},
+		`INSERT INTO agent_containment_release_request (id, workspace_id, requested_by, containment_id, reason)
+		 VALUES (?, ?, ?, ?, 'x')`, contain)
+
+	got := map[string]services.ApprovalSubject{}
+	for _, it := range w5List(t, e, w5Base+"/approvals", tokA) {
+		s := it["subject"].(map[string]any)
+		got[it["id"].(string)] = services.ApprovalSubject{Name: s["name"].(string), Kind: s["kind"].(string), From: s["from"].(string), To: s["to"].(string)}
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d items, want %d", len(got), len(want))
+	}
+	for id, w := range want {
+		if got[id] != w {
+			t.Errorf("subject = %+v, want %+v", got[id], w)
+		}
+	}
+}
 
 // The inbox lists every kind's open requests, with the kind's own approve and
 // reject routes; expired requests are left out; another workspace sees none of

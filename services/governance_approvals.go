@@ -75,11 +75,12 @@ func init() {
 type approvalKindSpec struct {
 	table string
 	// pending selects the kind's open requests: kind, subkind, id, target,
-	// reason, requested_by, requested_at, expires_at (ws, now bound).
+	// reason, requested_by, requested_at, expires_at (ws, now bound), and the
+	// subject_* columns of governance_approval_subjects.go.
 	pending string
 	// breakGlass selects the kind's unreviewed break-glass rows: kind,
 	// subkind, id, target, reason, requested_by, requested_at, review_due_at
-	// (ws bound).
+	// (ws bound), and the subject_* columns.
 	breakGlass string
 	// requester is the requester's column.
 	requester string
@@ -90,56 +91,68 @@ type approvalKindSpec struct {
 var approvalKinds = map[string]approvalKindSpec{
 	ApprovalKindPendingChange: {
 		table: "pending_change", requester: "requested_by",
-		pending: `SELECT 'pending_change' AS kind, kind AS subkind, id, target_ref AS target, reason, requested_by, requested_at, expires_at
+		pending: `SELECT 'pending_change' AS kind, kind AS subkind, id, target_ref AS target, reason, requested_by, requested_at, expires_at,
+		                     ` + pendingChangeSubject + `
 		            FROM pending_change WHERE workspace_id = ? AND state = 'pending' AND expires_at > ?`,
-		breakGlass: `SELECT 'pending_change' AS kind, kind AS subkind, id, target_ref AS target, reason, requested_by, requested_at, review_due_at
+		breakGlass: `SELECT 'pending_change' AS kind, kind AS subkind, id, target_ref AS target, reason, requested_by, requested_at, review_due_at,
+		                        ` + pendingChangeSubject + `
 		               FROM pending_change WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/pending-changes/%s/approve", reject: "/pending-changes/%s/reject",
 	},
 	ApprovalKindRuleVersion: {
 		table: "agent_detection_rule_version", requester: "proposed_by",
 		pending: `SELECT 'detection_rule_version' AS kind, 'rule_change' AS subkind, id, 'alert-settings v' || version_no AS target,
-		                 reason, proposed_by AS requested_by, proposed_at AS requested_at, NULL::timestamptz AS expires_at
+		                 reason, proposed_by AS requested_by, proposed_at AS requested_at, NULL::timestamptz AS expires_at,
+		                     ` + ruleVersionSubject + `
 		            FROM agent_detection_rule_version WHERE workspace_id = ? AND state = 'proposed' AND ?::timestamptz IS NOT NULL`,
 		breakGlass: `SELECT 'detection_rule_version' AS kind, 'rule_change' AS subkind, id, 'alert-settings v' || version_no AS target,
-		                    reason, proposed_by AS requested_by, proposed_at AS requested_at, review_due_at
+		                    reason, proposed_by AS requested_by, proposed_at AS requested_at, review_due_at,
+		                        ` + ruleVersionSubject + `
 		               FROM agent_detection_rule_version WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/agent-runtime/alert-settings/versions/%s/approve", reject: "/agent-runtime/alert-settings/versions/%s/reject",
 	},
 	ApprovalKindSuppression: {
 		table: "agent_alert_suppression", requester: "requested_by",
 		pending: `SELECT 'alert_suppression' AS kind, CASE WHEN renewal_of IS NULL THEN 'suppression' ELSE 'renewal' END AS subkind, id,
-		                 identity_id::text || '/' || detection AS target, reason, requested_by, requested_at, NULL::timestamptz AS expires_at
+		                 identity_id::text || '/' || detection AS target, reason, requested_by, requested_at, NULL::timestamptz AS expires_at,
+		                     ` + suppressionSubject + `
 		            FROM agent_alert_suppression WHERE workspace_id = ? AND state = 'proposed' AND ?::timestamptz IS NOT NULL`,
 		breakGlass: `SELECT 'alert_suppression' AS kind, CASE WHEN renewal_of IS NULL THEN 'suppression' ELSE 'renewal' END AS subkind, id,
-		                    identity_id::text || '/' || detection AS target, reason, requested_by, requested_at, review_due_at
+		                    identity_id::text || '/' || detection AS target, reason, requested_by, requested_at, review_due_at,
+		                        ` + suppressionSubject + `
 		               FROM agent_alert_suppression WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/agent-runtime/suppressions/%s/approve", reject: "/agent-runtime/suppressions/%s/reject",
 	},
 	ApprovalKindCoverageDeclare: {
 		table: "agent_capability_declaration", requester: "requested_by",
 		pending: `SELECT 'coverage_declaration' AS kind, 'gap_declaration' AS subkind, id, capability_state_id::text AS target, reason,
-		                 requested_by, requested_at, NULL::timestamptz AS expires_at
+		                 requested_by, requested_at, NULL::timestamptz AS expires_at,
+		                     ` + coverageSubject + `
 		            FROM agent_capability_declaration WHERE workspace_id = ? AND state = 'pending' AND ?::timestamptz IS NOT NULL`,
 		breakGlass: `SELECT 'coverage_declaration' AS kind, 'gap_declaration' AS subkind, id, capability_state_id::text AS target, reason,
-		                    requested_by, requested_at, review_due_at
+		                    requested_by, requested_at, review_due_at,
+		                        ` + coverageSubject + `
 		               FROM agent_capability_declaration WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/coverage/declarations/%s/approve", reject: "/coverage/declarations/%s/reject",
 	},
 	ApprovalKindAuditChange: {
 		table: "audit_governance_change", requester: "requested_by",
-		pending: `SELECT 'audit_change' AS kind, kind AS subkind, id, target, reason, requested_by, requested_at, expires_at
+		pending: `SELECT 'audit_change' AS kind, kind AS subkind, id, target, reason, requested_by, requested_at, expires_at,
+		                     ` + auditChangeSubject + `
 		            FROM audit_governance_change WHERE workspace_id = ? AND status = 'pending' AND expires_at > ?`,
-		breakGlass: `SELECT 'audit_change' AS kind, kind AS subkind, id, target, reason, requested_by, requested_at, review_due_at
+		breakGlass: `SELECT 'audit_change' AS kind, kind AS subkind, id, target, reason, requested_by, requested_at, review_due_at,
+		                        ` + auditChangeSubject + `
 		               FROM audit_governance_change WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/audit/changes/%s/approve", reject: "/audit/changes/%s/reject",
 	},
 	ApprovalKindAgentChange: {
 		table: "agent_pending_change", requester: "requested_by",
 		pending: `SELECT 'agent_change' AS kind, kind AS subkind, id, subject_id::text AS target, reason, requested_by, requested_at,
-		                 NULL::timestamptz AS expires_at
+		                 NULL::timestamptz AS expires_at,
+		                     ` + agentChangeSubject + `
 		            FROM agent_pending_change WHERE workspace_id = ? AND state = 'pending' AND ?::timestamptz IS NOT NULL`,
-		breakGlass: `SELECT 'agent_change' AS kind, kind AS subkind, id, subject_id::text AS target, reason, requested_by, requested_at, review_due_at
+		breakGlass: `SELECT 'agent_change' AS kind, kind AS subkind, id, subject_id::text AS target, reason, requested_by, requested_at, review_due_at,
+		                        ` + agentChangeSubject + `
 		               FROM agent_pending_change WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/agent-changes/%s/approve", reject: "/agent-changes/%s/reject",
 	},
@@ -151,11 +164,13 @@ var approvalKinds = map[string]approvalKindSpec{
 		table: "agent_containment_release_request", requester: "requested_by",
 		pending: `SELECT 'containment_release' AS kind, CASE WHEN case_id IS NULL THEN 'containment_release' ELSE 'hold_release' END AS subkind,
 		                 id, containment_id::text AS target, reason, requested_by, requested_at, NULL::timestamptz AS expires_at,
-		                 containment_id AS parent_id, case_id
+		                 containment_id AS parent_id, case_id,
+		                     ` + containmentReleaseSubject + `
 		            FROM agent_containment_release_request WHERE workspace_id = ? AND state = 'pending' AND ?::timestamptz IS NOT NULL`,
 		breakGlass: `SELECT 'containment_release' AS kind, CASE WHEN case_id IS NULL THEN 'containment_release' ELSE 'hold_release' END AS subkind,
 		                    id, containment_id::text AS target, reason, requested_by, requested_at, review_due_at,
-		                    containment_id AS parent_id, case_id
+		                    containment_id AS parent_id, case_id,
+		                        ` + containmentReleaseSubject + `
 		               FROM agent_containment_release_request WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 		approve: "/agent-runtime/containments/%c/release-requests/%s/approve",
 		reject:  "/agent-runtime/containments/%c/release-requests/%s/reject",
@@ -223,14 +238,16 @@ func approvalConsoleLink(ws uuid.UUID, r approvalRow) string {
 
 // ApprovalItem is a pending second-person request in the inbox.
 type ApprovalItem struct {
-	Kind        string     `json:"kind"`
-	Subkind     string     `json:"subkind"`
-	ID          uuid.UUID  `json:"id"`
-	Target      string     `json:"target"`
-	Reason      string     `json:"reason"`
-	RequestedBy *uuid.UUID `json:"requested_by"`
-	RequestedAt time.Time  `json:"requested_at"`
-	ExpiresAt   *time.Time `json:"expires_at"`
+	Kind    string    `json:"kind"`
+	Subkind string    `json:"subkind"`
+	ID      uuid.UUID `json:"id"`
+	Target  string    `json:"target"`
+	// Subject is what the item acts on, by name (never an id).
+	Subject     ApprovalSubject `json:"subject"`
+	Reason      string          `json:"reason"`
+	RequestedBy *uuid.UUID      `json:"requested_by"`
+	RequestedAt time.Time       `json:"requested_at"`
+	ExpiresAt   *time.Time      `json:"expires_at"`
 	// ContainmentID and CaseID name a containment release request's stop and
 	// the case whose hold it releases (kind containment_release only).
 	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
@@ -240,15 +257,17 @@ type ApprovalItem struct {
 
 // BreakGlassReviewItem is a break-glass change awaiting its review.
 type BreakGlassReviewItem struct {
-	Kind        string     `json:"kind"`
-	Subkind     string     `json:"subkind"`
-	ID          uuid.UUID  `json:"id"`
-	Target      string     `json:"target"`
-	Reason      string     `json:"reason"`
-	RequestedBy *uuid.UUID `json:"requested_by"`
-	RequestedAt time.Time  `json:"requested_at"`
-	ReviewDueAt time.Time  `json:"review_due_at"`
-	Overdue     bool       `json:"overdue"`
+	Kind    string    `json:"kind"`
+	Subkind string    `json:"subkind"`
+	ID      uuid.UUID `json:"id"`
+	Target  string    `json:"target"`
+	// Subject is what the item acts on, by name (never an id).
+	Subject     ApprovalSubject `json:"subject"`
+	Reason      string          `json:"reason"`
+	RequestedBy *uuid.UUID      `json:"requested_by"`
+	RequestedAt time.Time       `json:"requested_at"`
+	ReviewDueAt time.Time       `json:"review_due_at"`
+	Overdue     bool            `json:"overdue"`
 	// ContainmentID and CaseID: as on ApprovalItem.
 	ContainmentID *uuid.UUID    `json:"containment_id,omitempty"`
 	CaseID        *uuid.UUID    `json:"case_id,omitempty"`
@@ -267,6 +286,10 @@ type approvalRow struct {
 	ReviewDueAt *time.Time
 	ParentID    *uuid.UUID
 	CaseID      *uuid.UUID
+	SubjectName string
+	SubjectKind string
+	SubjectFrom string
+	SubjectTo   string
 }
 
 // ApprovalsService reads the inbox and records reviews.
@@ -323,7 +346,7 @@ func (s *ApprovalsService) Pending(ctx context.Context, ws uuid.UUID, kind strin
 	out := make([]ApprovalItem, 0, len(rows))
 	for _, r := range rows {
 		spec := approvalKinds[r.Kind]
-		out = append(out, ApprovalItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
+		out = append(out, ApprovalItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Subject: r.subject(), Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ExpiresAt: utcPtr(r.ExpiresAt),
 			ContainmentID: r.ParentID, CaseID: r.CaseID,
 			Links: ApprovalLinks{Approve: approvalLink(spec.approve, r.ID, r.ParentID), Reject: approvalLink(spec.reject, r.ID, r.ParentID),
@@ -368,7 +391,7 @@ func (s *ApprovalsService) Reviews(ctx context.Context, ws uuid.UUID, kind strin
 		if overdueOnly && !overdue {
 			continue
 		}
-		out = append(out, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Reason: r.Reason,
+		out = append(out, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Subject: r.subject(), Reason: r.Reason,
 			RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ReviewDueAt: r.ReviewDueAt.UTC(), Overdue: overdue,
 			ContainmentID: r.ParentID, CaseID: r.CaseID,
 			Links: ApprovalLinks{Review: ApprovalReviewLink(r.Kind, r.ID), Console: approvalConsoleLink(ws, r)}})
@@ -456,7 +479,7 @@ func (s *ApprovalsService) ReviewBreakGlass(ctx context.Context, ws uuid.UUID, k
 		out = &BreakGlassReviewItem{Kind: kind, ID: id, RequestedBy: c.RequestedBy}
 		if len(rows) == 1 {
 			r := rows[0]
-			out.Subkind, out.Target, out.Reason, out.RequestedAt = r.Subkind, r.Target, r.Reason, r.RequestedAt.UTC()
+			out.Subkind, out.Target, out.Subject, out.Reason, out.RequestedAt = r.Subkind, r.Target, r.subject(), r.Reason, r.RequestedAt.UTC()
 			if r.ReviewDueAt != nil {
 				out.ReviewDueAt = r.ReviewDueAt.UTC()
 				out.Overdue = r.ReviewDueAt.Before(now)
@@ -521,7 +544,7 @@ func RaiseOverdueReviews(ctx context.Context, db *gorm.DB, ws uuid.UUID, now tim
 			}
 			log.Printf("[second-person] ALERT workspace=%s %s %s applied alone by %v: review overdue since %s",
 				ws, r.Kind, r.ID, r.RequestedBy, r.ReviewDueAt.UTC().Format(time.RFC3339))
-			raised = append(raised, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target,
+			raised = append(raised, BreakGlassReviewItem{Kind: r.Kind, Subkind: r.Subkind, ID: r.ID, Target: r.Target, Subject: r.subject(),
 				Reason: r.Reason, RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt.UTC(), ReviewDueAt: r.ReviewDueAt.UTC(),
 				Overdue: true, Links: ApprovalLinks{Review: link}})
 		}
