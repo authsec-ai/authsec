@@ -533,6 +533,84 @@ func awsEventExportRowOf(wsRef string, r awsEventExportDecision, name [2]string,
 // by exact name, and, for an ARN the inventory does not hold, the stable id
 // the alert sink gives that unresolved principal when a tracked decision
 // carries it. Unknown principals map to no id.
+// trackingUnresolvedRowLimit bounds the evidence rows one principal's
+// unresolved lookup reads.
+const trackingUnresolvedRowLimit = 2000
+
+// trackingUnresolvedIdentities are the unresolved identities (the alert
+// sink's derived ids, unresolvedSubject) whose decisions an ARN names (AS-398).
+//
+// The sink keys an unresolved principal with unresolvedPrincipalKey over the
+// event: "arn:" + the session issuer (the IAM role ARN, path included, as
+// CloudTrail wrote it) for an assumed role, the user ARN for an IAM user, and,
+// for a record without a session issuer, the access key or the principal ARN.
+// The ARN asked is matched these ways, never by a guessed name:
+//   - the key the sink derives from that exact ARN;
+//   - every decision whose evidence names the ARN as its session issuer or
+//     its principal (case-insensitive), or, for an IAM role ARN, whose
+//     evidence has no session issuer and a principal that is one of the
+//     role's sessions (arn:<partition>:sts::<account>:assumed-role/<role
+//     name>/..., AWS's form: role names are unique in an account, paths
+//     are not part of it); each kept only when its identity is the id the
+//     sink's key function derives from that evidence record.
+func trackingUnresolvedIdentities(tx *gorm.DB, ws uuid.UUID, arn string) ([]uuid.UUID, error) {
+	cand := []uuid.UUID{unresolvedSubject(ws, uuid.Nil, "arn:"+arn, "").IdentityID}
+	sessions := assumedRolePrefixOf(arn)
+	var rows []struct {
+		IdentityID         uuid.UUID `gorm:"column:identity_id"`
+		PrincipalType      string    `gorm:"column:principal_type"`
+		PrincipalARN       string    `gorm:"column:principal_arn"`
+		PrincipalAccountID string    `gorm:"column:principal_account_id"`
+		AccessKeyID        string    `gorm:"column:access_key_id"`
+		SessionIssuer      string    `gorm:"column:session_issuer"`
+		AccountID          string    `gorm:"column:account_id"`
+	}
+	if err := tx.Raw(`SELECT DISTINCT d.identity_id, COALESCE(ev.body->>'principal_type', '') AS principal_type,
+	                         COALESCE(ev.body->>'principal_arn', '') AS principal_arn,
+	                         COALESCE(ev.body->>'principal_account_id', '') AS principal_account_id,
+	                         ev.access_key_id, ev.session_issuer, ev.account_id
+	                    FROM agent_tracking_decision d
+	                    JOIN agent_evidence_event ev ON ev.workspace_id = d.workspace_id AND ev.id = d.evidence_id
+	                   WHERE d.workspace_id = ? AND d.identity_id IS NOT NULL
+	                     AND (lower(ev.session_issuer) = lower(?) OR lower(COALESCE(ev.body->>'principal_arn', '')) = lower(?)
+	                          OR (? <> '' AND ev.session_issuer = ''
+	                              AND left(lower(COALESCE(ev.body->>'principal_arn', '')), length(?)) = lower(?)))
+	                   LIMIT ?`, ws, arn, arn, sessions, sessions, sessions, trackingUnresolvedRowLimit).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		e := agentruntime.Event{PrincipalType: r.PrincipalType, PrincipalARN: r.PrincipalARN, PrincipalAccountID: r.PrincipalAccountID,
+			AccessKeyID: r.AccessKeyID, SessionIssuerARN: r.SessionIssuer, AccountID: r.AccountID}
+		key, _, ok := unresolvedPrincipalKey(e)
+		if ok && unresolvedSubject(ws, uuid.Nil, key, "").IdentityID == r.IdentityID {
+			cand = append(cand, r.IdentityID)
+		}
+	}
+	var ids []uuid.UUID
+	if err := tx.Raw(`SELECT DISTINCT identity_id FROM agent_tracking_decision
+	                   WHERE workspace_id = ? AND identity_id = ANY(?) ORDER BY identity_id`,
+		ws, pq.Array(cand)).Scan(&ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// assumedRolePrefixOf is the prefix of an IAM role's session ARNs
+// (arn:<partition>:sts::<account>:assumed-role/<name>/), "" when arn is not
+// an IAM role ARN.
+func assumedRolePrefixOf(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) != 6 || !strings.EqualFold(parts[0], "arn") || !strings.EqualFold(parts[2], "iam") || parts[4] == "" ||
+		!strings.HasPrefix(parts[5], "role/") {
+		return ""
+	}
+	name := parts[5][strings.LastIndex(parts[5], "/")+1:]
+	if name == "" {
+		return ""
+	}
+	return "arn:" + parts[1] + ":sts::" + parts[4] + ":assumed-role/" + name + "/"
+}
+
 func trackingPrincipalIdentities(ctx context.Context, db *gorm.DB, ws uuid.UUID, principals []string) (map[string][]uuid.UUID, error) {
 	out := map[string][]uuid.UUID{}
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
@@ -549,14 +627,9 @@ func trackingPrincipalIdentities(ctx context.Context, db *gorm.DB, ws uuid.UUID,
 				return err
 			}
 			if len(ids) == 0 && arn {
-				id := unresolvedSubject(ws, uuid.Nil, "arn:"+p, "").IdentityID
-				var n int64
-				if err := tx.Raw(`SELECT count(*) FROM agent_tracking_decision WHERE workspace_id = ? AND identity_id = ?`,
-					ws, id).Scan(&n).Error; err != nil {
+				var err error
+				if ids, err = trackingUnresolvedIdentities(tx, ws, p); err != nil {
 					return err
-				}
-				if n > 0 {
-					ids = append(ids, id)
 				}
 			}
 			out[p] = ids
