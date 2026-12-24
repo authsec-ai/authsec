@@ -111,10 +111,13 @@ func TestChooseAgentCaseMatch(t *testing.T) {
 
 func TestAgentCaseSuggestionReason(t *testing.T) {
 	r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "ua:boto3"})
-	if !strings.Contains(r, "not joined") || !strings.Contains(r, "198.51.100.1") || !strings.Contains(r, "boto3") {
+	if r != "Same identity, same source IP 198.51.100.1, same client boto3, but no session or key in common, so AuthSec didn't join them." {
 		t.Fatal(r)
 	}
-	if r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "other_credential"}); !strings.Contains(r, "different credential") {
+	if r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "other_credential"}); !strings.Contains(r, "a different session or key") {
+		t.Fatal(r)
+	}
+	if r := AgentCaseSuggestionReason(nil); r != "Partial match, but no session or key in common, so AuthSec didn't join them." {
 		t.Fatal(r)
 	}
 	if !strings.Contains(AgentCaseWhy("medium", []string{"ip:198.51.100.1"}), "operator accepted") {

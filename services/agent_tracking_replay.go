@@ -152,9 +152,10 @@ type TrackingCoverageRegion struct {
 	ConnectorID uuid.UUID `json:"connector_id"`
 	Region      string    `json:"region"`
 	Expected    bool      `json:"expected"`
-	// State: receiving (events in the window), read_empty (read for the
-	// whole window, none found), gap (could not be read or did not
-	// deliver). Never "quiet": a gap is not evidence of silence.
+	// State: gap (part of the window was not read, whether or not events
+	// arrived), receiving (read for the whole window, events in it),
+	// read_empty (read for the whole window, none found). Never "quiet": a
+	// gap is not evidence of silence.
 	State   string   `json:"state"`
 	Events  int64    `json:"events_in_window"`
 	Sources []string `json:"sources"`
@@ -789,7 +790,7 @@ func trackingCoverageOf(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, from, to tim
 		Where("workspace_id = ? AND id IN ? AND provider = ?", ws, ids, models.CloudProviderAWS).Order("id").Find(&cs).Error; err != nil {
 		return out, err
 	}
-	receiving, gaps := 0, 0
+	covered, gaps := 0, 0
 	for i := range cs {
 		c := &cs[i]
 		var counts []struct {
@@ -885,16 +886,12 @@ func trackingCoverageOf(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, from, to tim
 				}
 			}
 			sort.Strings(x.Sources)
-			switch {
-			case x.Events > 0:
-				x.State = "receiving"
-				receiving++
-			case !polled[r] || hasAnyGap(x.Gaps, "read_failed", "not_read_yet", "window_start_not_read", "partial_read"):
-				x.State = "gap"
+			x.State = trackingRegionState(x.Events, x.Gaps)
+			if x.State == "gap" {
 				gaps++
-			default:
-				x.State = "read_empty"
-				receiving++
+			}
+			if x.State != "gap" || x.Events > 0 {
+				covered++
 			}
 		}
 		names := make([]string, 0, len(all))
@@ -910,12 +907,25 @@ func trackingCoverageOf(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, from, to tim
 	case len(out.Regions) == 0:
 	case gaps == 0:
 		out.State = "complete"
-	case receiving == 0:
+	case covered == 0:
 		out.State = "none"
 	default:
 		out.State = "partial"
 	}
 	return out, nil
+}
+
+// trackingRegionState is a region's state over the window. Events that did
+// arrive never prove that the rest was read: only a finished CloudTrail read
+// of the whole window does, so a silent stream alone is not a gap.
+func trackingRegionState(events int64, gaps []string) string {
+	switch {
+	case hasAnyGap(gaps, "not_polled", "read_failed", "not_read_yet", "window_start_not_read", "partial_read"):
+		return "gap"
+	case events > 0:
+		return "receiving"
+	}
+	return "read_empty"
 }
 
 func hasAnyGap(gaps []string, any ...string) bool {

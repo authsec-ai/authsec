@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/models"
 )
 
 /* agent_tracking_explain_text.go: the explanation's statements, built in
@@ -348,8 +349,9 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			Facts:     sensFacts, EvidenceRefs: sensRefs})
 	default:
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingUnavailable, Basis: "sensitivity_" + sens.Basis,
-			Statement: "Whether the target was sensitive at the time isn't known" + because(trackingSensitivityUnknownWords[sens.UnknownReason]) + ".",
-			Facts:     sensFacts, EvidenceRefs: sensRefs})
+			Statement: "Whether the target was sensitive at the time isn't known" + because(trackingSensitivityUnknownWords[sens.UnknownReason]) + "." +
+				trackingSensitivityGuess(sens),
+			Facts: sensFacts, EvidenceRefs: sensRefs})
 	}
 
 	/* ---------------------------- missing for high --------------------------- */
@@ -547,6 +549,19 @@ func because(why string) string {
 		return ""
 	}
 	return ": " + why
+}
+
+// trackingSensitivityGuess says AuthSec's own guess when that is all there is,
+// so it is never taken for a classification; else "".
+func trackingSensitivityGuess(s TrackingSensitivity) string {
+	c := s.Current
+	if s.UnknownReason != "not_a_classification" || c == nil || c.Source != models.SensitivityFromHeuristic {
+		return ""
+	}
+	if w := trackingSensitivityWords[c.Value]; w != "" {
+		return " Going by its service, AuthSec guesses " + w + "."
+	}
+	return ""
 }
 
 // trackingGapSentence is " (reading CloudTrail failed)" for a region's gaps.
