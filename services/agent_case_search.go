@@ -94,19 +94,12 @@ func setAgentCaseMatches(tx *gorm.DB, ws uuid.UUID, q string, rows []AgentCase) 
 	if _, number := agentCaseQueryNumber(q); q == "" || number || len(rows) == 0 {
 		return nil
 	}
-	ids := make([]uuid.UUID, len(rows))
-	for i := range rows {
-		ids[i] = rows[i].ID
-	}
-	var hits []struct {
-		CaseID uuid.UUID `gorm:"column:case_id"`
-		AgentEvidenceEvent
-	}
+	var hits []agentCaseCitedRow
 	if err := tx.Raw(`SELECT DISTINCT ON (cited.case_id) cited.case_id, e.*
 	                    FROM (`+agentCaseCitedSQL+`) cited`+agentCaseEventJoinSQL+`
 	                   WHERE cited.case_id IN ? AND `+agentCaseRecordMatchSQL+`
 	                   ORDER BY cited.case_id, e.event_time, e.id`,
-		ws, ws, ws, ids, agentCaseLike(q)).Scan(&hits).Error; err != nil {
+		ws, ws, ws, agentCaseIDs(rows), agentCaseLike(q)).Scan(&hits).Error; err != nil {
 		return err
 	}
 	byCase := make(map[uuid.UUID]AgentCaseTimelineEntry, len(hits))
@@ -116,6 +109,50 @@ func setAgentCaseMatches(tx *gorm.DB, ws uuid.UUID, q string, rows []AgentCase) 
 	for i := range rows {
 		if e, ok := byCase[rows[i].ID]; ok {
 			rows[i].Match = &e
+		}
+	}
+	return nil
+}
+
+// AgentCaseCitedMax is how many cited calls a listed case carries at most.
+const AgentCaseCitedMax = 10
+
+type agentCaseCitedRow struct {
+	CaseID uuid.UUID `gorm:"column:case_id"`
+	AgentEvidenceEvent
+}
+
+func agentCaseIDs(rows []AgentCase) []uuid.UUID {
+	ids := make([]uuid.UUID, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].ID
+	}
+	return ids
+}
+
+// setAgentCaseCitedCalls puts on each listed case the calls its alerts cite,
+// in one read, so a list can say what a case is about, not only which event
+// opened it.
+func setAgentCaseCitedCalls(tx *gorm.DB, ws uuid.UUID, rows []AgentCase) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var cited []agentCaseCitedRow
+	if err := tx.Raw(`SELECT * FROM (
+	                    SELECT cited.case_id, e.*, row_number() OVER (PARTITION BY cited.case_id ORDER BY e.event_time, e.id) AS n
+	                      FROM (`+agentCaseCitedSQL+`) cited`+agentCaseEventJoinSQL+`
+	                     WHERE cited.case_id IN ?) t
+	                   WHERE t.n <= ? ORDER BY t.case_id, t.n`,
+		ws, ws, ws, agentCaseIDs(rows), AgentCaseCitedMax+1).Scan(&cited).Error; err != nil {
+		return err
+	}
+	byCase := map[uuid.UUID][]AgentCaseTimelineEntry{}
+	for _, r := range cited {
+		byCase[r.CaseID] = append(byCase[r.CaseID], agentCaseTimelineEntry(r.AgentEvidenceEvent, nil))
+	}
+	for i := range rows {
+		if calls := byCase[rows[i].ID]; len(calls) <= AgentCaseCitedMax {
+			rows[i].CitedCalls = calls
 		}
 	}
 	return nil
