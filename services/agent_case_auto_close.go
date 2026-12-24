@@ -41,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,7 +62,7 @@ const (
 	caseStaysNoIdentity     = "an alert names no identity"
 	caseStaysNotDeleted     = "an identity is not deleted"
 	caseStaysNoRetiredAt    = "a retirement has no recorded time"
-	caseStaysAfterRetired   = "an alert joined or saw activity after the deletion"
+	caseStaysAfterRetired   = "an alert or call joined, or was made, after the deletion"
 	caseStaysLiveStop       = "a stop still acts"
 	caseStaysFixInFlight    = "a fix is not finished"
 	caseStaysOpenAsk        = "an ask is open"
@@ -223,22 +224,45 @@ func agentCaseSubjectsDeleted(v *AgentCaseView) (time.Time, string) {
 		return time.Time{}, caseStaysNoIdentity
 	}
 	var last time.Time
+	// gone: i was deleted, after everything in seen.
+	gone := func(i AgentCaseIdentity, seen ...time.Time) string {
+		if !agentCaseNodeGone(i.Lifecycle) || !agentCaseDeletedReasons[i.RetiredReason] {
+			return caseStaysNotDeleted
+		}
+		if i.RetiredAt == nil {
+			return caseStaysNoRetiredAt
+		}
+		for _, t := range seen {
+			if t.After(*i.RetiredAt) {
+				return caseStaysAfterRetired
+			}
+		}
+		if i.RetiredAt.After(last) {
+			last = *i.RetiredAt
+		}
+		return ""
+	}
 	for _, a := range v.Alerts {
 		i, ok := idents[a.IdentityID.String()+"|"+a.PrincipalARN]
 		if a.IdentityID == uuid.Nil || !ok {
 			return time.Time{}, caseStaysNoIdentity
 		}
-		if !agentCaseNodeGone(i.Lifecycle) || !agentCaseDeletedReasons[i.RetiredReason] {
-			return time.Time{}, caseStaysNotDeleted
+		if why := gone(i, a.AddedAt, a.LastSeen); why != "" {
+			return time.Time{}, why
 		}
-		if i.RetiredAt == nil {
-			return time.Time{}, caseStaysNoRetiredAt
+	}
+	// The calls a person opened the case on count as its alerts do.
+	for _, c := range v.calls {
+		who, ok := c.caller(v.WorkspaceID)
+		if !ok || c.IdentityID == nil {
+			return time.Time{}, caseStaysNoIdentity
 		}
-		if a.AddedAt.After(*i.RetiredAt) || a.LastSeen.After(*i.RetiredAt) {
-			return time.Time{}, caseStaysAfterRetired
+		at := slices.IndexFunc(v.Attribution.Identities, func(i AgentCaseIdentity) bool { return i.IdentityID == who.IdentityID })
+		if at < 0 {
+			return time.Time{}, caseStaysNoIdentity
 		}
-		if i.RetiredAt.After(last) {
-			last = *i.RetiredAt
+		if why := gone(v.Attribution.Identities[at], c.PinnedAt, c.EventTime); why != "" {
+			return time.Time{}, why
 		}
 	}
 	return last, ""

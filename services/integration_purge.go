@@ -589,12 +589,17 @@ func purgeIntegrationTx(tx *gorm.DB, ws, id uuid.UUID, account string, graph boo
 		{"alerts", `SELECT id FROM agent_alert WHERE workspace_id = @ws AND connector_id = @conn`},
 		{"identities", `SELECT id FROM cloud_identity WHERE workspace_id = @ws AND connector_id = @conn
 		                UNION SELECT identity_id FROM agent_alert WHERE workspace_id = @ws AND connector_id = @conn AND identity_id IS NOT NULL`},
-		// A case is wholly the integration's when every alert in it is.
+		// A case is wholly the integration's when every alert in it, and every
+		// call a person pinned to it, is.
 		{"cases", `SELECT c.id FROM agent_case c WHERE c.workspace_id = @ws
-		           AND EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-		                        WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id = @conn)
+		           AND (EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+		                         WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id = @conn)
+		                OR EXISTS (SELECT 1 FROM ` + agentCasePinSQL + ` WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id
+		                            AND e.connector_id = @conn))
 		           AND NOT EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-		                            WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id IS DISTINCT FROM @conn)`},
+		                            WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id IS DISTINCT FROM @conn)
+		           AND NOT EXISTS (SELECT 1 FROM ` + agentCasePinSQL + ` WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id
+		                            AND e.connector_id IS DISTINCT FROM @conn)`},
 		{"containments", `SELECT id FROM agent_containment WHERE workspace_id = @ws AND connector_id = @conn`},
 		{"leaked", `SELECT id FROM agent_leaked_key WHERE workspace_id = @ws AND connector_id = @conn`},
 		{"remediations", `SELECT id FROM agent_remediation WHERE workspace_id = @ws

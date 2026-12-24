@@ -97,6 +97,9 @@ type caseSummaryFacts struct {
 	automations map[uuid.UUID]string // declaration -> kind
 	lead        *AgentCaseAlert
 	leadTitle   string
+	// connector is the account the case is about: its first alert's, else its
+	// first pinned call's.
+	connector *uuid.UUID
 }
 
 func agentCaseSummaryOf(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *AgentCaseView, now time.Time) (*AgentCaseSummary, error) {
@@ -140,7 +143,23 @@ func readCaseSummaryFacts(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Age
 			}
 		}
 	}
+	if len(conns) > 0 {
+		f.connector = &conns[0]
+	}
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		if f.connector == nil {
+			calls, err := readAgentCasePinnedCalls(tx, ws, v.ID)
+			if err != nil {
+				return err
+			}
+			for _, c := range calls {
+				if c.ConnectorID != nil {
+					f.connector = c.ConnectorID
+					conns = append(conns, *c.ConnectorID)
+					break
+				}
+			}
+		}
 		if len(conns) > 0 {
 			var rows []struct {
 				ID      uuid.UUID
@@ -284,7 +303,10 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 	if len(v.Alerts) == 0 {
 		return out
 	}
-	own, console, historical, declared := true, true, true, true
+	// Each of these speaks of every call in the case; nothing says so of the
+	// calls a person opened it on.
+	all := len(v.calls) == 0
+	own, console, historical, declared := all, all, all, all
 	var ownNames []string
 	kinds := map[string]bool{}
 	for _, a := range v.Alerts {
@@ -383,11 +405,9 @@ func joinUnique(items []string) string {
 // agentCaseNextSteps lists every response with whether it is available now.
 func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *AgentCaseView, f *caseSummaryFacts, harmless bool) []AgentCaseNextStep {
 	open := v.State == "open"
-	var conn *uuid.UUID
-	acct := ""
-	if len(v.Alerts) > 0 {
-		c := v.Alerts[0].ConnectorID
-		conn, acct = &c, f.accounts[c]
+	conn, acct := f.connector, ""
+	if conn != nil {
+		acct = f.accounts[*conn]
 	}
 	where := "AWS " + firstNonEmpty(acct, "account")
 	reopen := func(step AgentCaseNextStep, what string) AgentCaseNextStep {
@@ -512,8 +532,18 @@ func agentCaseContainStep(ctx context.Context, contain *AgentContain, ws uuid.UU
 			break
 		}
 	}
+	const none = "No known workload uses this identity. Check which service made the request."
+	if len(v.Alerts) == 0 {
+		// No alert recorded the workloads: the preview below reads them.
+		for _, i := range v.Attribution.Identities {
+			if i.SubjectLabel != AgentAlertLabelUnresolved {
+				identity = i.IdentityID
+				break
+			}
+		}
+	}
 	if identity == uuid.Nil {
-		step.HowToEnable = "No known workload uses this identity. Check which service made the request."
+		step.HowToEnable = none
 		return step
 	}
 	p, _, err := contain.preview(ctx, ws, identity.String(), nil, "", uuid.Nil)
@@ -530,6 +560,9 @@ func agentCaseContainStep(ctx context.Context, contain *AgentContain, ws uuid.UU
 	for _, r := range lvl.Refusals {
 		if r.Code != agentcontain.RefuseNoWorkloads {
 			codes, messages = append(codes, r.Code), append(messages, r.Message)
+		} else if len(v.Alerts) == 0 {
+			step.HowToEnable = none
+			return step
 		}
 	}
 	if len(codes) > 0 {

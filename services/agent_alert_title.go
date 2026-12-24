@@ -478,7 +478,7 @@ func agentTitlePredicate(in agentTitleInput) string {
 	case detect.D5:
 		var n, m int
 		if _, err := fmt.Sscanf(detail, "%d authorization denials within %d minutes", &n, &m); err == nil && n > 0 {
-			return fmt.Sprintf("was refused %d calls in %d minutes, the last %s", n, m, agentTitleRefusedObject(e, in.Facts.Background))
+			return fmt.Sprintf("was refused %d calls in %d minutes, most recently %s", n, m, agentTitleLastRefused(e, in.Facts.Background))
 		}
 	case detect.RRefusedSweep:
 		var n, m int
@@ -491,7 +491,7 @@ func agentTitlePredicate(in agentTitleInput) string {
 			if svcs != "" {
 				s += " (" + svcs + ")"
 			}
-			return s + ", the last " + agentTitleRefusedObject(e, in.Facts.Background)
+			return s + ", most recently " + agentTitleLastRefused(e, in.Facts.Background)
 		}
 	case detect.RSecretSweep:
 		var n, m int
@@ -521,8 +521,8 @@ func agentTitlePredicate(in agentTitleInput) string {
 			_, _ = fmt.Sscanf(rest, "%d calls", &calls)
 		}
 		if cycles > 0 && calls > 0 {
-			return fmt.Sprintf("made %d calls at a machine's pace (%d bursts with regular pauses), the last %s", calls, cycles,
-				agentTitleRefusedObject(e, false))
+			return fmt.Sprintf("made %d calls at a machine's pace (%d bursts with regular pauses), most recently %s", calls, cycles,
+				agentTitleLastRefused(e, false))
 		}
 	case detect.RGuardDuty:
 		return agentTitleGuardDuty(e, detail)
@@ -644,6 +644,21 @@ func agentTitleCalled(e agentruntime.Event) string {
 // with the console's own background read said as such.
 func agentTitleRefusedObject(e agentruntime.Event, background bool) string {
 	_, res := agentTitleActionOf(e)
+	return agentTitleRefusedOn(e, res, background)
+}
+
+// agentTitleLastRefused is the same for the last of several calls. "on the
+// account's events tags for resource" only repeats the API's own name, so an
+// object made from that name is left out; a real one stays.
+func agentTitleLastRefused(e agentruntime.Event, background bool) string {
+	_, res := agentTitleActionOf(e)
+	if strings.HasPrefix(res, "the account's ") {
+		res = ""
+	}
+	return agentTitleRefusedOn(e, res, background)
+}
+
+func agentTitleRefusedOn(e agentruntime.Event, res string, background bool) string {
 	s := agentTitleQuote(agentTitleAPI(e)) + agentTitleOn(res)
 	if background {
 		s += ", a read the AWS console makes by itself while a person browses"

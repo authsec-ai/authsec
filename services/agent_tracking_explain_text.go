@@ -70,7 +70,7 @@ func trackingDescribeEvent(e TrackingExplainEvent) string {
 	case "success":
 		s += " succeeded"
 	case "denied":
-		s += " was refused by AWS"
+		s += " was denied by AWS"
 		if e.ErrorCode != "" {
 			s += " (" + e.ErrorCode + ")"
 		}
@@ -104,12 +104,12 @@ func trackingWindowStatement(in trackingExplainInput, question string, evs []Tra
 	if len(evs) == 0 {
 		if in.coverage.State == "complete" {
 			st.Status, st.Basis = TrackingObservedFact, "none_received_coverage_complete"
-			st.Statement = fmt.Sprintf("No event of %s was received in the %d minutes %s; every region of the account was read for the window.", scope, mins, dir)
+			st.Statement = fmt.Sprintf("No call by %s in the %d minutes %s. Every monitored region was read for that time.", scope, mins, dir)
 			return st
 		}
 		st.Status, st.Basis = TrackingUnavailable, "none_received_coverage_"+in.coverage.State
-		st.Statement = fmt.Sprintf("No event of %s was received in the %d minutes %s, but the window's coverage is %s: absence is not evidence that nothing happened.",
-			scope, mins, dir, in.coverage.State)
+		st.Statement = fmt.Sprintf("No call by %s was recorded in the %d minutes %s, but not every region was read for that time, so calls may be missing.",
+			scope, mins, dir)
 		return st
 	}
 	st.Status, st.Basis = TrackingObservedFact, "evidence_window"
@@ -137,10 +137,10 @@ func trackingWindowStatement(in trackingExplainInput, question string, evs []Tra
 		}
 	}
 	st.Facts["succeeded"], st.Facts["refused"] = ok, denied
-	st.Statement = fmt.Sprintf("%d event(s) of %s in the %d minutes %s (%d succeeded, %d refused by AWS); nearest: %s.",
-		len(evs), scope, mins, dir, ok, denied, strings.Join(parts, "; "))
+	st.Statement = fmt.Sprintf("%s by %s in the %d minutes %s (%d succeeded, %d denied by AWS). Nearest: %s.",
+		trackingCount(len(evs), "call", "calls"), scope, mins, dir, ok, denied, strings.Join(parts, "; "))
 	if in.coverage.State != "complete" {
-		st.Statement += " The window's coverage is " + in.coverage.State + ": events may be missing."
+		st.Statement += " Not every region was read for that time, so calls may be missing."
 	}
 	return st
 }
@@ -165,22 +165,29 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 	who := TrackingExplainStatement{Question: "initiator", Status: TrackingObservedFact, Basis: "evidence_record",
 		EvidenceRefs: []string{evRef}, Facts: map[string]any{"principal_kind": r.PrincipalKind, "principal": r.Principal,
 			"account_id": r.AccountID, "from_console": rec.FromConsole, "invoked_by_aws_service": rec.InvokedBy != ""}}
-	who.Statement = fmt.Sprintf("The call was signed by %s %s in account %s.", strings.TrimSpace(r.PrincipalKind), r.Principal, r.AccountID)
+	who.Statement = "Signed by " + firstNonEmpty(r.Principal, "a caller the record doesn't name")
+	if w := trackingPrincipalWords[strings.TrimSpace(r.PrincipalKind)]; w != "" {
+		who.Statement += ", " + w
+	}
+	if r.AccountID != "" {
+		who.Statement += ", in account " + r.AccountID
+	}
+	who.Statement += "."
 	if rec.FromConsole {
-		who.Statement += " Its credentials came from an AWS console sign-in (a person)."
+		who.Statement += " Its credentials came from a person's AWS console sign-in."
 	}
 	if rec.InvokedBy != "" {
-		who.Statement += " An AWS service made the call on the principal's behalf."
+		who.Statement += " An AWS service made the call on its behalf."
 	}
 	add(who)
 	if in.identity != nil {
 		add(TrackingExplainStatement{Question: "initiator", Status: TrackingObservedFact, Basis: "inventory_identity",
-			Statement:    fmt.Sprintf("AuthSec's inventory holds the identity as %s %q.", in.identity.Kind, in.identity.Name),
+			Statement:    fmt.Sprintf("In the inventory as %s %s.", firstNonEmpty(trackingIdentityKindWords[in.identity.Kind], "identity"), in.identity.Name),
 			Facts:        map[string]any{"identity_id": in.identity.ID, "kind": in.identity.Kind, "native_id": in.identity.NativeID},
 			EvidenceRefs: []string{trackingRef("cloud_identity", in.identity.ID)}})
 	} else {
 		add(TrackingExplainStatement{Question: "initiator", Status: TrackingUnavailable, Basis: "not_inventoried",
-			Statement: "The acting identity is not in AuthSec's current inventory."})
+			Statement: "The caller isn't in AuthSec's inventory."})
 	}
 	if in.persisted != nil {
 		var c trackingContext
@@ -192,18 +199,21 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 		s := TrackingExplainStatement{Question: "initiator", Status: TrackingObservedFact, Basis: "decision_actor",
 			Facts:        map[string]any{"label": label, "attribution": c.Actor.Class, "familiarity": c.Actor.Familiarity},
 			EvidenceRefs: []string{decRef}}
-		s.Statement = fmt.Sprintf("When AuthSec processed the event the identity's label was %q, its attribution %s, and the action %s to it.",
-			label, c.Actor.Class, map[string]string{"familiar": "familiar", "new": "new", "learning": "still being learned",
-				"unknown": "of unknown familiarity"}[c.Actor.Familiarity])
+		s.Statement = "When the call arrived, AuthSec had the caller as " +
+			firstNonEmpty(trackingCallerWords[c.Actor.Label], "an identity with no agent label") + ". " +
+			firstNonEmpty(trackingFamiliarityWords[c.Actor.Familiarity], "Whether it had made this kind of call before isn't known.")
 		add(s)
 	} else {
 		add(TrackingExplainStatement{Question: "initiator", Status: TrackingUnavailable, Basis: "no_persisted_decision",
-			Statement: "No stored decision records the identity's label at the event's time."})
+			Statement: "AuthSec stored no assessment when the call arrived, so what it knew of the caller then isn't recorded."})
 	}
 	if l := it.RunLink; l != nil && (l.Strength == TrackingLinkStrong || l.Strength == TrackingLinkSupporting) && l.HumanUserID != nil {
+		brokered := fmt.Sprintf("AuthSec issued this session for a person using agent %s with the tool %s.", l.AgentID, l.Tool)
+		if l.Strength != TrackingLinkStrong {
+			brokered += " That supports the link to the agent but doesn't prove which run made the call."
+		}
 		s := TrackingExplainStatement{Question: "initiator", Status: TrackingInferredFact, Basis: "broker_session_" + l.Strength,
-			Statement: fmt.Sprintf("AuthSec's R3 broker issued this session on behalf of a person for agent %s (tool %s); link %s: %s.",
-				l.AgentID, l.Tool, l.Strength, l.Reason),
+			Statement: brokered,
 			Facts: map[string]any{"human_user_id": l.HumanUserID, "agent_id": l.AgentID, "decision_id": l.DecisionID,
 				"link_strength": l.Strength, "execution": l.Execution}}
 		if l.BrokerSessionID != nil {
@@ -216,16 +226,15 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			strength, reason = it.RunLink.Strength, it.RunLink.Reason
 		}
 		add(TrackingExplainStatement{Question: "initiator", Status: TrackingUnavailable, Basis: "no_run_link",
-			Statement: "AWS telemetry names the role session, not the person or the agent run that used it, and nothing AuthSec issued " +
-				"names this call (link " + strength + ", " + reason + ").",
-			Facts: map[string]any{"link_strength": strength, "reason": reason}})
+			Statement: "AWS records the credentials used, not the person or agent run behind them, and nothing AuthSec issued identifies one.",
+			Facts:     map[string]any{"link_strength": strength, "reason": reason}})
 	}
 
 	/* --------------------------------- session ------------------------------- */
 	switch {
 	case in.sessionKnown:
 		add(TrackingExplainStatement{Question: "session", Status: TrackingObservedFact, Basis: "evidence_record",
-			Statement: fmt.Sprintf("Role session %q of %s, created %s.", r.SessionName, r.SessionIssuer, rec.SessionCreatedAt),
+			Statement: fmt.Sprintf("Session %s of %s, started %s.", r.SessionName, r.SessionIssuer, trackingWhenText(rec.SessionCreatedAt)),
 			Facts: map[string]any{"session_issuer": r.SessionIssuer, "session_name": r.SessionName, "session_created_at": rec.SessionCreatedAt,
 				"access_key_id": r.AccessKeyID, "source_identity_set": rec.SourceIdentity != "",
 				"replay_selector":                  "sess:" + r.SessionIssuer + "/" + r.SessionName + "@" + rec.SessionCreatedAt,
@@ -233,12 +242,12 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			EvidenceRefs: []string{evRef}})
 	case r.SessionIssuer != "":
 		add(TrackingExplainStatement{Question: "session", Status: TrackingUnavailable, Basis: "session_creation_not_recorded",
-			Statement: fmt.Sprintf("Role session %q of %s; its creation time is not in the record, so the session cannot be told apart from other sessions of the same name.",
+			Statement: fmt.Sprintf("Session %s of %s. The record has no start time, so it can't be told apart from other sessions with that name.",
 				r.SessionName, r.SessionIssuer),
 			Facts: map[string]any{"session_issuer": r.SessionIssuer, "session_name": r.SessionName}, EvidenceRefs: []string{evRef}})
 	default:
 		add(TrackingExplainStatement{Question: "session", Status: TrackingObservedFact, Basis: "no_role_session",
-			Statement: "The call was not made in an assumed-role session.", EvidenceRefs: []string{evRef}})
+			Statement: "The call didn't use a role session.", EvidenceRefs: []string{evRef}})
 	}
 
 	/* --------------------------------- before -------------------------------- */
@@ -247,15 +256,12 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 	/* --------------------------------- target -------------------------------- */
 	if it.Target.Ref != nil {
 		desc := map[string]string{
-			"resources":                "named by the record's resources",
-			"request_field":            "named by a validated request field",
-			"validated_error_resource": "read from the resource ARN in AWS's refusal, validated against the request; the message itself is not kept",
+			"resources":                " AWS's record names it.",
+			"request_field":            " The request names it.",
+			"validated_error_resource": " AWS's error names it, and the request agrees.",
 		}[it.Target.Basis]
-		if desc == "" {
-			desc = it.Target.Basis
-		}
 		s := TrackingExplainStatement{Question: "target", Status: TrackingObservedFact, Basis: "target_" + it.Target.Basis,
-			Statement: fmt.Sprintf("The target is %s (%s).", *it.Target.Ref, desc),
+			Statement: "Target: " + *it.Target.Ref + "." + desc,
 			Facts:     map[string]any{"target": *it.Target.Ref, "basis": it.Target.Basis}, EvidenceRefs: []string{evRef}}
 		if in.resourceID != nil {
 			s.EvidenceRefs = append(s.EvidenceRefs, trackingRef("cloud_resource", *in.resourceID))
@@ -267,14 +273,14 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			reason = it.Target.Basis
 		}
 		add(TrackingExplainStatement{Question: "target", Status: TrackingUnavailable, Basis: "target_" + it.Target.Basis,
-			Statement: "The target is not known: " + reason + ".", Facts: map[string]any{"basis": it.Target.Basis}, EvidenceRefs: []string{evRef}})
+			Statement: "The target isn't known" + because(trackingTargetUnknownWords[reason]) + ".", Facts: map[string]any{"basis": it.Target.Basis}, EvidenceRefs: []string{evRef}})
 	}
 
 	/* --------------------------------- denial -------------------------------- */
 	if r.Outcome == "denied" {
 		add(TrackingExplainStatement{Question: "denial", Status: TrackingObservedFact, Basis: "aws_error_code",
-			Statement: fmt.Sprintf("AWS refused the call with error code %s: AWS's own authorization refused it; AuthSec did not intervene. "+
-				"AWS's error message (which can say whether a Deny was explicit) is not kept.", r.ErrorCode),
+			Statement: fmt.Sprintf("AWS denied the call (%s). AuthSec didn't block it, and it doesn't keep AWS's error message, which can name the policy that denied it.",
+				firstNonEmpty(r.ErrorCode, "no error code")),
 			Facts: map[string]any{"error_code": r.ErrorCode, "denied_by": "aws"}, EvidenceRefs: []string{evRef}})
 		add(trackingDenialCause(in))
 	}
@@ -288,10 +294,8 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 	if in.persisted != nil {
 		d := in.persisted
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "persisted_decision",
-			Statement: fmt.Sprintf("The stored shadow decision (%s, revision %d, decided %s) is %s / %s for reasons %s; impact %s, suspicion %s, evidence quality %s.",
-				d.PolicyVersion, d.Revision, d.DecidedAt.UTC().Format(time.RFC3339), d.Disposition, sev,
-				strings.Join(d.Reasons, ", "), d.Impact, d.Suspicion, d.EvidenceQuality),
-			Facts: map[string]any{"disposition": d.Disposition, "severity": c.Severity, "reasons": []string(d.Reasons),
+			Statement: trackingAssessmentSentence(d.Disposition, sev, d.Reasons) + " Assessed " + trackingWhen(d.DecidedAt) + ".",
+			Facts: map[string]any{"decided_at": d.DecidedAt.UTC(), "disposition": d.Disposition, "severity": c.Severity, "reasons": []string(d.Reasons),
 				"impact": d.Impact, "suspicion": d.Suspicion, "evidence_quality": d.EvidenceQuality, "revision": d.Revision,
 				"policy_version": d.PolicyVersion, "mode": "shadow"},
 			EvidenceRefs: append([]string{decRef}, prefixRefs("evidence", c.EvidenceRefs)...)})
@@ -300,14 +304,13 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 		}
 	} else {
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingInferredFact, Basis: "read_time_candidate",
-			Statement: fmt.Sprintf("No decision was stored for this event; the read-time candidate (%s, from the record and today's classification) is %s / %s for reasons %s.",
-				c.PolicyVersion, c.Disposition, sev, strings.Join(c.Reasons, ", ")),
+			Statement: trackingAssessmentSentence(c.Disposition, sev, c.Reasons) +
+				" Nothing was stored when the call arrived, so this uses today's rules and classification.",
 			Facts: map[string]any{"disposition": c.Disposition, "severity": c.Severity, "reasons": c.Reasons}, EvidenceRefs: []string{evRef}})
 	}
 	if has(c.Reasons, "denied") && has(c.Reasons, "sensitive_target") && c.Disposition == TrackingQueue && sev == "medium" {
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "policy_rule_S03",
-			Statement: "Rule S03: a refused operation on a target verified sensitive at the event's time, with no strong run link to an agent " +
-				"execution, is queued at medium. AWS refused it, so no data access is shown (impact none).",
+			Statement:    "A denied call to a sensitive target goes to review at medium severity. AWS denied it, so it read no data.",
 			EvidenceRefs: []string{evRef}})
 	}
 	sens := it.Sensitivity
@@ -319,35 +322,35 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 		"observed_at": sens.ObservedAt, "valid_at_event": sens.ValidAtEvent, "verified": sens.Verified}
 	switch {
 	case sens.Verified:
-		at := "an unknown time"
-		if sens.ObservedAt != nil {
-			at = sens.ObservedAt.UTC().Format(time.RFC3339)
-		}
-		cj := ""
+		what := trackingSensitivityWords[sens.Value] + " sensitivity"
 		if sens.CrownJewel {
-			cj = " (a crown jewel)"
+			what = "a crown jewel"
+		}
+		at := ""
+		if sens.ObservedAt != nil {
+			at = " AuthSec recorded that on " + trackingWhen(*sens.ObservedAt) + ", before the call."
 		}
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "sensitivity_" + sens.Basis,
-			Statement: fmt.Sprintf("The target was classified %s%s by %s; AuthSec observed that classification at %s, before the event at %s, so it held at the event's time.",
-				sens.Value, cj, sens.Basis, at, it.EventTime.Format(time.RFC3339)),
-			Facts: sensFacts, EvidenceRefs: sensRefs})
+			Statement: strings.TrimSpace("The target was classified as "+what+" "+trackingSensitivitySourceWords[sens.Basis]) + "." + at,
+			Facts:     sensFacts, EvidenceRefs: sensRefs})
+	case sens.ValidAtEvent == "true" && trackingSensitivityWords[sens.Value] != "":
+		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "sensitivity_" + sens.Basis,
+			Statement: "The target was classified as " + trackingSensitivityWords[sens.Value] + " sensitivity at the time of the call, so it isn't treated as sensitive.",
+			Facts:     sensFacts, EvidenceRefs: sensRefs})
 	default:
-		reason := sens.UnknownReason
-		if reason == "" {
-			reason = "not sensitive at the event's time"
-		}
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingUnavailable, Basis: "sensitivity_" + sens.Basis,
-			Statement: "The target's sensitivity at the event's time is not established: " + reason + ".", Facts: sensFacts, EvidenceRefs: sensRefs})
+			Statement: "Whether the target was sensitive at the time isn't known" + because(trackingSensitivityUnknownWords[sens.UnknownReason]) + ".",
+			Facts:     sensFacts, EvidenceRefs: sensRefs})
 	}
 
 	/* ---------------------------- missing for high --------------------------- */
 	if sev == "high" || sev == "critical" {
 		add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingObservedFact, Basis: "already_" + sev,
-			Statement: "The candidate is already " + sev + "."})
+			Statement: "Already rated " + sev + "."})
 	} else {
 		if !sens.Verified {
 			add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingUnavailable, Basis: "sensitivity_not_verified",
-				Statement: "High (S04) needs a target verified sensitive at the event's time; this one is not."})
+				Statement: "A target verified as sensitive at the time of the call."})
 		}
 		strength, reason, refs := it.LinkStrength, "insufficient_linkage", []string{}
 		if l := it.RunLink; l != nil {
@@ -358,18 +361,20 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 		}
 		if strength != TrackingLinkStrong {
 			add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingUnavailable, Basis: "run_link_" + strength,
-				Statement: fmt.Sprintf("High (S04) needs a strong link from this call to one agent execution; the link is %s (%s).", strength, reason),
-				Facts:     map[string]any{"link_strength": strength, "reason": reason}, EvidenceRefs: refs})
-			add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingUnavailable, Basis: "execution_not_established",
-				Statement: "No trusted execution id exists: nothing AuthSec issues or verifies ties a session to exactly one agent execution."})
+				Statement: "Proof that one agent run made the call. AuthSec has no verified run ID for this session.",
+				Facts:     map[string]any{"link_strength": strength, "reason": reason, "execution": "not_established"}, EvidenceRefs: refs})
 		}
 		if it.Scope.Value != "out_of_scope" {
+			missingScope := "Proof that the call was outside the agent's declared scope. No scope is known for it."
+			if it.Scope.Value == "in_scope" {
+				missingScope = "A call outside the agent's declared scope. This one was inside it."
+			}
 			add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingUnavailable, Basis: "scope_" + it.Scope.Basis,
-				Statement: fmt.Sprintf("High (S04) needs the call judged out of the agent's declared scope; the scope is %s (%s).", it.Scope.Value, it.Scope.Basis),
+				Statement: missingScope,
 				Facts:     map[string]any{"scope": it.Scope.Value, "basis": it.Scope.Basis}})
 		}
 		add(TrackingExplainStatement{Question: "missing_for_high", Status: TrackingUnavailable, Basis: "no_model_activity_link",
-			Statement: "No model activity is linked to this call; AuthSec does not see prompts, so nothing here says why the agent tried it."})
+			Statement: "A reason for the call. AuthSec doesn't see prompts, so it can't tell why it was made."})
 	}
 
 	/* ---------------------------------- after -------------------------------- */
@@ -378,46 +383,57 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 	/* --------------------------------- alerts -------------------------------- */
 	if it.ObservedState != "read" {
 		add(TrackingExplainStatement{Question: "alerts", Status: TrackingUnavailable, Basis: "alerts_unavailable",
-			Statement: "The alert schema is not available, so whether an alert cites this event is not known."})
+			Statement: "Alerts couldn't be read, so whether one cites this call isn't known."})
 	} else if len(it.Observed) == 0 {
+		none, refs := "No alert cites this call.", []string{evRef}
+		if len(in.cases) > 0 {
+			none += " " + trackingCount(len(in.cases), "incident holds", "incidents hold") + " it as evidence."
+			for _, cid := range in.cases {
+				refs = append(refs, trackingRef("case", cid))
+			}
+		}
 		add(TrackingExplainStatement{Question: "alerts", Status: TrackingObservedFact, Basis: "no_alert",
-			Statement:    "No existing alert cites this event: the live detections raised nothing for it, and the shadow decision changed nothing live.",
-			EvidenceRefs: []string{evRef}})
+			Statement: none, EvidenceRefs: refs})
 	} else {
 		refs := []string{}
 		var parts []string
 		for _, o := range it.Observed {
 			refs = append(refs, trackingRef("alert", o.ID))
-			parts = append(parts, fmt.Sprintf("%s (%s, %s)", o.Detection, o.Severity, o.State))
+			parts = append(parts, fmt.Sprintf("%s (%s, %s)", trackingDetectionWords(o.Detection), o.Severity, strings.ReplaceAll(o.State, "_", " ")))
 		}
 		for _, cid := range in.cases {
 			refs = append(refs, trackingRef("case", cid))
 		}
+		cited := trackingCount(len(it.Observed), "alert cites", "alerts cite") + " this call: " + strings.Join(parts, "; ") + "."
+		if len(in.cases) > 0 {
+			cited += " In " + trackingCount(len(in.cases), "incident", "incidents") + "."
+		}
 		add(TrackingExplainStatement{Question: "alerts", Status: TrackingObservedFact, Basis: "citing_alerts",
-			Statement:    fmt.Sprintf("%d existing alert(s) cite this event: %s; in %d case(s).", len(it.Observed), strings.Join(parts, "; "), len(in.cases)),
+			Statement:    cited,
 			EvidenceRefs: refs})
 	}
 
 	/* -------------------------------- coverage ------------------------------- */
 	cov := TrackingExplainStatement{Question: "coverage", Basis: "coverage_" + in.coverage.State,
 		Facts: map[string]any{"state": in.coverage.State}}
-	var gaps []string
+	var gaps, missing []string
 	for _, g := range in.coverage.Regions {
 		if g.State == "gap" {
 			gaps = append(gaps, g.Region+" ("+strings.Join(g.Gaps, ", ")+")")
+			missing = append(missing, g.Region+trackingGapSentence(g.Gaps))
 		}
 	}
 	sort.Strings(gaps)
+	sort.Strings(missing)
 	if in.coverage.State == "complete" {
-		cov.Status, cov.Statement = TrackingObservedFact, "Every expected region of the account was received or read for the whole window."
+		cov.Status, cov.Statement = TrackingObservedFact, "Every monitored region was read for the whole window."
 	} else {
 		cov.Status = TrackingUnavailable
-		cov.Statement = "The window's coverage is " + in.coverage.State + "."
+		cov.Statement = "Calls may be missing from this window."
 		if len(gaps) > 0 {
-			cov.Statement += " Gaps: " + strings.Join(gaps, "; ") + "."
+			cov.Statement = "Calls may be missing from this window: " + strings.Join(missing, "; ") + "."
 			cov.Facts["gaps"] = gaps
 		}
-		cov.Statement += " What happened in a gap is not known."
 	}
 	add(cov)
 	return out
@@ -430,15 +446,15 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 	switch {
 	case in.item.Target.Ref == nil:
 		st.Status, st.Basis = TrackingUnavailable, "no_target"
-		st.Statement = "Why AWS refused is not known: the target is not known, so the configured policies cannot be read against it."
+		st.Statement = "Why AWS denied it isn't known: the call's target isn't known, so it can't be checked against the caller's policies."
 		return st
 	case in.identity == nil:
 		st.Status, st.Basis = TrackingUnavailable, "identity_not_inventoried"
-		st.Statement = "Why AWS refused is not known: the identity's policies are not in AuthSec's inventory."
+		st.Statement = "Why AWS denied it isn't known: the caller's policies aren't in AuthSec's inventory."
 		return st
 	case !in.policiesRead || len(in.policies) == 0:
 		st.Status, st.Basis = TrackingUnavailable, "no_configured_policies"
-		st.Statement = "Why AWS refused is not known: AuthSec holds no configured policy of this identity."
+		st.Statement = "Why AWS denied it isn't known: AuthSec has no policy for this caller."
 		return st
 	}
 	action, target := in.item.Action, *in.item.Target.Ref
@@ -467,15 +483,15 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 			list = append(list, map[string]any{"policy_ref": trackingRef("cloud_policy", p.ID), "name": p.Name,
 				"attachment": p.Attachment, "statement_index": m.Index, "conditional": m.Conditional,
 				"first_seen_at": p.FirstSeen.UTC(), "last_seen_at": p.LastSeen.UTC(), "in_force_at_event": inForce})
-			names = append(names, fmt.Sprintf("%q (%s, statement %d)", p.Name, p.Attachment, m.Index))
+			names = append(names, fmt.Sprintf("%s (statement %d)", p.Name, m.Index+1))
 			st.EvidenceRefs = append(st.EvidenceRefs, trackingRef("cloud_policy", p.ID))
 		}
 		return list, names, later
 	}
 	caveat := func(later bool) string {
-		s := fmt.Sprintf(" Inferred from the configured policies as AuthSec last read them (%s), not from AWS's answer.", lastRead.UTC().Format(time.RFC3339))
+		s := " Based on the policies AuthSec last read on " + trackingWhen(lastRead) + ", not on AWS's answer."
 		if later {
-			s += " AuthSec first saw that policy after the event, so it may not have been in force then."
+			s += " AuthSec first saw that policy after the call, so it may not have applied then."
 		}
 		return s
 	}
@@ -484,36 +500,58 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 		list, names, later := describe(rd.Deny)
 		facts["matching"] = list
 		st.Status, st.Basis = TrackingInferredFact, "explicit_deny_in_configured_policy"
-		st.Statement = fmt.Sprintf("An explicit Deny for %s on a pattern matching %s is in the identity's policy %s: AWS refuses it whatever else allows it.",
-			action, target, strings.Join(names, ", ")) + caveat(later)
+		st.Statement = fmt.Sprintf("The caller's policy %s explicitly denies %s on %s, which overrides any allow.",
+			strings.Join(names, ", "), action, target) + caveat(later)
 		if len(rd.Allow) > 0 {
 			_, allows, _ := describe(rd.Allow)
-			st.Statement += " The same identity's policies also allow it in " + strings.Join(allows, ", ") + "; the explicit Deny wins."
+			st.Statement += " It is also allowed by " + strings.Join(allows, ", ") + "."
 		}
 	case len(rd.CondDeny) > 0:
 		list, names, later := describe(rd.CondDeny)
 		facts["matching"] = list
 		st.Status, st.Basis = TrackingInferredFact, "conditional_explicit_deny"
-		st.Statement = fmt.Sprintf("A conditional explicit Deny for %s on a pattern matching %s is in %s; AuthSec does not evaluate conditions, so whether it applied is not known.",
-			action, target, strings.Join(names, ", ")) + caveat(later)
+		st.Statement = fmt.Sprintf("The caller's policy %s denies %s on %s under a condition. AuthSec doesn't evaluate conditions, so whether it applied isn't known.",
+			strings.Join(names, ", "), action, target) + caveat(later)
 	case rd.Unreadable > 0:
 		st.Status, st.Basis = TrackingUnavailable, "policy_documents_unreadable"
-		st.Statement = fmt.Sprintf("Why AWS refused is not known: %d of the identity's %d policies could not be read, and the rest name no Deny for %s on %s.",
-			rd.Unreadable, rd.Policies, action, target)
+		st.Statement = fmt.Sprintf("Why AWS denied it isn't known: %d of the caller's %s couldn't be read, and the others don't deny %s on %s.",
+			rd.Unreadable, trackingCount(rd.Policies, "policy", "policies"), action, target)
 	case rd.BoundaryPresent && !rd.BoundaryAllows:
 		st.Status, st.Basis = TrackingInferredFact, "permissions_boundary_does_not_allow"
-		st.Statement = fmt.Sprintf("The identity's permissions boundary does not allow %s on %s, so AWS refuses it (implicit deny).", action, target) + caveat(false)
+		st.Statement = fmt.Sprintf("The caller's permissions boundary doesn't allow %s on %s.", action, target) + caveat(false)
 	case len(rd.Allow) == 0 && len(rd.CondAllow) == 0:
 		st.Status, st.Basis = TrackingInferredFact, "no_allow_in_configured_policies"
-		st.Statement = fmt.Sprintf("None of the identity's configured policies allows %s on %s, so AWS refuses it (implicit deny).", action, target) + caveat(false)
+		st.Statement = fmt.Sprintf("None of the caller's policies allows %s on %s.", action, target) + caveat(false)
 	default:
 		list, names, _ := describe(append(append([]trackingPolicyMatch{}, rd.Allow...), rd.CondAllow...))
 		facts["allowing"] = list
 		st.Status, st.Basis = TrackingUnavailable, "configured_policies_allow"
-		st.Statement = fmt.Sprintf("The identity's configured policies allow %s on %s (%s); the refusal came from a control AuthSec does not read for this event "+
-			"(an organization SCP, a resource policy, a session policy or a condition).", action, target, strings.Join(names, ", "))
+		st.Statement = fmt.Sprintf("The caller's policies allow %s on %s: %s. Something AuthSec doesn't check for this call denied it: "+
+			"a service control policy, a resource policy, a session policy or a condition.", action, target, strings.Join(names, ", "))
 	}
 	return st
+}
+
+// because is ": <why>", or nothing when there are no words for the reason.
+func because(why string) string {
+	if why == "" {
+		return ""
+	}
+	return ": " + why
+}
+
+// trackingGapSentence is " (reading CloudTrail failed)" for a region's gaps.
+func trackingGapSentence(codes []string) string {
+	var out []string
+	for _, c := range codes {
+		if w := trackingGapWords[c]; w != "" {
+			out = append(out, w)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(out, ", ") + ")"
 }
 
 func has(list []string, v string) bool {

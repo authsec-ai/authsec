@@ -147,6 +147,9 @@ const (
 	agentCaseIndSession   = "session:"
 	agentCaseIndIP        = "ip:"
 	agentCaseIndUA        = "ua:"
+	// agentCaseIndCall: the alert cites the very call a person opened the case
+	// on (.matched only; no alert is indexed by it).
+	agentCaseIndCall = "call:"
 	// agentCaseIndOtherCredential marks a medium tie between two alerts that
 	// name different credentials (DECISION N3-1).
 	agentCaseIndOtherCredential = "other_credential"
@@ -396,6 +399,8 @@ func agentCaseMatchedWords(matched []string) string {
 		switch {
 		case strings.HasPrefix(m, agentCaseIndAccessKey):
 			parts = append(parts, "the same access key "+strings.TrimPrefix(m, agentCaseIndAccessKey))
+		case strings.HasPrefix(m, agentCaseIndCall):
+			parts = append(parts, "it cites the call this case was opened on")
 		case strings.HasPrefix(m, agentCaseIndSession):
 			parts = append(parts, "the same session "+strings.TrimPrefix(m, agentCaseIndSession))
 		case strings.HasPrefix(m, agentCaseIndIdentity):

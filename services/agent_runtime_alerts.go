@@ -1561,6 +1561,59 @@ func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlert
 	return rows, next, nil
 }
 
+// AgentAlertCase is the case an alert is in, as the alerts list names it.
+type AgentAlertCase struct {
+	ID       uuid.UUID `json:"id" gorm:"column:id"`
+	Number   int       `json:"number" gorm:"column:number"`
+	Title    string    `json:"title" gorm:"column:title"`
+	Severity string    `json:"severity" gorm:"column:severity"`
+	State    string    `json:"state" gorm:"column:state"`
+}
+
+// AgentAlertListItem is one row of GET /alerts. Case is null when the alert is
+// in no case (an alert is in one at most), and left out when cases can't be
+// read here, so "none" is never said of what isn't known.
+type AgentAlertListItem struct {
+	AgentAlert
+	Case **AgentAlertCase `json:"case,omitempty"`
+}
+
+// ListWithCases is List with each alert's case, read once for the page.
+func (s *AgentAlertService) ListWithCases(ctx context.Context, ws uuid.UUID, f AgentAlertFilter, cursor string, limit int) ([]AgentAlertListItem, string, error) {
+	rows, next, err := s.List(ctx, ws, f, cursor, limit)
+	if err != nil || len(rows) == 0 {
+		return []AgentAlertListItem{}, next, err
+	}
+	ids, out := make([]uuid.UUID, len(rows)), make([]AgentAlertListItem, len(rows))
+	for i, r := range rows {
+		ids[i], out[i].AgentAlert = r.ID, r
+	}
+	// TENANT-EXEMPT: the case schema check reads the Postgres catalog only.
+	if ok, _ := agentCasesGate.status(s.db); !ok {
+		return out, next, nil
+	}
+	var found []struct {
+		AlertID uuid.UUID `gorm:"column:alert_id"`
+		AgentAlertCase
+	}
+	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		return tx.Raw(`SELECT ca.alert_id, c.id, c.number, c.title, c.severity, c.state
+			FROM agent_case_alert ca JOIN agent_case c ON c.workspace_id = ca.workspace_id AND c.id = ca.case_id
+			WHERE ca.workspace_id = ? AND ca.alert_id IN ?`, ws, ids).Scan(&found).Error
+	}); err != nil {
+		return nil, "", err
+	}
+	in := make(map[uuid.UUID]*AgentAlertCase, len(found))
+	for i := range found {
+		in[found[i].AlertID] = &found[i].AgentAlertCase
+	}
+	for i := range out {
+		c := in[out[i].ID]
+		out[i].Case = &c
+	}
+	return out, next, nil
+}
+
 // Get is GET /alerts/:id with its deliveries and transitions. Another
 // workspace's alert is not found.
 func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAlertView, error) {

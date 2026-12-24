@@ -28,7 +28,8 @@ import (
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
 //	POST /cases/:id/suggestions/:sid/reject  governance:enforce  {reason?}      tier 1
-//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?}       tier 1
+//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?} or
+//	                                                   {event_ref, title?, severity?, note?, exercise_id?}  tier 1
 //	POST /cases/:id/assign          governance:enforce  {assignee_user_id|null}                tier 1
 //	POST /cases/:id/notes           governance:enforce  {body}                                 tier 1
 //	POST /cases/:id/split           governance:enforce  {alert_ids, title?}                    tier 1
@@ -405,7 +406,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	}
 	var body services.AgentCaseCreate
 	if err := c.ShouldBindJSON(&body); err != nil {
-		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"}."))
+		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"} or {\"event_ref\": \"<uuid>\"}."))
 		return
 	}
 	cs, err := ctl.svc().Create(c.Request.Context(), ws, actor, body)
@@ -413,7 +414,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	if cs != nil {
 		id = cs.ID.String()
 	}
-	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs}, err)
+	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs, "event_ref": body.EventRef}, err)
 }
 
 type agentCaseAssignBody struct {
