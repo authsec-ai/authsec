@@ -58,17 +58,16 @@ Tenant isolation is a **security property**, not a feature. A cross-tenant data 
 
 Sibling repos: `../mt-plugin` (the extracted DB-per-tenant service, no longer used) and `../sharedmodels` (legacy structs).
 
-⚠️ A push to `authsec-staging` deploys to production: Jenkins runs the root `Jenkinsfile` (GitHub runs the checks on pull requests; see `.claude/specs/SPEC-deployment-k3s.md`). Work on feature branches and never push without explicit approval.
+⚠️ A push to `authsec-staging` deploys to production: Jenkins runs the root `Jenkinsfile`, which is the only place tests run (GitHub holds the code and runs nothing; see `.claude/specs/SPEC-deployment-k3s.md`). Work on feature branches and never push without explicit approval.
 
 ### How to run
-Verified on 2026-10-06. Details and error output are in `docs/AUDIT.md` §3.
+Commands checked on 2026-12-24 (`scripts/dev.sh`; `make` lists them).
 - **Backend:**
-  - `make build` · `make vet` · `make test` (DB-backed unit tests skip without Postgres)
-  - `make test-integration`: flows, onboarding and flags-off via testcontainers. Docker required; `-p 1`.
+  - `make dev`: start local Postgres, Hydra and Vault (`deploy/dev`, Docker) and run the backend on 7468.
+  - `make check`: build, vet, gofmt on changed files, race and the repository checks (tenant ratchet, IGA isolation, migration hygiene, published templates), in parallel.
+  - `make test` · `make test-iga` · `make test-integration` · `make test-db-suites` · `make test-all`: the unit tests, `tests/integration` (split across databases), flows/onboarding/flags-off, the schema suites, all of them. They use any Postgres on `127.0.0.1:5432`, else the dev stack's, and make their own databases (`authsec_test_<branch>_*`). The pipeline runs the same steps (`scripts/ci-test.sh` in the Dockerfile's test stage).
+  - Plain `go test ./...` against an unmigrated local Postgres fails in the DB-backed packages (AS-090); `make test` points them at a migrated copy.
   - `make tenant-exempt`: the scoping ratchet. Raw SQL outside `internal/tenancy` needs `// TENANT-EXEMPT: <reason>`, and the count may only go down.
-  - `make dev-up` then `make run`: local Postgres, Hydra and Vault (`deploy/dev`).
-  - Older form: `go build ./...` · `go vet ./...` · `go test ./...`
-  - Three packages fail without Postgres on `127.0.0.1:5432`. DB-gated suites need `TEST_DATABASE_URL` / `IGA_TEST_DSN`.
   - Run with `go run ./cmd`, giving env vars as below. It listens on `PORT` (default 7468).
   - If `~/go/pkg/mod` has root-owned dirs, use `GOMODCACHE=<scratch> GOFLAGS=-modcacherw GOPROXY=file://$HOME/go/pkg/mod/cache/download,https://proxy.golang.org,direct`.
 - **Frontend:**

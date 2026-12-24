@@ -1,4 +1,15 @@
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+# Stages:
+#   deps     Go toolchain and the module list; changes only with go.mod/go.sum
+#   test     every test suite against a throwaway Postgres (Jenkins builds this target)
+#   builder  the static binary
+#   (last)   the runtime image
+#
+# test and builder mount the same Go module and build caches. They live in the
+# build daemon between builds and never land in an image layer, so a commit
+# recompiles only the packages it changed and the packages that import them,
+# and `go test` reuses the result of every package whose inputs did not change.
+# Jenkins builds test and the image at the same time.
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS deps
 
 RUN apk add --no-cache ca-certificates && update-ca-certificates
 
@@ -10,8 +21,27 @@ ENV GIT_TERMINAL_PROMPT=0
 COPY go.mod go.sum ./
 
 RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
     go mod download && go mod verify
+
+# scripts/ci-test.sh starts Postgres inside the RUN step (as pgrun: Postgres
+# refuses root) and runs every suite. Tests run here, never in a `docker run`
+# of an image: a container does not see the cache mounts and compiles every
+# package from scratch. cgo is on for -race and for five test files that open
+# SQLite (mattn/go-sqlite3); the binary is built without it.
+FROM deps AS test
+
+RUN apk add --no-cache bash gcc musl-dev postgresql16 postgresql16-client postgresql16-contrib \
+ && adduser -D -H pgrun
+
+COPY . ./
+
+ENV CGO_ENABLED=1
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    scripts/ci-test.sh
+
+FROM deps AS builder
 
 COPY . ./
 
@@ -51,12 +81,12 @@ RUN addgroup -g 1000 appgroup \
 
 ENV APPHOME=/app
 WORKDIR $APPHOME
+RUN chown 1000:1000 $APPHOME
 
-COPY --from=builder /main ./
-COPY --from=builder /app/migrations ./migrations
-
-RUN chown -R 1000:1000 $APPHOME \
- && chmod +x ./main
+# --chown on the copy: a chown -R after it would store the binary and the
+# migrations a second time in another layer, and every release would push both.
+COPY --from=builder --chown=1000:1000 /main ./
+COPY --from=builder --chown=1000:1000 /app/migrations ./migrations
 
 USER 1000
 

@@ -1,14 +1,16 @@
 // AuthSec backend (github.com/authsec-ai/authsec): test, build, push and
-// deploy to authsec-prod-1. This is the only pipeline that builds or deploys
-// the backend. GitHub runs the checks on pull requests (PR Checks, Go CI)
-// and builds nothing: its runners cannot reach this cluster, and a second
-// build would overwrite the image this one verified under the same SHA tag.
-//   1. go vet + unit tests (cgo on), in the Dockerfile's builder stage
-//   2. build and push authsec:<full git sha>
-//   3. back up the prod database (pg_dump on the PostgreSQL volume)
-//   4. point deploy/prod-authsec at authsec:<sha>, wait for the rollout
-//   5. check that /authsec/uflow/version reports this commit
-//   6. move authsec:production to the verified image, so that a later
+// deploy to authsec-prod-1. This is the only place the backend is tested,
+// built or deployed: GitHub holds the code and starts this job on a push or
+// merge, and runs nothing. authsec-prod refuses an image change from anyone
+// but this pipeline's deployer account (deploy/prod-pipeline-only.yaml).
+//   1. at the same time: the repository checks on the agent (scripts/dev.sh
+//      check-repo), every test suite against a throwaway Postgres (the
+//      Dockerfile's test stage, scripts/ci-test.sh) and the image build, on
+//      shared Go caches; push authsec:<full git sha> only when all pass
+//   2. back up the prod database (pg_dump on the PostgreSQL volume)
+//   3. point deploy/prod-authsec at authsec:<sha>, wait for the rollout
+//   4. check that /authsec/uflow/version reports this commit
+//   5. move authsec:production to the verified image, so that a later
 //      `helm upgrade` from the diy chart (which uses :production) keeps it
 //   A crashed rollout or a failed version check rolls back to the image that
 //   was running. Migrations are NOT reverted; the backup is for that.
@@ -78,35 +80,48 @@ pipeline {
             }
         }
 
-        // The dind daemon cannot see the Jenkins workspace, so tests run in an
-        // image of the Dockerfile's builder stage (Go toolchain + source).
-        // That stage sets CGO_ENABLED=0 for a static binary, but tests that use
-        // go-sqlite3 need cgo, so they run with cgo on and gcc added (GitHub
-        // CI's Ubuntu runner has both by default).
-        stage('Test') {
-            steps {
-                sh '''
-                    set -e
-                    docker build --platform linux/amd64 --target builder -t "authsec-test:$GIT_SHA" .
-                    docker run --rm "authsec-test:$GIT_SHA" sh -ec '
-                        apk add --no-cache gcc musl-dev >/dev/null
-                        export CGO_ENABLED=1
-                        go vet ./...
-                        go test -short ./tests/unit/ ./internal/... ./models/... ./services/... ./controllers/...
-                    '
-                '''
+        // The checks, the tests and the image build run at the same time. Tests
+        // and the build run inside the Dockerfile (the dind daemon cannot see
+        // the Jenkins workspace) and share the daemon's Go module and build
+        // caches, so a commit compiles only what it changed. The repository
+        // checks need git, which the build context leaves out, so they run on
+        // the agent. Nothing is pushed unless all three pass.
+        stage('Test and build') {
+            failFast true
+            parallel {
+                stage('Checks') {
+                    steps {
+                        sh 'scripts/dev.sh check-repo'
+                    }
+                }
+                stage('Test') {
+                    steps {
+                        sh '''
+                            set -e
+                            docker build --progress=plain --platform linux/amd64 \
+                              --target test --output type=cacheonly .
+                        '''
+                    }
+                }
+                stage('Build') {
+                    steps {
+                        sh '''
+                            set -e
+                            docker build --progress=plain --platform linux/amd64 \
+                              --build-arg GIT_COMMIT="$GIT_SHA" \
+                              --build-arg GIT_BRANCH="$BRANCH" \
+                              --build-arg BUILT_AT="$BUILT_AT" \
+                              -t "$IMAGE:$GIT_SHA" .
+                        '''
+                    }
+                }
             }
         }
 
-        stage('Build and push') {
+        stage('Push') {
             steps {
                 sh '''
                     set -e
-                    docker build --platform linux/amd64 \
-                      --build-arg GIT_COMMIT="$GIT_SHA" \
-                      --build-arg GIT_BRANCH="$BRANCH" \
-                      --build-arg BUILT_AT="$BUILT_AT" \
-                      -t "$IMAGE:$GIT_SHA" .
                     docker push "$IMAGE:$GIT_SHA"
                 '''
             }
@@ -221,7 +236,7 @@ pipeline {
     post {
         always {
             sh '''
-                docker rmi "authsec-test:$GIT_SHA" "$IMAGE:$GIT_SHA" >/dev/null 2>&1 || true
+                docker rmi "$IMAGE:$GIT_SHA" >/dev/null 2>&1 || true
                 docker image prune -f >/dev/null || true
                 # This build's login only (unset if Prepare failed before it).
                 if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf "$DOCKER_CONFIG"; fi
