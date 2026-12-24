@@ -105,9 +105,13 @@ type agentDetectEnv struct {
 	// or from AuthSec's principal assuming them -- is read-only by design.
 	ownRoles      map[string]bool
 	actuatorRoles map[string]bool
-	indicators    *detect.Indicators
-	chain         *detect.Chain
-	coverage      map[detect.ID]RuleCoverage
+	// connectorActuators: the enforcement, self-test and remediation role
+	// ARNs (lower-cased) of the batch's connector's own bindings only
+	// (connectorRoleAssume, AS-385).
+	connectorActuators map[string]bool
+	indicators         *detect.Indicators
+	chain              *detect.Chain
+	coverage           map[detect.ID]RuleCoverage
 	// profileRoles: EC2 instance profile -> role ARNs, from the inventory
 	// (instanceProfileKey); only the profiles the batch attaches.
 	profileRoles map[string][]string
@@ -226,6 +230,23 @@ func (env *agentDetectEnv) discoveryAssume(e agentruntime.Event) bool {
 	return ok && len(suffix) == 8 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
+// connectorRoleAssume reports whether e is AuthSec's own principal
+// (assumedByAuthSec: the exact ARN, or cross-account its account AND its
+// unique id) opening one of the roles THIS connector's bindings record:
+// the enforcement role, the self-test role or the remediation role
+// (AS-385). The self-test runs right after connect, before any scan records
+// provenance, so the binding rows are the source; the role is matched by its
+// exact ARN in the connector's own account, never by a name, path, prefix or
+// tag. Any other role AuthSec's principal opens is still R-XACCOUNT.
+func (env *agentDetectEnv) connectorRoleAssume(e agentruntime.Event) bool {
+	if env == nil || len(env.connectorActuators) == 0 || env.connectorAccount == "" ||
+		e.AccountID != env.connectorAccount || e.RequestFacts[agentruntime.FactTargetAccount] != env.connectorAccount {
+		return false
+	}
+	role := env.assumedByAuthSec(e)
+	return role != "" && agentruntime.AccountOfARN(role) == env.connectorAccount && env.connectorActuators[strings.ToLower(role)]
+}
+
 // authsecTemplatePolicies are the inline policies AuthSec's role templates
 // (discovery, enforcement v1/v2, remediation) put on their own roles.
 var authsecTemplatePolicies = map[string]bool{
@@ -316,6 +337,9 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 		return x
 	}
 	x.DiscoveryAssume = env.discoveryAssume
+	if len(env.connectorActuators) > 0 {
+		x.ConnectorRoleAssume = env.connectorRoleAssume
+	}
 	x.OwnSetupWrite = env.ownSetupWrite
 	if len(env.managed) > 0 {
 		x.OwnProvisioning = env.ownProvisioning
@@ -377,6 +401,25 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 			var err error
 			if env.managed, err = loadAWSManagedResources(tx, ws, connectorID); err != nil {
 				return err
+			}
+			// AS-385: the roles THIS connector's bindings record (they exist
+			// from connect, before the first scan), whatever their state: a
+			// late CloudTrail record of an assumption made before a revoke
+			// is still AuthSec's own.
+			var mine []string
+			if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND role_arn <> ''
+			                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND selftest_role_arn <> ''
+			                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND connector_id = ? AND provider = 'aws' AND role_arn <> ''`,
+				ws, connectorID, ws, connectorID, ws, connectorID).Scan(&mine).Error; err != nil {
+				return err
+			}
+			for _, a := range mine {
+				if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+					if env.connectorActuators == nil {
+						env.connectorActuators = map[string]bool{}
+					}
+					env.connectorActuators[a] = true
+				}
 			}
 		}
 		// AuthSec's own roles, by what is stable about them:

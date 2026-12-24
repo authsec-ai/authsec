@@ -2129,3 +2129,9 @@ build, vet, gofmt; tests: `awsevent` (model accept/refuse/score, no embedded mod
 ### Next
 - When Aman delivers a package and Aditya approves: spec §11 "Receiving a model" (CLAUDE.md §7, 2026-12-24).
 - AS-384: the rest of the triage spec if Aditya asks.
+## 2026-12-24: E2E fixes, own principal R-XACCOUNT and Secrets Manager name targets (Agent Q, local)
+
+Branch `fix/own-principal-xaccount` from `origin/authsec-staging` 9039e8ee. Two bugs found in end-to-end testing on 2026-12-24, both approved.
+
+### Done
+- AS-385: AuthSec's own principal assuming THIS connector's enforcement, self-test or remediation role no longer raises R-XACCOUNT. `EvalContext.ConnectorRoleAssume` (`connectorRoleAssume` in `services/agent_runtime_detect_context.go`) uses `assumedByAuthSec`'s strict caller test and matches the target by exact ARN in the connector's account against the connector's own binding rows (`cloud_enforcement_binding.role_arn`/`selftest_role_arn`, AWS `cloud_remediation_binding.role_arn`), which exist from connect, so the self-test right after connect is covered before any provenance. Any other role, another unique id, a lookalike name or another connector's role still alerts.
