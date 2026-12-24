@@ -22,6 +22,8 @@ import (
 //	       ?state=&mine=true&overdue=true|false&about_kind=&about_id=&case_id=&cursor=&limit=
 //	GET    /agent-runtime/asks/policy             governance:read
 //	PUT    /agent-runtime/asks/policy             governance:author (loosening: tier 3, a pending change)
+//	GET    /agent-runtime/asks/recipient          governance:enforce ?about_kind=&about_id=
+//	       who a new ask about it would go to and when it would be due; raises nothing
 //	GET    /agent-runtime/asks/:id                governance:read or discovery:read
 //	POST   /agent-runtime/asks                    governance:enforce (tier 1)
 //	POST   /agent-runtime/asks/:id/answer         read + the current decider (never the requester)
@@ -81,6 +83,7 @@ func RegisterAgentAskRoutes(g gin.IRoutes, ctl *AgentAsksController, m AgentAskR
 	g.GET("/agent-runtime/asks", m.Read, s, ctl.ListAsks)
 	g.GET("/agent-runtime/asks/policy", m.GovRead, s, ctl.GetPolicy)
 	g.PUT("/agent-runtime/asks/policy", m.Author, s, ctl.PutPolicy)
+	g.GET("/agent-runtime/asks/recipient", m.Enforce, s, ctl.AskRecipient)
 	g.GET("/agent-runtime/asks/:id", m.Read, s, ctl.GetAsk)
 	g.POST("/agent-runtime/asks", m.Enforce, s, ctl.CreateAsk)
 	g.POST("/agent-runtime/asks/:id/answer", m.Read, s, ctl.Answer)
@@ -199,6 +202,21 @@ func (ctl *AgentAsksController) GetAsk(c *gin.Context) {
 			return nil, nil, err
 		}
 		out, err := ctl.svc().Get(c.Request.Context(), ws, ctl.optionalActor(c, ws), id)
+		return out, nil, err
+	})
+}
+
+// AskRecipient handles GET /agent-runtime/asks/recipient.
+func (ctl *AgentAsksController) AskRecipient(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		if err := arOnlyParams(c, "about_kind", "about_id"); err != nil {
+			return nil, nil, err
+		}
+		actor, err := ctl.actor(c, ws)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := ctl.svc().Recipient(c.Request.Context(), ws, actor, c.Query("about_kind"), c.Query("about_id"))
 		return out, nil, err
 	})
 }

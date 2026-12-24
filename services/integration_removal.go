@@ -333,19 +333,26 @@ func archiveAlertsAndCases(tx *gorm.DB, ws, id uuid.UUID, account string, remove
 		Number int
 		Live   bool
 	}
-	// live: the case holds an alert of an integration that is not removed.
+	// live: the case holds an alert, or a call a person pinned, of an
+	// integration that is not removed (or a call of no integration).
 	if err := tx.Raw(`SELECT c.id, c.number,
 	                         EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	                                   JOIN cloud_connector k ON k.workspace_id = a.workspace_id AND k.id = a.connector_id
-	                                  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND k.status <> ?) AS live
+	                                  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND k.status <> ?)
+	                         OR EXISTS (SELECT 1 FROM `+agentCasePinSQL+`
+	                                      LEFT JOIN cloud_connector k ON k.workspace_id = e.workspace_id AND k.id = e.connector_id
+	                                     WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id
+	                                       AND (e.connector_id IS NULL OR k.status <> ?)) AS live
 	                    FROM agent_case c
 	                   WHERE c.workspace_id = ? AND c.state = 'open'
-	                     AND EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	                                  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id = ?)
-	                   ORDER BY c.number`, models.CloudConnectorRevoked, ws, id).Scan(&cases).Error; err != nil {
+	                     AND (EXISTS (SELECT 1 FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+	                                   WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND a.connector_id = ?)
+	                          OR EXISTS (SELECT 1 FROM `+agentCasePinSQL+`
+	                                      WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id AND e.connector_id = ?))
+	                   ORDER BY c.number`, models.CloudConnectorRevoked, models.CloudConnectorRevoked, ws, id, id).Scan(&cases).Error; err != nil {
 		return nil, nil, err
 	}
-	reason := fmt.Sprintf("Its alerts came from AWS account %s, whose integration was removed.", account)
+	reason := fmt.Sprintf("Its evidence came from AWS account %s, whose integration was removed.", account)
 	var closed []uuid.UUID
 	for _, k := range cases {
 		if k.Live {

@@ -214,7 +214,7 @@ func (ctl *AgentRuntimeAlertsController) ListAlerts(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, next, err := ctl.svc().List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
+	rows, next, err := ctl.svc().ListWithCases(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -411,15 +412,31 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 			in.policiesRead = true
 		}
 
-		// The cases the citing alerts belong to.
+		// The cases that hold it as evidence: a citing alert's, or one a
+		// person opened on the call itself.
+		if casesOK {
+			held, err := agentCasesHoldingCall(tx, ws, r.Source, r.EventID, "")
+			if err != nil {
+				return err
+			}
+			for _, h := range held {
+				in.cases = append(in.cases, h.ID)
+			}
+		}
 		if casesOK && len(in.item.Observed) > 0 {
 			var aids []uuid.UUID
 			for _, o := range in.item.Observed {
 				aids = append(aids, o.ID)
 			}
+			var citing []uuid.UUID
 			if err := tx.Raw(`SELECT DISTINCT case_id FROM agent_case_alert WHERE workspace_id = ? AND alert_id = ANY(?) ORDER BY case_id`,
-				ws, pq.Array(aids)).Scan(&in.cases).Error; err != nil {
+				ws, pq.Array(aids)).Scan(&citing).Error; err != nil {
 				return err
+			}
+			for _, id := range citing {
+				if !slices.Contains(in.cases, id) {
+					in.cases = append(in.cases, id)
+				}
 			}
 		}
 

@@ -61,12 +61,15 @@ func notEndedAgentSQL(alias, col string) string {
 }
 
 // caseCurrentSQL is true unless col (a uuid column) names a case whose every
-// alert is of a removed or purged integration: such a case is that
-// integration's history (the removal closes it, D-89). A case with no alert
-// (opened by hand) or with any current alert is current.
+// alert, and every call a person opened it on, is of a removed or purged
+// integration: such a case is that integration's history (the removal closes
+// it, D-89). A case with neither, or with any current one, is current.
 func caseCurrentSQL(alias, col string) string {
 	// TENANT-EXEMPT: a predicate correlated on the outer row's own workspace_id; the caller binds that workspace.
-	return fmt.Sprintf(`NOT (EXISTS (SELECT 1 FROM agent_case_alert cca WHERE cca.workspace_id = %[1]s.workspace_id AND cca.case_id = %[1]s.%[2]s)
+	return fmt.Sprintf(`NOT ((EXISTS (SELECT 1 FROM agent_case_alert cca WHERE cca.workspace_id = %[1]s.workspace_id AND cca.case_id = %[1]s.%[2]s)
+	         OR EXISTS (SELECT 1 FROM `+agentCasePinSQL+` WHERE p.workspace_id = %[1]s.workspace_id AND p.case_id = %[1]s.%[2]s))
+	   AND NOT EXISTS (SELECT 1 FROM `+agentCasePinSQL+` WHERE p.workspace_id = %[1]s.workspace_id AND p.case_id = %[1]s.%[2]s
+	                    AND `+notRemovedConnectorSQL("e", "connector_id")+`)
 	   AND NOT EXISTS (SELECT 1 FROM agent_case_alert cca JOIN agent_alert cal ON cal.workspace_id = cca.workspace_id AND cal.id = cca.alert_id
 	                    WHERE cca.workspace_id = %[1]s.workspace_id AND cca.case_id = %[1]s.%[2]s
 	                      AND `+notRemovedConnectorSQL("cal", "connector_id")+`))`, alias, col)

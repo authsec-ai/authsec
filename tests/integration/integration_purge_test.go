@@ -573,6 +573,19 @@ func TestIntegrationPurgeDeletesEveryLastBit(t *testing.T) {
 	}
 	s.row("agent_case_alert", map[string]any{"added_by": "system", "case_id": mixed, "alert_id": mixedAlert(A)})
 	s.row("agent_case_alert", map[string]any{"added_by": "system", "case_id": mixed, "alert_id": mixedAlert(B)})
+	// Cases a person opened on a recorded call: one on A's, and one that holds an
+	// alert of A and a call of B.
+	pinned := func(title, event string) uuid.UUID {
+		id := s.row("agent_case", map[string]any{"id": uuid.New(), "number": pdNextCase(t, db, ws1), "title": title, "severity": "medium", "state": "open", "opened_by": u1.String()})
+		s.row("agent_case_evidence", map[string]any{"id": uuid.New(), "case_id": id, "source": "aws_stream", "event_id": event, "pinned_by": u1.String()})
+		return id
+	}
+	eventOf := func(w *pdWorld) (out string) {
+		db.Raw(`SELECT event_id FROM agent_evidence_event WHERE workspace_id = ? AND connector_id = ?`, ws1, w.conn).Scan(&out)
+		return out
+	}
+	callOfA, callOfB := pinned("a call of A", eventOf(A)), pinned("a call of B", eventOf(B))
+	s.row("agent_case_alert", map[string]any{"added_by": "system", "case_id": callOfB, "alert_id": mixedAlert(A)})
 	mixedNote := s.row("agent_case_note", map[string]any{"id": uuid.New(), "case_id": mixed, "author_user_id": u1, "body": "mixed note"})
 	s.row("agent_join_setting", map[string]any{"egress_hosts": "[]", "flow_log_groups": fmt.Sprintf(
 		`[{"connector_id": %q, "region": "us-east-1", "log_group": "a"}, {"connector_id": %q, "region": "us-east-1", "log_group": "b"}]`, A.conn, B.conn)})
@@ -710,6 +723,12 @@ func TestIntegrationPurgeDeletesEveryLastBit(t *testing.T) {
 	}
 	if pdCount(t, db, "agent_case", "id", mixed) != 1 || pdCount(t, db, "agent_case_note", "id", mixedNote) != 1 {
 		t.Errorf("the mixed case or its note is gone")
+	}
+	if n := pdCount(t, db, "agent_case", "id", callOfA); n != 0 {
+		t.Errorf("the case opened on A's call is still there")
+	}
+	if pdCount(t, db, "agent_case", "id", callOfB) != 1 || pdCount(t, db, "agent_case_evidence", "case_id", callOfB) != 1 {
+		t.Errorf("the case opened on B's call, or the call, is gone")
 	}
 	if n := pdCount(t, db, "agent_case_alert", "case_id", mixed); n != 1 {
 		t.Errorf("the mixed case holds %d alerts, want B's one", n)

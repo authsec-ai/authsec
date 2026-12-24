@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -610,6 +611,11 @@ func askAnswerNeedsStepUp(tier int, channel string) bool {
 	return channel == AskChannelSlack && tier >= 2
 }
 
+// validAskAboutID bounds the id of what an ask is about.
+func validAskAboutID(id string) bool {
+	return id != "" && len(id) <= 512 && !strings.ContainsRune(id, 0)
+}
+
 // ValidateAskInput checks and normalises what an ask says (not who decides).
 func ValidateAskInput(in *AskInput, now time.Time) error {
 	in.AboutKind = strings.TrimSpace(in.AboutKind)
@@ -617,7 +623,7 @@ func ValidateAskInput(in *AskInput, now time.Time) error {
 	if !validAskAbout(in.AboutKind) {
 		return GovBadParam("about.kind", "about.kind must be one of agent, alert, key, case, containment, remediation, gateway_call.")
 	}
-	if in.AboutID == "" || len(in.AboutID) > 512 || strings.ContainsRune(in.AboutID, 0) {
+	if !validAskAboutID(in.AboutID) {
 		return GovBadParam("about.id", "about.id is required (at most 512 characters).")
 	}
 	in.Question = strings.TrimSpace(in.Question)
@@ -698,6 +704,22 @@ func askAboutNotFound(kind string) error {
 func askAgentForWorkloads(tx *gorm.DB, ws uuid.UUID, workloads []string) (*uuid.UUID, error) {
 	if len(workloads) == 0 {
 		return nil, nil
+	}
+	// An alert names inventory rows (cloud_workload); an agent's alias names
+	// the graph's row for the same workload. Both are looked up.
+	var wls []*arWorkload
+	if err := tx.Table("cloud_workload").Select("id, connector_id, identity_id, runtime_kind, native_id, name, region, attrs").
+		Where("workspace_id = ? AND id::text IN ?", ws, workloads).Order("id").Scan(&wls).Error; err != nil {
+		return nil, err
+	}
+	if err := attachGraph(tx, ws, map[uuid.UUID]arConnector{}, wls); err != nil {
+		return nil, err
+	}
+	workloads = slices.Clone(workloads)
+	for _, w := range wls {
+		if w.GraphID != nil {
+			workloads = append(workloads, w.GraphID.String())
+		}
 	}
 	var ids []uuid.UUID
 	if err := tx.Raw(`SELECT a.agent_id FROM agent_alias a JOIN agent g ON g.workspace_id = a.workspace_id AND g.id = a.agent_id
@@ -804,7 +826,15 @@ func readAskSubject(tx *gorm.DB, ws uuid.UUID, kind, id string) (askSubject, err
 		        WHERE ca.workspace_id = ? AND ca.case_id = ? ORDER BY a.created_at, a.id LIMIT 100`, ws, u).Scan(&rows).Error; err != nil {
 			return s, err
 		}
-		var wl []string
+		// The calls a person opened the case on name its workloads too.
+		calls, err := readAgentCasePinnedCalls(tx, ws, u)
+		if err != nil {
+			return s, err
+		}
+		wl, err := agentCasePinnedWorkloads(tx, ws, calls)
+		if err != nil {
+			return s, err
+		}
 		for _, r := range rows {
 			var w []string
 			_ = json.Unmarshal([]byte(r.Workloads), &w)
@@ -813,10 +843,17 @@ func readAskSubject(tx *gorm.DB, ws uuid.UUID, kind, id string) (askSubject, err
 		if s.agentID, err = askAgentForWorkloads(tx, ws, wl); err != nil {
 			return s, err
 		}
+		var conn *uuid.UUID
 		if len(rows) > 0 {
-			if s.scopes, err = askConnectorScopes(tx, ws, rows[0].ConnectorID); err != nil {
-				return s, err
-			}
+			conn = &rows[0].ConnectorID
+		} else if len(calls) > 0 {
+			conn = calls[0].ConnectorID
+		}
+		if conn == nil {
+			return s, nil
+		}
+		if s.scopes, err = askConnectorScopes(tx, ws, *conn); err != nil {
+			return s, err
 		}
 	case AskAboutContainment:
 		u, err := parse()
@@ -1115,6 +1152,42 @@ func raiseSystemAskTx(tx *gorm.DB, ws uuid.UUID, in AskInput) {
 	}
 }
 
+// askRecipient is who an ask goes to first and whom it escalates to.
+type askRecipient struct {
+	route    askRoute
+	path     []AskStep
+	step     int
+	deciders []uuid.UUID
+	// none: nobody can decide at any step; it waits at the last.
+	none bool
+}
+
+// askRecipientOf resolves who an ask about subj goes to, never a person in
+// excluded.
+func askRecipientOf(tx *gorm.DB, ws uuid.UUID, subj askSubject, in AskInput, excluded map[uuid.UUID]bool, now time.Time) (askRecipient, error) {
+	var out askRecipient
+	var err error
+	if out.route, err = resolveAskRoute(tx, ws, subj, in.AgentID, now); err != nil {
+		return out, err
+	}
+	var named []uuid.UUID
+	for _, d := range in.Deciders {
+		if d != uuid.Nil {
+			named = append(named, d)
+		}
+	}
+	if out.path, err = buildAskPath(tx, ws, out.route, named, now); err != nil {
+		return out, err
+	}
+	if out.step, out.deciders, err = pickAskStep(tx, ws, out.path, 0, excluded, now); err != nil {
+		return out, err
+	}
+	if out.step < 0 {
+		out.none, out.step, out.deciders = true, len(out.path)-1, []uuid.UUID{}
+	}
+	return out, nil
+}
+
 func createAskTx(tx *gorm.DB, ws uuid.UUID, in AskInput, now time.Time) (*agentAskRow, bool, error) {
 	if err := ValidateAskInput(&in, now); err != nil {
 		return nil, false, err
@@ -1149,20 +1222,6 @@ func createAskTx(tx *gorm.DB, ws uuid.UUID, in AskInput, now time.Time) (*agentA
 	if severity == "" {
 		severity = subj.severity
 	}
-	route, err := resolveAskRoute(tx, ws, subj, in.AgentID, now)
-	if err != nil {
-		return nil, false, err
-	}
-	var named []uuid.UUID
-	for _, d := range in.Deciders {
-		if d != uuid.Nil {
-			named = append(named, d)
-		}
-	}
-	path, err := buildAskPath(tx, ws, route, named, now)
-	if err != nil {
-		return nil, false, err
-	}
 	excludedSet := map[uuid.UUID]bool{}
 	var excluded []uuid.UUID
 	add := func(id *uuid.UUID) {
@@ -1176,14 +1235,11 @@ func createAskTx(tx *gorm.DB, ws uuid.UUID, in AskInput, now time.Time) (*agentA
 	for i := range in.ExcludeUserIDs {
 		add(&in.ExcludeUserIDs[i])
 	}
-	step, deciders, err := pickAskStep(tx, ws, path, 0, excludedSet, now)
+	to, err := askRecipientOf(tx, ws, subj, in, excludedSet, now)
 	if err != nil {
 		return nil, false, err
 	}
-	noDecider := step < 0
-	if noDecider {
-		step, deciders = len(path)-1, []uuid.UUID{}
-	}
+	route, path, step, deciders, noDecider := to.route, to.path, to.step, to.deciders, to.none
 	group, user := askStepFields(path[step], deciders)
 	policy, err := readAgentAskPolicy(tx, ws)
 	if err != nil {
@@ -1319,6 +1375,60 @@ func (s *AgentAskService) Create(ctx context.Context, ws, actor uuid.UUID, req A
 		return nil
 	})
 	return out, err
+}
+
+// AgentAskRecipient is who an ask would go to if it were raised now.
+type AgentAskRecipient struct {
+	// Label names the group or people asked first.
+	Label string `json:"label"`
+	// People is how many can answer there now; 0 when nobody can.
+	People int `json:"people"`
+	// Then is whom it escalates to, in order.
+	Then  []string  `json:"then"`
+	DueAt time.Time `json:"due_at"`
+}
+
+var errAskPreviewed = errors.New("ask previewed")
+
+// Recipient is GET /asks/recipient: who an ask by actor about this subject
+// would go to now, and when it would be due. It resolves them as Create does
+// for an ask that names no decider, requester or deadline of its own, then
+// rolls the transaction back.
+func (s *AgentAskService) Recipient(ctx context.Context, ws, actor uuid.UUID, kind, id string) (*AgentAskRecipient, error) {
+	switch kind {
+	case AskAboutAgent, AskAboutAlert, AskAboutKey, AskAboutCase, AskAboutContainment:
+	default:
+		return nil, GovBadParam("about_kind", "about_kind must be agent, alert, key, case or containment.")
+	}
+	if id = strings.TrimSpace(id); !validAskAboutID(id) {
+		return nil, GovBadParam("about_id", "about_id is required (at most 512 characters).")
+	}
+	out := &AgentAskRecipient{Then: []string{}}
+	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+		now := s.now().UTC()
+		subj, err := readAskSubject(tx, ws, kind, id)
+		if err != nil {
+			return err
+		}
+		to, err := askRecipientOf(tx, ws, subj, AskInput{}, map[uuid.UUID]bool{actor: true}, now)
+		if err != nil {
+			return err
+		}
+		policy, err := readAgentAskPolicy(tx, ws)
+		if err != nil {
+			return err
+		}
+		out.Label, out.People = to.path[to.step].Label, len(to.deciders)
+		for _, st := range to.path[to.step+1:] {
+			out.Then = append(out.Then, st.Label)
+		}
+		out.DueAt, _ = AgentAskDue(policy, subj.severity, now, nil)
+		return errAskPreviewed
+	})
+	if !errors.Is(err, errAskPreviewed) {
+		return nil, err
+	}
+	return out, nil
 }
 
 // askStateAll lists asks in every state (GET /asks?state=all).

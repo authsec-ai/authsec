@@ -242,7 +242,7 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 		N          int64
 	}
 	if err := tx.Raw(`WITH open AS (
-	                     SELECT c.id, c.severity, c.workspace_id FROM agent_case c
+	                     SELECT c.id, c.severity, c.workspace_id, c.opened_by FROM agent_case c
 	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
 	                      ORDER BY c.opened_at DESC LIMIT ?)
 	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n

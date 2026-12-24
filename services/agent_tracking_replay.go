@@ -473,6 +473,11 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 			for _, a := range members {
 				connectors = append(connectors, a.ConnectorID)
 			}
+			for _, c := range sc.calls {
+				if c.ConnectorID != nil {
+					connectors = append(connectors, *c.ConnectorID)
+				}
+			}
 			for _, a := range v.Alerts {
 				if a.JoinStrength != "strong" {
 					out.WeakLinks = append(out.WeakLinks, TrackingWeakLink{Kind: "case_membership", Ref: a.ID.String(), Strength: a.JoinStrength})

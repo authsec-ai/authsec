@@ -485,7 +485,7 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 
 // closeEmptiedAgentCase closes an open case left without alerts as a
 // duplicate of into (DECISIONS C5-9, L4-6) by the close rule; a case with
-// something pending stays open.
+// something pending, or a call a person opened it on, stays open.
 func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseActor, now time.Time) error {
 	c, err := getAgentCase(tx, ws, id)
 	if err != nil {
@@ -493,6 +493,10 @@ func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseAct
 	}
 	if c.State != AgentCaseOpen || c.AlertCount > 0 || act.user == nil {
 		return nil
+	}
+	calls, err := readAgentCasePinnedCalls(tx, ws, id)
+	if err != nil || len(calls) > 0 {
+		return err // a person opened it on a call it still holds
 	}
 	const why = "Its only alert joined another case through an accepted suggested link."
 	_, err = closeAgentCaseTx(tx, ws, c, agentCaseCloseSpec{outcome: AgentCaseOutcomeDuplicate, reason: why, duplicateOf: &into, emptied: true}, act, now)

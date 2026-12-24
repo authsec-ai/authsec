@@ -289,6 +289,8 @@ type AgentCaseTimelineScope struct {
 	To         *time.Time         `json:"to"`
 	// Reason is set when the timeline is empty by construction.
 	Reason *string `json:"reason"`
+	// calls are the calls a person pinned to the case: always in the timeline.
+	calls []agentCasePinnedCall
 }
 
 // AgentCaseTimelineEntry is one §5.1 record of the timeline: the stored,
@@ -306,6 +308,8 @@ type AgentCaseTimelineEntry struct {
 	Result        string      `json:"result"`
 	Rules         []string    `json:"rules"`
 	AlertIDs      []uuid.UUID `json:"alert_ids"`
+	// Pinned: a person opened the case from this call; no alert cites it.
+	Pinned bool `json:"pinned"`
 }
 
 // agentCaseCallResult maps a record's outcome (agentruntime.EventOutcome).
@@ -339,8 +343,12 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 	for _, a := range alerts {
 		members = append(members, AgentCaseAlert{AgentAlert: a})
 	}
-	att := agentCaseAttributionOf(members)
-	sc := &AgentCaseTimelineScope{AccessKeys: att.AccessKeys, Sessions: att.Sessions}
+	calls, err := readAgentCasePinnedCalls(tx, ws, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	att := agentCaseAttributionOf(members).withCalls(ws, calls)
+	sc := &AgentCaseTimelineScope{AccessKeys: att.AccessKeys, Sessions: att.Sessions, calls: calls}
 	if len(sc.AccessKeys) > agentCaseTimelineMaxKeys {
 		sc.AccessKeys = sc.AccessKeys[:agentCaseTimelineMaxKeys]
 	}
@@ -356,7 +364,16 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 			last = a.LastSeen
 		}
 	}
+	for _, c := range calls {
+		if first.IsZero() || c.EventTime.Before(first) {
+			first = c.EventTime
+		}
+		if c.EventTime.After(last) {
+			last = c.EventTime
+		}
+	}
 	switch {
+	case len(calls) > 0:
 	case len(alerts) == 0:
 		r := "the case holds no alert"
 		sc.Reason = &r
@@ -378,10 +395,21 @@ func agentCaseScopeWhere(sc *AgentCaseTimelineScope) (string, []any) {
 		return "", nil
 	}
 	cred, args := agentCaseCredentialWhere(sc)
-	if cred == "" {
-		return "", nil
+	pinned := make([]string, 0, len(sc.calls))
+	for _, c := range sc.calls {
+		pinned = append(pinned, c.ID.String())
 	}
-	return ` AND event_time >= ? AND event_time <= ? AND ` + cred, append([]any{*sc.From, *sc.To}, args...)
+	switch {
+	case cred == "" && len(pinned) == 0:
+		return "", nil
+	case cred == "":
+		return ` AND id = ANY(?::uuid[])`, []any{pq.StringArray(pinned)}
+	}
+	where, args := ` event_time >= ? AND event_time <= ? AND `+cred, append([]any{*sc.From, *sc.To}, args...)
+	if len(pinned) == 0 {
+		return ` AND` + where, args
+	}
+	return ` AND ((` + where + `) OR id = ANY(?::uuid[]))`, append(args, pq.StringArray(pinned))
 }
 
 // agentCaseCredentialWhere is the parenthesised condition selecting the
@@ -494,8 +522,14 @@ func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, cursorAt *time.Time, c
 	if err != nil {
 		return nil, nil, false, err
 	}
+	pinned := map[uuid.UUID]bool{}
+	for _, c := range sc.calls {
+		pinned[c.ID] = true
+	}
 	for _, r := range rows {
-		out = append(out, agentCaseTimelineEntry(r, cites))
+		e := agentCaseTimelineEntry(r, cites)
+		e.Pinned = pinned[r.ID]
+		out = append(out, e)
 	}
 	return out, sc, more, nil
 }

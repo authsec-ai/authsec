@@ -3,7 +3,6 @@ package services
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -789,23 +788,22 @@ func trackingPrivilegeStatements(context []byte, decRef string) []TrackingExplai
 	p := m.Privilege
 	refs := []string{decRef}
 	out := []TrackingExplainStatement{{Question: "privilege", Status: TrackingInferredFact, Basis: "effect_" + orUnknown(p.Effect),
-		Statement: fmt.Sprintf("Administrative capability %s (%s); effect %s; severity %s (%s); evidence confidence %s.",
-			p.AdminCapability, orUnknown(p.AdminCapabilityReason), orUnknown(p.Effect), orUnknown(p.Severity),
-			orUnknown(p.SeverityBasis), orUnknown(p.EvidenceConfidence)),
+		Statement: firstNonEmpty(trackingCapabilityWords[p.AdminCapability], trackingCapabilityWords[TrackingCapUnknown]) + " " +
+			firstNonEmpty(trackingEffectWords[p.Effect], "Whether it is in force isn't known."),
 		Facts: map[string]any{"effect": p.Effect, "severity": p.Severity, "severity_basis": p.SeverityBasis,
-			"evidence_confidence": p.EvidenceConfidence, "admin_capability": p.AdminCapability, "holder_status": p.HolderStatus,
+			"evidence_confidence": p.EvidenceConfidence, "admin_capability": p.AdminCapability, "admin_capability_reason": p.AdminCapabilityReason, "holder_status": p.HolderStatus,
 			"missing_evidence": p.MissingEvidence, "confirmation_unavailable": p.ConfirmationUnavailable,
 			"escalation_reachable": p.EscalationReachable},
 		EvidenceRefs: refs}}
 	if len(p.ConfirmationUnavailable) > 0 {
 		out = append(out, TrackingExplainStatement{Question: "privilege", Status: TrackingUnavailable, Basis: "confirmation_unavailable",
-			Statement: "Effective administrative access is not confirmed because: " + strings.Join(p.ConfirmationUnavailable, ", ") +
-				". Missing evidence is never read as proof of safety.",
+			Statement: "Not confirmed as working administrator access. What limits it or couldn't be checked" +
+				because(trackingUnconfirmedWords(p.ConfirmationUnavailable)) + ".",
 			Facts: map[string]any{"confirmation_unavailable": p.ConfirmationUnavailable}, EvidenceRefs: refs})
 	}
 	if p.ConditionResult != "" {
 		out = append(out, TrackingExplainStatement{Question: "privilege_condition", Status: TrackingInferredFact,
-			Basis: "condition_" + p.ConditionClass, Statement: fmt.Sprintf("The condition as a restriction is %s: %s", p.ConditionResult, p.ConditionResultReason),
+			Basis: "condition_" + p.ConditionClass, Statement: p.ConditionResultReason,
 			Facts: map[string]any{"result": p.ConditionResult, "evaluation": p.ConditionClass}, EvidenceRefs: refs})
 	}
 	for _, k := range p.ConditionEvidence {
@@ -814,7 +812,7 @@ func trackingPrivilegeStatements(context []byte, decRef string) []TrackingExplai
 			status = TrackingUnavailable
 		}
 		out = append(out, TrackingExplainStatement{Question: "privilege_condition", Status: status, Basis: "condition_" + k.Evaluation,
-			Statement: fmt.Sprintf("%s %s (%s): %s", k.Operator, k.Key, k.Classification, k.Reasoning),
+			Statement: fmt.Sprintf("%s %s: %s", k.Operator, k.Key, k.Reasoning),
 			Facts: map[string]any{"key": k.Key, "operator": k.Operator, "classification": k.Classification,
 				"evaluation": k.Evaluation, "statement": k.Statement}, EvidenceRefs: refs})
 	}

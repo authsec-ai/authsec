@@ -122,7 +122,7 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 	title := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "ci-deployer"}, Finding: sweep,
 		Event: agentruntime.Event{PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111111111111:role/ci-deployer",
 			EventSource: "kms.amazonaws.com", EventName: "ListKeys", ErrorCode: "AccessDenied", AuthorizationDenied: true}})
-	if title != "Role `ci-deployer` (IAM role) was refused across 4 services in 5 minutes (iam, s3, ec2, kms), the last `kms:ListKeys` on the account's KMS keys" {
+	if title != "Role `ci-deployer` (IAM role) was refused across 4 services in 5 minutes (iam, s3, ec2, kms), most recently `kms:ListKeys`" {
 		t.Errorf("title %q", title)
 	}
 	if agentEvidenceResult(agentruntime.Event{ErrorCode: "AccessDenied", AuthorizationDenied: true}) != "attempted" ||

@@ -432,6 +432,9 @@ type AgentCaseView struct {
 	// be done now (agent_case_summary.go; GET /cases/:id only, never in an
 	// export).
 	Summary *AgentCaseSummary `json:"summary,omitempty"`
+
+	// calls are the calls a person opened the case on (agent_case_from_call.go).
+	calls []agentCasePinnedCall
 }
 
 // agentCaseActor is who makes a change: the clustering ("system") or a user.
@@ -482,10 +485,11 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	FROM agent_case c`
 
 // agentCaseConfidenceSelect is a case's confidence (DECISION C5-5 as
-// revised by N3-3: the weakest basis, an operator's plain decision weakest)
+// revised by N3-3: the weakest basis, an operator's plain decision weakest,
+// which is also what a case a person opened without an alert rests on)
 // for the case aliased c; the overview counts by it
 // (agentCaseConfidenceSQL), so both read the same rule.
-const agentCaseConfidenceSelect = `(SELECT CASE WHEN bool_or(ca.join_strength = 'manual') THEN 'operator'
+const agentCaseConfidenceSelect = `(SELECT CASE WHEN bool_or(ca.join_strength = 'manual') OR (count(*) = 0 AND NOT 'system' = c.opened_by) THEN 'operator'
 	             WHEN bool_or(ca.join_strength = 'medium') THEN 'medium'
 	             WHEN bool_or(ca.join_strength IS NULL) THEN 'unrecorded' ELSE 'strong' END
 	   FROM agent_case_alert ca WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id)`
@@ -837,6 +841,13 @@ func clusterAgentAlert(tx *gorm.DB, ws, alertID uuid.UUID, now time.Time) (uuid.
 		return *a.CaseID, nil
 	}
 	act := agentCaseSystemActor()
+	held, call, err := openCaseOfPinnedCall(tx, ws, a)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if held != uuid.Nil {
+		return held, addAlertToAgentCase(tx, ws, held, a, nil, act, now, AgentCaseJoinStrong, []string{agentCaseIndCall + call})
+	}
 	sig := a.signals()
 	ind := sig.indicators()
 	var cands []agentCaseCandidate
@@ -1093,9 +1104,12 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		args = append(args, *f.Assignee)
 	}
 	if f.Agent != nil {
-		q += ` AND EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = c.workspace_id AND m.case_id = c.id
-		                     AND m.indicators && ?::text[])`
-		args = append(args, pq.StringArray{"identity:" + f.Agent.String(), "workload:" + f.Agent.String()})
+		q += ` AND (EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = c.workspace_id AND m.case_id = c.id
+		                      AND m.indicators && ?::text[])
+		            OR EXISTS (SELECT 1 FROM ` + agentCasePinCallerSQL + ` WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id
+		                        AND (ci.id = ? OR EXISTS (SELECT 1 FROM cloud_workload w WHERE w.workspace_id = ci.workspace_id
+		                                                   AND w.identity_id = ci.id AND w.id = ?))))`
+		args = append(args, pq.StringArray{"identity:" + f.Agent.String(), "workload:" + f.Agent.String()}, *f.Agent, *f.Agent)
 	}
 	qWhere, qArgs := agentCaseQueryWhere(ws, f.Q)
 	q += qWhere
@@ -1235,7 +1249,12 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 	if v.Fixes, err = readAgentCaseFixes(tx, ws, id); err != nil {
 		return nil, err
 	}
-	v.Attribution = agentCaseAttributionOf(v.Alerts)
+	calls, err := readAgentCasePinnedCalls(tx, ws, id)
+	if err != nil {
+		return nil, err
+	}
+	v.calls = calls
+	v.Attribution = agentCaseAttributionOf(v.Alerts).withCalls(ws, calls)
 	if !forExport {
 		// Each identity's lifecycle now (deleted since?), never stored on the case.
 		if err := agentCaseSubjectLifecycle(tx, ws, v.Attribution.Identities); err != nil {
@@ -1334,8 +1353,18 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 		}
 	}()
 	var identities, workloads []string
-	keys := agentCaseAttributionOf(alerts).AccessKeys
+	calls, err := readAgentCasePinnedCalls(tx, ws, caseID)
+	if err != nil {
+		return nil, err
+	}
+	keys := agentCaseAttributionOf(alerts).withCalls(ws, calls).AccessKeys
 	idSeen := map[string]bool{}
+	for _, c := range calls {
+		if c.IdentityID != nil && !idSeen[c.IdentityID.String()] {
+			idSeen[c.IdentityID.String()] = true
+			identities = append(identities, c.IdentityID.String())
+		}
+	}
 	for _, a := range alerts {
 		if a.IdentityID != uuid.Nil && !idSeen[a.IdentityID.String()] {
 			idSeen[a.IdentityID.String()] = true
@@ -1393,11 +1422,16 @@ func agentCaseStopScopes(tx *gorm.DB, ws uuid.UUID, stops []AgentCaseStop) {
 	}
 }
 
-// AgentCaseCreate is POST /cases.
+// AgentCaseCreate is POST /cases: a case of alerts (alert_ids), or of one
+// recorded call no alert cites (event_ref, agent_case_from_call.go). Severity
+// and Note go with event_ref only (400 with alert_ids).
 type AgentCaseCreate struct {
 	AlertIDs   []uuid.UUID `json:"alert_ids"`
 	Title      string      `json:"title"`
 	ExerciseID *uuid.UUID  `json:"exercise_id"`
+	EventRef   *uuid.UUID  `json:"event_ref"`
+	Severity   string      `json:"severity"`
+	Note       string      `json:"note"`
 }
 
 // validateAgentCaseAlertIDs dedupes ids and bounds their number.
@@ -1453,14 +1487,38 @@ func maxAgentCaseSeverity(rows []agentCaseAlertRow) string {
 }
 
 // Create is POST /cases: a case of the given alerts (moved out of their
-// current, open, cases).
+// current, open, cases), or of one call no alert cites.
 func (s *AgentCaseService) Create(ctx context.Context, ws, actor uuid.UUID, in AgentCaseCreate) (*AgentCase, error) {
+	if utf8.RuneCountInString(strings.TrimSpace(in.Title)) > agentCaseMaxTitle {
+		return nil, GovBadParam("title", "title must be at most 300 characters.")
+	}
+	if in.EventRef != nil {
+		if err := in.validateFromCall(); err != nil {
+			return nil, err
+		}
+		// TENANT-EXEMPT: schema checks read the Postgres catalog only.
+		g := trackingGatesOf(s.db)
+		var out *AgentCase
+		err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
+			id, err := s.openFromCall(tx, ws, actor, in, g, now)
+			if err != nil {
+				return err
+			}
+			out, err = getAgentCase(tx, ws, id)
+			return err
+		})
+		return out, err
+	}
+	// Alerts bring their own severity; a note is added to the case after.
+	if in.Severity != "" {
+		return nil, GovBadParam("severity", "severity is only for a case opened from a call (event_ref); alerts set their own.")
+	}
+	if in.Note != "" {
+		return nil, GovBadParam("note", "note is only for a case opened from a call (event_ref); add it with POST /cases/:id/notes.")
+	}
 	ids, err := validateAgentCaseAlertIDs(in.AlertIDs)
 	if err != nil {
 		return nil, err
-	}
-	if utf8.RuneCountInString(strings.TrimSpace(in.Title)) > agentCaseMaxTitle {
-		return nil, GovBadParam("title", "title must be at most 300 characters.")
 	}
 	act := agentCaseUserActor(actor)
 	var out *AgentCase
@@ -1537,29 +1595,35 @@ func (s *AgentCaseService) AddNote(ctx context.Context, ws, id, actor uuid.UUID,
 	if utf8.RuneCountInString(body) > agentCaseMaxNote {
 		return nil, GovBadParam("body", "body must be at most 10000 characters.")
 	}
-	act := agentCaseUserActor(actor)
 	var out *AgentCaseNote
 	err := s.write(ctx, ws, func(tx *gorm.DB, now time.Time) error {
 		if _, err := s.caseForWrite(tx, ws, id, false); err != nil {
 			return err
 		}
-		var notes []AgentCaseNote
-		if err := tx.Raw(`INSERT INTO agent_case_note (workspace_id, case_id, author_user_id, body, created_at)
-		                  VALUES (?, ?, ?, ?, ?) RETURNING id, case_id, author_user_id, body, created_at`,
-			ws, id, actor, body, now).Scan(&notes).Error; err != nil {
+		n, err := insertAgentCaseNote(tx, ws, id, actor, body, now)
+		if err != nil {
 			return err
 		}
-		if len(notes) != 1 {
-			return errors.New("agent case note insert returned no row")
-		}
-		if err := appendGovEvent(tx, ws, GovEventAgentCaseNoteAdded, act.kind, act.id, govEventRefs{},
-			map[string]any{"case_id": id, "note_id": notes[0].ID, "length": utf8.RuneCountInString(body)}); err != nil {
-			return err
-		}
-		out = &notes[0]
+		out = n
 		return touchAgentCase(tx, ws, id, now)
 	})
 	return out, err
+}
+
+// insertAgentCaseNote writes one note on case id and logs it.
+func insertAgentCaseNote(tx *gorm.DB, ws, id, actor uuid.UUID, body string, now time.Time) (*AgentCaseNote, error) {
+	act := agentCaseUserActor(actor)
+	var notes []AgentCaseNote
+	if err := tx.Raw(`INSERT INTO agent_case_note (workspace_id, case_id, author_user_id, body, created_at)
+	                  VALUES (?, ?, ?, ?, ?) RETURNING id, case_id, author_user_id, body, created_at`,
+		ws, id, actor, body, now).Scan(&notes).Error; err != nil {
+		return nil, err
+	}
+	if len(notes) != 1 {
+		return nil, errors.New("agent case note insert returned no row")
+	}
+	return &notes[0], appendGovEvent(tx, ws, GovEventAgentCaseNoteAdded, act.kind, act.id, govEventRefs{},
+		map[string]any{"case_id": id, "note_id": notes[0].ID, "length": utf8.RuneCountInString(body)})
 }
 
 // caseAlertsIn reads ids that must all be alerts of case id (404 for an
@@ -1679,6 +1743,9 @@ func (s *AgentCaseService) Reopen(ctx context.Context, ws, id, actor uuid.UUID, 
 		}
 		if c.State != AgentCaseClosed {
 			return govErr(http.StatusConflict, "case_open", "The case is already open.", map[string]any{"state": c.State})
+		}
+		if err := refuseCallsHeldElsewhere(tx, ws, id); err != nil {
+			return err
 		}
 		if err := tx.Exec(`UPDATE agent_case SET state = 'open', outcome = NULL, closed_by = NULL, closed_at = NULL, close_reason = '',
 		                          reopened_count = reopened_count + 1, updated_at = ?

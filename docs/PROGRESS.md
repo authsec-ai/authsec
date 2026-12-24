@@ -4,6 +4,29 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — A case from a recorded call no alert cites
+
+Branch `feat/case-from-call` from `authsec-staging`. No migration.
+
+- `POST /api/iga/v1/agent-runtime/cases` takes `event_ref` (an `agent_evidence_event` id) instead of `alert_ids`, with an optional `title`, `severity` (default medium) and opening `note` (`services/agent_case_from_call.go`). The call is pinned as the person's evidence (`agent_case_evidence` with no `alert_id`) in the case's own transaction. No alert is made.
+- `GET /cases/:id/timeline` marks that call `pinned: true`.
+- Refusals: another workspace's or an unknown call 404; an alert cites it 409 `call_has_alert` (`alert_id`, and `case_id`/`case_number` when that alert is in a case); an open case holds it 409 `call_in_open_case`.
+- The case's attribution, timeline scope, activity, stop scopes, next steps and replay read the pinned call's key, session and inventory identity as they read an alert's. An identity the inventory does not hold stays `unresolved`.
+- The pinned call's caller is a subject of the case like an alert's (`IsCaseSubject`), `GET /cases?agent=`, the agent inventory's open cases and the call's own explanation find the case, and an ask about it goes to the caller's agent's responder group. An ask now also finds the agent of an alert whose workloads are inventory rows (`cloud_workload`), through the graph's row for them.
+- A call has one open case. An alert that turns out to cite it joins that case (`strong`, `matched` `call:<event id>`); reopening a closed case whose call another open case holds is 409 `call_in_open_case`.
+- `confidence` is `operator` for a case a person opened without an alert. `severity` and `note` with `alert_ids` are 400, not dropped.
+- `GET /{alerts,cases}/:id/stop-scopes` `unresolved[].alert_id` is null, with `event_ref`, for a caller only a pinned call names.
+- Removing an integration closes, and purging it deletes, a case whose only evidence is its calls; until then the case leaves the current lists with the account. A case closes itself (`subject_deleted`) only when the pinned calls' callers are deleted too.
+- Not covered: a case with a pinned call and no alert never closes itself (the scan hook looks for a case with an alert), and a later alert of the same session that doesn't cite the call opens its own case.
+- `GET /agent-runtime/asks/recipient?about_kind=&about_id=` (`governance:enforce`) names whom an ask about it would go to, how many people can answer there, whom it escalates to and when it would be due. It resolves them with the code `POST /asks` uses (`askRecipientOf`) and rolls back.
+- `GET /agent-runtime/alerts` rows carry `case` (id, number, title, severity, state), null when the alert is in none, and left out when the case schema isn't ready.
+- The tracking explanation (`GET /tracking/events/:event_ref/explain`) says everything in plain sentences; its codes stay in `basis` and `facts` (`services/agent_tracking_explain_words.go`). Burst titles end "most recently `api`".
+- `GET /approvals` and `GET /approvals/reviews` items carry `subject` `{name, kind, from, to}`: what the request acts on by name, and the value it changes, read in each kind's own query (`services/governance_approval_subjects.go`). A name that can't be read is "".
+- A rule version's and an alert-settings change's `loosening` answers are sentences with the rule's own name; the stored and audited codes are unchanged (`services/agent_runtime_alert_loosening.go`).
+- Tests: `TestC5CaseFromCall*`, `TestC5CreateCaseRefusesWhatItWouldIgnore`, `TestC5AlertListNamesItsCase`, `TestAgentAskRecipient`, `TestAgentCaseSubjectsDeletedCountsPinnedCalls`, `TestTrackingExplainWordsHaveNoCodes`, `TestApprovalsInboxNamesWhatEachItemActsOn`, `TestRuleLooseningReadsAsSentences`, and pinned-call cases in `TestIntegrationPurgeDeletesEveryLastBit`.
+
+---
+
 ## 2026-12-17 — AS-337 (was AS-300): the event vocabulary scan sees events passed through a helper
 
 Branch `fix/agent-merged-transferred` from `authsec-staging` (`0365c6bb`). Staging's Go CI was red: `TestP3T320EventVocabularyMatchesWriters` reported "vocabulary names no writer uses: [agent.merged agent.transferred]".
