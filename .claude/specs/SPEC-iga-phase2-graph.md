@@ -7015,7 +7015,7 @@ check. `Proof` is the §7 scenario that fails without it.
 | T6.7 | `controllers/platform/iga_graph_read_controller.go`, `routes/routes.go` | Routes, `iga:read` / `iga:review`; remove the graph branch's two routes | Cross-workspace ids → `404`. E14 |
 | T6.8 | same | `GET /lookup` | Cloud Inventory row → graph object. E16 |
 | T6.9 | `controllers/platform/iga_graph_read_controller.go` | `503 graph_unavailable` when the switch is off or misconfigured | Console shows *Unavailable*, never empty. E1 |
-| T6.10 | `tests/load/` | 10 000-workload fixture, §5.6 targets | Targets met, recorded |
+| T6.10 | `tests/load/` (harness removed 2026-12-24) | 10 000-workload fixture, §5.6 targets | Targets met, recorded in `tests/load/RESULTS.md` |
 
 **S7 · Console** (`Authsec-ui`)
 

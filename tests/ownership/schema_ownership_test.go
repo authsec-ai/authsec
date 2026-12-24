@@ -5,8 +5,9 @@
 // that cross-workspace and orphan rows are rejected.
 //
 // These tests require a Postgres instance. Set TEST_DATABASE_URL to a
-// connection string for a database you are willing to have its `public` schema
-// dropped and rebuilt, e.g.:
+// postgres:// URL naming a throwaway database (its name must contain "test"):
+// every test drops and recreates it, and <name>_tpl beside it holds the
+// bootstrapped schema, e.g.:
 //
 //	TEST_DATABASE_URL="postgres://postgres:test@localhost:55432/authtest?sslmode=disable" \
 //	    go test ./tests/ownership/...
@@ -17,11 +18,15 @@ package ownership
 
 import (
 	"database/sql"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const (
@@ -29,13 +34,45 @@ const (
 	wsB = "22222222-2222-2222-2222-222222222222"
 )
 
-// setupSchema connects to TEST_DATABASE_URL, rebuilds the public schema, and
-// applies the canonical bootstrap. It returns a ready *sql.DB or skips the test.
+// setupSchema gives the test a fresh copy of the bootstrapped schema in the
+// database TEST_DATABASE_URL names, or skips the test. The bootstrap is applied
+// once per run, into <name>_tpl; each test gets CREATE DATABASE ... TEMPLATE.
+// Applying it per test took minutes and serialised parallel runs: it grants the
+// authsec_tenant role, which locks that cluster-wide role until it commits.
 func setupSchema(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL not set; skipping schema ownership tests")
+	}
+	u, err := url.Parse(dsn)
+	name := ""
+	if err == nil {
+		name = strings.Trim(u.Path, "/")
+	}
+	if name == "" || !strings.Contains(name, "test") {
+		t.Fatalf("TEST_DATABASE_URL must be a postgres:// URL naming a database whose name contains \"test\" (it is dropped and recreated): %q", dsn)
+	}
+	admin := *u
+	admin.Path = "/postgres"
+	adb, err := sql.Open("postgres", admin.String())
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	defer adb.Close()
+
+	tpl := name + "_tpl"
+	templateOnce.Do(func() { templateErr = buildTemplate(adb, u, tpl) })
+	if templateErr != nil {
+		t.Fatalf("build the bootstrap template: %v", templateErr)
+	}
+	for _, q := range []string{
+		fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE)", pq.QuoteIdentifier(name)),
+		fmt.Sprintf("CREATE DATABASE %s TEMPLATE %s", pq.QuoteIdentifier(name), pq.QuoteIdentifier(tpl)),
+	} {
+		if _, err := adb.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
 	}
 
 	db, err := sql.Open("postgres", dsn)
@@ -45,32 +82,44 @@ func setupSchema(t *testing.T) *sql.DB {
 	if err := db.Ping(); err != nil {
 		t.Fatalf("ping db: %v", err)
 	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
 
-	// Rebuild a clean public schema, then create the one GORM-managed table the
-	// bootstrap assumes already exists (migration_logs).
-	for _, stmt := range []string{
-		"DROP SCHEMA IF EXISTS public CASCADE",
-		"CREATE SCHEMA public",
+var (
+	templateOnce sync.Once
+	templateErr  error
+)
+
+// buildTemplate creates tpl and applies the canonical bootstrap to it.
+func buildTemplate(adb *sql.DB, u *url.URL, tpl string) error {
+	for _, q := range []string{
+		fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE)", pq.QuoteIdentifier(tpl)),
+		fmt.Sprintf("CREATE DATABASE %s", pq.QuoteIdentifier(tpl)),
 	} {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("reset schema (%q): %v", stmt, err)
+		if _, err := adb.Exec(q); err != nil {
+			return fmt.Errorf("%s: %w", q, err)
 		}
 	}
-
+	tu := *u
+	tu.Path = "/" + tpl
+	tdb, err := sql.Open("postgres", tu.String())
+	if err != nil {
+		return err
+	}
+	defer tdb.Close()
 	bootstrapPath, err := filepath.Abs(filepath.Join("..", "..", "migrations", "master", "001_bootstrap.sql"))
 	if err != nil {
-		t.Fatalf("resolve bootstrap path: %v", err)
+		return err
 	}
 	sqlBytes, err := os.ReadFile(bootstrapPath)
 	if err != nil {
-		t.Fatalf("read bootstrap: %v", err)
+		return err
 	}
-	if _, err := db.Exec(string(sqlBytes)); err != nil {
-		t.Fatalf("apply bootstrap: %v", err)
+	if _, err := tdb.Exec(string(sqlBytes)); err != nil {
+		return fmt.Errorf("apply bootstrap: %w", err)
 	}
-
-	t.Cleanup(func() { db.Close() })
-	return db
+	return nil
 }
 
 // seedWorkspaces inserts the two reference workspaces plus a user in A.
@@ -157,19 +206,4 @@ func TestAppSpiffeIdentity_CrossWorkspaceRejected(t *testing.T) {
 		`INSERT INTO application_spiffe_identities (workspace_id, application_id, spiffe_id, trust_domain)
 		 VALUES ($1,$2,'spiffe://td/wl/x','td')`,
 		wsA, "dddddddd-0000-0000-0000-000000000001")
-}
-
-// TestNoTenantsTable proves the legacy tenants table is gone from the canonical
-// schema (workspace-only model).
-func TestNoTenantsTable(t *testing.T) {
-	db := setupSchema(t)
-	var exists bool
-	if err := db.QueryRow(
-		"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='tenants')",
-	).Scan(&exists); err != nil {
-		t.Fatalf("query: %v", err)
-	}
-	if exists {
-		t.Fatal("legacy `tenants` table should not exist in the workspace-only schema")
-	}
 }

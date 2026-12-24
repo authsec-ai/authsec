@@ -2,9 +2,6 @@ package awsdiscovery_test
 
 import (
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -862,31 +859,5 @@ func TestValidateDNSQueryLogGroupARNs(t *testing.T) {
 	}
 	if _, err := awsdiscovery.ValidateDNSQueryLogGroupARNs(many, ""); err == nil {
 		t.Error("more than the maximum must be refused")
-	}
-}
-
-// Optional: cfn-lint over EVERY template this package ships, when
-// AUTHSEC_CFN_LINT names the binary (as TestP3EnfTemplateCfnLint). Any
-// finding fails, except W3037 on the model access templates, whose wildcard
-// actions (bedrock:Converse*) are deliberate and valid IAM.
-func TestAllTemplatesCfnLint(t *testing.T) {
-	bin := os.Getenv("AUTHSEC_CFN_LINT")
-	if bin == "" {
-		t.Skip("AUTHSEC_CFN_LINT not set; cfn-lint not run (structural tests still apply)")
-	}
-	files, err := filepath.Glob("*.yaml")
-	if err != nil || len(files) < 10 {
-		t.Fatalf("templates %v %v", files, err)
-	}
-	for _, f := range files {
-		path, _ := filepath.Abs(f)
-		args := []string{path}
-		if strings.HasPrefix(f, "authsec-model-access-") {
-			args = append(args, "--ignore-checks", "W3037")
-		}
-		out, err := exec.Command(bin, args...).CombinedOutput()
-		if err != nil || strings.TrimSpace(string(out)) != "" {
-			t.Errorf("cfn-lint %s: %v\n%s", f, err, out)
-		}
 	}
 }

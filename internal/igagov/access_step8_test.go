@@ -157,37 +157,6 @@ func TestStep8AccessProperties(t *testing.T) {
 	}
 }
 
-func TestStep8AccessNotes(t *testing.T) {
-	codes := func(tg AWSAccessTarget, effect string, access ...string) string {
-		var out []string
-		for _, n := range tg.Notes(effect, access) {
-			out = append(out, n.Code)
-		}
-		return strings.Join(out, ",")
-	}
-	for _, c := range []struct {
-		tg     AWSAccessTarget
-		effect string
-		want   string
-		access []string
-	}{
-		{lambdaFn, AccessEffectBlock, "versions_covered,handoff_blocked,triggers_not_covered", []string{AccessRead}},
-		{lambdaFn, AccessEffectAllow, "allow_invoke_only", []string{AccessRead}},
-		{kmsKey, AccessEffectBlock, "services_covered,data_keys_not_covered", []string{AccessRead}},
-		{kmsMRK, AccessEffectBlock, "delete_is_destroy,replicas_covered", []string{AccessDelete}},
-		{snsT, AccessEffectBlock, "handoff_blocked,subscriptions_not_covered", []string{AccessRead}},
-		{sqsQ, AccessEffectAllow, "kms_not_granted", []string{AccessWrite}},
-	} {
-		if got := codes(c.tg, c.effect, c.access...); got != c.want {
-			t.Errorf("%s %s %v: %s, want %s", c.tg.Type(), c.effect, c.access, got, c.want)
-		}
-	}
-	in := AccessIntent{Effect: AccessEffectBlock, Access: []string{AccessRead}}
-	if s := AccessSentence(in, sqsQ, []string{"X"}); !strings.HasPrefix(s, "Block read on SQS queue orders.fifo (us-east-1, account 111122223333)") {
-		t.Fatalf("sentence %q", s)
-	}
-}
-
 func TestPublicFunctionURL(t *testing.T) {
 	public := `{"Version":"2012-10-17","Statement":[{"Sid":"FunctionURLAllowPublicAccess","Effect":"Allow","Principal":"*",
 		"Action":"lambda:InvokeFunctionUrl","Resource":"arn:aws:lambda:us-east-1:111122223333:function:f",

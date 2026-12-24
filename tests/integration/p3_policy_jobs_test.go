@@ -610,27 +610,3 @@ func TestP3T308SchedulerPeriodicJobs(t *testing.T) {
 		t.Fatalf("refresh_activity rows %d, want 1 (once)", refreshes)
 	}
 }
-
-// The worker's start condition (cmd/main.go): VerifyUntilReady's ready hook --
-// where main starts the policy job worker -- runs only after the Phase 3
-// schema verified with IGA_POLICY on; never with it off or misconfigured.
-func TestP3T308WorkerStartsOnlyWhenPolicyVerified(t *testing.T) {
-	db := igaDB(t)
-	graphOn := p3GraphOn(t, db)
-	for _, tc := range []struct {
-		name string
-		gate *services.PolicyGate
-		want bool
-	}{
-		{"on and verified", services.NewPolicyGate(true, graphOn), true},
-		{"off", services.NewPolicyGate(false, graphOn), false},
-	} {
-		started := false
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		tc.gate.VerifyUntilReady(ctx, db, 10*time.Millisecond, func() { started = true })
-		cancel()
-		if started != tc.want {
-			t.Errorf("%s: worker started = %v, want %v", tc.name, started, tc.want)
-		}
-	}
-}

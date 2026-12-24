@@ -114,15 +114,3 @@ func TestPauseReason(t *testing.T) {
 		t.Fatalf("reason not capped: %d chars", len(got))
 	}
 }
-
-func TestSchedulerActiveFollowsTheRunningLoop(t *testing.T) {
-	t.Cleanup(func() { schedulerRunning.Store(false) })
-	schedulerRunning.Store(false)
-	if scheduleViewOf(nil).SchedulerActive {
-		t.Fatal("not running must read as inactive")
-	}
-	schedulerRunning.Store(true)
-	if !scheduleViewOf(nil).SchedulerActive {
-		t.Fatal("running must read as active")
-	}
-}

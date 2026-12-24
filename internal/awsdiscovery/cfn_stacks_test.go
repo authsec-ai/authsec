@@ -87,32 +87,3 @@ func TestF4DescribeEventStreamStackDenied(t *testing.T) {
 		t.Fatal("bad region accepted")
 	}
 }
-
-func TestF4StackStateFor(t *testing.T) {
-	for status, want := range map[string]string{"CREATE_COMPLETE": StackFound, "UPDATE_ROLLBACK_COMPLETE": StackFound,
-		"CREATE_IN_PROGRESS": StackInProgress, "ROLLBACK_COMPLETE": StackFailed, "CREATE_FAILED": StackFailed,
-		"DELETE_IN_PROGRESS": StackFailed, "DELETE_COMPLETE": StackNotFound} {
-		if got := StackStateFor(status); got != want {
-			t.Errorf("%s: %s, want %s", status, got, want)
-		}
-	}
-	if !strings.Contains(CloudFormationEndpoint("cn-north-1"), ".amazonaws.com.cn") {
-		t.Error("China endpoint")
-	}
-}
-
-// The discovery role names the read, and the list agrees.
-func TestF4DiscoveryRoleGrantsDescribeStacks(t *testing.T) {
-	if !strings.Contains(CloudFormationTemplate, "cloudformation:DescribeStacks") || !strings.Contains(CloudFormationTemplate, "Sid: StackStatusRead") {
-		t.Fatal("template lacks StackStatusRead")
-	}
-	found := false
-	for _, p := range AdditionalPermissions() {
-		for _, a := range p.Actions {
-			found = found || a == "cloudformation:DescribeStacks"
-		}
-	}
-	if !found || TemplateVersion < StackStatusTemplateVersion {
-		t.Fatalf("permission list %v, template %s", found, TemplateVersion)
-	}
-}

@@ -1,5 +1,7 @@
 # T6.10 — §5.6 performance targets on a 10 000-workload fixture
 
+> The load harness was removed on 2026-12-24 (a benchmark, not a deploy gate). This file records the 2026-09-24 measurement that decision records cite.
+
 > **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** a dated measurement of 2026-09-24 at `3a80c78`, not current performance.
 
 | | |

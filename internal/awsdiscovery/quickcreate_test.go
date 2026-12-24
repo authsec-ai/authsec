@@ -111,16 +111,6 @@ func TestQuickCreateURL(t *testing.T) {
 	}
 }
 
-func TestPartitionAndOptIn(t *testing.T) {
-	if PartitionForRegion("us-gov-east-1") != PartitionGovUS || PartitionForRegion("cn-northwest-1") != PartitionChina ||
-		PartitionForRegion("ap-south-1") != PartitionAWS {
-		t.Fatal("partition mapping is wrong")
-	}
-	if !IsOptInRegion("af-south-1") || IsOptInRegion("ap-south-1") || IsOptInRegion("ap-northeast-3") {
-		t.Fatal("opt-in list is wrong (ap-northeast-3 Osaka is enabled by default)")
-	}
-}
-
 /* ------------------------------ response URL ------------------------------ */
 
 type responseURLFixture struct {

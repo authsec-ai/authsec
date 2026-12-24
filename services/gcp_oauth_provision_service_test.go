@@ -439,7 +439,7 @@ func TestProvision_FullFlow_EquivalentToManualWIF_Idempotent_TokenNotPersisted(t
 	onboardSvc := NewGCPOnboardingService(db, nil, fakeGCPOnboardIssuer{})
 	oauthSvc := newTestGCPOAuthService(t, db, newTestRedis(t), onboardSvc)
 
-	workspaceID := uuid.New()
+	workspaceID := gcpTestWorkspace(t, db)
 	const secretAccessToken = "super-secret-access-token-value"
 	scope := GoogleScope{ScopeKind: "project", ScopeID: "oauth-scope-1", ReaderProjectID: "reader-proj"}
 

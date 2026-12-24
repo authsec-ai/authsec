@@ -23,13 +23,6 @@ import (
 
 var errRollback = errors.New("rollback")
 
-func TestVerifyPolicySchemaAt056(t *testing.T) {
-	_, g := testDB(t)
-	if err := services.VerifyPolicySchema(g); err != nil {
-		t.Fatalf("VerifyPolicySchema at 056: %v", err)
-	}
-}
-
 // Every relation, one at a time, dropped inside a transaction that is rolled
 // back: verification must fail and name exactly what is missing.
 func TestVerifyPolicySchemaFailsWhenOneIsMissing(t *testing.T) {

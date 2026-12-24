@@ -47,8 +47,8 @@ var CloudFormationTemplate string
 // rather than assumed covered by SecurityAudit (see the template's header).
 //
 // Must match BOTH the Metadata.AuthSec.TemplateVersion and the TemplateVersion
-// output in the YAML; TestS2TemplateVersionDeclaredConsistently checks all
-// three.
+// output in the YAML; TestTemplateCallbackResource checks that the version
+// appears exactly three times.
 //
 // Bumped again for Quick Create (2026-09-24): ExternalId lost NoEcho, and the
 // optional CallbackTopicArn / Custom::AuthSecRegistration callback was added.

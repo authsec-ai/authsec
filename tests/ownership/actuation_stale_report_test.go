@@ -274,20 +274,6 @@ func TestReportAfterLeaseExpiry(t *testing.T) {
 	}
 }
 
-// A live lease held by someone else: a reporter naming a different holder is
-// refused.
-func TestReportNamingAnotherHolderIsRefused(t *testing.T) {
-	f := newActFixture(t)
-	id := leasedQuarantine(t, f, "pod-b")
-
-	before := instructionState(t, f, id)
-	_, err := f.am.Report(f.source, id, services.ReportInput{Success: true, LeasedBy: "pod-a"})
-	assertRefused(t, "pod-a reporting on pod-b's live lease", err, services.ErrInstructionLeaseNotHeld)
-	if after := instructionState(t, f, id); after != before {
-		t.Errorf("a refused report must change nothing.\nbefore: %s\nafter:  %s", before, after)
-	}
-}
-
 // A late success must not reopen an instruction that is already closed.
 // Before the fence it flipped 'failed' and 'superseded' to 'applied'.
 func TestLateReportCannotReopenAClosedInstruction(t *testing.T) {

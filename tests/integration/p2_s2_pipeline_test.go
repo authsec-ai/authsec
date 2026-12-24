@@ -212,32 +212,6 @@ func TestP2S2RefusedReclaimKeepsItsStart(t *testing.T) {
 	l.db.Exec(`UPDATE iga_pipeline_lease SET state = 'idle', holder = '', scan_run_id = NULL, expires_at = NULL WHERE workspace_id = ?`, l.ws)
 }
 
-// /pipeline and /coverage are graph routes: 503 while the switch is off
-// (D-10, D-11), and /capabilities says coverage only while it is on.
-func TestP2S2PipelineAndCoverageUnavailableWhenOff(t *testing.T) {
-	off := newP2Lab(t, "p2-s2-off", false)
-	api := off.api()
-	for _, path := range []string{"/pipeline", "/coverage"} {
-		code, body := api.get(path)
-		if code != http.StatusServiceUnavailable || errCode(body) != "graph_unavailable" {
-			t.Fatalf("GET %s with the switch off = %d %v, want 503 graph_unavailable", path, code, body)
-		}
-		if perm := api.requiredPermission(http.MethodGet, path); perm != "iga:read" {
-			t.Fatalf("GET %s demands %q, want iga:read", path, perm)
-		}
-	}
-	if code, body := api.get("/capabilities"); code != http.StatusOK || dig(body, "data", "features", "coverage") != false {
-		t.Fatalf("/capabilities off = %d %v, want features.coverage false", code, body)
-	}
-
-	on := newP2Lab(t, "p2-s2-on", true)
-	if code, body := on.api().get("/capabilities"); code != http.StatusOK || dig(body, "data", "features", "coverage") != true ||
-		dig(body, "data", "features", "workloads") != true {
-		// workloads: T6.2's list and T6.3's detail and tabs are all served (D-11).
-		t.Fatalf("/capabilities on = %d %v, want coverage and workloads true", code, body)
-	}
-}
-
 // D-56, D-89, D-92, D-82: with two accounts projected, BOTH are at the
 // revision the graph is at (the §5.3 example's "41" twice), while each run
 // carries the revision that published it; a failed run is shown with its

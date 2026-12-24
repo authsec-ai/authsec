@@ -94,6 +94,7 @@ func (g *p3Gov) member(email, name, status string) (user, membership uuid.UUID) 
 }
 
 func (g *p3Gov) cleanup() {
+	parkJobs(g.db, g.ws) // whatever happens to the purge below
 	_ = g.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec(`SET LOCAL authsec.workspace_purge = 'on'`).Error; err != nil {
 			return err

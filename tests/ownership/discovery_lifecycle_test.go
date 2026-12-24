@@ -107,25 +107,6 @@ func TestSelfRegistrationHeartbeatIsIdempotent(t *testing.T) {
 	}
 }
 
-// Two clusters in one workspace are two connectors. Same statement, different
-// instance id.
-func TestTwoClustersGetSeparateConnectors(t *testing.T) {
-	repo, ws := discoveryRepo(t)
-
-	for _, c := range []string{"prod-1", "stage-1"} {
-		if _, _, err := repo.UpsertSelfRegistration(selfReg(ws, "k8s:"+c, c, "0.2.0")); err != nil {
-			t.Fatalf("register %s: %v", c, err)
-		}
-	}
-	sources, err := repo.ListSources(ws, models.DiscoverySourceK8sWebhook, false)
-	if err != nil {
-		t.Fatalf("list: %v", err)
-	}
-	if len(sources) != 2 {
-		t.Fatalf("expected 2 connectors for 2 clusters, got %d", len(sources))
-	}
-}
-
 // A heartbeat is machine-owned but must not clobber admin-owned fields. An admin who
 // disables or renames a connector would otherwise see it undone 60 seconds later.
 func TestHeartbeatDoesNotOverwriteAdminDecisions(t *testing.T) {

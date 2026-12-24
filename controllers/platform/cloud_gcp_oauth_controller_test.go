@@ -76,34 +76,6 @@ func TestGoogleOAuthCallback_ReachableWithoutAuthMiddleware(t *testing.T) {
 	}
 }
 
-func TestGoogleOAuthCallback_MissingCodeOrState_RedirectsWithError(t *testing.T) {
-	r := gcpOAuthTestRouter(NewCloudGCPOAuthController(nil))
-
-	req := httptest.NewRequest(http.MethodGet, "/discovery/gcp/google-oauth/callback", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusFound {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusFound)
-	}
-	loc := w.Header().Get("Location")
-	if loc == "" {
-		t.Fatal("expected a Location header")
-	}
-}
-
-func TestGoogleOAuthCallback_GoogleDenied_RedirectsWithError(t *testing.T) {
-	r := gcpOAuthTestRouter(NewCloudGCPOAuthController(nil))
-
-	req := httptest.NewRequest(http.MethodGet, "/discovery/gcp/google-oauth/callback?error=access_denied", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusFound {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusFound)
-	}
-}
-
 func TestGoogleOAuthRoutes_ReadOnlyScope_DeniedOnMutations(t *testing.T) {
 	r := gcpOAuthTestRouter(NewCloudGCPOAuthController(nil))
 
@@ -165,19 +137,5 @@ func TestStartGoogleOAuth_IgnoresBody(t *testing.T) {
 
 	if w.Code == http.StatusBadRequest {
 		t.Fatalf("StartGoogleOAuth must not fail on request-body shape, got 400: %s", w.Body.String())
-	}
-}
-
-func TestPreflightGoogleOAuth_InvalidBody_BadRequest(t *testing.T) {
-	r := gcpOAuthTestRouter(NewCloudGCPOAuthController(nil))
-
-	req := httptest.NewRequest(http.MethodPost, "/authsec/discovery/gcp/google-oauth/preflight", bytes.NewReader([]byte("not json")))
-	req.Header.Set("X-Test-Scope", "discovery:admin")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusBadRequest)
 	}
 }

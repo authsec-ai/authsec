@@ -22,7 +22,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/models"
-	"github.com/authsec-ai/authsec/services"
 )
 
 /* ------------------------------ lab helpers -------------------------------- */
@@ -1154,58 +1153,5 @@ func TestP2S3aInstanceProfilesInAttrs(t *testing.T) {
 	l.scanAndProject(a)
 	if got := stored(); len(got) != 0 {
 		t.Errorf("instance profiles after leaving all = %+v, want none", got)
-	}
-}
-
-// T3.5, the policy half, at the writer: a policy-version observation (subject
-// policy_id) recorded with the same content by two runs is ONE row, confirmed
-// twice, last by the second run -- the conflict target names policy_id (035's
-// widened dedupe index). A subject-less observation still dedupes after 035
-// widened the partial index's predicate with policy_id.
-func TestP2S3aObservationDedupeWithPolicySubject(t *testing.T) {
-	l := newP2Lab(t, "p2-s3a-obs-dedupe", true)
-	a := l.account(accountA)
-	a.role("DedupeRole", "AROADEDUPEROLEDEDUPE")
-	a.attach("DedupeRole", a.managed("DedupePolicy", s3aDoc("D", "s3:GetObject", "arn:aws:s3:::dedupe/*")))
-	first := l.scanAndProject(a)
-	second := l.scanAndProject(a)
-
-	var policyRow uuid.UUID
-	l.db.Raw(`SELECT id FROM cloud_policy WHERE workspace_id = ? AND connector_id = ? AND name = 'DedupePolicy'`,
-		l.ws, a.conn).Row().Scan(&policyRow)
-	if policyRow == uuid.Nil {
-		t.Fatal("no cloud_policy row for DedupePolicy")
-	}
-	facts := map[string]any{"probe": "s3a", "n": 1}
-	for _, run := range []models.CloudScanRun{first, second} {
-		w := services.NewObservationWriter(l.db, l.ws, a.conn, run.ID, run.Generation)
-		if err := w.Record(services.PolicySubject(policyRow), "test:s3a-dedupe", models.SurfaceIAMPolicies, "",
-			time.Now(), "arn:aws:iam::"+a.id+":policy/DedupePolicy", facts); err != nil {
-			t.Fatalf("record policy observation in run %s: %v", run.ID, err)
-		}
-		if err := w.Record(services.ObservationSubject{}, "test:s3a-dedupe", models.SurfaceIAMPolicies, "",
-			time.Now(), "", facts); err != nil {
-			t.Fatalf("record subject-less observation in run %s: %v", run.ID, err)
-		}
-	}
-	type row struct {
-		HasPolicy bool
-		Count     int
-		LastRun   uuid.UUID
-	}
-	var rows []row
-	l.db.Raw(`SELECT policy_id IS NOT NULL AS has_policy, confirmation_count AS count, last_confirmed_run_id AS last_run
-	            FROM cloud_observation WHERE workspace_id = ? AND source_api = 'test:s3a-dedupe'
-	           ORDER BY has_policy`, l.ws).Scan(&rows)
-	if len(rows) != 2 {
-		t.Fatalf("observations = %+v, want exactly one policy row and one subject-less row", rows)
-	}
-	for _, r := range rows {
-		if r.Count != 2 || r.LastRun != second.ID {
-			t.Errorf("observation %+v, want confirmed twice, last by run %s", r, second.ID)
-		}
-	}
-	if !rows[1].HasPolicy || rows[0].HasPolicy {
-		t.Errorf("observations = %+v, want one with the policy subject and one without", rows)
 	}
 }

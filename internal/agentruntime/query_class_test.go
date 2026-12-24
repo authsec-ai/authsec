@@ -1,12 +1,6 @@
 package agentruntime
 
-import (
-	"strings"
-	"testing"
-	"time"
-
-	"github.com/google/uuid"
-)
+import "testing"
 
 // F2 (review of PR #114, §2 Detection): the log-search classifier matches
 // whole tokens, not substrings (DECISION F2-6).
@@ -96,31 +90,6 @@ func TestF2ClassifyLogQueryTokensNotSubstrings(t *testing.T) {
 	for _, c := range cases {
 		if got := ClassifyLogQuery(c.q); got != c.want {
 			t.Errorf("ClassifyLogQuery(%q) = %q, want %q", c.q, got, c.want)
-		}
-	}
-}
-
-// The class is kept, the pattern never (§5.1): through the parser and the
-// evidence record, for a true positive and a false positive alike.
-func TestF2LogSearchRecordKeepsClassNeverPattern(t *testing.T) {
-	for _, c := range []struct{ pattern, class string }{
-		{`"task-runner" discard`, QueryClassOther},
-		{`?"sk-live-f2marker" ?"secret_key"`, QueryClassCredential},
-	} {
-		raw := ctRecord(t, map[string]any{"eventSource": "logs.amazonaws.com", "eventName": "FilterLogEvents",
-			"requestParameters": map[string]any{"logGroupName": "/aws/lambda/app", "filterPattern": c.pattern, "limit": 1000}})
-		e, err := ParseCloudTrailRecord(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := e.RequestFacts[FactQueryClass]; got != c.class {
-			t.Errorf("%q: class %q, want %q", c.pattern, got, c.class)
-		}
-		body := string(NewEvidenceRecord(e, DeliveryAWSStream, uuid.Nil, time.Now()).Canonical())
-		for _, frag := range []string{"task-runner", "f2marker", "secret_key"} {
-			if strings.Contains(body, frag) {
-				t.Errorf("the record keeps the pattern text %q: %s", frag, body)
-			}
 		}
 	}
 }

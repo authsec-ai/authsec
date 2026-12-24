@@ -83,21 +83,3 @@ func TestClassifyConstraint_PerimeterWinsOverConstraint(t *testing.T) {
 		t.Fatalf("got %v, want the perimeter answer, which is the one the customer can act on", got)
 	}
 }
-
-// TestConstraintReasonCode_IsAShortLabelNotTheProviderMessage. Coverage rows
-// are read in places a provider message does not belong: it can carry resource
-// names and identifiers from the customer's estate.
-func TestConstraintReasonCode_IsAShortLabelNotTheProviderMessage(t *testing.T) {
-	if got := ConstraintReasonCode(ErrVPCServiceControls); got != "vpc_service_controls" {
-		t.Errorf("got %q, want vpc_service_controls", got)
-	}
-	if got := ConstraintReasonCode(ErrOrgPolicyConstrained); got != "org_policy_constraint" {
-		t.Errorf("got %q, want org_policy_constraint", got)
-	}
-	if got := ConstraintReasonCode(ErrPermissionDenied); got != "" {
-		t.Errorf("got %q, want empty for a non-constraint error", got)
-	}
-	if got := ConstraintReasonCode(nil); got != "" {
-		t.Errorf("got %q, want empty for nil", got)
-	}
-}

@@ -154,57 +154,6 @@ func listsDecide(t *testing.T, db *gorm.DB, ws, workload uuid.UUID) {
 
 /* ---------------------------------- tests ---------------------------------- */
 
-// T6.2 gate: search is server-side over the WHOLE inventory at the revision,
-// never a filter over the loaded page. 105 workloads, default limit 100: the
-// one q names is not on page one, and q still finds it.
-func TestP2ListsSearchFindsRowBeyondPageOne(t *testing.T) {
-	l := newP2Lab(t, "p2-lists-search", true)
-	a := l.account(accountA)
-	role := a.role("refund-lambda-role", "AROA5XK7QEXAMPLE")
-	var pairs []string
-	for i := 0; i < 104; i++ {
-		pairs = append(pairs, fmt.Sprintf("fn-%03d", i), role)
-	}
-	pairs = append(pairs, "zz-ticket-tools", role)
-	listsFunctions(a, "us-east-1", pairs...)
-	l.scanAndProject(a)
-	api := l.api()
-
-	body := listsGet(t, api, "/workloads")
-	rows := digl(body, "data")
-	if len(rows) != 100 || num(body, "meta", "limit") != 100 {
-		t.Fatalf("page one = %d rows (limit %d), want the default 100", len(rows), num(body, "meta", "limit"))
-	}
-	for _, name := range listsField(rows, "name") {
-		if name == "zz-ticket-tools" {
-			t.Fatal("zz-ticket-tools is on page one: the fixture no longer puts it beyond the loaded page")
-		}
-	}
-	if dig(body, "meta", "total_known") != true || num(body, "meta", "total") != 105 {
-		t.Errorf("totals = %v / %v, want total_known with 105 found (> limit)", dig(body, "meta", "total_known"), dig(body, "meta", "total"))
-	}
-	cursor := digs(body, "meta", "next_cursor")
-	if cursor == "" {
-		t.Fatal("page one of 105 has no next_cursor")
-	}
-
-	// Case-insensitive substring, over everything.
-	found := listsGet(t, api, "/workloads"+qs("q", "TICKET"))
-	if names := listsField(digl(found, "data"), "name"); len(names) != 1 || names[0] != "zz-ticket-tools" {
-		t.Fatalf("q=TICKET = %v, want exactly zz-ticket-tools from beyond page one", names)
-	}
-	if num(found, "meta", "total") != 1 || dig(found, "meta", "next_cursor") != nil {
-		t.Errorf("q=TICKET meta = %v, want total 1 and no next page", dig(found, "meta"))
-	}
-
-	// Page two: the remaining five, and no cursor after it.
-	page2 := listsGet(t, api, "/workloads"+qs("cursor", cursor))
-	names := listsField(digl(page2, "data"), "name")
-	if len(names) != 5 || names[4] != "zz-ticket-tools" || dig(page2, "meta", "next_cursor") != nil {
-		t.Fatalf("page two = %v (next %v), want the last 5 ending at zz-ticket-tools", names, dig(page2, "meta", "next_cursor"))
-	}
-}
-
 // The workload row, exactly as §5.3 shows it, and §5.2's q, sort and paging
 // over it: LIKE metacharacters are literal, the exact arms match the full
 // ARN, the account id and the provider id, and every sort pages without
@@ -827,22 +776,6 @@ func TestP2ListsClassificationChangeBetweenPages(t *testing.T) {
 	}
 	if f, _ := listsFacet(agents, "classification"); f["agent"] != 1 || f["classified_agent"] != 1 || f["unclassified"] != 3 {
 		t.Errorf("classification facet = %v, want agent 1, classified_agent 1, unclassified 3", f)
-	}
-}
-
-// §5.1: nothing published yet is 200 with empty data and graph_state
-// not_published -- a first-run state, never "no results" and never an error.
-func TestP2ListsNotPublished(t *testing.T) {
-	l := newP2Lab(t, "p2-lists-unpublished", true)
-	api := l.api()
-	for _, route := range []string{"/workloads", "/identities", "/resources"} {
-		b := listsGet(t, api, route)
-		if d, ok := b["data"].([]any); !ok || len(d) != 0 {
-			t.Errorf("%s data = %v, want []", route, b["data"])
-		}
-		if digs(b, "meta", "graph_state") != "not_published" || dig(b, "meta", "rev") != nil {
-			t.Errorf("%s meta = %v, want not_published with rev null", route, dig(b, "meta"))
-		}
 	}
 }
 

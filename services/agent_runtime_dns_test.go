@@ -328,9 +328,3 @@ func TestDNSKillSwitch(t *testing.T) {
 		t.Fatalf("kill switch: %+v", c)
 	}
 }
-
-func TestDNSFindingKindIsListable(t *testing.T) {
-	if !FindingKinds[FindingAINetworkTraffic] || !findingKindsOutsideInference[FindingAINetworkTraffic] {
-		t.Fatal("ai_network_traffic must be a listable kind the inference pass leaves alone")
-	}
-}

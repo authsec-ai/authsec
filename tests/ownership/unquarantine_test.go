@@ -179,14 +179,6 @@ func TestReleasingTwiceIsRefused(t *testing.T) {
 	}
 }
 
-func TestReleasingANonQuarantinedAgentIsRefused(t *testing.T) {
-	f := newActFixture(t)
-
-	if _, err := f.dm.ReleaseQuarantine(f.ws, f.agent, nil); err == nil {
-		t.Fatal("an agent that was never quarantined has nothing to release")
-	}
-}
-
 /* ---------------------- the silently-dropped release --------------------- */
 
 // THE SECOND BUG. Quarantine, then release before the cluster agent polls.

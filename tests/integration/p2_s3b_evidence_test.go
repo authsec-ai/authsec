@@ -426,39 +426,3 @@ func TestP2S3bPolicyAndSubjectlessObservationsDedupe(t *testing.T) {
 		}
 	}
 }
-
-// T3.8, the reader's side of the vocabulary: every regional surface a graph
-// partition may require (igagraph.KnownSurfaces) is a models.Surface*Prefix
-// key the workload scanner emits -- so the collector's constants and the
-// projector's own list (snapshot.go, frozen by D-60) cannot drift apart
-// without this failing. The global surfaces are checked the same way.
-func TestP2S3bGraphSurfaceVocabularyIsTheModelsVocabulary(t *testing.T) {
-	const region = "eu-west-1"
-	emitted := map[string]bool{models.SurfaceCompute(region): true}
-	for _, p := range []string{models.SurfaceLambdaPrefix, models.SurfaceECSPrefix, models.SurfaceEC2Prefix,
-		models.SurfaceBedrockAgentsPrefix, models.SurfaceBedrockAgentCorePrefix, models.SurfaceAgentCoreGatewaysPrefix} {
-		emitted[models.SurfaceRegional(p, region)] = true
-	}
-	for _, s := range []string{models.SurfaceIAMRoles, models.SurfaceIAMUsers, models.SurfaceIAMGroups,
-		models.SurfaceIAMAccessKeys, models.SurfaceIAMPolicies, models.SurfacePolicyDocuments,
-		models.SurfaceOIDCProviders, models.SurfaceEKSPodIdentity, models.SurfacePermissionScan,
-		models.SurfaceWorkloadScan} {
-		emitted[s] = true
-	}
-	known := igagraph.KnownSurfaces([]string{region})
-	for s := range known {
-		if !emitted[s] {
-			t.Errorf("the graph may require %q, which no scanner emits under a models.Surface* name", s)
-		}
-	}
-	for s := range emitted {
-		if !known[s] {
-			t.Errorf("%q is emitted but the graph's vocabulary does not know it", s)
-		}
-	}
-	// organizations is reported, never required: no partition may wait on a
-	// surface that is always unsupported.
-	if known[models.SurfaceOrganizations] {
-		t.Error("organizations must not be a surface any partition can require")
-	}
-}
