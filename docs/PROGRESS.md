@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-24 — AS-405..409: honest stop proof for data-plane agents, data-event refusals, held stops on close
+
+Branch `fix/stop-proof-dataplane` from `review/tracking-round4` `52b9ac9f` (Agent X). No migration.
+
+- Live: an older-sessions stop on a Lambda agent's role was applied and confirmed in AWS and AWS refused the agent naming the stop's policy, but the refused call was a DynamoDB GetItem (a data event), the agent crashed before any management call, and the stop stayed "Applied, not verified" until its window ended, then "Inconclusive".
+- The C7 rule is unchanged (a refusal from the scope, after the cutoff, of an action that succeeded before, naming the stop's own policy). New: past the cutoff, once events after it were received, an identity or sessions_before stop whose scope last performed no action successfully before the stop is `cannot_verify` with `reason_code` `scope_activity_not_observable`, the actions and what would make it verifiable (`internal/agentcontain/observability.go`, `containScopeObservabilityTx`, the job's `observabilityVerdict`). An observable scope is recorded once (`scope_observability.observable`) and keeps the old path. A later qualifying refusal still proves the stop.
+- API for the console: `stop_state.summary` ("Applied and confirmed in AWS. No refusal observable for this scope. Not proven by activity."), `stop_state.effect.confirmed_in_aws`/`confirmed_at`, `stop_state.proof.proof_state`/`reason_code`/`observability`, `scope.reason_code`; `containment.unverifiable` events carry `reason_code`. The scope result stays `inconclusive` (the overview already counts `cannot_verify` as inconclusive).
+- Data events: the parser and `ScopedProof` already keep and accept data events; tests now pin that a DynamoDB GetItem data-event refusal naming the policy proves a stop and one not naming it does not.
+- Case close: `POST /cases/:id/close` answers `held_stops` and the export bundle carries `held_stops` (each with its `release` step, `release_hold` or `release_stop`); closing still releases nothing (L4-3).
+- Tests: `TestScopedProofDataEventRefusal`, `TestJudgeScopeObservability`, `TestAS405StopSummaryKeepsEffectAndProofApart`, `TestAS407HeldStopsNameTheReleaseStep` (unit), `TestC7DataEventRefusalNamingThePolicyProvesTheStop`, `TestC7ScopeWithoutObservableActivityCannotVerify` (integration), `TestL4CaseCloseBlocksOnPendingApprovalsAndFixes` extended (held stop in the close answer and the export).
+- Not done: model, chain and source_identity levels are not judged (AS-408); S3 data-event refusals may not name the policy (AS-409, unverified).
 ## 2026-12-24 — AS-395: a call's explanation claims only what was read
 
 Branch `fix/call-panel-truth` from `authsec-staging`. No migration.
@@ -2167,3 +2178,56 @@ Branch `fix/own-principal-xaccount` from `origin/authsec-staging` 9039e8ee. Two 
 ### Not done
 - The tracking queue view (`queue=true`) still selects only records whose STORED target is set, so a queued candidate on a name-matched target is listed in the main view but not the queue view.
 - A name is matched against today's inventory at read time; the decision writer matches at decision time (near the event). A secret deleted and recreated under the same name before the read resolves to the new ARN.
+
+## 2026-12-22: poll exclusion of EventBridge's own invoke-role AssumeRole (Agent O, local)
+
+Brief: Aditya's conditions on narrowing the scheduled poll (wt/TRACKING-VERIFICATION-2026-12-22.md §2). Branch `feat/poll-self-traffic` from 87e3ee00.
+
+### Done
+- Commit A (preview, no behaviour change): `ownEventBridgeInvocation` (`services/agent_poll_exclusion.go`), `Event.Shadow.RequestKeys` for sts AssumeRole, `poll_exclusion_preview` in `GET /tracking/self-traffic` (AS-369).
+- Commit B (activation): the poll leaves those events out before `Dispatch`; `agent_poll_exclusion` (535), `agent_poll_excluded_total{reason}`, `excluded_own_eventbridge_invocations` in `GET /coverage/sources` (AS-370).
+
+### Checked
+- build, vet, gofmt, the classifier table test, focused services/monitoring/agentruntime tests, integration tests on scratch DB (purge every last bit, own provenance, RLS flows): pass; ratchet 72; migration, isolation and bootstrap parity checks.
+- Scratch DB `trko_demo` (dropped), 47 UberX-shaped records through the real parser and evidence sink: before 47 stored; after 17 stored, 30 left out, every kept class stored (see AS-370).
+
+### Next
+- AS-372: read the preview on UberX, then deploy commit B.
+- AS-371: backfill and older stream stacks.
+
+## 2026-12-24: CloudTrail poll reads completely over successive scans (Agent W, local)
+
+Branch `fix/poll-complete-read` from `review/tracking-round4` 52b9ac9f. AS-400..404, no new migration (535 is the ported one).
+
+### Done
+- AS-401: e4ff6361 (poll exclusion of EventBridge's own invoke-role AssumeRole, AS-370) ported; conflicts were docs, the bootstrap and the RLS file list only. The AS-372 validation is recorded as passed.
+- AS-400: `ReadWindow` keeps what a read could not reach as a backlog on the cursor (`window_from`/`covered_from` while partial) and the next scan continues it after its own window, in the backlog's time slice, newest first; one budget per stream and read (400 pages). The general pass no longer re-reads the last 48 hours from a mark (`LegacyReached` asks the cursor). The cloudtrail-events surface says `catching up: ...` with the unread range and its span while a backlog remains, reached once caught up; `backlog_from`/`backlog_to` let R1b and the canary gates keep their 48-hour claim (`TrailWindowWhole`). Counting, seen events, the store's concurrency check and usage coverage (`behind` transient, `partial` sticky for lost gaps) follow the backlog.
+- Composition: a left-out own invocation is still read (cursor and coverage); one taken from the backlog counts as new in `agent_poll_exclusion`.
+
+### Checked
+- build, vet, gofmt; `internal/awsdiscovery`, `models`, `internal/igagov` unit tests pass; `services` unit tests pass except the 7 resource-server tests that need cgo sqlite (environment, unrelated). New window tests are in the existing test file; `TestLegacyTrailCoverage` is rewritten for the new surface.
+- Integration on scratch DB `trkw_poll`: P1a (incl. new `TestP1aBacklogIsReadOnTheNextScan`), P3 T3.04 attribution, CloudTrail surfaces, DNS traffic, purge every last bit, `Test_RLS_*` flows.
+- Gates: ratchet 72, migration check, IGA isolation check, bootstrap parity.
+
+### Next
+- Deploy, then watch "What the last scan read" on the two lab accounts: `catching up` while the 90-day history drains (it lapses past 90 days where the budget cannot keep up), then reached.
+- AS-402..404 (residuals).
+## 2026-12-24: DNS read, DNS parameter, DynamoDB stream, unresolved refs (Agent V, local, AS-410..413)
+
+Found in the end-to-end lab test (uberx-lab-2): a VPC Lambda's lookups of `api.openai.com` were in the Route 53 query log, but AuthSec's first read failed.
+
+- AS-410: DNS query-log reads start at the log group's creation time; `not_yet_logged` instead of "access denied" for a new group.
+- AS-411: integration template 2026-12-24 passes `DnsQueryLogGroupArns` to Discovery; onboarding request `dns_query_log_group_arns`; Complete setup can set it.
+- AS-412: event stream 2026-12-24 forwards DynamoDB events, data events included; parser accepts them.
+- AS-413: the export-reference lookup finds roles AuthSec never inventoried, through the sink's own key function.
+
+### Template publication list (NOT published; Aditya's rule: new versions only, list first)
+Publish in this order, parent last, to `<AUTHSEC_AWS_TEMPLATE_BASE_URL>`:
+1. `aws/agent-runtime/2026-12-24/authsec-agent-event-stream.yaml` (member)
+2. `aws/agent-runtime/2026-12-24/authsec-agent-event-stream-stackset.yaml` (launcher, pins the member 2026-12-24)
+3. `aws/integration/2026-12-24/authsec-aws-integration.yaml` (parent: Discovery stays `aws/2026-12-21/`, Monitoring 2026-12-24, Enforcement and Remediation pins unchanged)
+
+Then run `scripts/check-published-templates.sh` and update an existing account through Complete setup (parent update, every parameter kept).
+
+### Checks
+build, vet, `internal/awsdiscovery` and `internal/agentruntime` tests (pattern sizes, invokedBy rule, parent pins), services DNS/complete-setup/onboarding tests, `TestTrackingPrincipalIdentitiesFindsUnresolvedRoles` on scratch Postgres.

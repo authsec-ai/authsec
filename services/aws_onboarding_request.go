@@ -248,6 +248,24 @@ func (r *awsOnbRequest) caps() AWSReqCapabilities {
 	return c
 }
 
+// awsReqStoredCaps is the capabilities column: the capabilities and,
+// beside them, the discovery stack's DNS query log groups (AS-411; no
+// column of their own).
+type awsReqStoredCaps struct {
+	AWSReqCapabilities
+	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns,omitempty"`
+}
+
+// dnsQueryLogGroupArns are the log groups the request hands to Discovery.
+func (r *awsOnbRequest) dnsQueryLogGroupArns() []string {
+	var c awsReqStoredCaps
+	_ = json.Unmarshal(r.Capabilities, &c)
+	if c.DNSQueryLogGroupArns == nil {
+		return []string{}
+	}
+	return c.DNSQueryLogGroupArns
+}
+
 func (r *awsOnbRequest) capStates() map[string]*AWSReqCapState {
 	out := map[string]*AWSReqCapState{}
 	_ = json.Unmarshal(r.CapabilityState, &out)
@@ -567,6 +585,11 @@ type AWSReqCreateInput struct {
 	HistoryDays      *int               `json:"history_days"`
 	DisplayName      string             `json:"display_name"`
 	Capabilities     AWSReqCapabilities `json:"capabilities"`
+	// DNSQueryLogGroupArns (optional, AS-411): the CloudWatch Logs log
+	// groups Route 53 Resolver query logging writes to, handed to the
+	// discovery stack's DnsQueryLogGroupArns (ValidateDNSQueryLogGroupARNs:
+	// log-group ARNs, one account).
+	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns,omitempty"`
 }
 
 // AWSReqActor is who acts on a request.
@@ -668,6 +691,17 @@ func (s *AWSOnboardingRequestService) Create(ctx context.Context, ws uuid.UUID, 
 		return nil, onbErr(AWSOnbCodeInvalidHistory, "history_days must be 0, 1, 7, 30 or 90")
 	}
 	in.HistoryDays = &historyDays
+	// The account is not known before the stack reports it: the ARNs must
+	// all name one account; the DNS read never queries a log group in
+	// another account than the connector's (planDNSDestinations).
+	dnsGroups, derr := awsdiscovery.ValidateDNSQueryLogGroupARNs(in.DNSQueryLogGroupArns, "")
+	if derr != nil {
+		return nil, GovBadParam("dns_query_log_group_arns", derr.Error())
+	}
+	in.DNSQueryLogGroupArns = nil
+	if len(dnsGroups) > 0 {
+		in.DNSQueryLogGroupArns = dnsGroups
+	}
 	regs, dr, err := s.resolveRegions(in.Regions, in.DeploymentRegion)
 	if err != nil {
 		return nil, err
@@ -778,7 +812,7 @@ func (s *AWSOnboardingRequestService) Create(ctx context.Context, ws uuid.UUID, 
 		h, p := HashAgentEventSecret(secret), secret[:agentEventSecretShown]
 		row.PendingSecretHash, row.PendingSecretPrefix, row.PendingSecretIssuedAt = &h, &p, &now
 	}
-	capsRaw, _ := json.Marshal(in.Capabilities)
+	capsRaw, _ := json.Marshal(awsReqStoredCaps{AWSReqCapabilities: in.Capabilities, DNSQueryLogGroupArns: in.DNSQueryLogGroupArns})
 	row.Capabilities = capsRaw
 	states := map[string]*AWSReqCapState{}
 	for _, name := range awsReqCapabilityOrder {
@@ -1126,11 +1160,15 @@ type AWSReqView struct {
 	Error            *AWSReqError               `json:"error"`
 	Next             AWSReqNext                 `json:"next"`
 	Version          int                        `json:"version"`
+	// DNSQueryLogGroupArns: the log groups handed to the discovery stack's
+	// DnsQueryLogGroupArns (AS-411); [] for none.
+	DNSQueryLogGroupArns []string `json:"dns_query_log_group_arns"`
 }
 
 func (s *AWSOnboardingRequestService) view(r *awsOnbRequest, userID string) AWSReqView {
 	v := AWSReqView{
-		ID: r.ID, Status: r.Status, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, ExpiresAt: r.ExpiresAt, TerminalAt: r.TerminalAt,
+		DNSQueryLogGroupArns: r.dnsQueryLogGroupArns(),
+		ID:                   r.ID, Status: r.Status, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, ExpiresAt: r.ExpiresAt, TerminalAt: r.TerminalAt,
 		Regions: []string(r.Regions), DeploymentRegion: r.DeploymentRegion, HistoryDays: r.HistoryDays, DisplayName: r.DisplayName,
 		Capabilities: r.caps(), CapabilityState: r.capStates(), ConnectorID: r.ReservedConnectorID,
 		Connected: r.ConnectorID != nil && r.SecretPromotedOrNoMonitoring(), AccountID: r.AccountID,
@@ -1228,6 +1266,9 @@ func (s *AWSOnboardingRequestService) quickCreateURL(r *awsOnbRequest) (string, 
 	}
 	if caps.LiveMonitoring {
 		params["EndpointUrl"] = s.endpointURL()
+	}
+	if groups := r.dnsQueryLogGroupArns(); len(groups) > 0 {
+		params[awsdiscovery.IntegrationParamDnsQueryLogGroupArns] = strings.Join(groups, ",")
 	}
 	if caps.Enforcement && r.EnforcementBindingID != nil {
 		if params["EnforcementExternalId"], err = read(awsReqExtEnforcement); err != nil {

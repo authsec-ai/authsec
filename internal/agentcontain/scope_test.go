@@ -2,6 +2,7 @@ package agentcontain
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -365,5 +366,87 @@ func TestScopedProofChainAssumer(t *testing.T) {
 	}
 	if p, _, _ := ScopedProof(c, []agentruntime.Event{assume("on-role", c.IdentityARN)}, prior.lookup); p == nil || p.Policy != pol {
 		t.Fatalf("the assumer refused AssumeRole on the role naming the chain deny: %+v", p)
+	}
+}
+
+// AS-405: a DynamoDB GetItem refusal delivered as a CloudTrail DATA event
+// keeps what the proof needs (the error message naming the policy, the
+// session, the table) and counts under the same rule: it proves an older
+// sessions stop when it names the stop's policy and the session's GetItem
+// succeeded before; not naming the policy leaves it unproven.
+func TestScopedProofDataEventRefusal(t *testing.T) {
+	c, _ := scopedFixture(LevelSessionsBefore)
+	name := RevokePolicyName(c.UniqueID, c.ID)
+	issued := c.IssuedBefore.Add(-3 * time.Hour)
+	rec := func(id string, at time.Time, errCode, msg string) agentruntime.Event {
+		raw := `{"eventVersion":"1.09","eventID":"` + id + `","eventTime":"` + at.UTC().Format(time.RFC3339) + `",` +
+			`"eventSource":"dynamodb.amazonaws.com","eventName":"GetItem","eventType":"AwsApiCall","eventCategory":"Data","readOnly":true,` +
+			`"recipientAccountId":"111111111111","awsRegion":"us-east-1",` +
+			`"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::111111111111:assumed-role/agent-role/orders-fn",` +
+			`"principalId":"` + c.UniqueID + `:orders-fn","accountId":"111111111111","accessKeyId":"ASIADATASESSION00001",` +
+			`"sessionContext":{"attributes":{"creationDate":"` + issued.UTC().Format(time.RFC3339) + `"},` +
+			`"sessionIssuer":{"type":"Role","arn":"` + c.IdentityARN + `","principalId":"` + c.UniqueID + `"}}},` +
+			`"resources":[{"accountId":"111111111111","type":"AWS::DynamoDB::Table","ARN":"arn:aws:dynamodb:us-east-1:111111111111:table/orders"}]`
+		if errCode != "" {
+			raw += `,"errorCode":"` + errCode + `","errorMessage":"` + msg + `"`
+		}
+		e, err := agentruntime.ParseCloudTrailRecord([]byte(raw + `}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	after := c.CutOff().Add(time.Minute)
+	named := rec("ddb-named", after, "AccessDeniedException",
+		"User: arn:aws:sts::111111111111:assumed-role/agent-role/orders-fn is not authorized to perform: dynamodb:GetItem on resource: "+
+			"arn:aws:dynamodb:us-east-1:111111111111:table/orders with an explicit deny in an identity-based policy: arn:aws:iam::111111111111:policy/authsec/"+name)
+	if !named.AuthorizationDenied || named.EventCategory != "Data" || !named.IsAPICall() || named.ErrorMessage == "" ||
+		named.SessionCreatedAt == nil || len(named.Resources) != 1 || !c.ScopeCovers(named) {
+		t.Fatalf("the parser keeps what the proof needs for a data event: %+v", named)
+	}
+	before := c.IssuedBefore.Add(-time.Hour)
+	subj := c.SubjectOf(named)
+	prior := priorTable{priorKey(subj, "dynamodb.amazonaws.com", "GetItem"): {EventID: "ddb-ok-before", At: before, Outcome: "success"}}
+	p, _, err := ScopedProof(c, []agentruntime.Event{named}, prior.lookup)
+	if err != nil || p == nil || p.Basis != BasisNamedPolicy || p.PriorEventID != "ddb-ok-before" || p.EventSource != "dynamodb.amazonaws.com" {
+		t.Fatalf("a data-event refusal naming the stop's policy proves it: %+v %v", p, err)
+	}
+	unnamed := rec("ddb-unnamed", after, "AccessDeniedException",
+		"User: x is not authorized to perform: dynamodb:GetItem with an explicit deny in an identity-based policy")
+	p, rej, err := ScopedProof(c, []agentruntime.Event{unnamed}, prior.lookup)
+	if err != nil || p != nil || len(rej) != 1 || rej[0].Why != RejectPolicyNotNamed+":"+RefusalExplicitDeny {
+		t.Fatalf("not naming the policy leaves it unproven: %+v %+v %v", p, rej, err)
+	}
+	// Without the earlier success (data events were not delivered before),
+	// the same named refusal proves nothing.
+	if p, rej, _ := ScopedProof(c, []agentruntime.Event{named}, priorTable{}.lookup); p != nil || len(rej) != 1 || rej[0].Why != RejectNoPrior {
+		t.Fatalf("no earlier success: not proof: %+v %+v", p, rej)
+	}
+}
+
+// AS-405: a scope with no action it last performed successfully before the
+// stop cannot be proven by any refusal: cannot_verify's reason, the actions
+// and what would make it verifiable. An observable scope says nothing more.
+func TestJudgeScopeObservability(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	before, from := now.Add(-time.Hour), now.Add(-31*24*time.Hour)
+	if o := JudgeScopeObservability(1, nil, before, from, now); !o.Observable || o.ReasonCode != "" || len(o.Needs) != 0 {
+		t.Fatalf("observable: %+v", o)
+	}
+	o := JudgeScopeObservability(0, nil, before, from, now)
+	if o.Observable || o.ReasonCode != ReasonScopeNotObservable || len(o.Actions) != 0 ||
+		len(o.Needs) != 2 || o.Needs[0] != NeedDataEvents || o.Needs[1] != NeedManagementCall ||
+		!strings.Contains(o.Explanation, "No call by this scope was recorded at all") {
+		t.Fatalf("only data-plane history: not observable: %+v", o)
+	}
+	o = JudgeScopeObservability(0, []ScopeAction{
+		{EventSource: "dynamodb.amazonaws.com", EventName: "ListTables", Category: "Management", LastOutcome: "denied", Why: ActionLastNotSuccess},
+		{EventSource: "dynamodb.amazonaws.com", EventName: "GetItem", Category: "Data", LastOutcome: "denied", Why: ActionRefusedNeverSucceeded},
+		{EventSource: "dynamodb.amazonaws.com", EventName: "GetItem", Category: "Data", LastOutcome: "denied", Why: ActionRefusedNeverSucceeded},
+	}, before, from, now)
+	if len(o.Actions) != 2 || o.Actions[0].EventName != "GetItem" || !o.Actions[0].DataEvent || o.Actions[1].DataEvent ||
+		!strings.Contains(o.Explanation, "never seen succeeding before it: dynamodb:GetItem") ||
+		!strings.Contains(o.Explanation, "Already refused or failing before the stop: dynamodb:ListTables") {
+		t.Fatalf("names each action once, data events marked: %+v", o)
 	}
 }

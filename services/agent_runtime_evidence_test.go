@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -274,16 +275,32 @@ func TestMergeModelCallDoc(t *testing.T) {
 	}
 }
 
-// The legacy cloudtrail-events surface: a cap hit further back than 48 hours
-// leaves the 48 hours whole (reached); a cap inside them is partial.
+// The cloudtrail-events surface (AS-400): reached once caught up; partial,
+// with the backlog named, while one remains; a backlog older than the last 48
+// hours still leaves them whole for R1b and the canary gates
+// (TrailWindowWhole); a failure keeps its own state.
 func TestLegacyTrailCoverage(t *testing.T) {
-	read := awsdiscovery.TrailWindowRead{LookupTo: mcNow, Settled: true, CapHit: true,
-		Oldest: mcNow.Add(-72 * time.Hour)}
-	if cov := legacyTrailCoverage(read, fmt.Errorf("%w: cap", awsdiscovery.ErrTooManyPages)); cov.State != models.CloudCoverageReached {
-		t.Fatalf("cap beyond 48 h: %+v, want reached", cov)
+	read := awsdiscovery.TrailWindowRead{LookupTo: mcNow, Settled: true, CapHit: true}
+	if cov := legacyTrailCoverage(read, nil); cov.State != models.CloudCoverageReached || cov.BacklogTo != nil {
+		t.Fatalf("caught up: %+v, want reached", cov)
 	}
-	read.Oldest = mcNow.Add(-time.Hour)
-	if cov := legacyTrailCoverage(read, fmt.Errorf("%w: cap", awsdiscovery.ErrTooManyPages)); cov.State != models.CloudCoveragePartial {
-		t.Fatalf("cap inside 48 h: %+v, want partial", cov)
+	from48 := mcNow.Add(-awsdiscovery.TrailLegacyWindow)
+	read.RemainingFrom, read.RemainingTo = mcNow.Add(-80*time.Hour), mcNow.Add(-72*time.Hour)
+	backlog := &awsdiscovery.TrailBacklogError{Stream: "general", Read: 10000, From: read.RemainingFrom, To: read.RemainingTo}
+	cov := legacyTrailCoverage(read, backlog)
+	if cov.State != models.CloudCoveragePartial || cov.BacklogTo == nil || !cov.BacklogTo.Equal(read.RemainingTo) ||
+		!strings.HasPrefix(cov.Error, "catching up: ") || !strings.Contains(cov.Error, "(8h 0m)") {
+		t.Fatalf("backlog beyond 48 h: %+v, want partial with the backlog", cov)
+	}
+	if !cov.TrailWindowWhole(from48) {
+		t.Fatal("a backlog older than the 48 hours leaves them whole")
+	}
+	read.RemainingTo = mcNow.Add(-time.Hour)
+	if cov := legacyTrailCoverage(read, backlog); cov.State != models.CloudCoveragePartial || cov.TrailWindowWhole(from48) {
+		t.Fatalf("backlog inside 48 h: %+v, want partial, not whole", cov)
+	}
+	failed := awsdiscovery.TrailWindowRead{LookupTo: mcNow}
+	if cov := legacyTrailCoverage(failed, fmt.Errorf("boom")); cov.State == models.CloudCoverageReached || cov.State == models.CloudCoveragePartial {
+		t.Fatalf("failed read: %+v", cov)
 	}
 }

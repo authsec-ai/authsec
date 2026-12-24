@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -239,5 +240,125 @@ func TestTrackingResolveSecretNames(t *testing.T) {
 	}
 	if m := got[q(connB, east, "uberx/pricing/svc-pricing-bot-key")]; m.Reason != notIn {
 		t.Errorf("workspace B matched A's secret: %+v", m)
+	}
+}
+
+// AS-413: the export-reference lookup finds an unresolved principal (a role
+// that never reached the inventory) whose decisions carry the alert sink's
+// derived id. Each event goes through the sink's own key function
+// (unresolvedPrincipalKey -> unresolvedSubject); the lookup is asked with the
+// IAM role ARN (as written and in another case), and with a session ARN.
+// Workspace B holds the same events: its ids never answer A. Needs IGA_TEST_DSN.
+func TestTrackingPrincipalIdentitiesFindsUnresolvedRoles(t *testing.T) {
+	dsn := os.Getenv("IGA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("IGA_TEST_DSN not set")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := AgentEvidenceStatus(db); !ok {
+		t.Skipf("evidence schema: %s", reason)
+	}
+	const acct = "111111111111"
+	role := "arn:aws:iam::" + acct + ":role/service/Brief-Lived-Role"
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if err := db.Exec(sql, args...).Error; err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	// A session with its issuer, and one whose record names no issuer (the
+	// sink then keys it by its access key).
+	withIssuer := func(id string) agentruntime.Event {
+		e, err := agentruntime.ParseCloudTrailRecord([]byte(fmt.Sprintf(`{"eventID":%q,"eventTime":"2026-12-24T08:00:00Z",
+		  "eventSource":"s3.amazonaws.com","eventName":"GetObject","eventType":"AwsApiCall","recipientAccountId":%q,"awsRegion":"us-east-1",
+		  "userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::%s:assumed-role/Brief-Lived-Role/run-1","principalId":"AROAX:run-1",
+		   "accountId":%q,"accessKeyId":"ASIAISSUER1",
+		   "sessionContext":{"sessionIssuer":{"type":"Role","arn":%q,"principalId":"AROAX"}}}}`, id, acct, acct, acct, role)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	noIssuer := func(id string) agentruntime.Event {
+		e, err := agentruntime.ParseCloudTrailRecord([]byte(fmt.Sprintf(`{"eventID":%q,"eventTime":"2026-12-24T08:01:00Z",
+		  "eventSource":"sts.amazonaws.com","eventName":"GetCallerIdentity","eventType":"AwsApiCall","recipientAccountId":%q,"awsRegion":"us-east-1",
+		  "userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::%s:assumed-role/Brief-Lived-Role/run-2","principalId":"AROAX:run-2",
+		   "accountId":%q,"accessKeyId":"ASIANOISSUER2"}}`, id, acct, acct, acct)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	wsA, wsB, connA, connB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	t.Cleanup(func() { db.Exec(`DELETE FROM workspaces WHERE id IN (?, ?)`, wsA, wsB) })
+	derived := map[uuid.UUID][]uuid.UUID{}
+	for _, w := range []struct{ ws, conn uuid.UUID }{{wsA, connA}, {wsB, connB}} {
+		exec(`INSERT INTO workspaces (id,name,slug,owner_user_id,workspace_type,workspace_domain,email,status,created_at,updated_at)
+		      VALUES (?,?,NULL,?,'team',?,?,'active',NOW(),NOW())`, w.ws, "trkv-"+w.ws.String()[:8], w.ws, w.ws.String()+".test", w.ws.String()+"@test.local")
+		exec(`INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref)
+		      VALUES (?, ?, 'aws', 'account', ?, 'vault://trkv/a')`, w.conn, w.ws, acct)
+		events := []agentruntime.Event{withIssuer("e-issuer-" + w.ws.String()[:8]), noIssuer("e-noissuer-" + w.ws.String()[:8])}
+		if err := NewAgentEvidenceSink(db).Process(context.Background(), w.ws, w.conn, events); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range events {
+			// The alert sink's subject for an unresolved principal.
+			key, name, ok := unresolvedPrincipalKey(e)
+			if !ok {
+				t.Fatalf("no key for %s", e.EventID)
+			}
+			id := unresolvedSubject(w.ws, w.conn, key, name).IdentityID
+			derived[w.ws] = append(derived[w.ws], id)
+			exec(`INSERT INTO agent_tracking_decision (workspace_id, provider, event_id, evidence_id, connector_id, identity_id, event_time,
+			        policy_version, disposition)
+			      SELECT ?, 'aws', ?, ev.id, ?, ?, ev.event_time, 'tracking/3', 'timeline'
+			        FROM agent_evidence_event ev WHERE ev.workspace_id = ? AND ev.provider = 'aws' AND ev.event_id = ?`,
+				w.ws, e.EventID, w.conn, id, w.ws, e.EventID)
+		}
+	}
+	issuerID, keyID := derived[wsA][0], derived[wsA][1]
+	if issuerID == keyID || issuerID == derived[wsB][0] {
+		t.Fatalf("derived ids must differ per key and per workspace: %v", derived)
+	}
+	upper := "arn:aws:iam::" + acct + ":role/service/BRIEF-LIVED-ROLE"
+	session := "arn:aws:sts::" + acct + ":assumed-role/Brief-Lived-Role/run-2"
+	other := "arn:aws:iam::" + acct + ":role/Other-Role"
+	got, err := trackingPrincipalIdentities(context.Background(), db, wsA, []string{role, upper, session, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(ids []uuid.UUID, id uuid.UUID) bool {
+		for _, x := range ids {
+			if x == id {
+				return true
+			}
+		}
+		return false
+	}
+	// The role ARN: its issuer-keyed id and its key-only session's id.
+	for _, p := range []string{role, upper} {
+		if len(got[p]) != 2 || !has(got[p], issuerID) || !has(got[p], keyID) {
+			t.Errorf("%s: got %v, want %v and %v", p, got[p], issuerID, keyID)
+		}
+	}
+	if len(got[session]) != 1 || got[session][0] != keyID {
+		t.Errorf("session ARN: got %v, want [%v]", got[session], keyID)
+	}
+	if len(got[other]) != 0 {
+		t.Errorf("another role: %v", got[other])
+	}
+	for _, ids := range got {
+		for _, id := range ids {
+			if has(derived[wsB], id) {
+				t.Fatalf("workspace B's identity answered A: %v", id)
+			}
+		}
+	}
+	if assumedRolePrefixOf(role) != "arn:aws:sts::"+acct+":assumed-role/Brief-Lived-Role/" || assumedRolePrefixOf(session) != "" ||
+		assumedRolePrefixOf("arn:aws:iam::"+acct+":user/bob") != "" {
+		t.Error("assumed-role prefix")
 	}
 }

@@ -46,8 +46,9 @@ import (
      2026-12-16  three roles equal today's; the execution role changed inside
                  the version (ec6cd4b1/cc62609d vs ba5479e8/758f5701)
                                                            -> that role unverifiable
-     2026-12-17, 2026-12-18: every role equals today's
-     2026-12-21  this build's (AgentEventStreamTemplateVersion)            */
+     2026-12-17, 2026-12-18, 2026-12-21: every role equals today's
+     2026-12-24  this build's (AgentEventStreamTemplateVersion; only the
+                 rule's pattern changed, AS-412)                           */
 
 // Template registry states.
 const (
@@ -97,6 +98,7 @@ var templateRegistry = map[string]map[string]registryRole{
 	"2026-12-16": currentRoles(registryRole{reason: "role_changed_within_version"}),
 	"2026-12-17": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
 	"2026-12-18": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
+	"2026-12-21": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
 }
 
 // unverifiableVersions: published, but the repo holds two documents for the

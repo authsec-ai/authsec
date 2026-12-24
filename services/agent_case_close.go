@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
 // The case close rule (PR #114 review fix L4; the reviewer's §1.6 / plan
@@ -149,6 +151,10 @@ type AgentCaseCloseResult struct {
 	Case    *AgentCase
 	Changed AgentCaseCloseChanges
 	Impact  *AgentCaseImpact
+	// HeldStops are the case's stops still in force after the close, each
+	// with its release step (AS-407; closing releases nothing, L4-3).
+	// Empty when none; nil when they could not be read.
+	HeldStops []AgentCaseHeldStop
 }
 
 // ExpectRevision makes the service's next case write conditional on the
@@ -480,7 +486,23 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 		return nil, err
 	}
 	res.Impact = s.impactBestEffort(ctx, ws, id)
+	res.HeldStops = s.heldStopsBestEffort(ctx, ws, id)
 	return res, nil
+}
+
+// heldStopsBestEffort reads the case's held stops after a close; nil (and a
+// log line) when they cannot be read: the close itself is done.
+func (s *AgentCaseService) heldStopsBestEffort(ctx context.Context, ws, id uuid.UUID) []AgentCaseHeldStop {
+	var out []AgentCaseHeldStop
+	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		var err error
+		out, err = readAgentCaseHeldStops(tx, ws, id, nil)
+		return err
+	}); err != nil {
+		log.Printf("[agent-cases] workspace %s case %s: held stops: %v", ws, id, err)
+		return nil
+	}
+	return out
 }
 
 // closeEmptiedAgentCase closes an open case left without alerts as a

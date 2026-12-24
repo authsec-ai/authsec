@@ -47,10 +47,18 @@ Description: >-
 # discovery role names ssm:DescribeParameters; the event stream no longer
 # forwards EventBridge assuming its own invoke role). Enforcement and
 # Remediation stay at 2026-12-18.
+#
+# VERSION 2026-12-24 (AS-411): the optional DnsQueryLogGroupArns parameter
+# is handed to Discovery, so a stack connected this way can name the
+# CloudWatch Logs log groups its Route 53 Resolver query logging writes to
+# (DNS-based detection). Empty, as before: no log group can be queried.
+# Monitoring moves to 2026-12-24 (the event stream forwards DynamoDB's
+# events, data events included, AS-412). Discovery stays at 2026-12-21,
+# Enforcement and Remediation at 2026-12-18.
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-21'
+    TemplateVersion: '2026-12-24'
     Kind: integration
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -69,6 +77,10 @@ Metadata:
           - EnableEnforcement
           - EnableRemediation
           - HistoryDays
+      - Label:
+          default: Optional - DNS query logs
+        Parameters:
+          - DnsQueryLogGroupArns
       - Label:
           default: Connection details - filled in by AuthSec, do not change
         Parameters:
@@ -103,6 +115,8 @@ Metadata:
         default: Automated remediation
       HistoryDays:
         default: Activity history (days)
+      DnsQueryLogGroupArns:
+        default: Route 53 Resolver query log groups
       AuthSecPrincipalArn:
         default: AuthSec principal
       CallbackTopicArn:
@@ -213,6 +227,18 @@ Parameters:
     Description: >-
       Chosen in AuthSec: how many days of earlier activity AuthSec reads.
       Informational here; AuthSec applies its own record of your choice.
+
+  # Handed to Discovery as is (template 2026-12-24, AS-411): IAM grants Logs
+  # Insights StartQuery on these log groups only.
+  DnsQueryLogGroupArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Optional. The ARNs of the CloudWatch Logs log groups your Route 53
+      Resolver query logging writes to, as the CloudWatch console shows them
+      (arn:aws:logs:<region>:<account>:log-group:<name>:*). AuthSec may run Logs
+      Insights queries on these log groups only, and only to find lookups of
+      AI model providers' API hosts. Empty: no log group can be queried.
 
   AuthSecPrincipalArn:
     Type: String
@@ -370,6 +396,7 @@ Resources:
         ExternalId: !Ref DiscoveryExternalId
         CallbackTopicArn: !Ref CallbackTopicArn
         RoleName: !Sub 'AuthSecCloudDiscovery-${NameSuffix}'
+        DnsQueryLogGroupArns: !Join [',', !Ref DnsQueryLogGroupArns]
         RequestId: !Ref RequestId
         RootStackId: !Ref 'AWS::StackId'
 
@@ -390,12 +417,12 @@ Resources:
           ignore_checks:
             - W3005
     Properties:
-      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream-stackset.yaml'
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream-stackset.yaml'
       Parameters:
         EndpointUrl: !Ref EndpointUrl
         EventSecret: !Ref EventSecret
         ConnectorId: !Ref ConnectorId
-        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-21/authsec-agent-event-stream.yaml'
+        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream.yaml'
         Regions: !Ref MonitoringRegions
         CreateTrail: !If [TrailConsentCond, !GetAtt Discovery.Outputs.CreateTrail, 'false']
         EnableGuardDutyDetector: !If [DetectorConsentCond, !GetAtt Discovery.Outputs.EnableGuardDutyDetector, 'false']
@@ -436,7 +463,7 @@ Outputs:
 
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-21'
+    Value: '2026-12-24'
 
   RootStackId:
     Description: This stack's id, as AuthSec records it.

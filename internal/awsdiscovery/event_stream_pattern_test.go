@@ -468,6 +468,54 @@ func TestEventStreamPatternEveryBranchGuardsInvokedBy(t *testing.T) {
 	}
 }
 
+// AS-412: DynamoDB events reach AuthSec in both modes, data events
+// included (eventCategory Data, which AuthSecEventRuleAll never admits),
+// with the same EventBridge delivery exclusion as every branch.
+func TestEventStreamPatternForwardsDynamoDBDataEvents(t *testing.T) {
+	ddbEvent := func(category, name, invokedBy, errorCode string) string {
+		inv, errc := "", ""
+		if invokedBy != "" {
+			inv = fmt.Sprintf(`,"invokedBy":%q`, invokedBy)
+		}
+		if errorCode != "" {
+			errc = fmt.Sprintf(`,"errorCode":%q`, errorCode)
+		}
+		return fmt.Sprintf(`{"eventSource":"dynamodb.amazonaws.com","eventName":%q,"eventCategory":%q,"readOnly":true%s,
+		  "userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::268257862962:assumed-role/agent/i-1"%s},
+		  "resources":[{"type":"AWS::DynamoDB::Table","ARN":"arn:aws:dynamodb:us-east-1:268257862962:table/orders"}]}`,
+			name, category, errc, inv)
+	}
+	cases := []struct {
+		name   string
+		detail string
+		want   bool
+	}{
+		{"a workload's GetItem (data event)", ddbEvent("Data", "GetItem", "", ""), true},
+		{"a refused GetItem (data event)", ddbEvent("Data", "GetItem", "", "AccessDeniedException"), true},
+		{"a PutItem made through another service (data event)", ddbEvent("Data", "PutItem", "lambda.amazonaws.com", ""), true},
+		{"CreateTable (management)", ddbEvent("Management", "CreateTable", "", ""), true},
+		{"the API destination service's DynamoDB call", ddbEvent("Data", "GetItem", awsdiscovery.APIDestinationsInvoker, ""), false},
+	}
+	for _, forwardAll := range []bool{true, false} {
+		for _, c := range cases {
+			// The selection rule alone must carry data events: the
+			// forward-all rule admits Management only.
+			for _, rule := range []string{"AuthSecEventRule", "combined"} {
+				p := eventPattern(t, forwardAll)
+				if rule == "AuthSecEventRule" {
+					p = rulePattern(t, "AuthSecEventRule", forwardAll)
+				}
+				if got := matchPattern(p, cloudTrailEvent(t, c.detail)); got != c.want {
+					t.Errorf("%s (%s, forwardAll=%v): forwarded=%v, want %v", c.name, rule, forwardAll, got, c.want)
+				}
+			}
+		}
+	}
+	if matchPattern(rulePattern(t, "AuthSecEventRuleAll", true), cloudTrailEvent(t, ddbEvent("Data", "GetItem", "", ""))) {
+		t.Error("AuthSecEventRuleAll admits a data event: it is meant for management events only")
+	}
+}
+
 // EventBridge refuses an EventPattern over 2048 characters ("Parameter
 // EventPattern ... exceeds limit of 2048": the UberX lab update of
 // 2026-12-21 rolled back on it at 2396). Each rule is checked on its own,

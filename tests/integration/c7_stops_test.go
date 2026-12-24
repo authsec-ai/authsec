@@ -629,3 +629,121 @@ func TestC7SourceIdentityStopNeedsTheAgentsSession(t *testing.T) {
 		t.Fatalf("the agent's session refused naming the policy proves it: %s %v", v.ProofState, v.ProofEvidenceIDs)
 	}
 }
+
+/* ------------------------- data events (AS-405) ------------------------- */
+
+// c7DataRec is a DynamoDB data event (eventCategory Data) on the lab table.
+func c7DataRec(id string, at time.Time, name string, ident map[string]any) map[string]any {
+	return c4Rec(id, at, "dynamodb.amazonaws.com", name, ident, map[string]any{"eventCategory": "Data", "readOnly": true,
+		"resources": []map[string]any{{"accountId": c4Account, "type": "AWS::DynamoDB::Table",
+			"ARN": "arn:aws:dynamodb:us-east-1:111111111111:table/orders"}}})
+}
+
+func c7DataDenied(rec map[string]any, msg string) map[string]any {
+	rec["errorCode"], rec["errorMessage"] = "AccessDeniedException", msg
+	return rec
+}
+
+// AS-405: a refusal delivered as a DATA event counts under the same C7 rule.
+// A session's DynamoDB GetItem that succeeded before an older-sessions stop
+// and is refused after it naming the stop's policy proves the stop; the same
+// refusal not naming the policy leaves it unproven. Before that, the scope is
+// observable (its GetItem succeeded), so the job never calls it
+// cannot_verify.
+func TestC7DataEventRefusalNamingThePolicyProvesTheStop(t *testing.T) {
+	w := c7Setup(t, "c7-data-proof")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	sess := w.roleSession(a.roleARN, a.roleID, "orders-fn", "ASIAC7DATASESSION001", now.Add(-2*time.Hour))
+	w.post(t, c7DataRec("c7-data-get-ok", now.Add(-3*time.Minute), "GetItem", sess))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelSessionsBefore, Reason: "lambda agent misbehaving"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	if got.State != agentcontain.StateContained || got.ProofState != agentcontain.ProofApplied {
+		t.Fatalf("applied: %s %s %s", got.State, got.ProofState, got.StateReason)
+	}
+	revoke := agentcontain.RevokePolicyName(a.roleID, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	other := w.roleSession("arn:aws:iam::111111111111:role/someone-else", "AROAC7OTHERROLE000002", "x", "ASIAC7OTHERDATA00001", now)
+	// Events after the cutoff were received (another principal's): the
+	// scope's record before the stop is complete, and it is observable.
+	w.post(t, c4Rec("c7-data-other", after, "s3.amazonaws.com", "ListBuckets", other, nil))
+	l.clock = after.Add(time.Minute)
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.ProofState != agentcontain.ProofApplied || !strings.Contains(string(got.Verification), `"observable": true`) {
+		t.Fatalf("a scope whose data event succeeded before is observable, still waiting: %s %s", got.ProofState, got.Verification)
+	}
+	w.post(t, c7DataDenied(c7DataRec("c7-data-get-unnamed", after.Add(time.Minute), "GetItem", sess),
+		"User: x is not authorized to perform: dynamodb:GetItem on resource: arn:aws:dynamodb:us-east-1:111111111111:table/orders with an explicit deny in an identity-based policy"))
+	v := l.get(a.g.ws, c.ID)
+	if v.ProofState == agentcontain.ProofProven || v.VerifiedAt != nil || !strings.Contains(string(v.Verification), "c7-data-get-unnamed") {
+		t.Fatalf("a data-event refusal not naming the policy is evidence, never proof: %s %s", v.ProofState, v.Verification)
+	}
+	w.post(t, c7DataDenied(c7DataRec("c7-data-get-denied", after.Add(2*time.Minute), "GetItem", sess), c7DenyMsg(revoke)))
+	v = l.get(a.g.ws, c.ID)
+	if v.ProofState != agentcontain.ProofProven || strings.Join(v.ProofEvidenceIDs, ",") != "c7-data-get-denied,c7-data-get-ok" ||
+		v.StopState == nil || v.StopState.Summary != services.StopTextConfirmed+" "+services.StopTextProven {
+		t.Fatalf("the data-event refusal naming the policy proves it, citing the earlier data event: %s %v %+v",
+			v.ProofState, v.ProofEvidenceIDs, v.StopState)
+	}
+}
+
+// AS-405: a scope whose activity before the stop AuthSec cannot observe as a
+// refusal (its only recorded call was already refused; what it does is data
+// events nobody forwards) is cannot_verify with reason
+// scope_activity_not_observable once events after the cutoff were received,
+// not "inconclusive" when its window ends. The API keeps the effect and the
+// proof apart.
+func TestC7ScopeWithoutObservableActivityCannotVerify(t *testing.T) {
+	w := c7Setup(t, "c7-not-observable")
+	l, a, ctx := w.l, w.a, context.Background()
+	now := time.Now().UTC()
+	sess := w.roleSession(a.roleARN, a.roleID, "orders-fn", "ASIAC7NOTOBSERVED001", now.Add(-2*time.Hour))
+	// The one call recorded before the stop was refused already.
+	w.post(t, c7Denied(c4Rec("c7-no-list-denied", now.Add(-3*time.Minute), "dynamodb.amazonaws.com", "ListTables", sess, nil), "Access Denied"))
+	c, err := l.svc.Contain(ctx, a.g.ws, a.g.author, services.AgentContainRequest{IdentityID: a.identity.String(),
+		Level: agentcontain.LevelSessionsBefore, Reason: "lambda agent misbehaving"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := l.run(a.g.ws, c.ID)
+	after := got.ProofCutoffAt.Add(time.Minute)
+	// Before events after the cutoff arrive nothing is judged.
+	l.clock = after.Add(time.Minute)
+	if got = l.runOnly(a.g.ws, c.ID); got.ProofState != agentcontain.ProofApplied {
+		t.Fatalf("not judged before the record is complete: %s", got.ProofState)
+	}
+	other := w.roleSession("arn:aws:iam::111111111111:role/someone-else", "AROAC7OTHERROLE000003", "x", "ASIAC7OTHERNOOBS0001", now)
+	w.post(t, c4Rec("c7-no-other", after, "s3.amazonaws.com", "ListBuckets", other, nil))
+	got = l.runOnly(a.g.ws, c.ID)
+	if got.ProofState != agentcontain.ProofCannotVerify || got.VerifiedAt != nil || got.Effective != nil {
+		t.Fatalf("no observable activity: cannot_verify, got %s %s", got.ProofState, got.Verification)
+	}
+	v := l.get(a.g.ws, c.ID)
+	if v.Scope == nil || v.Scope.Result != services.ScopeInconclusive || v.Scope.ReasonCode != agentcontain.ReasonScopeNotObservable {
+		t.Fatalf("the scope result stays inconclusive with the reason: %+v", v.Scope)
+	}
+	st := v.StopState
+	if st == nil || !st.Effect.ConfirmedInAWS || st.Proof.ProofState != agentcontain.ProofCannotVerify || st.Proof.ReasonCode == nil ||
+		*st.Proof.ReasonCode != agentcontain.ReasonScopeNotObservable || st.Proof.Observability == nil {
+		t.Fatalf("stop state: %+v", st)
+	}
+	want := services.StopTextConfirmed + " " + services.StopTextNotObservable + " " + services.StopTextNotProven
+	if st.Summary != want || strings.Contains(strings.ToLower(st.Summary), "proven by activity:") {
+		t.Fatalf("summary %q, want %q", st.Summary, want)
+	}
+	obs := st.Proof.Observability
+	if len(obs.Actions) != 1 || obs.Actions[0].EventName != "ListTables" || obs.Actions[0].Why != agentcontain.ActionLastNotSuccess ||
+		strings.Join(obs.Needs, ",") != agentcontain.NeedDataEvents+","+agentcontain.NeedManagementCall || obs.Explanation == "" {
+		t.Fatalf("names the actions and what would make it verifiable: %+v", obs)
+	}
+	var n int64
+	l.db.Table("iga_gov_event").Where("workspace_id = ? AND event = ? AND payload->>'reason_code' = ?", a.g.ws,
+		services.GovEventContainmentUnverifiable, agentcontain.ReasonScopeNotObservable).Count(&n)
+	if n != 1 {
+		t.Fatalf("one containment.unverifiable event with the reason code: %d", n)
+	}
+}

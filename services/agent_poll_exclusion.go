@@ -1,13 +1,19 @@
 package services
 
 import (
+	"context"
+	"errors"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
+	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/monitoring"
 )
 
 /* agent_poll_exclusion.go: the one event the scheduled CloudTrail poll may
@@ -49,7 +55,7 @@ const PollExclusionOwnInvocation = "own_eventbridge_invocation"
 const (
 	PollKeptDenied           = "denied_or_failed"
 	PollKeptTrustPermission  = "trust_or_permission_change"
-	PollKeptConfiguration    = "configuration_change"
+	PollKeptConfiguration    = "configuration_or_other_write"
 	PollKeptEventBridgeOther = "eventbridge_assumes_other_role"
 	PollKeptLookalike        = "lookalike_role"
 	PollKeptOtherActor       = "own_role_other_actor"
@@ -175,6 +181,11 @@ func pollExclusionClass(e agentruntime.Event, own ownInvokeRoles, checkRequest b
 type PollExclusionPreview struct {
 	Description string   `json:"description"`
 	Conditions  []string `json:"conditions"`
+	// Mode: active_at_poll_ingest since AS-370: the poll leaves these
+	// events out before storage (agent_poll_exclusion counts them), so the
+	// window's stored would-exclude count is what arrived before activation
+	// or by the stream of a stack older than template 2026-12-21.
+	Mode string `json:"mode"`
 	// RequestShape: stored records keep no request keys, so the request
 	// check (only roleArn, roleSessionName, durationSeconds) is made at
 	// ingest only; the preview counts without it.
@@ -208,6 +219,7 @@ func newPollExclusionPreview() PollExclusionPreview {
 			"event time at or after the recorded stack's creation and not after a recorded DeleteStack of it",
 			"requestParameters only roleArn, roleSessionName, durationSeconds (checked at ingest)",
 		},
+		Mode:                   "active_at_poll_ingest",
 		RequestShape:           "checked_at_ingest_only",
 		WouldExcludeByCategory: map[string]int{}, WouldExcludeByPath: map[string]int{}, WouldExcludeByAcct: map[string]int{},
 		Kept: map[string]int{}, KeptExamples: map[string][]SelfTrafficExample{},
@@ -255,4 +267,197 @@ func (p *PollExclusionPreview) add(r *selfTrafficRow, cat string, paths []string
 			EventTime: r.EventTime.UTC(), Operation: strings.TrimSuffix(r.EventSource, ".amazonaws.com") + ":" + r.EventName,
 			InvokedBy: r.InvokedBy.String, Target: r.RoleARN.String})
 	}
+}
+
+/* ------------------------------------------------------------------------- */
+/*                     Activation at the poll ingest (AS-370)                 */
+/* ------------------------------------------------------------------------- */
+
+// loadOwnInvokeRoles reads connectorID's recorded invoke roles under RLS
+// for ws (none when the provenance table is absent).
+func loadOwnInvokeRoles(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID) (ownInvokeRoles, error) {
+	var rows []awsManagedResource
+	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		var ready bool
+		if err := tx.Raw(`SELECT to_regclass('public.aws_managed_resource') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
+			return err
+		}
+		return tx.Raw(`SELECT connector_id, account_id, region, kind, physical_arn, stack_created_at, stack_deleted_at
+		                 FROM aws_managed_resource WHERE workspace_id = ? AND connector_id = ? AND kind = ?`,
+			ws, connectorID, awsdiscovery.ManagedEventInvokeRole).Scan(&rows).Error
+	})
+	if err != nil {
+		return ownInvokeRoles{}, err
+	}
+	return newOwnInvokeRoles(connectorID, rows), nil
+}
+
+// excludeOwnPollInvocations is the poll ingest's filter, applied before
+// agentruntime.Dispatch: it returns events without the ones
+// ownEventBridgeInvocation matches, and records what it left out
+// (agent_poll_exclusion, agent_poll_excluded_total). With nothing recorded
+// it returns events unchanged. A failure to record is logged and never
+// changes what is dispatched. backlog (may be nil) reports whether an event
+// time lies in the part of the poll's backlog this read read (AS-400): never
+// read before, so counted however old it is. A left-out event is still read:
+// the read's cursor and coverage count it like any other.
+func excludeOwnPollInvocations(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, sourceRef string,
+	own ownInvokeRoles, events []agentruntime.Event, backlog func(time.Time) bool, now time.Time) []agentruntime.Event {
+	if own.empty() || len(events) == 0 {
+		return events
+	}
+	kept := make([]agentruntime.Event, 0, len(events))
+	var times []time.Time
+	for _, e := range events {
+		if ownEventBridgeInvocation(e, own) {
+			times = append(times, e.EventTime.UTC())
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if len(times) == 0 {
+		return events
+	}
+	n, err := recordPollExclusion(ctx, db, ws, connectorID, sourceRef, PollExclusionOwnInvocation, times, backlog, now)
+	if err != nil {
+		log.Printf("[poll-exclusion] recording %d left-out events for connector %s: %v", len(times), connectorID, err)
+	}
+	monitoring.RecordAgentPollExcluded(PollExclusionOwnInvocation, n)
+	return kept
+}
+
+// recordPollExclusion upserts the counts of one read and returns how many
+// were new: events newer than the newest one counted before (the poll
+// re-reads an hour of overlap; an event counted once is never counted
+// again, at the cost of a late one inside the overlap), and events the
+// read took from its backlog (backlog, may be nil: AS-400).
+func recordPollExclusion(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, sourceRef, reason string,
+	times []time.Time, backlog func(time.Time) bool, now time.Time) (int, error) {
+	if db == nil {
+		return 0, errors.New("no database")
+	}
+	fresh := 0
+	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+		var ready bool
+		if err := tx.Raw(`SELECT to_regclass('public.agent_poll_exclusion') IS NOT NULL`).Scan(&ready).Error; err != nil {
+			return err
+		}
+		if !ready {
+			return errors.New("agent_poll_exclusion is not installed (535)")
+		}
+		var prev []time.Time
+		if err := tx.Raw(`SELECT last_event_at FROM agent_poll_exclusion
+		                   WHERE workspace_id = ? AND connector_id = ? AND source_ref = ? AND reason = ? AND last_event_at IS NOT NULL
+		                   FOR UPDATE`, ws, connectorID, sourceRef, reason).Scan(&prev).Error; err != nil {
+			return err
+		}
+		var newest time.Time
+		fresh = 0
+		for _, t := range times {
+			if len(prev) == 0 || t.After(prev[0]) || (backlog != nil && backlog(t)) {
+				fresh++
+			}
+			if t.After(newest) {
+				newest = t
+			}
+		}
+		return tx.Exec(`INSERT INTO agent_poll_exclusion (workspace_id, connector_id, source_ref, reason, total_count,
+		                       last_run_seen, last_run_at, last_excluded_at, last_event_at)
+		                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                ON CONFLICT (workspace_id, connector_id, source_ref, reason) DO UPDATE SET
+		                  total_count      = agent_poll_exclusion.total_count + EXCLUDED.total_count,
+		                  last_run_seen    = EXCLUDED.last_run_seen,
+		                  last_run_at      = EXCLUDED.last_run_at,
+		                  last_excluded_at = EXCLUDED.last_excluded_at,
+		                  last_event_at    = GREATEST(agent_poll_exclusion.last_event_at, EXCLUDED.last_event_at)`,
+			ws, connectorID, truncate(sourceRef, 300), reason, fresh, len(times), now.UTC(), now.UTC(), newest).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	return fresh, nil
+}
+
+// PollExclusionRegion is one poll source's left-out events.
+type PollExclusionRegion struct {
+	Region         string     `json:"region"`
+	TotalCount     int64      `json:"total_count"`
+	LastRunSeen    int        `json:"last_run_seen"`
+	LastRunAt      time.Time  `json:"last_run_at"`
+	LastExcludedAt *time.Time `json:"last_excluded_at"`
+	LastEventAt    *time.Time `json:"last_event_at"`
+}
+
+// PollExclusionHealth is a connection's excluded_own_eventbridge_invocations
+// in GET /coverage/sources: what the poll left out (AS-370).
+type PollExclusionHealth struct {
+	Reason         string                `json:"reason"`
+	TotalCount     int64                 `json:"total_count"`
+	LastExcludedAt *time.Time            `json:"last_excluded_at"`
+	LastEventAt    *time.Time            `json:"last_event_at"`
+	Regions        []PollExclusionRegion `json:"regions"`
+}
+
+// readPollExclusions reads ids' left-out counts (nil map when 535 is absent;
+// every listed connector gets a zero entry otherwise).
+func readPollExclusions(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*PollExclusionHealth, error) {
+	var ready bool
+	if err := tx.Raw(`SELECT to_regclass('public.agent_poll_exclusion') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]*PollExclusionHealth, len(ids))
+	for _, id := range ids {
+		out[id] = &PollExclusionHealth{Reason: PollExclusionOwnInvocation, Regions: []PollExclusionRegion{}}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		ConnectorID    uuid.UUID  `gorm:"column:connector_id"`
+		SourceRef      string     `gorm:"column:source_ref"`
+		TotalCount     int64      `gorm:"column:total_count"`
+		LastRunSeen    int        `gorm:"column:last_run_seen"`
+		LastRunAt      time.Time  `gorm:"column:last_run_at"`
+		LastExcludedAt *time.Time `gorm:"column:last_excluded_at"`
+		LastEventAt    *time.Time `gorm:"column:last_event_at"`
+	}
+	if err := tx.Raw(`SELECT connector_id, source_ref, total_count, last_run_seen, last_run_at, last_excluded_at, last_event_at
+	                    FROM agent_poll_exclusion WHERE workspace_id = ? AND connector_id IN ? AND reason = ?
+	                   ORDER BY connector_id, source_ref`, ws, ids, PollExclusionOwnInvocation).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	later := func(a, b *time.Time) *time.Time {
+		if b == nil || (a != nil && !b.After(*a)) {
+			return a
+		}
+		t := b.UTC()
+		return &t
+	}
+	for _, r := range rows {
+		h := out[r.ConnectorID]
+		if h == nil {
+			continue
+		}
+		region := r.SourceRef
+		if i := strings.LastIndex(region, "/region/"); i >= 0 {
+			region = region[i+len("/region/"):]
+		}
+		h.TotalCount += r.TotalCount
+		h.LastExcludedAt, h.LastEventAt = later(h.LastExcludedAt, r.LastExcludedAt), later(h.LastEventAt, r.LastEventAt)
+		h.Regions = append(h.Regions, PollExclusionRegion{Region: region, TotalCount: r.TotalCount, LastRunSeen: r.LastRunSeen,
+			LastRunAt: r.LastRunAt.UTC(), LastExcludedAt: utcPtr(r.LastExcludedAt), LastEventAt: utcPtr(r.LastEventAt)})
+	}
+	return out, nil
+}
+
+// pollBacklogFresh is excludeOwnPollInvocations' backlog test for a general
+// read: the part of the backlog it read, less the boundary second (an earlier
+// capped read already returned some events of that second, and may have
+// counted them).
+func pollBacklogFresh(read awsdiscovery.TrailWindowRead) func(time.Time) bool {
+	if !read.BacklogRead {
+		return nil
+	}
+	edge := read.BacklogReadTo.Add(-time.Second)
+	return func(t time.Time) bool { return read.InBacklogRead(t) && t.Before(edge) }
 }

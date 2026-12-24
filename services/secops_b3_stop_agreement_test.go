@@ -35,3 +35,48 @@ func TestB3OverviewInconclusiveAgreesWithStopProof(t *testing.T) {
 		}
 	}
 }
+
+// AS-405: the stop state keeps the effect (applied and confirmed in AWS by
+// its read-back) and the proof (by activity) apart, and never calls a stop
+// proven that no refusal proved.
+func TestAS405StopSummaryKeepsEffectAndProofApart(t *testing.T) {
+	at := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	notObservable := []byte(`{"drift": [], "read_back_at": "2026-12-24T09:15:00Z",
+		"unverifiable": {"reason": "x", "final": true, "reason_code": "scope_activity_not_observable"},
+		"scope_observability": {"observable": false, "reason_code": "scope_activity_not_observable", "actions": [],
+			"needs": ["data_events_logged_and_forwarded", "management_call_made_before"]}}`)
+	r := AgentContainment{Level: agentcontain.LevelSessionsBefore, State: agentcontain.StateContained, ContainedAt: &at,
+		ProofState: agentcontain.ProofCannotVerify, Verification: notObservable, IdentityARN: "arn:aws:iam::111111111111:role/x", CreatedAt: at}
+	st := stopStateOf(r, stopScopeOf(r), nil)
+	if !st.Effect.ConfirmedInAWS || st.Effect.ConfirmedAt == nil || !st.Effect.ConfirmedAt.Equal(at.Add(15*time.Minute)) {
+		t.Fatalf("confirmed in AWS at the latest read-back: %+v", st.Effect)
+	}
+	if st.Summary != "Applied and confirmed in AWS. No refusal observable for this scope. Not proven by activity." ||
+		st.Proof.Status != ScopeInconclusive || st.Proof.ReasonCode == nil || *st.Proof.ReasonCode != agentcontain.ReasonScopeNotObservable ||
+		st.Proof.Observability == nil || st.Proof.ProofState != agentcontain.ProofCannotVerify {
+		t.Fatalf("not observable: %q %+v", st.Summary, st.Proof)
+	}
+	if sc := stopScopeOf(r); sc.ReasonCode != agentcontain.ReasonScopeNotObservable {
+		t.Fatalf("scope reason: %+v", sc)
+	}
+	// Drift found at the latest read-back: not confirmed.
+	r2 := r
+	r2.Verification = []byte(`{"drift": [{"kind": "x"}], "read_back_at": "2026-12-24T09:15:00Z"}`)
+	r2.ProofState = agentcontain.ProofApplied
+	if st := stopStateOf(r2, stopScopeOf(r2), nil); st.Effect.ConfirmedInAWS || st.Summary == "" ||
+		st.Summary[:len(StopTextConfirmed)] == StopTextConfirmed {
+		t.Fatalf("drift: not confirmed: %+v %q", st.Effect, st.Summary)
+	}
+	// Proven: says so; waiting: says not yet.
+	yes := true
+	r3 := r
+	r3.Verification, r3.ProofState, r3.Effective, r3.VerifiedAt = []byte(`{}`), agentcontain.ProofProven, &yes, &at
+	if st := stopStateOf(r3, stopScopeOf(r3), nil); st.Summary != StopTextConfirmed+" "+StopTextProven || st.Proof.ReasonCode != nil {
+		t.Fatalf("proven: %q", st.Summary)
+	}
+	r4 := r
+	r4.Verification, r4.ProofState = []byte(`{}`), agentcontain.ProofApplied
+	if st := stopStateOf(r4, stopScopeOf(r4), nil); st.Summary != StopTextConfirmed+" "+StopTextWaiting {
+		t.Fatalf("waiting: %q", st.Summary)
+	}
+}

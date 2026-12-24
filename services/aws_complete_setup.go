@@ -60,6 +60,8 @@ const (
 	CSLaunchEventStream = "launch_event_stream"
 	CSSetUpEnforcement  = "set_up_enforcement"
 	CSSetUpRemediation  = "set_up_remediation"
+	// CSSetDNSQueryLogGroups sets the integration stack's DnsQueryLogGroupArns (AS-411).
+	CSSetDNSQueryLogGroups = "set_dns_query_log_groups"
 )
 
 // Complete setup action kinds.
@@ -75,12 +77,18 @@ const (
 	CSReasonTemplateOutdated   = "template_outdated"
 	CSReasonEnforcementMissing = "enforcement_missing"
 	CSReasonRemediationMissing = "remediation_missing"
+	CSReasonDNSQueryLogGroups  = "dns_query_log_groups_requested"
 )
 
 // Error codes of the routes.
 const (
 	CSCodeTrailNotNeeded    = "trail_not_needed"
 	CSCodeDetectorNotNeeded = "detector_not_needed"
+	// CSCodeDNSNeedsIntegration: DNS query log groups were given for a
+	// connection without the integration stack (AS-411).
+	CSCodeDNSNeedsIntegration = "dns_query_log_groups_need_integration_stack"
+	// CSCodeInvalidParameter: a body value failed validation.
+	CSCodeInvalidParameter = "invalid_parameter"
 )
 
 // EventStreamLoopFixVersion is the first event stream template that leaves
@@ -101,6 +109,9 @@ type CompleteSetupInput struct {
 	Refresh      bool
 	LaunchRegion string
 	Consent      CompleteSetupConsent
+	// DNSQueryLogGroups (optional, AS-411): set DnsQueryLogGroupArns on the
+	// integration stack (ValidateDNSQueryLogGroupARNs, the connector's account).
+	DNSQueryLogGroups []string
 }
 
 // CompleteSetupRead says how fresh the AWS read is.
@@ -340,6 +351,16 @@ func (s *AgentRuntimeIngestService) CompleteSetup(ctx context.Context, ws, conne
 	if conn.Status == models.CloudConnectorRevoked {
 		return CompleteSetupPlan{}, ErrAWSConnectorRevoked
 	}
+	dnsGroups, derr := awsdiscovery.ValidateDNSQueryLogGroupARNs(in.DNSQueryLogGroups, conn.ScopeID)
+	if derr != nil {
+		return CompleteSetupPlan{}, govErr(http.StatusUnprocessableEntity, CSCodeInvalidParameter, derr.Error(),
+			map[string]any{"parameter": "dns_query_log_group_arns"})
+	}
+	if len(dnsGroups) > 0 && rootID == "" {
+		return CompleteSetupPlan{}, govErr(http.StatusConflict, CSCodeDNSNeedsIntegration,
+			"This connection was not set up with the AuthSec integration stack: set DnsQueryLogGroupArns on its discovery stack in CloudFormation instead.",
+			map[string]any{"parameter": "dns_query_log_group_arns"})
+	}
 	view, err := s.Get(ctx, ws, connectorID)
 	if err != nil {
 		return CompleteSetupPlan{}, err
@@ -370,7 +391,7 @@ func (s *AgentRuntimeIngestService) CompleteSetup(ctx context.Context, ws, conne
 		ConnectorID: connectorID, Account: conn.ScopeID, StreamActive: view.State == AgentEventStreamActive,
 		Readiness: readiness, Stacks: stacks, Components: comps, ComponentsRead: compsRead,
 		Bindings: bindings, IntegrationRoot: rootID, LaunchRegion: launch, Consent: in.Consent,
-		Config: cfg, Now: s.now(),
+		Config: cfg, Now: s.now(), DNSQueryLogGroups: dnsGroups,
 	}
 	plan := planCompleteSetup(p)
 	if err := completeSetupConsentError(plan, in.Consent); err != nil {
@@ -468,6 +489,8 @@ type planInput struct {
 	Consent         CompleteSetupConsent
 	Config          awsdiscovery.CallbackConfig
 	Now             time.Time
+	// DNSQueryLogGroups: validated, to set on the integration stack.
+	DNSQueryLogGroups []string
 }
 
 func (p CompleteSetupPlan) hasQuickCreate(id string) bool {
@@ -679,6 +702,9 @@ func planCompleteSetup(p planInput) CompleteSetupPlan {
 		}
 	}
 
+	// 3b. DNS query log groups the person named (AS-411).
+	withDNSQueryLogGroups(&plan, p)
+
 	// 4. Enforcement and remediation: the existing flows.
 	plan.Optional = append(plan.Optional, bindingActions(base, p.Bindings)...)
 	plan.NothingToDo = len(plan.Actions) == 0 && len(plan.Undecided) == 0
@@ -761,17 +787,7 @@ func templateUpdateAction(p planInput, e esStack) CompleteSetupAction {
 // every parameter's existing value.
 func integrationTemplateUpdateAction(p planInput, e esStack) CompleteSetupAction {
 	root := p.IntegrationRoot
-	region := e.region
-	if parts := strings.Split(root, ":"); len(parts) > 3 && parts[3] != "" {
-		region = parts[3]
-	}
-	name := root
-	if i := strings.Index(root, ":stack/"); i >= 0 {
-		rest := root[i+len(":stack/"):]
-		if j := strings.Index(rest, "/"); j > 0 {
-			name = rest[:j]
-		}
-	}
+	name, region := integrationRootNameRegion(root, e.region)
 	var tplURL *string
 	if u := p.Config.IntegrationTemplateURL(); u != "" {
 		tplURL = &u
@@ -798,6 +814,78 @@ func integrationTemplateUpdateAction(p planInput, e esStack) CompleteSetupAction
 		StackUpdate: &CSStackUpdate{StackName: name, StackID: root, Region: region, Variant: awsdiscovery.EventStreamVariantStackSet,
 			ConsoleURL: stackConsoleURL(region, name, root), UpdateURL: stackUpdateURL(region, root),
 			TemplateURL: tplURL, Parameters: []CSStackParam{}, Steps: steps}}
+}
+
+// integrationRootNameRegion reads the parent stack's name and region from
+// its stack id (the region falls back to fallback).
+func integrationRootNameRegion(root, fallback string) (name, region string) {
+	region = fallback
+	if parts := strings.Split(root, ":"); len(parts) > 3 && parts[3] != "" {
+		region = parts[3]
+	}
+	name = root
+	if i := strings.Index(root, ":stack/"); i >= 0 {
+		rest := root[i+len(":stack/"):]
+		if j := strings.Index(rest, "/"); j > 0 {
+			name = rest[:j]
+		}
+	}
+	return name, region
+}
+
+// dnsQueryLogGroupsParam is the parent stack update parameter that sets
+// DnsQueryLogGroupArns (AS-411).
+func dnsQueryLogGroupsParam(groups []string) CSStackParam {
+	return CSStackParam{Name: awsdiscovery.IntegrationParamDnsQueryLogGroupArns, Value: strings.Join(groups, ",")}
+}
+
+// dnsQueryLogGroupsStep tells the person what to type for it.
+func dnsQueryLogGroupsStep(groups []string) string {
+	return "Set DnsQueryLogGroupArns to " + strings.Join(groups, ",") +
+		" (the CloudWatch Logs log groups your Route 53 Resolver query logging writes to)."
+}
+
+// withDNSQueryLogGroups sets DnsQueryLogGroupArns on the integration stack
+// (AS-411): on the parent update the plan already holds, else as its own
+// update of the parent to the current template, every other parameter kept.
+func withDNSQueryLogGroups(plan *CompleteSetupPlan, p planInput) {
+	if len(p.DNSQueryLogGroups) == 0 || p.IntegrationRoot == "" {
+		return
+	}
+	for i := range plan.Actions {
+		a := &plan.Actions[i]
+		if a.ID == CSUpdateTemplate && a.StackUpdate != nil && a.StackUpdate.StackID == p.IntegrationRoot {
+			a.StackUpdate.Parameters = append(a.StackUpdate.Parameters, dnsQueryLogGroupsParam(p.DNSQueryLogGroups))
+			steps := append([]string{}, a.StackUpdate.Steps[:2]...)
+			steps = append(steps, dnsQueryLogGroupsStep(p.DNSQueryLogGroups))
+			a.StackUpdate.Steps = append(steps, a.StackUpdate.Steps[2:]...)
+			return
+		}
+	}
+	root := p.IntegrationRoot
+	name, region := integrationRootNameRegion(root, p.LaunchRegion)
+	var tplURL *string
+	if u := p.Config.IntegrationTemplateURL(); u != "" {
+		tplURL = &u
+	}
+	tplText := "the current AuthSec integration template"
+	if tplURL != nil {
+		tplText = *tplURL
+	}
+	steps := []string{
+		"Open the integration stack's Update page in the CloudFormation console (update_url) and choose Update stack.",
+		"Choose \"Replace existing template\" and enter the Amazon S3 URL " + tplText + ".",
+		dnsQueryLogGroupsStep(p.DNSQueryLogGroups),
+		"Keep every other parameter as it is (\"Use existing value\"); for EventSecret and every External ID keep the existing value -- do not paste new ones.",
+		"Acknowledge the IAM capabilities and CAPABILITY_AUTO_EXPAND, and submit. The discovery role may then run Logs Insights on these log groups only.",
+	}
+	plan.Actions = append(plan.Actions, CompleteSetupAction{ID: CSSetDNSQueryLogGroups, Component: "dns_query_logs",
+		Reason: CSReasonDNSQueryLogGroups, Regions: []string{region}, Kind: CSKindStackUpdate,
+		Message: fmt.Sprintf("Update the integration stack %s to template %s with DnsQueryLogGroupArns set, so AuthSec can read the Route 53 Resolver query logs in %d log group(s).",
+			name, awsdiscovery.IntegrationTemplateVersion, len(p.DNSQueryLogGroups)),
+		StackUpdate: &CSStackUpdate{StackName: name, StackID: root, Region: region, Variant: awsdiscovery.EventStreamVariantStackSet,
+			ConsoleURL: stackConsoleURL(region, name, root), UpdateURL: stackUpdateURL(region, root),
+			TemplateURL: tplURL, Parameters: []CSStackParam{dnsQueryLogGroupsParam(p.DNSQueryLogGroups)}, Steps: steps}})
 }
 
 func trailAction(p planInput, short, reason string, regions []string) CompleteSetupAction {

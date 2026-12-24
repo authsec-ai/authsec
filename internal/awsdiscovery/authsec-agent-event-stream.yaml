@@ -48,7 +48,8 @@ Description: >-
 # FORWARDED below). Set it 'false' to forward only the selection below,
 # which costs fewer API destination invocations. Either way: every event of the
 # endpoints (bedrock, bedrock-mantle, bedrock-agentcore), IAM, Secrets
-# Manager, CloudTrail and Lambda. From the busy read-heavy sources (KMS, STS,
+# Manager, CloudTrail, Lambda, Cognito and DynamoDB (its data events too,
+# since 2026-12-24, when your trail logs them). From the busy read-heavy sources (KMS, STS,
 # S3, SSM, CloudWatch Logs) only what detections D1-D8 and the model-call
 # evidence use, and never a call an AWS service made on the caller's behalf
 # (userIdentity.invokedBy set): writes (readOnly false; not Logs, whose
@@ -94,6 +95,15 @@ Description: >-
 # as before. With ForwardAllManagementEvents 'false' those assumptions were
 # never forwarded (the STS branches admit only calls without invokedBy).
 #
+# DYNAMODB (2026-12-24, AS-412): every dynamodb.amazonaws.com event
+# CloudTrail delivers is forwarded, management and data events alike (with
+# the same EventBridge delivery exclusion as every branch). CloudTrail logs
+# DynamoDB data events (GetItem, PutItem, Query, Scan...) only for a trail
+# whose selectors include them, and charges for them; each forwarded event is
+# one API destination invocation. Without such selectors only DynamoDB's
+# management events (CreateTable, UpdateTable...) are forwarded. AuthSec keeps
+# the call, the caller and the table, never item keys or values.
+#
 # COST, beyond the trail: EventBridge charges for API destination
 # invocations (USD 0.20 per million in us-east-1 at the time of writing; one
 # per forwarded event); CloudTrail charges for data events per event and for
@@ -124,7 +134,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-21'
+    TemplateVersion: '2026-12-24'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -672,6 +682,11 @@ Resources:
             # Everything from the model endpoints and the low-volume sources
             # (Cognito: R-COGNITO-CHAIN, D2's unauthenticated identities),
             # except EventBridge's own reads of the connection's secret.
+            # DynamoDB (template 2026-12-24, AS-412): every event CloudTrail
+            # delivers, data events (GetItem, PutItem, Query...) included
+            # when your trail logs them, so a stop on a DynamoDB call can be
+            # proven by its refusal. AuthSecEventRuleAll admits Management
+            # events only, so data events reach AuthSec through this rule.
             - eventSource:
                 - bedrock.amazonaws.com
                 - !Ref MantleEventSource
@@ -682,6 +697,7 @@ Resources:
                 - lambda.amazonaws.com
                 - cognito-idp.amazonaws.com
                 - cognito-identity.amazonaws.com
+                - dynamodb.amazonaws.com
               userIdentity:
                 invokedBy: [{exists: false}]
             - eventSource:
@@ -694,6 +710,7 @@ Resources:
                 - lambda.amazonaws.com
                 - cognito-idp.amazonaws.com
                 - cognito-identity.amazonaws.com
+                - dynamodb.amazonaws.com
               userIdentity:
                 invokedBy: [{anything-but: [apidestinations.events.amazonaws.com]}]
             # Busy sources: writes, by the caller itself.
@@ -913,7 +930,7 @@ Resources:
       RootStackId: !Ref RootStackId
       ConnectorId: !Ref ConnectorId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-12-21'
+      TemplateVersion: '2026-12-24'
       Regions: !Ref 'AWS::Region'
       RuleArns: !If [ForwardAllCond, !Join [',', [!GetAtt AuthSecEventRule.Arn, !GetAtt AuthSecEventRuleAll.Arn]], !GetAtt AuthSecEventRule.Arn]
       GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
@@ -926,7 +943,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-21'
+    Value: '2026-12-24'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn

@@ -2,8 +2,11 @@ package agentruntime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -88,6 +91,54 @@ func TestParseEventBridge(t *testing.T) {
 	}
 	if _, err := ParseCloudTrailRecord([]byte(`{"eventName":"X"}`)); err == nil {
 		t.Fatal("a record without eventID was accepted")
+	}
+}
+
+// AS-412: a DynamoDB data event as EventBridge delivers it (template
+// 2026-12-24 forwards them): parsed like an S3 GetObject data event, with
+// its category, caller and table, and never the item's key or values.
+const dynamoGetItemEvent = `{"version":"0","id":"d-1","detail-type":"AWS API Call via CloudTrail","source":"aws.dynamodb",
+ "account":"220171243705","region":"us-east-1","detail":{
+ "eventVersion":"1.09","eventID":"ddb-e-1","eventTime":"2026-12-24T09:30:00Z",
+ "eventSource":"dynamodb.amazonaws.com","eventName":"GetItem","eventType":"AwsApiCall",
+ "eventCategory":"Data","readOnly":true,"managementEvent":false,"recipientAccountId":"220171243705",
+ "awsRegion":"us-east-1","sourceIPAddress":"10.0.1.5","userAgent":"Boto3/1.35",
+ "userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::220171243705:assumed-role/order-agent/order-fn",
+  "principalId":"AROAEXAMPLE:order-fn","accessKeyId":"ASIAEXAMPLE",
+  "sessionContext":{"sessionIssuer":{"type":"Role","arn":"arn:aws:iam::220171243705:role/order-agent","principalId":"AROAEXAMPLE"}}},
+ "errorCode":"AccessDeniedException",
+ "requestParameters":{"tableName":"orders","key":{"customer_id":{"S":"cust-4242-secret"}},"consistentRead":false},
+ "resources":[{"accountId":"220171243705","type":"AWS::DynamoDB::Table","ARN":"arn:aws:dynamodb:us-east-1:220171243705:table/orders"}]}}`
+
+func TestParseDynamoDBDataEvent(t *testing.T) {
+	e, err := ParseEventBridge([]byte(dynamoGetItemEvent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.EventID != "ddb-e-1" || e.EventSource != "dynamodb.amazonaws.com" || e.EventName != "GetItem" ||
+		e.EventCategory != "Data" || e.AccountID != "220171243705" || e.Region != "us-east-1" {
+		t.Errorf("event %+v", e)
+	}
+	if e.SessionIssuerARN != "arn:aws:iam::220171243705:role/order-agent" || e.AccessKeyID != "ASIAEXAMPLE" || e.SessionName != "order-fn" {
+		t.Errorf("caller %+v", e)
+	}
+	if !e.AuthorizationDenied || e.ErrorCode != "AccessDeniedException" {
+		t.Errorf("a refused data event must read as an authorization denial: %+v", e)
+	}
+	if len(e.Resources) != 1 || e.Resources[0] != "arn:aws:dynamodb:us-east-1:220171243705:table/orders" {
+		t.Errorf("resources %v", e.Resources)
+	}
+	for k, v := range e.RequestFacts {
+		if strings.Contains(v, "cust-4242") {
+			t.Errorf("the item key reached request fact %s: %q", k, v)
+		}
+	}
+	rec := NewEvidenceRecord(e, "stream", uuid.New(), time.Date(2026, 12, 24, 9, 31, 0, 0, time.UTC))
+	if rec.EventCategory != "Data" {
+		t.Errorf("the evidence record must keep the category: %+v", rec)
+	}
+	if b, _ := json.Marshal(rec); strings.Contains(string(b), "cust-4242") {
+		t.Errorf("the item key reached the evidence record: %s", b)
 	}
 }
 

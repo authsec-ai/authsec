@@ -117,6 +117,10 @@ type CoverageConnector struct {
 	Sources         []CoverageSource `json:"sources"`
 	ExpectedRegions []string         `json:"expected_regions"`
 	Regions         []CoverageRegion `json:"regions"`
+	// ExcludedOwnEventBridgeInvocations: what the scheduled poll left out
+	// (only EventBridge's own AssumeRole of the connection's recorded invoke
+	// role, AS-370), with counts and times per region; null before 535.
+	ExcludedOwnEventBridgeInvocations *PollExclusionHealth `json:"excluded_own_eventbridge_invocations"`
 }
 
 // AWSSourceCoverage is the report's `aws` block.
@@ -589,8 +593,14 @@ func SourceCoverageReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, now ti
 		for _, s := range skews {
 			by[s.ConnectorID] = append(by[s.ConnectorID], s)
 		}
+		excluded, err := readPollExclusions(tx, ws, ids)
+		if err != nil {
+			return err
+		}
 		for _, c := range conns {
-			out.AWS.Connectors = append(out.AWS.Connectors, buildCoverageConnector(c, by[c.ID], now))
+			cc := buildCoverageConnector(c, by[c.ID], now)
+			cc.ExcludedOwnEventBridgeInvocations = excluded[c.ID]
+			out.AWS.Connectors = append(out.AWS.Connectors, cc)
 		}
 		if rulesOK {
 			facts, err = ruleCoverageNeedsWith(tx, ws, conns, now)

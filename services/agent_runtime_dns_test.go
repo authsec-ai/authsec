@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/route53resolver"
 	r53rtypes "github.com/aws/aws-sdk-go-v2/service/route53resolver/types"
 	"github.com/aws/smithy-go"
@@ -269,6 +270,55 @@ func TestDNSCoverage(t *testing.T) {
 	if c := dnsCoverage([]dnsLogGroupRead{whole}, nil, errors.New("db down")); c.State != models.CloudCoverageDenied {
 		t.Errorf("write failed: %+v", c)
 	}
+}
+
+// AS-410: a log group that is not logging yet is named, never "access
+// denied"; a time range Logs Insights refused is partial, never denied.
+func TestDNSCoverageNotYetLoggedAndWindowErrors(t *testing.T) {
+	g := func(n string) dnsLogGroup { return dnsLogGroup{ARN: n} }
+	to := time.Date(2026, 12, 24, 11, 50, 0, 0, time.UTC)
+	notYet := dnsLogGroupRead{Group: g("new"), Read: awsdiscovery.DNSQueryRead{NotYetLogged: true,
+		Window: awsdiscovery.DNSWindow{To: to}, LogGroupCreated: to.Add(5 * time.Minute)}}
+	c := dnsCoverage([]dnsLogGroupRead{notYet}, nil, nil)
+	if c.State != models.CloudCoverageReached || c.Count != 0 || !strings.Contains(c.Error, "new: not_yet_logged") ||
+		!strings.Contains(c.Error, "created 2026-12-24T11:55:00Z") || strings.Contains(strings.ToLower(c.Error), "denied") {
+		t.Errorf("only a new group: %+v", c)
+	}
+	whole := dnsLogGroupRead{Group: g("a"), Read: awsdiscovery.DNSQueryRead{Settled: true}}
+	if c := dnsCoverage([]dnsLogGroupRead{whole, notYet}, nil, nil); c.State != models.CloudCoverageReached || c.Count != 1 {
+		t.Errorf("a read group and a new one: %+v", c)
+	}
+	malformed := &smithy.GenericAPIError{Code: "MalformedQueryException",
+		Message: "Query's end date and time is either before the log groups creation time or exceeds the log groups log retention settings"}
+	ins := &dnsFakeLogsWindowError{err: malformed}
+	_, err := awsdiscovery.NewDNSQueryLogReader(nil, ins).ReadModelEndpointLookups(context.Background(), "lg",
+		awsdiscovery.DNSWindowFor(time.Time{}, to.Add(awsdiscovery.DNSIngestDelay)))
+	window := dnsLogGroupRead{Group: g("w"), Err: err}
+	c = dnsCoverage([]dnsLogGroupRead{window}, nil, nil)
+	if c.State != models.CloudCoveragePartial || c.ErrorCode != "MalformedQueryException" || c.API != "logs:StartQuery" {
+		t.Errorf("a refused time range must be partial, not denied: %+v", c)
+	}
+	if c := withDNSTemplateNote(c, awsdiscovery.DNSScopedQueryTemplateVersion); strings.Contains(c.Error, "DnsQueryLogGroupArns") {
+		t.Errorf("a window problem must not be told to grant access: %+v", c)
+	}
+	if c := dnsCoverage([]dnsLogGroupRead{window, notYet}, nil, nil); c.State != models.CloudCoveragePartial {
+		t.Errorf("a window problem and a new group: %+v", c)
+	}
+}
+
+// dnsFakeLogsWindowError fails StartQuery with one error.
+type dnsFakeLogsWindowError struct{ err error }
+
+func (f *dnsFakeLogsWindowError) StartQuery(context.Context, *cloudwatchlogs.StartQueryInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.StartQueryOutput, error) {
+	return nil, f.err
+}
+
+func (f *dnsFakeLogsWindowError) GetQueryResults(context.Context, *cloudwatchlogs.GetQueryResultsInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.GetQueryResultsOutput, error) {
+	return nil, f.err
+}
+
+func (f *dnsFakeLogsWindowError) StopQuery(context.Context, *cloudwatchlogs.StopQueryInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.StopQueryOutput, error) {
+	return &cloudwatchlogs.StopQueryOutput{}, nil
 }
 
 func TestDNSKillSwitch(t *testing.T) {

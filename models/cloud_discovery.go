@@ -501,6 +501,22 @@ type SurfaceCoverage struct {
 	// listed (the count is in Error).
 	Items     []CoverageItem `json:"items,omitempty"`
 	Truncated bool           `json:"truncated,omitempty"`
+	// BacklogFrom/BacklogTo are set on a cloudtrail-events surface that is
+	// partial because the poll is catching up (AS-400): [from, to) is not
+	// read yet, and later scans continue with it. Absent otherwise.
+	BacklogFrom *time.Time `json:"backlog_from,omitempty"`
+	BacklogTo   *time.Time `json:"backlog_to,omitempty"`
+}
+
+// TrailWindowWhole reports whether a cloudtrail-events surface stands for
+// the whole of [from, to]: reached, or partial only because the poll is
+// catching up on a backlog that ends at or before from (AS-400). R1b and the
+// canary gates read a scan's surface as its [scan - 48 h, scan].
+func (c SurfaceCoverage) TrailWindowWhole(from time.Time) bool {
+	if c.State == CloudCoverageReached {
+		return true
+	}
+	return c.State == CloudCoveragePartial && c.BacklogTo != nil && !c.BacklogTo.After(from)
 }
 
 // ActivitySampled reports whether the activity read this coverage records
