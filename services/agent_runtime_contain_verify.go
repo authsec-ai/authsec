@@ -199,10 +199,12 @@ func (s *agentContainVerifySink) Process(ctx context.Context, ws, connectorID uu
 }
 
 // prove records the refusal that proves an undecided containment works:
-// verified_at, effective=true and the proving event, removing a non-final
-// unverifiable note (a final one is never written for a level a refusal can
-// prove). Fenced on effective IS NULL: a containment already found not
-// effective, or already verified, is left alone.
+// verified_at, effective=true and the proving event, removing the
+// unverifiable note (for a level a refusal can prove, the only final one is
+// scope_activity_not_observable, AS-405: late evidence of an earlier
+// success, or data events now forwarded, can still make a qualifying refusal
+// and it proves the stop). Fenced on effective IS NULL: a containment
+// already found not effective, or already verified, is left alone.
 func (s *agentContainVerifySink) prove(tx *gorm.DB, ws uuid.UUID, r AgentContainment, p *agentcontain.ProofEvent) error {
 	if p == nil || r.Effective != nil || r.VerifiedAt != nil {
 		return nil
