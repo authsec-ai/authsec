@@ -483,8 +483,10 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 					out.WeakLinks = append(out.WeakLinks, TrackingWeakLink{Kind: "case_membership", Ref: a.ID.String(), Strength: a.JoinStrength})
 				}
 			}
-			if sc.Reason != nil {
-				out.Reason = sc.Reason
+			// Replay selects by credential only: the credential reason
+			// (DECISION C5-6a).
+			if sc.credReason != nil {
+				out.Reason = sc.credReason
 			}
 			if sc.From != nil {
 				from, to = *sc.From, *sc.To
