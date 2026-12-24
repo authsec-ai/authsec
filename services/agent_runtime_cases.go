@@ -321,6 +321,10 @@ type AgentCase struct {
 	// Match is the cited call a list's q found the case by; absent when it
 	// was found by its number or title, or nothing was searched.
 	Match *AgentCaseTimelineEntry `json:"match,omitempty" gorm:"-"`
+	// CitedCalls is, in a list, every call the case's alerts cite, oldest
+	// first; absent when there are none or more than AgentCaseCitedMax, so a
+	// partial set is never taken for the whole.
+	CitedCalls []AgentCaseTimelineEntry `json:"cited_calls,omitempty" gorm:"-"`
 }
 
 // AgentCaseAlert is an alert of a case with its membership: how it joined
@@ -1109,6 +1113,9 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	var rows []AgentCase
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		if err := setAgentCaseCitedCalls(tx, ws, rows); err != nil {
 			return err
 		}
 		return setAgentCaseMatches(tx, ws, f.Q, rows)
