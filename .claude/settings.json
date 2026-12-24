@@ -5,7 +5,9 @@
       "Read(//Users/pc/Desktop/authnull/**)"
     ],
     "deny": [
-      "Bash(git push*)"
+      "Bash(git push*authsec-staging*)",
+      "Bash(git push*--force*)",
+      "Bash(git push*-f *)"
     ],
     "defaultMode": "bypassPermissions",
     "additionalDirectories": [
