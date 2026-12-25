@@ -410,6 +410,104 @@ func TestC5ActivityNamesTheRequestAndTheService(t *testing.T) {
 	}
 }
 
+// exclude_self leaves out AuthSec's everyday calls and nothing else (AS-422):
+// its discovery role's reads and its own principal opening that role. What the
+// role never does by design, whoever only looks like AuthSec, and a call an
+// alert cites stay listed.
+func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
+	const (
+		platform  = "999988887777"
+		userID    = "AIDAC5AUTHSECUSER001"
+		discovery = "arn:aws:iam::111111111111:role/c5-discovery"
+	)
+	t.Setenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN", "arn:aws:iam::"+platform+":user/authsec-discovery")
+	t.Setenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ID", userID)
+	db, a, api, tok, quiet := c5FromCallWorld(t, "c5-activity-routine")
+	p3exec(t, db, `UPDATE cloud_connector SET attrs = COALESCE(attrs, '{}'::jsonb) || jsonb_build_object('role_arn', ?::text) WHERE id = ?`, discovery, a.g.conn)
+	session := func(role string) map[string]any {
+		return map[string]any{"type": "AssumedRole", "principalId": "AROAC5" + role + ":scan", "accountId": c4Account,
+			"arn": "arn:aws:sts::111111111111:assumed-role/" + role + "/scan", "accessKeyId": "ASIAC5DISCOVERY00001",
+			"sessionContext": map[string]any{"sessionIssuer": map[string]any{"type": "Role", "principalId": "AROAC5" + role,
+				"arn": "arn:aws:iam::111111111111:role/" + role, "accountId": c4Account, "userName": role}}}
+	}
+	outside := func(id string) map[string]any {
+		return map[string]any{"type": "AWSAccount", "accountId": platform, "principalId": id}
+	}
+	open := map[string]any{"requestParameters": map[string]any{"roleArn": discovery, "roleSessionName": "scan"}}
+	refused := map[string]any{"errorCode": "AccessDenied"}
+
+	var recs []map[string]any
+	var cases []struct {
+		name string
+		id   string
+		kept bool
+	}
+	add := func(name string, kept bool, who map[string]any, source, call string, extra map[string]any) string {
+		quiet.ident = who
+		rec := quiet.rec(60+len(recs), source+".amazonaws.com", call, extra)
+		recs = append(recs, rec)
+		id := rec["eventID"].(string)
+		cases = append(cases, struct {
+			name string
+			id   string
+			kept bool
+		}{name, id, kept})
+		return id
+	}
+	own := session("c5-discovery")
+	add("a scan's read", false, own, "ec2", "DescribeVpcs", nil)
+	add("a scan's refused read", false, own, "ec2", "DescribeKeyPairs", refused)
+	add("a read whose name carries a date", false, own, "lambda", "GetPolicy20150331v2", nil)
+	add("what Lambda is refused for it", false, func() map[string]any {
+		who := session("c5-discovery")
+		who["invokedBy"] = "lambda.amazonaws.com"
+		return who
+	}(), "kms", "Decrypt", refused)
+	add("AuthSec opening its role", false, outside(userID), "sts", "AssumeRole", open)
+	cited := add("a read an alert cites", true, own, "ec2", "DescribeSubnets", nil)
+	add("a change by the read-only role", true, own, "ec2", "TerminateInstances", nil)
+	add("a refused secret read by it", true, own, "secretsmanager", "GetSecretValue", refused)
+	add("a refused read its template denies", true, own, "ssm", "GetParameterHistory", refused)
+	add("a denied read named Describe", true, own, "cognito-idp", "DescribeUserPoolClient", refused)
+	add("its own decrypt", true, own, "kms", "Decrypt", refused)
+	add("a call that hands out credentials", true, own, "sts", "GetSessionToken", nil)
+	add("a read AuthSec never makes", true, own, "logs", "GetLogEvents", nil)
+	add("a role named like AuthSec's", true, session("AuthSec-c5-discovery"), "ec2", "DescribeVpcs", nil)
+	add("another caller of AuthSec's account", true, outside("AIDAC5SOMEONEELSE001"), "sts", "AssumeRole", open)
+	add("a federated user who chose the role's ARN as a name", true, map[string]any{"type": "SAMLUser", "principalId": "idp:x", "userName": discovery},
+		"sts", "AssumeRoleWithSAML", map[string]any{"requestParameters": map[string]any{"roleArn": c5Role}})
+	c5Post(t, a, recs...)
+	// Any alert of the workspace will do, as long as it cites that read alone.
+	p3exec(t, db, `UPDATE agent_alert SET evidence = '[]'::jsonb WHERE workspace_id = ?`, a.g.ws)
+	res := db.Exec(`UPDATE agent_alert SET evidence = jsonb_build_array(jsonb_build_object('event_id', ?::text)), last_seen = now()
+		WHERE id = (SELECT id FROM agent_alert WHERE workspace_id = ? ORDER BY id LIMIT 1)`, cited, a.g.ws)
+	if res.Error != nil || res.RowsAffected != 1 {
+		t.Fatalf("no alert to cite the call with: %v", res.Error)
+	}
+
+	list := func(query string, applied bool) map[string]bool {
+		t.Helper()
+		code, body := arCall(t, api, http.MethodGet, "/tracking/events"+query, tok, nil)
+		if code != http.StatusOK || dig(body, "meta", "exclude_self") != applied {
+			t.Fatalf("%q: %d %v", query, code, body)
+		}
+		seen := map[string]bool{}
+		for _, it := range digl(body, "data") {
+			seen[digs(it, "event_id")] = true
+		}
+		return seen
+	}
+	all, others := list("", false), list("?exclude_self=true", true)
+	for _, c := range cases {
+		if !all[c.id] || others[c.id] != c.kept {
+			t.Errorf("%s: listed %v, without AuthSec's routine calls %v, want %v", c.name, all[c.id], others[c.id], c.kept)
+		}
+	}
+	if code, _ := arCall(t, api, http.MethodGet, "/tracking/events?exclude_self=yes", tok, nil); code != http.StatusBadRequest {
+		t.Errorf("a value that is neither: %d", code)
+	}
+}
+
 // A caller the inventory doesn't hold is named by the call, never by an alert
 // id that doesn't exist.
 func TestC5CaseFromCallUnknownCallerNamesTheCall(t *testing.T) {

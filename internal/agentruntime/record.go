@@ -39,31 +39,36 @@ type Provenance struct {
 
 // EvidenceRecord is the stored and exported evidence record.
 type EvidenceRecord struct {
-	V                  int               `json:"v"`
-	Provider           string            `json:"provider"`
-	EventID            string            `json:"event_id"`
-	EventTime          string            `json:"event_time"`
-	EventSource        string            `json:"event_source"`
-	EventName          string            `json:"event_name"`
-	EventType          string            `json:"event_type,omitempty"`
-	EventCategory      string            `json:"event_category,omitempty"` // Management | Data (coverage C2 reads it)
-	ReadOnly           *bool             `json:"read_only,omitempty"`
-	Outcome            string            `json:"outcome"`
-	ErrorCode          string            `json:"error_code,omitempty"`
-	PrincipalType      string            `json:"principal_type,omitempty"`
-	PrincipalARN       string            `json:"principal_arn,omitempty"`
-	PrincipalAccountID string            `json:"principal_account_id,omitempty"`
-	AccessKeyID        string            `json:"access_key_id,omitempty"`
-	SessionIssuer      string            `json:"session_issuer,omitempty"`
-	SessionName        string            `json:"session_name,omitempty"`
-	SessionCreatedAt   string            `json:"session_created_at,omitempty"`
-	InvokedBy          string            `json:"invoked_by,omitempty"`
-	SourceIP           string            `json:"source_ip,omitempty"`
-	UserAgent          string            `json:"user_agent,omitempty"`
-	AccountID          string            `json:"account_id,omitempty"`
-	Region             string            `json:"region,omitempty"`
-	Facts              map[string]string `json:"facts,omitempty"`
-	Resources          []string          `json:"resources,omitempty"`
+	V                  int    `json:"v"`
+	Provider           string `json:"provider"`
+	EventID            string `json:"event_id"`
+	EventTime          string `json:"event_time"`
+	EventSource        string `json:"event_source"`
+	EventName          string `json:"event_name"`
+	EventType          string `json:"event_type,omitempty"`
+	EventCategory      string `json:"event_category,omitempty"` // Management | Data (coverage C2 reads it)
+	ReadOnly           *bool  `json:"read_only,omitempty"`
+	Outcome            string `json:"outcome"`
+	ErrorCode          string `json:"error_code,omitempty"`
+	PrincipalType      string `json:"principal_type,omitempty"`
+	PrincipalARN       string `json:"principal_arn,omitempty"`
+	PrincipalAccountID string `json:"principal_account_id,omitempty"`
+	// PrincipalID is the unique id (AIDA... or AROA..., without the session)
+	// of a caller in another account, whom AWS names by nothing else but the
+	// account. Absent for every other caller, and on records written before
+	// it was kept (AS-422).
+	PrincipalID      string            `json:"principal_id,omitempty"`
+	AccessKeyID      string            `json:"access_key_id,omitempty"`
+	SessionIssuer    string            `json:"session_issuer,omitempty"`
+	SessionName      string            `json:"session_name,omitempty"`
+	SessionCreatedAt string            `json:"session_created_at,omitempty"`
+	InvokedBy        string            `json:"invoked_by,omitempty"`
+	SourceIP         string            `json:"source_ip,omitempty"`
+	UserAgent        string            `json:"user_agent,omitempty"`
+	AccountID        string            `json:"account_id,omitempty"`
+	Region           string            `json:"region,omitempty"`
+	Facts            map[string]string `json:"facts,omitempty"`
+	Resources        []string          `json:"resources,omitempty"`
 	// Target, TargetBasis, TargetReason: the operation's one target and its
 	// provenance (target.go, tracking/1). Absent on records written before
 	// they were kept, and for operations whose target is not recovered.
@@ -146,6 +151,10 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 		r.Provenance.ConnectorID = connector.String()
 	}
 	r.SourceIdentity = clipRecord(RedactMarkers(e.SourceIdentity))
+	if e.PrincipalType == "AWSAccount" {
+		id, _, _ := strings.Cut(e.PrincipalID, ":")
+		r.PrincipalID = clipRecord(RedactMarkers(id))
+	}
 	if e.SessionCreatedAt != nil {
 		r.SessionCreatedAt = e.SessionCreatedAt.UTC().Format(time.RFC3339)
 	}

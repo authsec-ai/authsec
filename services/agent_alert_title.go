@@ -1135,7 +1135,7 @@ func agentEventFromRecord(body json.RawMessage) (agentruntime.Event, bool) {
 	e := agentruntime.Event{EventID: r.EventID, EventSource: r.EventSource, EventName: r.EventName, EventType: r.EventType,
 		EventCategory: r.EventCategory, ReadOnly: r.ReadOnly, AccountID: r.AccountID, Region: r.Region, SourceIP: r.SourceIP,
 		UserAgent: r.UserAgent, PrincipalType: r.PrincipalType, PrincipalARN: r.PrincipalARN, PrincipalAccountID: r.PrincipalAccountID,
-		SessionIssuerARN: r.SessionIssuer, SessionName: r.SessionName, InvokedBy: r.InvokedBy, AccessKeyID: r.AccessKeyID,
+		PrincipalID: r.PrincipalID, SessionIssuerARN: r.SessionIssuer, SessionName: r.SessionName, InvokedBy: r.InvokedBy, AccessKeyID: r.AccessKeyID,
 		ErrorCode: r.ErrorCode, AuthorizationDenied: r.Outcome == "denied", FromConsole: r.FromConsole, RequestFacts: r.Facts,
 		Resources: r.Resources, Provider: r.Provider}
 	if t, err := time.Parse(time.RFC3339Nano, r.EventTime); err == nil {

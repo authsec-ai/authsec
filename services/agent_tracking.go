@@ -238,6 +238,9 @@ type TrackingFilter struct {
 	// historical or not); View "combined": either (round 2 Q6).
 	HasExistingFinding bool
 	View               string
+	// ExcludeSelf leaves out AuthSec's routine calls (selfTrafficIndex.routine,
+	// AS-422). One an alert cites is always listed.
+	ExcludeSelf bool
 }
 
 type trackingRow struct {
@@ -280,8 +283,9 @@ func trackingClassesOf(tx *gorm.DB, ws uuid.UUID, refs []string) (map[string]tra
 
 // Tracking lists tracked events, newest first, keyset-paginated like the
 // evidence list. With f.Queue only denied events with a target are read,
-// and only those whose candidate is queued are returned: a page may hold
-// fewer than limit items while next_cursor continues the scan.
+// and only those whose candidate is queued are returned; with f.ExcludeSelf
+// AuthSec's routine calls are left out. Either way a page may hold fewer than
+// limit items while next_cursor continues the scan.
 func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f TrackingFilter, cursor string, limit int) ([]TrackingItem, string, error) {
 	if f.Source != "" && !validEvidenceSource(f.Source) {
 		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, k8s_audit, gateway, other.")
@@ -305,6 +309,13 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	paths, _ := agentEvidencePathsGate.status(s.db)
 	// TENANT-EXEMPT: the alert schema check reads the Postgres catalog only.
 	alerts, _ := agentAlertsGate.status(s.db)
+	if f.ExcludeSelf {
+		// Without the alerts there is no telling which calls one cites.
+		// TENANT-EXEMPT: the alert schema check reads the Postgres catalog only.
+		if err := RequireAgentAlerts(s.db); err != nil {
+			return nil, "", err
+		}
+	}
 	cols := agentEvidenceColumns
 	if paths {
 		cols += `, delivery_paths`
@@ -361,6 +372,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	observed := map[string][]TrackingObservedAlert{}
 	persisted := map[string]trackingDecisionRow{}
 	var named map[uuid.UUID]agentruntime.EvidenceRecord
+	var self *selfTrafficIndex
 	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
 	decisions, _ := agentTrackingDecisionGate.status(s.db)
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
@@ -378,8 +390,13 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 				oldest = rows[i].EventTime
 			}
 		}
-		// AS-386: a secret read by name, resolved against the inventory.
 		var err error
+		if f.ExcludeSelf {
+			if self, _, _, err = loadSelfTrafficIndex(tx, ws); err != nil {
+				return err
+			}
+		}
+		// AS-386: a secret read by name, resolved against the inventory.
 		var more []string
 		if named, more, err = trackingNameMatchedRecords(tx, ws, rows); err != nil {
 			return err
@@ -430,6 +447,9 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 			it.applyPersisted(d)
 		}
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
+			continue
+		}
+		if self != nil && len(it.Observed) == 0 && self.routine(r.AgentEvidenceEvent) {
 			continue
 		}
 		it.Marks = trackingMarks(it.Observed, it.Candidate.Retrospective != nil && it.Candidate.Retrospective.WouldHaveAlerted &&
