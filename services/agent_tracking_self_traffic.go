@@ -452,25 +452,51 @@ func (res *SelfTrafficReportResult) add(r *selfTrafficRow, idx *selfTrafficIndex
 	}
 }
 
-// routineReads are the reads AuthSec's code makes with its own roles besides
-// List and Describe calls, by the service and name CloudTrail records. A read
-// missing here is only listed when it need not be, so add one with its caller.
+// routineReads are the reads AuthSec's code makes with its own roles, by the
+// service and name CloudTrail records. The role may be in someone else's
+// hands, so the list is exact: nothing is trusted for being called List or
+// Describe, some of which return secrets. A read missing here is only listed
+// when it need not be; add one with its caller. Log searches are left out on
+// purpose: they read what customers log.
 var routineReads = map[string][]string{
-	"bedrock":           {"GetAgent", "GetAgentActionGroup", "GetDataSource", "GetKnowledgeBase"},
-	"bedrock-agentcore": {"GetAgentRuntime", "GetGateway"},
-	"cloudtrail":        {"GetEventSelectors", "GetTrailStatus", "LookupEvents"},
-	"cognito-identity":  {"GetIdentityPoolRoles"},
+	"application-autoscaling": {"DescribeScalableTargets"},
+	"autoscaling":             {"DescribeAutoScalingGroups"},
+	"bedrock": {"GetAgent", "GetAgentActionGroup", "GetDataSource", "GetKnowledgeBase",
+		"ListAgentActionGroups", "ListAgentKnowledgeBases", "ListAgents", "ListDataSources"},
+	"bedrock-agentcore": {"GetAgentRuntime", "GetGateway", "ListAgentRuntimes", "ListApiKeyCredentialProviders",
+		"ListGateways", "ListGatewayTargets", "ListOauth2CredentialProviders", "ListPolicies", "ListWorkloadIdentities"},
+	"cloudformation":   {"DescribeStackResources", "DescribeStacks"},
+	"cloudtrail":       {"DescribeTrails", "GetEventSelectors", "GetTrailStatus", "LookupEvents"},
+	"cognito-identity": {"DescribeIdentityPool", "GetIdentityPoolRoles", "ListIdentityPools"},
+	"cognito-idp":      {"DescribeUserPool", "ListUserPools"},
+	"ec2": {"DescribeIamInstanceProfileAssociations", "DescribeInstances", "DescribeLaunchTemplateVersions",
+		"DescribeNetworkInterfaces", "DescribeRegions"},
+	"ecs": {"DescribeServices", "DescribeTaskDefinition", "DescribeTasks", "ListClusters", "ListServices",
+		"ListTaskDefinitions", "ListTasks"},
+	"eks":       {"DescribeCluster", "DescribePodIdentityAssociation", "ListClusters", "ListPodIdentityAssociations"},
+	"events":    {"DescribeApiDestination", "DescribeConnection", "DescribeRule", "ListTargetsByRule"},
+	"guardduty": {"GetAdministratorAccount", "GetDetector", "ListDetectors"},
 	"iam": {"GenerateCredentialReport", "GenerateServiceLastAccessedDetails", "GetAccessKeyLastUsed",
 		"GetAccountAuthorizationDetails", "GetAccountSummary", "GetCredentialReport", "GetInstanceProfile", "GetLoginProfile",
-		"GetPolicy", "GetPolicyVersion", "GetRole", "GetRolePolicy", "GetServiceLastAccessedDetails", "GetUser", "GetUserPolicy"},
-	"kms":    {"GetKeyPolicy"},
-	"lambda": {"GetFunctionConcurrency", "GetFunctionConfiguration", "GetLayerVersionPolicy", "GetPolicy"},
-	"logs":   {"GetQueryResults", "StartQuery", "StopQuery"},
+		"GetPolicy", "GetPolicyVersion", "GetRole", "GetRolePolicy", "GetServiceLastAccessedDetails", "GetUser", "GetUserPolicy",
+		"ListAccessKeys", "ListAttachedRolePolicies", "ListAttachedUserPolicies", "ListEntitiesForPolicy", "ListGroupsForUser",
+		"ListMFADevices", "ListOpenIDConnectProviders", "ListPolicyVersions", "ListRolePolicies", "ListUserPolicies"},
+	"kms": {"GetKeyPolicy", "ListKeys"},
+	"lambda": {"GetFunctionConcurrency", "GetFunctionConfiguration", "GetLayerVersionPolicy", "GetPolicy", "ListAliases",
+		"ListEventSourceMappings", "ListFunctions", "ListLayers", "ListLayerVersions", "ListTags", "ListVersionsByFunction"},
+	"logs":            {"DescribeLogGroups"},
+	"monitoring":      {"GetMetricData"},
+	"organizations":   {"DescribeOrganization"},
+	"route53resolver": {"ListResolverQueryLogConfigAssociations", "ListResolverQueryLogConfigs"},
 	"s3": {"GetAccessPointPolicy", "GetAccessPointPolicyForObjectLambda", "GetAccountPublicAccessBlock", "GetBucketAcl",
-		"GetBucketLocation", "GetBucketPolicy", "GetBucketPolicyStatus", "GetBucketPublicAccessBlock", "GetMultiRegionAccessPointPolicy"},
-	"secretsmanager": {"GetResourcePolicy"},
-	"sns":            {"GetTopicAttributes"},
-	"sqs":            {"GetQueueAttributes"},
+		"GetBucketLocation", "GetBucketPolicy", "GetBucketPolicyStatus", "GetBucketPublicAccessBlock",
+		"GetMultiRegionAccessPointPolicy", "ListAccessPoints", "ListAccessPointsForObjectLambda", "ListBuckets",
+		"ListMultiRegionAccessPoints"},
+	"s3express":      {"GetBucketPolicy", "ListDirectoryBuckets"},
+	"secretsmanager": {"DescribeSecret", "GetResourcePolicy", "ListSecrets"},
+	"sns":            {"GetTopicAttributes", "ListTopics"},
+	"sqs":            {"GetQueueAttributes", "ListQueues"},
+	"ssm":            {"DescribeParameters"},
 	"sts":            {"GetCallerIdentity"},
 	"tagging":        {"GetResources"},
 }
@@ -478,25 +504,22 @@ var routineReads = map[string][]string{
 // lambdaAPIDate is what CloudTrail adds to a Lambda call's name (GetPolicy20150331v2).
 var lambdaAPIDate = regexp.MustCompile(`\d{8}(v\d+)?$`)
 
-// routineRead reports whether e, made by one of AuthSec's own roles, is a
-// read they exist to make, allowed or refused. The role may be in someone
-// else's hands, so nothing else counts: not what its template denies it
-// (awsdiscovery.HardDenies), nor customer data, nor a call that hands out
-// credentials.
+// routineRead reports whether e, made by one of AuthSec's own roles, is a read
+// AuthSec makes with them, allowed or refused.
 func routineRead(e agentruntime.Event) bool {
 	if !e.IsAPICall() || e.EventCategory == "Data" || (e.ReadOnly != nil && !*e.ReadOnly) {
 		return false
 	}
-	svc, name := strings.TrimSuffix(e.EventSource, ".amazonaws.com"), lambdaAPIDate.ReplaceAllString(e.EventName, "")
-	switch {
-	case svc == "kms" && name == "Decrypt":
+	svc, name := strings.TrimSuffix(e.EventSource, ".amazonaws.com"), e.EventName
+	switch svc {
+	case "lambda":
+		name = lambdaAPIDate.ReplaceAllString(name, "")
+	case "kms":
 		// Lambda tries to decrypt a function's settings for whoever lists it,
 		// and AWS refuses that for AuthSec.
-		return e.InvokedBy == "lambda.amazonaws.com" && e.AuthorizationDenied
-	case strings.HasPrefix(name, "List"), strings.HasPrefix(name, "Describe"):
-		return !slices.ContainsFunc(awsdiscovery.HardDenies(), func(p awsdiscovery.Permission) bool {
-			return slices.Contains(p.Actions, svc+":"+name)
-		})
+		if name == "Decrypt" {
+			return e.InvokedBy == "lambda.amazonaws.com" && e.AuthorizationDenied
+		}
 	}
 	return slices.Contains(routineReads[svc], name)
 }

@@ -315,6 +315,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		if err := RequireAgentAlerts(s.db); err != nil {
 			return nil, "", err
 		}
+		alerts = true
 	}
 	cols := agentEvidenceColumns
 	if paths {

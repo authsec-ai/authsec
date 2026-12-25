@@ -455,8 +455,8 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 		return id
 	}
 	own := session("c5-discovery")
-	add("a scan's read", false, own, "ec2", "DescribeVpcs", nil)
-	add("a scan's refused read", false, own, "ec2", "DescribeKeyPairs", refused)
+	add("a scan's read", false, own, "ec2", "DescribeRegions", nil)
+	add("a scan's refused read", false, own, "ec2", "DescribeInstances", refused)
 	add("a read whose name carries a date", false, own, "lambda", "GetPolicy20150331v2", nil)
 	add("what Lambda is refused for it", false, func() map[string]any {
 		who := session("c5-discovery")
@@ -464,15 +464,18 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 		return who
 	}(), "kms", "Decrypt", refused)
 	add("AuthSec opening its role", false, outside(userID), "sts", "AssumeRole", open)
-	cited := add("a read an alert cites", true, own, "ec2", "DescribeSubnets", nil)
+	cited := add("a read an alert cites", true, own, "ec2", "DescribeNetworkInterfaces", nil)
 	add("a change by the read-only role", true, own, "ec2", "TerminateInstances", nil)
 	add("a refused secret read by it", true, own, "secretsmanager", "GetSecretValue", refused)
 	add("a refused read its template denies", true, own, "ssm", "GetParameterHistory", refused)
 	add("a denied read named Describe", true, own, "cognito-idp", "DescribeUserPoolClient", refused)
 	add("its own decrypt", true, own, "kms", "Decrypt", refused)
+	add("a Describe call that returns keys", true, own, "ec2", "DescribeVpnConnections", nil)
+	add("a List call AuthSec never makes", true, own, "cognito-idp", "ListUsers", refused)
+	add("a log search", true, own, "logs", "StartQuery", refused)
 	add("a call that hands out credentials", true, own, "sts", "GetSessionToken", nil)
 	add("a read AuthSec never makes", true, own, "logs", "GetLogEvents", nil)
-	add("a role named like AuthSec's", true, session("AuthSec-c5-discovery"), "ec2", "DescribeVpcs", nil)
+	add("a role named like AuthSec's", true, session("AuthSec-c5-discovery"), "ec2", "DescribeRegions", nil)
 	add("another caller of AuthSec's account", true, outside("AIDAC5SOMEONEELSE001"), "sts", "AssumeRole", open)
 	add("a federated user who chose the role's ARN as a name", true, map[string]any{"type": "SAMLUser", "principalId": "idp:x", "userName": discovery},
 		"sts", "AssumeRoleWithSAML", map[string]any{"requestParameters": map[string]any{"roleArn": c5Role}})
