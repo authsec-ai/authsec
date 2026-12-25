@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-25 — AS-421: activity names a decrypt's key and an outside caller's account
+
+Branch `fix/activity-names-keys` from `authsec-staging` `c8453624`. No migration.
+
+- Items of `GET /agent-runtime/tracking/events`, `/explain` and `/tracking/replay` carry `resources`: the ARNs AWS listed on the call. A `kms:Decrypt` names its key only there.
+- They also carry `principal.account_id`, the caller's own account: all AWS says of a caller in another account, and "anonymous" for one that wasn't signed in.
+- As with `facts`, `target`, sensitivity and the candidate never read them.
+- Tests: `TestC5ActivityNamesTheRequestAndTheService` also posts a decrypt and a call from another account (integration).
+
+---
+
 ## 2026-12-25 — AS-420: activity names what the request named
 
 Branch `fix/activity-names-targets` from `authsec-staging` `7f35f709`. No migration.
