@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-25 — AS-419: an incident's evidence in one read
+
+Branch `fix/incident-evidence-whole` from `authsec-staging` `54d90af9`. No migration.
+
+- `GET /agent-runtime/cases/:id/timeline?scope=evidence` answers only the calls the case's alerts cite and the ones a person pinned: every one, oldest first, with the timeline's cursor and limits. Without `scope` nothing changes.
+- Why: AS-418 made an incident follow every session its evidence names. Those sessions' other calls then filled the timeline's first page, and a reader counting evidence there counted too few.
+- The console asks for `scope=evidence` and still filters on `alert_ids`, so it works with a backend that ignores it.
+- Tests: `TestC5CaseFollowsEveryCitedKey` compares the pages with the calls stored on the alert (integration).
+
+---
+
 ## 2026-12-25 — AS-418: an incident follows every session its evidence names
 
 Branch `fix/incident-sentences` from `authsec-staging` `2dd78fe6`. No migration.

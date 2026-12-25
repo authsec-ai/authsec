@@ -1892,7 +1892,7 @@ func (s *AgentCaseService) Export(ctx context.Context, ws, id, actor uuid.UUID) 
 		if err != nil {
 			return err
 		}
-		records, scope, more, err := readAgentCaseTimeline(tx, ws, id, nil, uuid.Nil, AgentCaseExportRecords)
+		records, scope, more, err := readAgentCaseTimeline(tx, ws, id, agentCasePage{Limit: AgentCaseExportRecords})
 		if err != nil {
 			return err
 		}
