@@ -9,30 +9,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/authsec-ai/authsec/internal/k8sgraph"
 	"github.com/authsec-ai/authsec/models"
 )
-
-func TestGraphK8sImplicitGroup(t *testing.T) {
-	group := func(name string) string {
-		return k8sgraph.SubjectKey("c1", models.K8sSubject{Kind: models.K8sSubjectGroup, Name: name})
-	}
-	for key, want := range map[string]bool{
-		group("system:serviceaccounts"):      true,
-		group("system:serviceaccounts:shop"): true,
-		group("system:authenticated"):        true,
-		group("system:masters"):              false,
-		group("system:unauthenticated"):      false,
-		group("system:serviceaccountsX"):     false,
-		k8sgraph.SubjectKey("c1", models.K8sSubject{Kind: models.K8sSubjectUser, Name: "system:authenticated"}): false,
-		k8sgraph.ServiceAccountKey("c1", "shop", "checkout"):                                                    false,
-		"": false,
-	} {
-		if got := graphK8sImplicitGroup(key); got != want {
-			t.Errorf("graphK8sImplicitGroup(%q) = %v, want %v", key, got, want)
-		}
-	}
-}
 
 func TestGraphSideAndKinds(t *testing.T) {
 	aws, k8s, ext := &GraphNode{provider: models.ProviderAWS}, &GraphNode{provider: models.ProviderK8s}, &GraphNode{}

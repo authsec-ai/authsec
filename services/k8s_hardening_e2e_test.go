@@ -115,6 +115,9 @@ func TestHardeningGrantsAreDeclaredNotEvaluated(t *testing.T) {
 	    AND entitlement_id IS NOT NULL`, ws).Error; err != nil {
 		t.Fatalf("simulate old rows: %v", err)
 	}
+	// The next sweep starts after this one (K-1 refuses a replay).
+	at := nextTick()
+	snap.SweepStartedAt, snap.ObservedAt = at.Format(time.RFC3339), at.Format(time.RFC3339)
 	if _, err := mgr.Ingest(ws, snap); err != nil {
 		t.Fatalf("second ingest: %v", err)
 	}

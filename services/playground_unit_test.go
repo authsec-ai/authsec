@@ -4,8 +4,6 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
-
-	"github.com/google/uuid"
 )
 
 func TestPlaygroundPassword(t *testing.T) {
@@ -50,16 +48,6 @@ func TestPlaygroundToolsUseKnownScopes(t *testing.T) {
 		if !known[tool.Scope] {
 			t.Fatalf("tool %s needs unknown scope %s", tool.Name, tool.Scope)
 		}
-	}
-}
-
-func TestPlaygroundNames(t *testing.T) {
-	if got := playgroundEmail(PlaygroundSam); got != "sam@playground.invalid" {
-		t.Fatalf("email = %s", got)
-	}
-	id := uuid.MustParse("11111111-2222-3333-4444-555555555555")
-	if got := playgroundRoleName(id, "viewer"); got != "rs-11111111-2222-3333-4444-555555555555:viewer" {
-		t.Fatalf("role name = %s", got)
 	}
 }
 

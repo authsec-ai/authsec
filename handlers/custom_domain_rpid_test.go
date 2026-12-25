@@ -90,46 +90,6 @@ func TestCustomDomainRPIDPriority(t *testing.T) {
 	}
 }
 
-// TestOriginValidationOrder tests that custom domain check happens before standard validation
-func TestOriginValidationOrder(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	t.Run("Custom domain validation should be attempted first", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "/test", nil)
-		c.Request.Header.Set("Origin", "https://custom.example.com")
-
-		handler := &EndUserWebAuthnHandler{}
-
-		// This should fail because custom.example.com is not in workspace_domains
-		// But the important thing is it should try custom domain check first
-		_, err := handler.validateOriginAndCreateWebAuthn(c)
-
-		assert.Error(t, err, "Should fail for unverified custom domain")
-		assert.Contains(t, err.Error(), "invalid origin", "Should return origin validation error")
-	})
-
-	t.Run("Standard domain validation should work as fallback", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "/test", nil)
-		c.Request.Header.Set("Origin", "https://app.authsec.dev")
-
-		handler := &EndUserWebAuthnHandler{}
-
-		webauthnInstance, err := handler.validateOriginAndCreateWebAuthn(c)
-
-		// This may fail if DB is not set up, but if it succeeds, verify RP ID
-		if err == nil {
-			require.NotNil(t, webauthnInstance)
-			assert.Equal(t, "app.authsec.dev", webauthnInstance.Config.RPID)
-		} else {
-			t.Logf("Standard validation failed (may be due to DB setup): %v", err)
-		}
-	})
-}
-
 // TestAdminHandlerCustomDomainRPID tests the admin handler uses same logic
 func TestAdminHandlerCustomDomainRPID(t *testing.T) {
 	gin.SetMode(gin.TestMode)

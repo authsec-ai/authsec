@@ -125,9 +125,22 @@ func TestAgentLiveDiscovery(t *testing.T) {
 	if l := label(a); l != agentruntime.LabelAIWorkload {
 		t.Fatalf("resolver label %q, want ai_workload without a scan", l)
 	}
-	// D1 ran on the read in the same batch: the label was already there.
-	if got := arAlerts(t, db, a.g.ws); len(got) != 1 || got[0].Detection != "D1" {
-		t.Fatalf("alerts %+v, want one D1", got)
+	// The detections ran on the same batch with the label already there: D1
+	// on the read (every principal, DECISION N1-5) and R-MODEL-THEN-ACT (the
+	// model call, then the read), each stored with the AI label.
+	var alerts []struct {
+		Detection    string
+		SubjectLabel string
+		SubjectAI    bool
+	}
+	db.Raw(`SELECT detection, subject_label, subject_ai FROM agent_alert WHERE workspace_id = ? ORDER BY detection`, a.g.ws).Scan(&alerts)
+	if len(alerts) != 2 || alerts[0].Detection != "D1" || alerts[1].Detection != "R-MODEL-THEN-ACT" {
+		t.Fatalf("alerts %+v, want D1 and R-MODEL-THEN-ACT", alerts)
+	}
+	for _, al := range alerts {
+		if al.SubjectLabel != agentruntime.LabelAIWorkload || !al.SubjectAI {
+			t.Fatalf("alert %s stored without the AI label: %+v", al.Detection, al)
+		}
 	}
 	select {
 	case r := <-ran:

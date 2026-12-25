@@ -1,9 +1,10 @@
 # SPEC: AuthSec production deployment on K3s
 
-> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+> **Status** (checked 2026-12-24 against the pipeline files on `ci/pipeline-only`)
 >
-> - **Built:** the root `Jenkinsfile` tests, builds, deploys and verifies every push or merge to `authsec-staging`. This is the only deployment path for `app.authsec.ai` and `prod.api.authsec.ai`. GitHub workflows run checks and build no image.
-> - **Not checkable from this repository:** the cluster topology, the branch ruleset and the Jenkins jobs, which stand as recorded here (ruleset 2026-12-21).
+> - **Built:** the root `Jenkinsfile` runs every test suite, builds, deploys and verifies every push or merge to `authsec-staging`. It is the only place the backend is tested, built or deployed; GitHub holds the code and runs no workflow but the public mirror.
+> - **Written, applied by the operator:** `deploy/prod-pipeline-only.yaml`, which makes `authsec-prod` refuse an image change from anyone but the Jenkins deployer account. Check with `kubectl get validatingadmissionpolicybinding authsec-prod-pipeline-only`.
+> - **Not checkable from this repository:** the cluster topology, the branch ruleset and the Jenkins jobs, which stand as recorded here.
 > - Open hardening work on the deployment host is tracked by the operator, not in this public file.
 
 ## Live topology
@@ -43,8 +44,9 @@ chat message.
 Jenkins builds every deployed service from one branch of one repository (the
 job table under "CI/CD standard" below). The backend is `authsec-ai/authsec` at
 `authsec-staging`, built by the root `Jenkinsfile`. Nothing deploys from a local
-working tree: `authsec-staging` accepts changes only through pull requests with
-green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
+working tree: `authsec-staging` accepts changes only through pull requests, every
+merge to it deploys, and `authsec-prod` refuses an image change from anyone but
+the Jenkins deployer account (`deploy/prod-pipeline-only.yaml`).
 
 ## Release invariants
 
@@ -85,26 +87,26 @@ green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
   the old binary serving with nothing on screen to say so. This is not
   hypothetical: production ran a pre-Phase-1 binary for days behind
   `authsec:production` while the code sat pushed. Deploy the SHA tag.
-- **CI/CD standard: only tested commits reach a deployed branch, and Jenkins
-  deploys one build at a time.** (DevOps decision, 2026-12-21. This is the
-  standard; what is not applied yet is tracked by the operator.)
+- **CI/CD standard: one road to production. GitHub holds the code; Jenkins
+  tests, builds and deploys it, one build at a time.** (DevOps decision,
+  2026-12-24, replacing the 2026-12-21 standard that ran the tests on GitHub.)
 
-  1. **Tests run on the pull request, on GitHub's runners, and gate the
-     merge.** They are not first run on the production node.
-     - `authsec`: `PR Checks` (job `Merge Gate`: vet, unit tests, migration and
-       published-template hygiene) and `Go CI` (job `go-build-and-test`: the
-       whole suite against PostgreSQL, the tenant ratchet, the IGA isolation
-       check, the integration flows). A ruleset on `authsec-staging` requires
-       both, on a branch that is up to date with `authsec-staging`, and forbids
-       force pushes and deletion. Organisation admins can bypass it only by
-       merging a pull request, so nobody pushes to the branch directly; GitHub
-       records each bypass. Applied 2026-12-21 (ruleset "authsec-staging:
-       deploys only tested commits").
-     - `authsec-IGA` is private on the GitHub Free plan, which refuses branch
-       protection and rulesets. Until the organisation moves to GitHub Team,
-       the Jenkins `Verify` stage (`npm run verify`) is the gate: a failure
-       there deploys nothing.
-     - `open-agent-identity` has no tests; nothing gates it.
+  1. **Tests run once, in Jenkins, before anything is pushed or deployed.**
+     GitHub runs no checks (the backend keeps only the public mirror workflow).
+     A merge or push to a deployed branch starts its Jenkins job; a failing
+     check or test stops the build, nothing is pushed, and production stays on
+     the last good image.
+     - `authsec`: the repository checks on the agent (`scripts/dev.sh
+       check-repo`) and every suite against a throwaway Postgres in the
+       Dockerfile's test stage (`scripts/ci-test.sh`: vet, race, unit tests,
+       the database-gated packages, flows, schema suites, `tests/integration`),
+       beside the image build. The `authsec-staging` ruleset requires a pull
+       request and forbids force pushes and deletion; it requires no GitHub
+       check.
+     - `authsec-IGA`: the Jenkins `Verify` stage (`npm run verify`).
+     - `open-agent-identity` has no tests.
+     - People run the same steps locally when they want (`make` in `authsec`);
+       nothing requires it before a merge.
 
   2. **Jenkins builds once, deploys, verifies and promotes, one build at a
      time.** Jenkins runs in the cluster with a `docker:dind` sidecar. Each job builds one
@@ -117,15 +119,15 @@ green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
      | `authsec-iga` | `authsec-ai/authsec-IGA` | `main` | `prod-iga-console` |
      | `open-agent-identity` | `authsec-ai/open-agent-identity` | `authsec-staging` | `prod-oai` |
 
-     A push to that branch runs a last check (the backend's unit tests, the
+     A push to that branch runs the tests (the backend's every suite, the
      console's `verify`; `open-agent-identity` has none), builds and pushes
      `<image>:<full sha>`, (backend only) `pg_dump`s to the PostgreSQL PVC
      before the new pods can migrate, points the deployment at the SHA tag,
      and fails unless the version endpoint reports that commit. A crashed
      rollout or a wrong commit rolls back to the digest that was running;
      migrations are not reverted. Only then is `:production` moved to the
-     verified image, so a `helm upgrade` from the `diy` chart keeps it. The
-     last check catches an admin's bypass push and is the console's only gate.
+     verified image, so a `helm upgrade` from the `diy` chart keeps it. These
+     tests are the only gate.
 
      The controller must run one build at a time, so two builds never share the
      node's CPU or the one dind daemon. Each build logs in to the registry with
@@ -142,13 +144,21 @@ green `Go CI` and `Merge Gate`, and every push or merge to it deploys.
      the screen waits up to 4 s (console `src/test/setup.ts`), not Testing
      Library's 1 s default, which a busy builder exceeded.
 
+  5. **Only the pipeline ships code.** `authsec-prod` refuses any request that
+     adds or changes an image from `docker-repo-public.authnull.com` unless it
+     comes from the Jenkins deployer account (`deploy/jenkins-deployer-rbac.yaml`,
+     the kubeconfig in Jenkins' `k3s-config` credential); restarts, scaling and
+     config changes that keep the images stay open. Only Jenkins' credential
+     can push to the registry. Break-glass is deleting the policy binding, by a
+     cluster admin, recorded in the incident (`deploy/prod-pipeline-only.yaml`).
+
   **Order still matters and no pipeline enforces it.** Backend first, console
   second: the console calls the API, and shipping it ahead of the endpoints it
   needs shows a customer errors that are not their problem.
 
-  **There is no approval step.** The pull request's checks are the gate; a
-  merge to a deployed branch reaches the cluster unattended, and there is one
-  cluster and it serves customers.
+  **There is no approval step.** Jenkins' tests are the gate; a merge to a
+  deployed branch reaches the cluster unattended, and there is one cluster and
+  it serves customers.
 
 ## Settings applied by hand to the live deployment
 
@@ -196,12 +206,11 @@ attempts rollback only after its `kubectl set image` ran.
 
 ## Standard release
 
-1. Open a pull request to `authsec-staging`. `Go CI` (`go-build-and-test`) and
-   `PR Checks` (`Merge Gate`) must pass on a branch that is up to date with
-   `authsec-staging`.
+1. Open a pull request to `authsec-staging`. Run the tests your change touches
+   (`make test-all` runs what the pipeline runs).
 2. For a schema-bearing change, run the rehearsal above before merging.
-3. Merge. The `authsec-backend` job runs the root `Jenkinsfile`: `go vet` and
-   unit tests, build and push `authsec:<full sha>`, `pg_dump`,
+3. Merge. The `authsec-backend` job runs the root `Jenkinsfile`: the repository
+   checks and every suite beside the image build, push `authsec:<full sha>`, `pg_dump`,
    `kubectl set image` on `deploy/prod-authsec`, wait for the rollout, check
    that `/authsec/uflow/version` reports the commit, then move `:production`.
 4. Verify, below. Release a dependent UI only after the backend passes.

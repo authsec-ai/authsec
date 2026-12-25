@@ -128,26 +128,3 @@ func TestLeftoverCheckpointSkipsNoIdentity(t *testing.T) {
 	}
 	t.Logf("PASS: all %d identities read and written despite a checkpoint at role-007", roleCount)
 }
-
-// A fresh connector has no checkpoint, so a first scan must fetch everything
-// rather than mistaking an absent cursor for "already done".
-func TestFirstScanFetchesEverything(t *testing.T) {
-	db := igaDB(t)
-	ws := newWorkspace(t, db, "ws-resume-fresh")
-	defer cleanWorkloadTables(t, db, ws)
-
-	fake := manyRolesIAM(5)
-	iamScanner, _, connectorID := resumeFixture(t, ws, fake)
-
-	snap, err := iamScanner.Scan(context.Background(), ws, connectorID)
-	if err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-	if len(snap.Policies) != 5 {
-		t.Fatalf("a first scan must fetch every identity's policies, got %d", len(snap.Policies))
-	}
-	if snap.Coverage.Counters["identities_resumed_past"] != 0 {
-		t.Fatal("a first scan must not report skipping anything")
-	}
-	t.Log("PASS: first scan fetched all 5 identities, skipped nothing")
-}

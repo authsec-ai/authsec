@@ -1,0 +1,90 @@
+# Only the pipeline changes what code runs in authsec-prod.
+#
+# A request that creates or changes a workload in authsec-prod is refused when
+# it adds or changes an image from docker-repo-public.authnull.com (our code),
+# unless it comes from the Jenkins deployer (deploy/jenkins-deployer-rbac.yaml,
+# the kubeconfig in Jenkins' k3s-config credential). Everything else stays
+# open: restarts, scaling, config changes that keep the images, and third-party
+# images such as MinIO. Objects a controller makes (they carry an owner) follow
+# their workload; a bare pod or Job with our image is refused.
+#
+# The one way to ship our code is a merge or push to the branch a Jenkins job
+# builds. Break-glass, by a cluster admin, recorded in the incident:
+#   kubectl delete validatingadmissionpolicybinding authsec-prod-pipeline-only
+#   ...fix...
+#   kubectl apply -f deploy/prod-pipeline-only.yaml
+#
+# Apply only after Jenkins' k3s-config holds the jenkins-deployer kubeconfig
+# (scripts/make-deployer-kubeconfig.sh): with any other identity the pipeline's
+# own deploys are refused.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: authsec-prod-pipeline-only
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: not-the-pipeline
+      expression: >-
+        request.userInfo.username != 'system:serviceaccount:authsec-prod:jenkins-deployer'
+    # An object with an owner (a Deployment's ReplicaSets and pods, a
+    # CronJob's Jobs) only carries out what its owner says, and the owner is
+    # what this policy guards; controllers make these under their own names.
+    - name: not-owned
+      expression: >-
+        !has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0
+  variables:
+    - name: spec
+      expression: >-
+        request.resource.resource == 'pods' ? object.spec :
+        request.resource.resource == 'cronjobs' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec
+    - name: oldSpec
+      expression: >-
+        oldObject == null ? null :
+        request.resource.resource == 'pods' ? oldObject.spec :
+        request.resource.resource == 'cronjobs' ? oldObject.spec.jobTemplate.spec.template.spec :
+        oldObject.spec.template.spec
+    - name: ours
+      expression: >-
+        (variables.spec.containers.map(c, c.image) +
+         (has(variables.spec.initContainers) ? variables.spec.initContainers.map(c, c.image) : []))
+        .filter(i, i.startsWith('docker-repo-public.authnull.com/'))
+    - name: oldOurs
+      expression: >-
+        variables.oldSpec == null ? [] :
+        (variables.oldSpec.containers.map(c, c.image) +
+         (has(variables.oldSpec.initContainers) ? variables.oldSpec.initContainers.map(c, c.image) : []))
+        .filter(i, i.startsWith('docker-repo-public.authnull.com/'))
+  validations:
+    - expression: "variables.ours == variables.oldOurs"
+      messageExpression: >-
+        'authsec-prod runs only what the pipeline deploys: ' + request.userInfo.username +
+        ' may not set ' + variables.ours.join(', ') +
+        '. Merge or push to the branch its Jenkins job builds (see deploy/prod-pipeline-only.yaml).'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: authsec-prod-pipeline-only
+spec:
+  policyName: authsec-prod-pipeline-only
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: authsec-prod

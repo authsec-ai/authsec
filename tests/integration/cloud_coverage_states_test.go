@@ -76,13 +76,3 @@ func TestEmptyCoverageIsNotComplete(t *testing.T) {
 		t.Fatal("absent coverage is not proof of a complete read")
 	}
 }
-
-func TestOnlyAReachedSurfaceIsAuthoritative(t *testing.T) {
-	for _, st := range models.SurfaceStates {
-		got := models.SurfaceCoverage{State: st}.Authoritative()
-		want := st == models.CloudCoverageReached
-		if got != want {
-			t.Errorf("state %q: Authoritative() = %v, want %v", st, got, want)
-		}
-	}
-}

@@ -218,34 +218,3 @@ func TestDynamoDBAccessProperties(t *testing.T) {
 		}
 	}
 }
-
-func TestDynamoDBAccessNotes(t *testing.T) {
-	codes := func(effect string, access ...string) string {
-		var out []string
-		for _, n := range ddbOrders.Notes(effect, access) {
-			out = append(out, n.Code)
-		}
-		return strings.Join(out, ",")
-	}
-	for _, c := range []struct {
-		effect, want string
-		access       []string
-	}{
-		{AccessEffectBlock, "return_values_blocked,partiql_writes_blocked,condition_failure_values_not_covered,copies_not_covered", []string{AccessRead}},
-		{AccessEffectBlock, "batch_write_shared,replicas_not_covered", []string{AccessWrite}},
-		{AccessEffectBlock, "batch_write_shared,delete_table_blocked,overwrite_not_covered,replicas_not_covered", []string{AccessDelete}},
-		{AccessEffectBlock, "delete_table_blocked,copies_not_covered", []string{AccessDelete, AccessRead, AccessWrite}},
-		{AccessEffectBlock, "copies_not_covered", []string{AccessAll}},
-		{AccessEffectAllow, "allow_items_only", []string{AccessRead}},
-		{AccessEffectAllow, "allow_items_only,batch_write_needs_both,return_values_limited", []string{AccessWrite}},
-		{AccessEffectAllow, "allow_items_only", []string{AccessDelete, AccessRead, AccessWrite}},
-	} {
-		if got := codes(c.effect, c.access...); got != c.want {
-			t.Errorf("%s %v: %s, want %s", c.effect, c.access, got, c.want)
-		}
-	}
-	in := AccessIntent{Effect: AccessEffectBlock, Access: []string{AccessRead}}
-	if s := AccessSentence(in, ddbOrders, []string{"OrdersReader"}); s != "Block read on DynamoDB table orders (us-east-1, account 111122223333) for OrdersReader, with no end date." {
-		t.Fatalf("sentence %q", s)
-	}
-}

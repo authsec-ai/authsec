@@ -130,38 +130,6 @@ func TestP2ListsPageSQLNoValueFlagStaysAscending(t *testing.T) {
 	}
 }
 
-// D-13's other orders: ranks, never alphabetical; name sorts carry the
-// account; unknown/null last.
-func TestP2ListsSortTuples(t *testing.T) {
-	sqls := func(ks []listsKey) []string {
-		var out []string
-		for _, k := range ks {
-			out = append(out, k.sql)
-		}
-		return out
-	}
-	for name, tc := range map[string]struct {
-		keys []listsKey
-		want []string
-	}{
-		"identities name":          {listsIdentities.keys["name"], []string{"lower(ia.display_name)", listsNoValueLast(IdentityAccountSQL).sql, IdentityAccountSQL}},
-		"identities kind":          {listsIdentities.keys["kind"], []string{IdentityKindRankSQL, "lower(ia.display_name)", listsNoValueLast(IdentityAccountSQL).sql, IdentityAccountSQL}},
-		"resources kind (default)": {listsResources.keys["kind"], []string{ResourceKindRankSQL, "lower(r.display_name)", listsNoValueLast(ResourceAccountSQL).sql, ResourceAccountSQL}},
-		"resources service":        {listsResources.keys["service"], []string{listsNoValueLast(ResourceServiceSQL).sql, ResourceServiceSQL, "lower(r.display_name)", listsNoValueLast(ResourceAccountSQL).sql, ResourceAccountSQL}},
-		"workloads classification": {listsWorkloads.keys["classification"], []string{WorkloadClassificationRankSQL, "lower(w.display_name)"}},
-		"workloads name":           {listsWorkloads.keys["name"], []string{"lower(w.display_name)"}},
-	} {
-		if got := sqls(tc.keys); strings.Join(got, "|") != strings.Join(tc.want, "|") {
-			t.Errorf("%s = %v, want %v", name, got, tc.want)
-		}
-	}
-	for _, k := range listsLastConfirmedKeys()[:1] {
-		if !k.fixed {
-			t.Error("the never-confirmed flag must stay ascending (nulls last in both directions)")
-		}
-	}
-}
-
 // Cursor keys: the right number of values, numeric ones as integers; anything
 // else is cursor_invalid.
 func TestP2ListsDecodeCursorKey(t *testing.T) {

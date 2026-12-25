@@ -206,11 +206,13 @@ func TestP2S2RegionPatchNamesTheOffenders(t *testing.T) {
 	if got := s2ConnectorRegions(t, l, a.conn); !reflect.DeepEqual(got, []string{"eu-central-1", "us-east-1"}) {
 		t.Fatalf("a PATCH racing a revocation wrote %v", got)
 	}
-	// And a connection already revoked cannot be reconfigured at all.
+	// And a connection already revoked cannot be reconfigured at all: the
+	// lifecycle guard refuses it before AWS is asked (revoked, not archived:
+	// removing).
 	fake.during = nil
 	code, body = api.patchRegions(a.conn, "us-east-1")
-	if code != http.StatusConflict || errCode(body) != "connector_revoked" {
-		t.Fatalf("PATCH on a revoked connector = %d %v, want 409 connector_revoked", code, body)
+	if code != http.StatusConflict || errCode(body) != "integration_removing" {
+		t.Fatalf("PATCH on a revoked connector = %d %v, want 409 integration_removing", code, body)
 	}
 }
 

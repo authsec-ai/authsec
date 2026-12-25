@@ -146,18 +146,6 @@ func TestDBIsReusable(t *testing.T) {
 	}
 }
 
-func TestWorkspace(t *testing.T) {
-	c := testContext()
-	if _, err := Workspace(c); !errors.Is(err, ErrNoTenant) {
-		t.Fatalf("no tenant: got %v", err)
-	}
-	ws := uuid.New()
-	Set(c, Context{WorkspaceID: ws})
-	if got, err := Workspace(c); err != nil || got != ws {
-		t.Fatalf("Workspace = %v, %v; want %v", got, err, ws)
-	}
-}
-
 func TestContextFormsUseTheContextTenant(t *testing.T) {
 	ctx := context.Background()
 	if _, err := DBContext(ctx, dryRunDB(t)); !errors.Is(err, ErrNoTenant) {

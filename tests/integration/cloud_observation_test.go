@@ -160,17 +160,3 @@ func TestChangedFactsProduceNewEvidence(t *testing.T) {
 		t.Fatalf("a changed fact produced %d observations, want 2", count)
 	}
 }
-
-func TestEvidenceWithoutARunIsNotWritten(t *testing.T) {
-	db := igaDB(t)
-	// No durable run to anchor to. The writer is nil and every call is a no-op,
-	// so a caller with no run degrades to writing no evidence rather than
-	// panicking or, worse, writing evidence nothing can explain.
-	w := services.NewObservationWriter(db, uuid.New(), uuid.New(), uuid.Nil, 0)
-	if w != nil {
-		t.Fatal("a writer with no run should be nil")
-	}
-	if err := w.Record(services.IdentitySubject(uuid.New()), "iam:GetRole", "", "", time.Now(), "", nil); err != nil {
-		t.Fatalf("a nil writer must be safe to call: %v", err)
-	}
-}

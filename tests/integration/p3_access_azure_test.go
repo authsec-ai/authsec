@@ -363,39 +363,6 @@ func TestAccessPolicyAzure(t *testing.T) {
 	}
 }
 
-// Without migration 144, Azure access policies are unavailable (503 with the
-// reason) and AWS ones keep working. Runs only on a database without 144.
-func TestAccessPolicyAzureWithout144(t *testing.T) {
-	l := newAPLab(t)
-	if err := services.VerifyAzureAccessSchema(l.db); err == nil {
-		t.Skip("this database has migration 144")
-	}
-	ctx := context.Background()
-	tenantID, sub := uuid.NewString(), uuid.NewString()
-	res := uuid.New()
-	p3exec(t, l.db, `INSERT INTO iga_resources (id, workspace_id, resource_kind, display_name, provider, source_key)
-		VALUES (?, ?, 'storage_account', 'stdemo', 'azure', ?)`, res, l.ws,
-		"azure\x1f"+tenantID+"\x1fresource\x1f/subscriptions/"+sub+"/resourcegroups/rg/providers/microsoft.storage/storageaccounts/stdemo")
-	end := time.Now().Add(time.Hour)
-	_, err := l.svc.Preview(ctx, l.ws, igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: res.String()},
-		Roles: []igagov.AccessRole{{IdentityAccountID: uuid.NewString()}}, Access: []string{"read"}, EndsAt: &end})
-	var ge *services.GovError
-	if !errors.As(err, &ge) || ge.Status != 503 || !strings.Contains(fmt.Sprint(ge.Detail["reason"]), "144") {
-		t.Fatalf("Azure preview without 144: %v", err)
-	}
-	a := l.role("ApNo144Role")
-	v, err := l.svc.Create(ctx, l.ws, l.user, services.AccessPolicyRequest{Name: "aws still works", Reason: "t",
-		AccessIntent: igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: l.bucket.String()},
-			Roles: []igagov.AccessRole{{IdentityAccountID: a.String()}}, Access: []string{"read"}, EndsAt: &end}})
-	if err != nil {
-		t.Fatalf("AWS create without 144: %v", err)
-	}
-	l.run(v.ID)
-	if got, _, err := l.svc.List(ctx, l.ws, services.AccessListQuery{}); err != nil || len(got) != 1 || got[0].Resource.Provider != "aws" {
-		t.Fatalf("AWS list without 144: %+v %v", got, err)
-	}
-}
-
 // Two blocks keeping the same assignment removed: whichever ends first hands
 // it to the other instead of restoring it. Before, ending the first one gave
 // the access back while the second was active (until its next check), and

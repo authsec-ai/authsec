@@ -153,11 +153,6 @@ func Test_CIBA_PollBeforeApproval(t *testing.T) {
 	}
 }
 
-// Test_CIBA_FlagOff_Note documents that flag-off tests live in flagsoff/.
-func Test_CIBA_FlagOff_Note(t *testing.T) {
-	t.Skip("flag-off test runs in flagsoff/ package")
-}
-
 // extractAuthReqID reads auth_req_id from a bc-authorize 200 response body.
 func extractAuthReqID(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()

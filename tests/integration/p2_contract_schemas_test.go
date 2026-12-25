@@ -1260,6 +1260,18 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	// SecOps C1 Connect (170, 250, 251): per-region stream delivery,
 	// GuardDuty findings, backfill progress, Quick Create availability.
 	contractOpt("aws_connect", contractAWSConnectCapabilities),
+	// AWS unified onboarding (AS-275..AS-282, migrations 450/452) and the
+	// integration health with its connection test (AS-290..AS-292, 455).
+	contractOpt("aws_unified_onboarding", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("template_version", contractNonEmpty),
+		contractReq("enforcement", contractAgentSchemaCapabilities),
+		contractReq("remediation", contractAgentSchemaCapabilities),
+	)),
+	contractOpt("aws_health", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("connection_test", contractAgentSchemaCapabilities),
+	)),
 	// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 	contractOpt("agent_inventory", contractObj(
 		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),

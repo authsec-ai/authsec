@@ -140,20 +140,6 @@ func TestN1WidenedD3NotGatedByLearning(t *testing.T) {
 	}
 }
 
-// N1-5: D1 runs for a principal that is not AI-labelled (an IAM user, an
-// unresolved principal).
-func TestN1D1EveryPrincipal(t *testing.T) {
-	read := cev("secretsmanager.amazonaws.com", "GetSecretValue", c4Now)
-	for _, x := range []EvalContext{{}, {Unresolved: true}, {AI: true}} {
-		if !chas(crun(settled(), x, read), D1) {
-			t.Errorf("D1 did not fire for %+v", x)
-		}
-	}
-	if AIOnly(D1) || !AIOnly(D6) || !AIOnly(D8) {
-		t.Error("AIOnly")
-	}
-}
-
 // N1-7: ARTEX's 48 s polling (one call per cycle) fires; its bursts of 1-14
 // calls about a second apart with 25-31 s pauses fire; SDK retry with
 // exponential backoff (jittered or not) does not.

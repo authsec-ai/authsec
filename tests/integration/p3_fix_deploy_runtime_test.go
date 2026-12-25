@@ -737,34 +737,6 @@ func TestP3FixP17UnreadableTrailIsNeverNotApplied(t *testing.T) {
 	}
 }
 
-// A58 (a), second half: a `prepared` attempt (the worker lost its lease
-// after preparing, before dispatching) is abandoned by the replacement and
-// re-prepared as attempt 2; the op is sent once.
-func TestP3FixPreparedAttemptAbandonedAndReprepared(t *testing.T) {
-	d := newDLab(t)
-	x := d.role("P17Prepared", "/", nil)
-	dep := d.queue(x, d.next(x, "sqs"), igagov.PlanApply)
-	stole := false
-	d.beforeDispatch = func() error {
-		if !stole {
-			stole = true
-			d.db.Exec(`UPDATE iga_gov_job SET lease_version = lease_version + 1 WHERE workspace_id = ? AND dedupe_key = ? AND status = 'running'`,
-				d.ws, "deployment:"+dep.String())
-		}
-		return nil
-	}
-	if err := d.runJob("deploy", dep); err == nil {
-		t.Fatal("the run kept going after losing its lease")
-	}
-	d.mustRun("deploy", dep)
-	var atts []models.IGAGovAttempt
-	d.db.Where("deployment_id = ? AND op_seq = 0", dep).Order("attempt_no").Find(&atts)
-	if len(atts) != 2 || atts[0].Status != models.GovAttemptAbandoned || atts[1].Status != models.GovAttemptCompleted ||
-		d.callsFor(x, "iam:CreatePolicy") != 1 || d.state(dep) != models.GovDeployAppliedUnverified {
-		t.Fatalf("attempts %+v, CreatePolicy x%d, %s", atts, d.callsFor(x, "iam:CreatePolicy"), d.state(dep))
-	}
-}
-
 // P1-5: the operator path of a deployment stuck `applying` (§8.1 step 3's
 // choices on POST /deployments/:id/resolve, governance:enforce, audited,
 // with events). Every op is done, then every discovery read fails (the

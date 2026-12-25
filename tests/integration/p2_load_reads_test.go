@@ -1,8 +1,8 @@
 package integration
 
 // T6.10 follow-ups: the read-path changes the §5.6 measurement made, each held
-// to the behaviour it must keep (the load test in tests/load holds them to
-// their speed).
+// to the behaviour it must keep (their speed was measured on 2026-09-24,
+// tests/load/RESULTS.md).
 //
 //   - Reader.Read plans every statement with its own bind values
 //     (plan_cache_mode = force_custom_plan) and never JIT-compiles one

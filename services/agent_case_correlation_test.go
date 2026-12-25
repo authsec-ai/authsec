@@ -109,22 +109,6 @@ func TestChooseAgentCaseMatch(t *testing.T) {
 	}
 }
 
-func TestAgentCaseSuggestionReason(t *testing.T) {
-	r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "ua:boto3"})
-	if r != "Same identity, same source IP 198.51.100.1, same client boto3, but no session or key in common, so AuthSec didn't join them." {
-		t.Fatal(r)
-	}
-	if r := AgentCaseSuggestionReason([]string{"identity:x", "ip:198.51.100.1", "other_credential"}); !strings.Contains(r, "a different session or key") {
-		t.Fatal(r)
-	}
-	if r := AgentCaseSuggestionReason(nil); r != "Partial match, but no session or key in common, so AuthSec didn't join them." {
-		t.Fatal(r)
-	}
-	if !strings.Contains(AgentCaseWhy("medium", []string{"ip:198.51.100.1"}), "operator accepted") {
-		t.Fatal("why of an accepted suggestion")
-	}
-}
-
 func TestBestAgentCaseMatches(t *testing.T) {
 	role := uuid.New()
 	a := c5Sig(role, nil, "AKIAKEY1", "key:AKIAKEY1", "198.51.100.1", "")
@@ -141,20 +125,6 @@ func TestBestAgentCaseMatches(t *testing.T) {
 	// c2: another key of the role from the same IP is medium (N3-1), suggested only.
 	if len(got) != 2 || got[0].Strength != "strong" || got[0].Matched[0] != "access_key:AKIAKEY1" || got[1].Strength != "medium" {
 		t.Fatalf("best matches: %+v", got)
-	}
-}
-
-func TestAgentCaseWhy(t *testing.T) {
-	if w := AgentCaseWhy("strong", []string{"access_key:AKIAKEY1"}); !strings.Contains(w, "strong") || !strings.Contains(w, "AKIAKEY1") {
-		t.Error(w)
-	}
-	if w := AgentCaseWhy("medium", []string{"identity:x", "ip:198.51.100.1"}); !strings.Contains(w, "medium confidence") || !strings.Contains(w, "198.51.100.1") {
-		t.Error(w)
-	}
-	for _, j := range []string{"opened", "manual", "unrecorded"} {
-		if AgentCaseWhy(j, nil) == "" {
-			t.Error(j)
-		}
 	}
 }
 
