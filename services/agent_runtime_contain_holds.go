@@ -236,7 +236,7 @@ func addHoldTx(tx *gorm.DB, ws, containmentID, caseID, actor uuid.UUID, now time
 		HeldBy: actor, HeldAt: now}
 	if err := tx.Create(&h).Error; err != nil {
 		if isUniqueViolation(err, "uq_agent_containment_hold_active") {
-			return govConflict(GovCodeHoldExists, "This case already holds the containment.", map[string]any{"case_id": caseID})
+			return govConflict(GovCodeHoldExists, "This incident already holds the containment.", map[string]any{"case_id": caseID})
 		}
 		return err
 	}
@@ -385,7 +385,7 @@ func (s *AgentContain) RequestRelease(ctx context.Context, ws, actor, id uuid.UU
 				found = found || h.CaseID == *caseID
 			}
 			if !found {
-				return govErr(http.StatusNotFound, GovCodeHoldNotFound, "This case does not hold the containment.", map[string]any{"case_id": *caseID})
+				return govErr(http.StatusNotFound, GovCodeHoldNotFound, "This incident does not hold the containment.", map[string]any{"case_id": *caseID})
 			}
 		}
 		now := s.now().UTC()
@@ -469,7 +469,7 @@ func (s *AgentContain) applyReleaseTx(tx *gorm.DB, ws, actor uuid.UUID, row *Age
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			return govErr(http.StatusNotFound, GovCodeHoldNotFound, "This case no longer holds the containment.", map[string]any{"case_id": *rr.CaseID})
+			return govErr(http.StatusNotFound, GovCodeHoldNotFound, "This incident no longer holds the containment.", map[string]any{"case_id": *rr.CaseID})
 		}
 		if err := appendGovEvent(tx, ws, GovEventContainmentHoldReleased, kind, aid, govEventRefs{}, map[string]any{
 			"containment_id": row.ID, "case_id": *rr.CaseID, "release_request_id": rr.ID, "requested_by": rr.RequestedBy,
@@ -483,7 +483,7 @@ func (s *AgentContain) applyReleaseTx(tx *gorm.DB, ws, actor uuid.UUID, row *Age
 	}
 	if len(holds) > 0 {
 		if rr.CaseID == nil {
-			return govConflict(GovCodeHeldByCases, "A case now holds this containment: release each case's hold instead.", nil)
+			return govConflict(GovCodeHeldByCases, "An incident now holds this containment: release each incident's hold instead.", nil)
 		}
 		return nil // other cases still hold it
 	}

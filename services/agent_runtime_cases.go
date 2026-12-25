@@ -462,7 +462,7 @@ func agentCaseUserActor(u uuid.UUID) agentCaseActor {
 /* ------------------------------------------------------------------------- */
 
 func errAgentCaseClosed(state string) error {
-	return govErr(http.StatusConflict, "case_closed", "The case is closed; reopen it first.", map[string]any{"state": state})
+	return govErr(http.StatusConflict, "case_closed", "The incident is closed; reopen it first.", map[string]any{"state": state})
 }
 
 // lockAgentCases takes the workspace's case lock for the transaction.
@@ -1269,7 +1269,9 @@ func readAgentCaseView(tx *gorm.DB, ws, id uuid.UUID, forExport bool) (*AgentCas
 		return nil, err
 	}
 	v.calls = calls
-	v.Attribution = agentCaseAttributionOf(v.Alerts).withCalls(ws, calls)
+	if v.Attribution, err = readAgentCaseAttribution(tx, ws, v.Alerts, calls); err != nil {
+		return nil, err
+	}
 	if !forExport {
 		// Each identity's lifecycle now (deleted since?), never stored on the case.
 		if err := agentCaseSubjectLifecycle(tx, ws, v.Attribution.Identities); err != nil {
@@ -1372,7 +1374,11 @@ func readAgentCaseStops(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 	if err != nil {
 		return nil, err
 	}
-	keys := agentCaseAttributionOf(alerts).withCalls(ws, calls).AccessKeys
+	att, err := readAgentCaseAttribution(tx, ws, alerts, calls)
+	if err != nil {
+		return nil, err
+	}
+	keys := att.AccessKeys
 	idSeen := map[string]bool{}
 	for _, c := range calls {
 		if c.IdentityID != nil && !idSeen[c.IdentityID.String()] {
@@ -1655,7 +1661,7 @@ func caseAlertsIn(tx *gorm.DB, ws, id uuid.UUID, ids []uuid.UUID) ([]agentCaseAl
 			return nil, govErr(http.StatusNotFound, "not_found", "Not found.", map[string]any{"alert_id": aid})
 		}
 		if r.CaseID == nil || *r.CaseID != id {
-			return nil, govErr(http.StatusConflict, "alert_not_in_case", "The alert is not in this case.", map[string]any{"alert_id": aid})
+			return nil, govErr(http.StatusConflict, "alert_not_in_case", "The alert is not in this incident.", map[string]any{"alert_id": aid})
 		}
 		out = append(out, r)
 	}
@@ -1684,7 +1690,7 @@ func (s *AgentCaseService) Split(ctx context.Context, ws, id, actor uuid.UUID, a
 			return err
 		}
 		if len(rows) >= src.AlertCount {
-			return GovBadParam("alert_ids", "A split must leave at least one alert in the case.")
+			return GovBadParam("alert_ids", "A split must leave at least one alert in the incident.")
 		}
 		if strings.TrimSpace(title) == "" {
 			title = rows[0].Title
@@ -1757,7 +1763,7 @@ func (s *AgentCaseService) Reopen(ctx context.Context, ws, id, actor uuid.UUID, 
 			return err
 		}
 		if c.State != AgentCaseClosed {
-			return govErr(http.StatusConflict, "case_open", "The case is already open.", map[string]any{"state": c.State})
+			return govErr(http.StatusConflict, "case_open", "The incident is already open.", map[string]any{"state": c.State})
 		}
 		if err := refuseCallsHeldElsewhere(tx, ws, id); err != nil {
 			return err
@@ -1794,7 +1800,7 @@ func (s *AgentCaseService) RaiseSeverity(ctx context.Context, ws, id, actor uuid
 		switch r, cur := agentCaseSeverityRank(severity), agentCaseSeverityRank(c.Severity); {
 		case r < cur:
 			return govErr(http.StatusConflict, "lowering_needs_second_person",
-				"Lowering a case's severity is a tier 3 change that needs a second person; it is not available yet.",
+				"Lowering an incident's severity is a tier 3 change that needs a second person; it is not available yet.",
 				map[string]any{"severity": c.Severity})
 		case r == cur && c.ClassifiedAt != nil:
 			out = c

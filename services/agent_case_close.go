@@ -435,7 +435,7 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 	in.Outcome = strings.TrimSpace(in.Outcome)
 	in.Reason = strings.TrimSpace(in.Reason)
 	if in.Outcome == "" {
-		return nil, GovBadParam("outcome", "Closing a case needs an outcome: true_positive, benign, false_positive or duplicate.")
+		return nil, GovBadParam("outcome", "Closing an incident needs an outcome: true_positive, benign, false_positive or duplicate.")
 	}
 	if !ValidAgentCaseOutcome(in.Outcome) {
 		return nil, GovBadParam("outcome", "outcome must be true_positive, benign, false_positive or duplicate.")
@@ -444,13 +444,13 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 		return nil, GovBadParam("reason", "reason must be at most 1000 characters.")
 	}
 	if in.Outcome == AgentCaseOutcomeDuplicate && in.DuplicateOf == nil {
-		return nil, GovBadParam("duplicate_of", "outcome duplicate needs duplicate_of: the case this one duplicates.")
+		return nil, GovBadParam("duplicate_of", "outcome duplicate needs duplicate_of: the incident this one duplicates.")
 	}
 	if in.Outcome != AgentCaseOutcomeDuplicate && in.DuplicateOf != nil {
 		return nil, GovBadParam("duplicate_of", "duplicate_of goes with outcome duplicate only.")
 	}
 	if in.DuplicateOf != nil && *in.DuplicateOf == id {
-		return nil, GovBadParam("duplicate_of", "A case cannot duplicate itself.")
+		return nil, GovBadParam("duplicate_of", "An incident cannot duplicate itself.")
 	}
 	if err := ValidAgentCaseRevision(in.Revision); err != nil {
 		return nil, err

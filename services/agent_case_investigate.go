@@ -249,6 +249,43 @@ func agentCaseAttributionOf(alerts []AgentCaseAlert) AgentCaseAttribution {
 	return out
 }
 
+// readAgentCaseAttribution is who the case names: what its alerts and pinned
+// calls name, and the keys its cited calls used. An alert records one key,
+// while a rule can cite an identity's calls across its sessions: following
+// only the alert's key reported no later activity while the others went on.
+// A cited call counts only when an alert's own identity made it, so the key
+// that issued a new credential is not followed as the new one's.
+func readAgentCaseAttribution(tx *gorm.DB, ws uuid.UUID, alerts []AgentCaseAlert, calls []agentCasePinnedCall) (AgentCaseAttribution, error) {
+	att := agentCaseAttributionOf(alerts).withCalls(ws, calls)
+	var events, principals, conns []string
+	for _, a := range alerts {
+		if a.PrincipalARN == "" || a.ConnectorID == uuid.Nil {
+			continue
+		}
+		for _, r := range agentAlertRefs(a.Evidence) {
+			if id := strings.TrimSpace(r.EventID); id != "" && r.AccessKeyID != "" && r.AccessKeyID != a.AccessKeyID {
+				events = append(events, id)
+				principals, conns = append(principals, a.PrincipalARN), append(conns, a.ConnectorID.String())
+			}
+		}
+	}
+	if len(events) == 0 {
+		return att, nil
+	}
+	var keys []string
+	if err := tx.Raw(`SELECT DISTINCT e.access_key_id
+	                    FROM agent_evidence_event e
+	                    JOIN unnest(?::text[], ?::text[], ?::uuid[]) AS cited(event_id, principal, connector_id)
+	                      ON cited.event_id = e.event_id AND cited.connector_id = e.connector_id
+	                     AND cited.principal IN (e.session_issuer, e.principal)
+	                   WHERE e.workspace_id = ? AND e.provider = 'aws' AND e.access_key_id <> ''`,
+		pq.StringArray(events), pq.StringArray(principals), pq.StringArray(conns), ws).Scan(&keys).Error; err != nil {
+		return att, err
+	}
+	att.AccessKeys = agentCaseSet(append(att.AccessKeys, keys...))
+	return att, nil
+}
+
 /* ------------------------------------------------------------------------- */
 /*                                   Fixes                                    */
 /* ------------------------------------------------------------------------- */
@@ -317,7 +354,7 @@ type AgentCaseTimelineScope struct {
 
 // agentCaseNoCredentialReason is the reason a case's alerts select no record
 // by credential.
-const agentCaseNoCredentialReason = "the case's alerts name no access key or complete session"
+const agentCaseNoCredentialReason = "The incident's alerts name no access key or complete session, so there is nothing to search by."
 
 // AgentCaseTimelineEntry is one §5.1 record of the timeline: the stored,
 // redacted record (body, raw_hash over it) with its typed columns, the call's
@@ -373,7 +410,10 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 	if err != nil {
 		return nil, nil, err
 	}
-	att := agentCaseAttributionOf(members).withCalls(ws, calls)
+	att, err := readAgentCaseAttribution(tx, ws, members, calls)
+	if err != nil {
+		return nil, nil, err
+	}
 	sc := &AgentCaseTimelineScope{AccessKeys: att.AccessKeys, Sessions: att.Sessions, calls: calls}
 	if len(sc.AccessKeys) > agentCaseTimelineMaxKeys {
 		sc.AccessKeys = sc.AccessKeys[:agentCaseTimelineMaxKeys]
@@ -435,7 +475,7 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 	switch {
 	case len(calls) > 0:
 	case len(alerts) == 0:
-		r := "the case holds no alert"
+		r := "The incident has no alert."
 		sc.credReason = &r
 	case len(sc.AccessKeys) == 0 && len(sc.Sessions) == 0:
 		r := agentCaseNoCredentialReason
