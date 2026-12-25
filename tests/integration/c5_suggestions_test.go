@@ -163,7 +163,7 @@ func TestC5MediumIsASuggestedLinkAcceptRejectIsolation(t *testing.T) {
 	for i := range digl(body, "data", "alerts") {
 		if digs(body, "data", "alerts", i, "id") == wdA.ID.String() {
 			found = true
-			if w := digs(body, "data", "alerts", i, "why"); !strings.Contains(w, "operator accepted") || !strings.Contains(w, "198.51.100.77") {
+			if w := digs(body, "data", "alerts", i, "why"); !strings.Contains(w, "a person accepted") || !strings.Contains(w, "198.51.100.77") {
 				t.Fatalf("why: %q", w)
 			}
 		}

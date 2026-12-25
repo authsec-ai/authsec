@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/agentcontain"
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -47,6 +49,7 @@ type AgentCaseHarmlessReason struct {
 // Likely-harmless reasons.
 const (
 	CaseHarmlessAuthSecOwn         = "authsec_own"
+	CaseHarmlessAuthSecStack       = "authsec_stack"
 	CaseHarmlessPersonInConsole    = "person_in_console"
 	CaseHarmlessIdentityDeleted    = "identity_deleted"
 	CaseHarmlessBeforeMonitoring   = "before_monitoring"
@@ -306,14 +309,20 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 	// Each of these speaks of every call in the case; nothing says so of the
 	// calls a person opened it on.
 	all := len(v.calls) == 0
-	own, console, historical, declared := all, all, all, all
-	var ownNames []string
+	own, opening, stack, console, historical, declared := all, all, all, all, all, all
+	var ownNames, stackNames []string
 	kinds := map[string]bool{}
 	for _, a := range v.Alerts {
 		if env.isOwn(agentruntime.Event{PrincipalARN: a.PrincipalARN}) {
 			ownNames = append(ownNames, agentTitleQuote(agentTitleShortName(a.PrincipalARN)))
 		} else {
 			own = false
+		}
+		opening = opening && agentCaseOwnAssumesOnly(a, f.records, env)
+		if role := agentCaseOwnStackRole(a, f.records, env); role != "" {
+			stackNames = append(stackNames, agentTitleQuote(role))
+		} else {
+			stack = false
 		}
 		console = console && agentCaseConsoleOnly(a, f.records)
 		historical = historical && a.Historical
@@ -327,8 +336,16 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessAuthSecOwn, Text: joinUnique(ownNames) +
 			" is AuthSec's own role (discovery, enforcement or remediation): it acts on this workspace's instructions, and AuthSec records what it does in its own audit log."})
 	}
+	if opening {
+		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessAuthSecOwn, Text: "Every call is AuthSec's own AWS principal, matched by its AWS id, " +
+			"opening a role this integration records as AuthSec's."})
+	}
+	if stack {
+		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessAuthSecStack, Text: "CloudFormation made every call with " + joinUnique(stackNames) +
+			", a role AuthSec's own stack created in this account. A call AWS refused is a permission that role lacks: check the stack's last operation in CloudFormation before containing it."})
+	}
 	if console {
-		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessPersonInConsole, Text: "Every call in this case was a read the AWS console makes by itself " +
+		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessPersonInConsole, Text: "Every call in this incident was a read the AWS console makes by itself " +
 			"(cost, billing, Health, notifications) while a person signed in to the console browsed, and AWS refused it: that person may not see those widgets."})
 	}
 	if t := agentCaseDeletedText(v.Attribution.Identities); t != "" {
@@ -336,7 +353,7 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 	}
 	if historical {
 		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessBeforeMonitoring,
-			Text: "Everything in this case happened before AuthSec started watching the account: it was read from CloudTrail history."})
+			Text: "Everything in this incident happened before AuthSec started watching the account: it was read from CloudTrail history."})
 	}
 	if declared {
 		var words []string
@@ -349,6 +366,45 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 			strings.Join(words, " and ") + " automation (Settings → Automation), so what it changes is expected."})
 	}
 	return out
+}
+
+// agentCaseOwnAssumesOnly reports whether every call the alert cites is
+// AuthSec's own principal opening one of the connector's recorded AuthSec
+// roles. A cited call whose record is gone proves nothing.
+func agentCaseOwnAssumesOnly(a AgentCaseAlert, records map[string]agentruntime.Event, env *agentDetectEnv) bool {
+	refs := agentAlertRefs(a.Evidence)
+	for _, r := range refs {
+		e, ok := records[r.EventID]
+		if !ok || !(env.discoveryAssume(e) || env.connectorRoleAssume(e)) {
+			return false
+		}
+	}
+	return len(refs) > 0
+}
+
+// agentCaseOwnStackRole is the role AuthSec's own stack created and
+// CloudFormation made every call the alert cites with, "" when any call was
+// made another way. The role is matched by the exact ARN recorded from the
+// stack itself (aws_managed_resource), never by its name or a tag.
+func agentCaseOwnStackRole(a AgentCaseAlert, records map[string]agentruntime.Event, env *agentDetectEnv) string {
+	if env == nil {
+		return ""
+	}
+	role := ""
+	for _, r := range agentAlertRefs(a.Evidence) {
+		e, ok := records[r.EventID]
+		if !ok || !byCloudFormation(e) || e.AccountID != env.connectorAccount {
+			return ""
+		}
+		arn := e.Attribution().ARN
+		if !slices.ContainsFunc(env.managed, func(m awsManagedResource) bool {
+			return awsdiscovery.IsManagedRoleKind(m.Kind) && arn != "" && m.PhysicalARN == arn
+		}) {
+			return ""
+		}
+		role = agentTitleShortName(arn)
+	}
+	return role
 }
 
 // agentCaseConsoleOnly reports whether every call alert a cites is a refused
@@ -385,7 +441,7 @@ func agentCaseDeletedText(ids []AgentCaseIdentity) string {
 		}
 		said = append(said, s)
 	}
-	return "The identity in this case no longer exists: " + strings.Join(said, "; ") + " (AuthSec's scan saw it gone)."
+	return "The identity in this incident no longer exists: " + strings.Join(said, "; ") + " (AuthSec's scan saw it gone)."
 }
 
 func joinUnique(items []string) string {
@@ -412,7 +468,7 @@ func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Agent
 	where := "AWS " + firstNonEmpty(acct, "account")
 	reopen := func(step AgentCaseNextStep, what string) AgentCaseNextStep {
 		if !open {
-			step.Available, step.HowToEnable = false, "The case is closed; reopen it to "+what+"."
+			step.Available, step.HowToEnable = false, "The incident is closed; reopen it to "+what+"."
 		}
 		return step
 	}
@@ -420,7 +476,7 @@ func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Agent
 	closeStep := AgentCaseNextStep{Action: CaseStepCloseBenign, Label: "Confirm expected activity", Available: open,
 		Detail: "Once the owner confirms the activity, select Close and choose ‘Real, but expected’."}
 	if harmless {
-		closeStep.Detail = "Verify the evidence above before closing this case as benign."
+		closeStep.Detail = "Verify the evidence above before closing this incident as expected."
 	}
 	steps = append(steps, reopen(closeStep, "record another outcome"))
 
@@ -431,14 +487,14 @@ func agentCaseNextSteps(ctx context.Context, db *gorm.DB, ws uuid.UUID, v *Agent
 	steps = append(steps, reopen(agentCaseFixStep(ctx, db, ws, acct, where, conn), "plan a fix from it"))
 	steps = append(steps, reopen(agentCaseLeakedKeyStep(scopes, v), "start the leaked-key response from it"))
 	steps = append(steps, reopen(AgentCaseNextStep{Action: CaseStepAskSomeone, Label: "Ask a teammate", Available: true,
-		Detail: "Ask who approved the activity. The reply stays with this case."}, "ask a question"))
+		Detail: "Ask who approved the activity. The reply stays with this incident."}, "ask a question"))
 	return steps
 }
 
 // agentCaseStopStep is "stop the identity or its key", from the case's stop
 // scopes (GET /cases/:id/stop-scopes).
 func agentCaseStopStep(scopes *StopScopes, err error, where string, conn *uuid.UUID) AgentCaseNextStep {
-	step := AgentCaseNextStep{Action: CaseStepStopAccess, Label: "Stop the identity or its key", ConnectorID: conn}
+	step := AgentCaseNextStep{Action: CaseStepStopAccess, Label: "Contain the identity or its key", ConnectorID: conn}
 	if err != nil {
 		step.HowToEnable = govMessage(err)
 		return step
@@ -487,7 +543,7 @@ func agentCaseScopeWords(o StopScopeOption) string {
 	case StopScopeSessionsBefore:
 		return "refuse every session of " + name + " issued before the stop"
 	case StopScopeIdentity:
-		return "deny everything " + name + " does"
+		return "deny everything " + name + " does (needs the emergency permission)"
 	}
 	return o.Scope + " on " + name
 }
@@ -618,7 +674,7 @@ func agentCaseLeakedKeyStep(scopes *StopScopes, v *AgentCaseView) AgentCaseNextS
 	if len(keys) == 0 {
 		step.HowToEnable = "This action requires a long-term access key linked to a known IAM user."
 		if len(v.Attribution.AccessKeys) > 0 && scopes == nil {
-			step.HowToEnable = "AuthSec could not read which keys the case cites; open the case's stop options."
+			step.HowToEnable = "AuthSec could not read which keys the incident cites. Open its containment options to try again."
 		}
 		return step
 	}

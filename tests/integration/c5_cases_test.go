@@ -187,6 +187,25 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		t.Fatalf("a success after refusals must open its own case: %+v", sweep)
 	}
 	case2 := *sweep.CaseID
+	listed, _, err := services.NewAgentCaseService(db).List(context.Background(), a.g.ws, services.AgentCaseFilter{}, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range listed {
+		var reads int64
+		db.Raw(`SELECT count(*) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+			WHERE ca.workspace_id = ? AND ca.case_id = ? AND a.evidence @> '[{"name":"GetSecretValue"}]'`, a.g.ws, c.ID).Scan(&reads)
+		want := ""
+		if reads > 0 {
+			want = "prod/db prod/stripe prod/github"
+		}
+		if got := strings.Join(c.SecretsRead, " "); got != want || (c.ID == case2 && reads == 0) {
+			t.Fatalf("case #%d has %d alerts on secret reads and lists the secrets %q, want %q", c.Number, reads, got, want)
+		}
+	}
+	if v, err := services.NewAgentCaseService(db).Get(context.Background(), a.g.ws, case2); err != nil || len(v.SecretsRead) != 3 {
+		t.Fatalf("the case names its secrets as its list row does: %v %v", v, err)
+	}
 	var linkReason string
 	db.Raw(`SELECT reason FROM agent_case_link WHERE workspace_id = ? AND case_id = ? AND other_case_id = ? AND relation = 'related'`,
 		a.g.ws, case2, *case1).Scan(&linkReason)

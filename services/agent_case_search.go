@@ -2,6 +2,7 @@ package services
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -9,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/igaread"
 )
 
@@ -154,6 +156,44 @@ func setAgentCaseCitedCalls(tx *gorm.DB, ws uuid.UUID, rows []AgentCase) error {
 		if calls := byCase[rows[i].ID]; len(calls) <= AgentCaseCitedMax {
 			rows[i].CitedCalls = calls
 		}
+	}
+	return nil
+}
+
+// AgentCaseSecretsMax is how many secret names a listed case carries at most.
+const AgentCaseSecretsMax = 20
+
+// setAgentCaseSecretsRead names on each listed case the secrets its cited
+// calls read. Every cited call counts, not only those setAgentCaseCitedCalls
+// lists: a workload's grouped runs cite more than that.
+func setAgentCaseSecretsRead(tx *gorm.DB, ws uuid.UUID, rows []AgentCase) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var read []struct {
+		CaseID uuid.UUID `gorm:"column:case_id"`
+		Secret string    `gorm:"column:secret"`
+	}
+	if err := tx.Raw(`SELECT cited.case_id, e.body->'facts'->>'`+agentruntime.FactSecretID+`' AS secret
+	                    FROM (`+agentCaseCitedSQL+`) cited`+agentCaseEventJoinSQL+`
+	                   WHERE cited.case_id IN ? AND e.outcome = 'success' AND e.event_source = 'secretsmanager.amazonaws.com'
+	                     AND e.event_name IN ('GetSecretValue', 'BatchGetSecretValue')
+	                     AND COALESCE(e.body->'facts'->>'`+agentruntime.FactSecretID+`', '') <> ''
+	                   GROUP BY 1, 2 ORDER BY 1, min(e.event_time), 2`,
+		ws, ws, ws, agentCaseIDs(rows)).Scan(&read).Error; err != nil {
+		return err
+	}
+	byCase := map[uuid.UUID][]string{}
+	for _, r := range read {
+		for _, id := range strings.Split(r.Secret, ",") {
+			name := agentTitleSecretName(strings.TrimSpace(id))
+			if have := byCase[r.CaseID]; name != "" && len(have) < AgentCaseSecretsMax && !slices.Contains(have, name) {
+				byCase[r.CaseID] = append(have, name)
+			}
+		}
+	}
+	for i := range rows {
+		rows[i].SecretsRead = byCase[rows[i].ID]
 	}
 	return nil
 }

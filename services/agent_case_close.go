@@ -177,7 +177,7 @@ func checkAgentCaseRevision(c *AgentCase, expect *int64) error {
 	if expect == nil || *expect == c.Revision {
 		return nil
 	}
-	return govErr(http.StatusConflict, GovCodeCaseChanged, "The case changed since you read it; read it again.",
+	return govErr(http.StatusConflict, GovCodeCaseChanged, "The incident changed since you read it; read it again.",
 		map[string]any{"revision": c.Revision, "expected": *expect})
 }
 
@@ -346,7 +346,7 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 	}
 	if len(pending) > 0 && !spec.ignorePending {
 		return ch, govErr(http.StatusConflict, GovCodeCaseHasPending,
-			"The case has approvals or fixes still pending; finish or withdraw them, then close it.",
+			"The incident has approvals or fixes still pending; finish or withdraw them, then close it.",
 			map[string]any{"pending": pending, "revision": c.Revision})
 	}
 	// Alerts: every member still open, acknowledged or reopened.
@@ -356,7 +356,7 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 	                   WHERE ca.workspace_id = ? AND ca.case_id = ? ORDER BY a.id`, ws, c.ID).Scan(&members).Error; err != nil {
 		return ch, err
 	}
-	why := fmt.Sprintf("Case #%d closed as %s", c.Number, spec.outcome)
+	why := fmt.Sprintf("Incident #%d closed as %s", c.Number, spec.outcome)
 	if spec.reason != "" {
 		why += ": " + spec.reason
 	}
@@ -520,7 +520,7 @@ func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseAct
 	if err != nil || len(calls) > 0 {
 		return err // a person opened it on a call it still holds
 	}
-	const why = "Its only alert joined another case through an accepted suggested link."
+	const why = "Its only alert joined another incident through an accepted suggested link."
 	_, err = closeAgentCaseTx(tx, ws, c, agentCaseCloseSpec{outcome: AgentCaseOutcomeDuplicate, reason: why, duplicateOf: &into, emptied: true}, act, now)
 	var ge *GovError
 	if errors.As(err, &ge) && ge.Code == GovCodeCaseHasPending {

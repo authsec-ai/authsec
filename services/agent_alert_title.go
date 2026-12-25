@@ -438,8 +438,11 @@ func agentTitleShortName(s string) string {
 	if len(parts) < 6 {
 		return s
 	}
-	res := parts[5]
-	if i := strings.LastIndexAny(res, "/:"); i >= 0 && i < len(res)-1 {
+	res, cut := parts[5], "/:"
+	if parts[2] == "bedrock" && strings.Contains(res, "/") {
+		cut = "/" // a model id ends in its version: us.amazon.nova-lite-v1:0
+	}
+	if i := strings.LastIndexAny(res, cut); i >= 0 && i < len(res)-1 {
 		res = res[i+1:]
 	}
 	return res

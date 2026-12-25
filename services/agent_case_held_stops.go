@@ -27,7 +27,7 @@ const (
 )
 
 // AgentCaseHeldStopNote is the sentence each held stop carries.
-const AgentCaseHeldStopNote = "Closing the case does not release this stop: it stays in force in AWS until it is released on purpose. " +
+const AgentCaseHeldStopNote = "Closing the incident does not release this stop: it stays in force in AWS until it is released on purpose. " +
 	"The release is a request a second person approves."
 
 // AgentCaseReleaseStep names the step that releases a held stop.
