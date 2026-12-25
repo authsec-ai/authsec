@@ -199,7 +199,8 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 // ListTracking handles GET /agent-runtime/tracking/events (tracking/1): the
 // evidence list with target, sensitivity at the event's time, the alerts
 // citing each event and a shadow candidate decision. queue=true lists only
-// queued candidates. Read only.
+// queued candidates; exclude_self=true leaves out AuthSec's routine calls,
+// except those an alert cites, and meta says it did. Read only.
 func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -224,6 +225,9 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	if tf.HasExistingFinding, ok = boolQuery(c, "has_existing_finding"); !ok {
 		return
 	}
+	if tf.ExcludeSelf, ok = boolQuery(c, "exclude_self"); !ok {
+		return
+	}
 	tf.View = c.Query("view")
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
 	if err != nil {
@@ -231,7 +235,8 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
-		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows()}})
+		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows(),
+		"exclude_self": tf.ExcludeSelf}})
 }
 
 // ExportTracking handles GET /agent-runtime/tracking/export?from=&to= (UTC,
