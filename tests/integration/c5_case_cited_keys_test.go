@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -55,5 +56,34 @@ func TestC5CaseFollowsEveryCitedKey(t *testing.T) {
 	}
 	if im.Activity.Succeeded != 2 {
 		t.Fatalf("later activity counts both sessions' calls: %+v", im.Activity)
+	}
+
+	// The keys' other calls fill the timeline's first page; the case's own
+	// calls still come whole and alone, page by page, oldest first.
+	own, _, next, err := svc.Evidence(ctx, w.g.ws, rows[0].ID, "", 5)
+	if err != nil || next == "" {
+		t.Fatalf("first page of evidence: %q %v", next, err)
+	}
+	rest, _, next, err := svc.Evidence(ctx, w.g.ws, rows[0].ID, next, 100)
+	if err != nil || next != "" {
+		t.Fatalf("rest of the evidence: %q %v", next, err)
+	}
+	var refs []services.AgentAlertEventRef
+	if err := json.Unmarshal(v.Alerts[0].Evidence, &refs); err != nil || len(refs) <= 5 {
+		t.Fatalf("the alert cites more than one page: %d %v", len(refs), err)
+	}
+	cited := map[string]bool{}
+	for _, r := range refs {
+		cited[r.EventID] = true
+	}
+	own = append(own, rest...)
+	for i, e := range own {
+		if !cited[e.EventID] || (i > 0 && e.EventTime.Before(own[i-1].EventTime)) {
+			t.Fatalf("only cited calls, once each, in order: %+v", e.AgentEvidenceEvent)
+		}
+		delete(cited, e.EventID)
+	}
+	if len(cited) != 0 {
+		t.Fatalf("every cited call: %v missing", cited)
 	}
 }

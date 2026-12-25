@@ -23,7 +23,7 @@ import (
 //	GET  /cases                     governance:read or discovery:read
 //	     ?state=&severity=&assignee=<uuid>|none&agent=<identity or workload id>&cursor=&limit=
 //	GET  /cases/:id                 governance:read or discovery:read
-//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5; tracking block, AS-317)
+//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit=&scope=evidence (C5; tracking block, AS-317; the case's own calls only, AS-419)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
@@ -265,6 +265,7 @@ func (ctl *AgentRuntimeCasesController) GetCase(c *gin.Context) {
 
 // CaseTimeline handles GET /cases/:id/timeline (C5): the case's §5.1
 // records, oldest first, with each call's result and the rules citing it.
+// ?scope=evidence leaves out what the case's keys did besides its own calls.
 func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -283,7 +284,16 @@ func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 		}
 		limit = n
 	}
-	rows, scope, next, err := ctl.svc().Timeline(c.Request.Context(), ws, id, c.Query("cursor"), limit)
+	read := ctl.svc().Timeline
+	switch c.Query("scope") {
+	case "":
+	case "evidence":
+		read = ctl.svc().Evidence
+	default:
+		govErrorOut(c, services.GovBadParam("scope", "scope must be evidence, or left out for every call by the incident's keys and sessions."))
+		return
+	}
+	rows, scope, next, err := read(c.Request.Context(), ws, id, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
