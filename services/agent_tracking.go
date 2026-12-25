@@ -187,13 +187,20 @@ type TrackingItem struct {
 		// (userIdentity.invokedBy, "lambda.amazonaws.com"). A service that
 		// calls as itself has no Ref: this is who it was.
 		InvokedBy string `json:"invoked_by,omitempty"`
+		// AccountID is the caller's account (userIdentity.accountId), which
+		// can differ from the item's. A caller in another account has no Ref:
+		// this is what AWS says of it ("anonymous" when it wasn't signed in).
+		AccountID string `json:"account_id,omitempty"`
 	} `json:"principal"`
 	Target TrackingTarget `json:"target"`
 	// Facts are the names the request carried, redacted as the evidence
 	// record keeps them ("log_group", "bucket", "role_arn"). They are what
 	// the caller wrote, not a resolved resource: Target, sensitivity and the
 	// candidate never read them.
-	Facts         map[string]string       `json:"facts,omitempty"`
+	Facts map[string]string `json:"facts,omitempty"`
+	// Resources are the ARNs AWS listed on the call, redacted the same way:
+	// a kms:Decrypt names its key only here. Read by nothing else, as Facts.
+	Resources     []string                `json:"resources,omitempty"`
 	Sensitivity   TrackingSensitivity     `json:"sensitivity"`
 	Scope         TrackingScope           `json:"scope"`
 	RunRef        *string                 `json:"run_ref"`
@@ -497,7 +504,8 @@ func trackingItemOfRecord(r trackingRow, rec agentruntime.EvidenceRecord, classe
 	}
 	it.Principal.Kind, it.Principal.Ref = r.PrincipalKind, r.Principal
 	it.Principal.SessionIssuer, it.Principal.SessionName = r.SessionIssuer, r.SessionName
-	it.Principal.InvokedBy, it.Facts = rec.InvokedBy, rec.Facts
+	it.Principal.InvokedBy, it.Principal.AccountID = rec.InvokedBy, rec.PrincipalAccountID
+	it.Facts, it.Resources = rec.Facts, rec.Resources
 
 	// Target.
 	switch {

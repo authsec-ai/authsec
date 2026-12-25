@@ -362,10 +362,16 @@ func TestC5ActivityNamesTheRequestAndTheService(t *testing.T) {
 	stream := quiet.rec(60, "logs.amazonaws.com", "CreateLogStream", map[string]any{
 		"requestParameters": map[string]any{"logGroupName": "/aws/lambda/orders", "logStreamName": "2026/12/25/[$LATEST]1"}})
 	plain := quiet.rec(70, "ec2.amazonaws.com", "DescribeRegions", nil)
+	const key = "arn:aws:kms:us-east-1:111122223333:key/5f0c8a52-0000-4000-8000-000000000001"
+	decrypt := quiet.rec(75, "kms.amazonaws.com", "Decrypt", map[string]any{
+		"resources": []any{map[string]any{"ARN": key, "accountId": "111122223333", "type": "AWS::KMS::Key"}}})
 	quiet.ident = map[string]any{"type": "AWSService", "invokedBy": "lambda.amazonaws.com"}
 	assume := quiet.rec(80, "sts.amazonaws.com", "AssumeRole", map[string]any{
 		"requestParameters": map[string]any{"roleArn": c5Role, "roleSessionName": "orders"}})
-	c5Post(t, a, stream, plain, assume)
+	quiet.ident = map[string]any{"type": "AWSAccount", "accountId": "999988887777", "principalId": "AROAEXTERNAL:scan"}
+	outside := quiet.rec(90, "sts.amazonaws.com", "AssumeRole", map[string]any{
+		"requestParameters": map[string]any{"roleArn": c5Role, "roleSessionName": "scan"}})
+	c5Post(t, a, stream, plain, decrypt, assume, outside)
 
 	code, body := arCall(t, api, http.MethodGet, "/tracking/events", tok, nil)
 	if code != http.StatusOK {
@@ -382,12 +388,18 @@ func TestC5ActivityNamesTheRequestAndTheService(t *testing.T) {
 	if digs(item(stream), "principal", "invoked_by") != "" {
 		t.Errorf("no service made this call: %v", item(stream))
 	}
-	if item(plain) == nil || dig(item(plain), "facts") != nil {
+	if got := digl(item(decrypt), "resources"); len(got) != 1 || got[0] != key || dig(item(decrypt), "target", "ref") != nil {
+		t.Errorf("the key AWS listed on the call is named, not resolved: %v", item(decrypt))
+	}
+	if item(plain) == nil || dig(item(plain), "facts") != nil || dig(item(plain), "resources") != nil {
 		t.Errorf("a call that named nothing: %v", item(plain))
 	}
 	if got := item(assume); digs(got, "principal", "ref") != "" || digs(got, "principal", "invoked_by") != "lambda.amazonaws.com" ||
 		digs(got, "facts", "role_arn") != c5Role {
 		t.Errorf("the service and the role it opened: %v", got)
+	}
+	if got := item(outside); digs(got, "principal", "ref") != "" || digs(got, "principal", "account_id") != "999988887777" {
+		t.Errorf("a caller in another account is named by its account: %v", got)
 	}
 
 	// One call's own page says the same.
