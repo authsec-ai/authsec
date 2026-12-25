@@ -183,8 +183,17 @@ type TrackingItem struct {
 		Ref           string `json:"ref"`
 		SessionIssuer string `json:"session_issuer,omitempty"`
 		SessionName   string `json:"session_name,omitempty"`
+		// InvokedBy is the AWS service that made the call
+		// (userIdentity.invokedBy, "lambda.amazonaws.com"). A service that
+		// calls as itself has no Ref: this is who it was.
+		InvokedBy string `json:"invoked_by,omitempty"`
 	} `json:"principal"`
-	Target        TrackingTarget          `json:"target"`
+	Target TrackingTarget `json:"target"`
+	// Facts are the names the request carried, redacted as the evidence
+	// record keeps them ("log_group", "bucket", "role_arn"). They are what
+	// the caller wrote, not a resolved resource: Target, sensitivity and the
+	// candidate never read them.
+	Facts         map[string]string       `json:"facts,omitempty"`
 	Sensitivity   TrackingSensitivity     `json:"sensitivity"`
 	Scope         TrackingScope           `json:"scope"`
 	RunRef        *string                 `json:"run_ref"`
@@ -488,6 +497,7 @@ func trackingItemOfRecord(r trackingRow, rec agentruntime.EvidenceRecord, classe
 	}
 	it.Principal.Kind, it.Principal.Ref = r.PrincipalKind, r.Principal
 	it.Principal.SessionIssuer, it.Principal.SessionName = r.SessionIssuer, r.SessionName
+	it.Principal.InvokedBy, it.Facts = rec.InvokedBy, rec.Facts
 
 	// Target.
 	switch {

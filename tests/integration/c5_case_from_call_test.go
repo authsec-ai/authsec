@@ -353,6 +353,51 @@ func TestC5CaseFromCallCallerIsASubject(t *testing.T) {
 	}
 }
 
+// Activity names what a call's request named and the AWS service that made it
+// (AS-420), from CloudTrail records posted to the stream; a call that named
+// nothing carries nothing, and a name is never taken for a resolved target.
+func TestC5ActivityNamesTheRequestAndTheService(t *testing.T) {
+	db, a, api, tok, quiet := c5FromCallWorld(t, "c5-activity-names")
+	quiet.ident = c5Session("ops-run", c5CIKey, quiet.base.Add(-30*time.Minute))
+	stream := quiet.rec(60, "logs.amazonaws.com", "CreateLogStream", map[string]any{
+		"requestParameters": map[string]any{"logGroupName": "/aws/lambda/orders", "logStreamName": "2026/12/25/[$LATEST]1"}})
+	plain := quiet.rec(70, "ec2.amazonaws.com", "DescribeRegions", nil)
+	quiet.ident = map[string]any{"type": "AWSService", "invokedBy": "lambda.amazonaws.com"}
+	assume := quiet.rec(80, "sts.amazonaws.com", "AssumeRole", map[string]any{
+		"requestParameters": map[string]any{"roleArn": c5Role, "roleSessionName": "orders"}})
+	c5Post(t, a, stream, plain, assume)
+
+	code, body := arCall(t, api, http.MethodGet, "/tracking/events", tok, nil)
+	if code != http.StatusOK {
+		t.Fatalf("activity: %d %v", code, body)
+	}
+	seen := map[string]any{}
+	for _, it := range digl(body, "data") {
+		seen[digs(it, "event_id")] = it
+	}
+	item := func(rec map[string]any) any { return seen[rec["eventID"].(string)] }
+	if got := digs(item(stream), "facts", "log_group"); got != "/aws/lambda/orders" || dig(item(stream), "target", "ref") != nil {
+		t.Errorf("the log group is named, not resolved: %v", item(stream))
+	}
+	if digs(item(stream), "principal", "invoked_by") != "" {
+		t.Errorf("no service made this call: %v", item(stream))
+	}
+	if item(plain) == nil || dig(item(plain), "facts") != nil {
+		t.Errorf("a call that named nothing: %v", item(plain))
+	}
+	if got := item(assume); digs(got, "principal", "ref") != "" || digs(got, "principal", "invoked_by") != "lambda.amazonaws.com" ||
+		digs(got, "facts", "role_arn") != c5Role {
+		t.Errorf("the service and the role it opened: %v", got)
+	}
+
+	// One call's own page says the same.
+	ref := c5EventRef(t, db, a.g.ws, assume["eventID"].(string))
+	if code, body = arCall(t, api, http.MethodGet, "/tracking/events/"+ref.String()+"/explain", tok, nil); code != http.StatusOK ||
+		digs(body, "data", "event", "principal", "invoked_by") != "lambda.amazonaws.com" || digs(body, "data", "event", "facts", "role_arn") != c5Role {
+		t.Errorf("explain: %d %v", code, dig(body, "data", "event"))
+	}
+}
+
 // A caller the inventory doesn't hold is named by the call, never by an alert
 // id that doesn't exist.
 func TestC5CaseFromCallUnknownCallerNamesTheCall(t *testing.T) {

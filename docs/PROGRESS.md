@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-25 — AS-420: activity names what the request named
+
+Branch `fix/activity-names-targets` from `authsec-staging` `7f35f709`. No migration.
+
+- Items of `GET /agent-runtime/tracking/events`, `/explain` and `/tracking/replay` carry `facts` (the names the request carried, as the evidence record keeps them) and `principal.invoked_by` (the AWS service that made the call).
+- A name in `facts` is what the caller wrote, not a resolved resource: `target`, sensitivity and the candidate never read it.
+- Tests: `TestC5ActivityNamesTheRequestAndTheService` (integration) posts CloudTrail records to the stream and reads them back.
+
+---
+
 ## 2026-12-25 — AS-419: an incident's evidence in one read
 
 Branch `fix/incident-evidence-whole` from `authsec-staging` `54d90af9`. No migration.
