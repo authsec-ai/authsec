@@ -456,25 +456,26 @@ func (res *SelfTrafficReportResult) add(r *selfTrafficRow, idx *selfTrafficIndex
 // service and name CloudTrail records. The role may be in someone else's
 // hands, so the list is exact: nothing is trusted for being called List or
 // Describe, some of which return secrets. A read missing here is only listed
-// when it need not be; add one with its caller. Log searches are left out on
-// purpose: they read what customers log.
+// when it need not be. Some are missing on purpose, because the record doesn't
+// say what they were asked about: log searches, launch template versions, an
+// event rule's targets and API destinations.
 var routineReads = map[string][]string{
 	"application-autoscaling": {"DescribeScalableTargets"},
 	"autoscaling":             {"DescribeAutoScalingGroups"},
 	"bedrock": {"GetAgent", "GetAgentActionGroup", "GetDataSource", "GetKnowledgeBase",
 		"ListAgentActionGroups", "ListAgentKnowledgeBases", "ListAgents", "ListDataSources"},
 	"bedrock-agentcore": {"GetAgentRuntime", "GetGateway", "ListAgentRuntimes", "ListApiKeyCredentialProviders",
-		"ListGateways", "ListGatewayTargets", "ListOauth2CredentialProviders", "ListPolicies", "ListWorkloadIdentities"},
+		"ListGateways", "ListGatewayTargets", "ListOauth2CredentialProviders", "ListWorkloadIdentities"},
 	"cloudformation":   {"DescribeStackResources", "DescribeStacks"},
 	"cloudtrail":       {"DescribeTrails", "GetEventSelectors", "GetTrailStatus", "LookupEvents"},
 	"cognito-identity": {"DescribeIdentityPool", "GetIdentityPoolRoles", "ListIdentityPools"},
 	"cognito-idp":      {"DescribeUserPool", "ListUserPools"},
-	"ec2": {"DescribeIamInstanceProfileAssociations", "DescribeInstances", "DescribeLaunchTemplateVersions",
-		"DescribeNetworkInterfaces", "DescribeRegions"},
+	"ec2": {"DescribeIamInstanceProfileAssociations", "DescribeInstances", "DescribeNetworkInterfaces",
+		"DescribeRegions"},
 	"ecs": {"DescribeServices", "DescribeTaskDefinition", "DescribeTasks", "ListClusters", "ListServices",
 		"ListTaskDefinitions", "ListTasks"},
 	"eks":       {"DescribeCluster", "DescribePodIdentityAssociation", "ListClusters", "ListPodIdentityAssociations"},
-	"events":    {"DescribeApiDestination", "DescribeConnection", "DescribeRule", "ListTargetsByRule"},
+	"events":    {"DescribeConnection", "DescribeRule"},
 	"guardduty": {"GetAdministratorAccount", "GetDetector", "ListDetectors"},
 	"iam": {"GenerateCredentialReport", "GenerateServiceLastAccessedDetails", "GetAccessKeyLastUsed",
 		"GetAccountAuthorizationDetails", "GetAccountSummary", "GetCredentialReport", "GetInstanceProfile", "GetLoginProfile",

@@ -472,6 +472,7 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 	add("its own decrypt", true, own, "kms", "Decrypt", refused)
 	add("a Describe call that returns keys", true, own, "ec2", "DescribeVpnConnections", nil)
 	add("a List call AuthSec never makes", true, own, "cognito-idp", "ListUsers", refused)
+	add("a read that could be of any rule", true, own, "events", "ListTargetsByRule", nil)
 	add("a log search", true, own, "logs", "StartQuery", refused)
 	add("a call that hands out credentials", true, own, "sts", "GetSessionToken", nil)
 	add("a read AuthSec never makes", true, own, "logs", "GetLogEvents", nil)

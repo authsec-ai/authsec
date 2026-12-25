@@ -11,7 +11,7 @@ Branch `fix/activity-own-traffic` from `authsec-staging` `de7085c0`. No migratio
 - `GET /agent-runtime/tracking/events?exclude_self=true` leaves out AuthSec's routine calls: its scans, its principal opening its own roles, and event delivery. `meta.exclude_self` says it was applied. A page may hold fewer rows than `limit`.
 - It is narrower than `/tracking/self-traffic` on purpose. Any other call by AuthSec's roles (a change, a read AuthSec doesn't make, a log search, a call that hands out credentials), what a stack does, and calls an alert cites are always listed. `routineReads` is an exact list by service and name: a new read in the code goes there too, or it is simply listed.
 - Evidence records keep `principal_id`, the unique id of a caller in another account. With it, AuthSec's principal opening its own roles is recognised (`authsec_role_assume`); records written before have no id and stay independent.
-- Tests: `TestC5ActivityWithoutAuthSecsRoutineCalls` (integration) covers 19 calls, among them a write by the read-only role, reads AuthSec never makes, a call that hands out credentials, a lookalike and a federated user who chose the role's ARN as a name.
+- Tests: `TestC5ActivityWithoutAuthSecsRoutineCalls` (integration) covers 20 calls, among them a write by the read-only role, reads AuthSec never makes, a call that hands out credentials, a lookalike and a federated user who chose the role's ARN as a name.
 
 ---
 
