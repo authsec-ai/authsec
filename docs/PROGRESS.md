@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-25 — AS-418: an incident follows every session its evidence names
+
+Branch `fix/incident-sentences` from `authsec-staging` `2dd78fe6`. No migration.
+
+- An alert records one access key, but a rule can cite an identity's calls across its sessions. The incident followed only the recorded key, so its later activity could read as none while the other sessions went on. `readAgentCaseAttribution` adds the keys of the cited calls that the alert's own identity made.
+- Four more sentences the console shows say "incident" instead of "case".
+- Tests: `TestC5CaseFollowsEveryCitedKey` (integration). `TestAgentGatewayHintsRatesAndRetention` failed at random: `FlushDecisions` starts a purge in the background, which could remove the old row before the test's own purge counted it. It now checks which rows are left.
+
+---
+
 ## 2026-12-24 — AS-414..417: what an incident says before anyone contains it
 
 Branch `fix/containment-permission-truth` from `authsec-staging`. No migration.

@@ -157,7 +157,7 @@ func (s *AgentCaseService) TimelineTracking(ctx context.Context, ws, id uuid.UUI
 			block.Coverage, err = trackingCoverageOf(tx, ws, connectors, *sc.From, *sc.To)
 			return err
 		}
-		block.Coverage = TrackingCoverage{State: "unknown", Regions: []TrackingCoverageRegion{}, Note: "The case has no time window."}
+		block.Coverage = TrackingCoverage{State: "unknown", Regions: []TrackingCoverageRegion{}, Note: "The incident has no time window."}
 		return nil
 	})
 	if err != nil {

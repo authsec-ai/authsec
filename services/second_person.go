@@ -212,7 +212,7 @@ func CheckApprover(ctx context.Context, tx *gorm.DB, ws, requester, approver uui
 	}
 	if subject {
 		return govErr(http.StatusForbidden, GovCodeCaseSubject,
-			"You are the subject of an open case this change concerns; another person must decide it.", nil)
+			"You are the subject of an open incident this change concerns; another person must decide it.", nil)
 	}
 	return nil
 }
@@ -363,7 +363,7 @@ func CheckStopCase(ctx context.Context, db *gorm.DB, ws uuid.UUID, caseID *uuid.
 		return GovNotFound()
 	}
 	if states[0] != "open" {
-		return govConflict(GovCodeStopCaseClosed, "The case is closed; reopen it or name an open case.", nil)
+		return govConflict(GovCodeStopCaseClosed, "The incident is closed; reopen it or name an open incident.", nil)
 	}
 	return nil
 }
