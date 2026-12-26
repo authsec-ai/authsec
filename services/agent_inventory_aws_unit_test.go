@@ -60,6 +60,28 @@ func TestC2MergeByAgent(t *testing.T) {
 	}
 }
 
+// AS-440: the role's last use is the latest AuthSec knows of, a streamed model
+// call included; traffic of the workload is activity, never use of the role.
+func TestC2RoleLastUsedIsTheLatestCall(t *testing.T) {
+	scan := time.Now().Add(-3 * time.Hour)
+	call, dns := scan.Add(2*time.Hour), scan.Add(150*time.Minute)
+	v := c2Row(1, nil, models.WorkloadLambdaFunction)
+	v.ExecutionRole = &AWSAgentIdentityRef{LastUsedAt: &scan}
+	v.identityUsed(&scan)
+	v.identityUsed(&call)
+	v.identityUsed(nil)
+	v.identityUsed(&scan)
+	v.bumpActivity(&dns)
+	if !v.ExecutionRole.LastUsedAt.Equal(call) || !v.LastActivityAt.Equal(dns) {
+		t.Fatalf("role last used %v, want %v; activity %v, want %v", v.ExecutionRole.LastUsedAt, call, v.LastActivityAt, dns)
+	}
+	bare := c2Row(1, nil, models.WorkloadLambdaFunction)
+	bare.identityUsed(&call)
+	if bare.ExecutionRole != nil || !bare.LastActivityAt.Equal(call) {
+		t.Fatalf("no role: %+v %v", bare.ExecutionRole, bare.LastActivityAt)
+	}
+}
+
 func TestC2FilterValidateAndMatch(t *testing.T) {
 	for _, bad := range []AWSAgentFilter{{Label: "robot"}, {Kind: "gcp_vm"}, {Account: "12"}, {Cursor: "nope"}} {
 		if err := bad.validate(); err == nil {
