@@ -31,6 +31,7 @@ const StaleAfter = 7 * 24 * time.Hour
 // Set is one loaded copy of the ranges.
 type Set struct {
 	prefixes   []netip.Prefix
+	regions    map[netip.Prefix]string
 	SyncToken  string
 	CreateDate string
 	LoadedAt   time.Time
@@ -49,6 +50,22 @@ func (s *Set) Contains(ip netip.Addr) bool {
 	return false
 }
 
+// RegionOf is the AWS region whose range holds sourceIP, by the narrowest range
+// that has one; "" for an address outside AWS or in no one region's range.
+func (s *Set) RegionOf(sourceIP string) string {
+	ip, err := netip.ParseAddr(sourceIP)
+	if s == nil || err != nil {
+		return ""
+	}
+	region, bits := "", -1
+	for p, r := range s.regions {
+		if p.Bits() > bits && p.Contains(ip) {
+			region, bits = r, p.Bits()
+		}
+	}
+	return region
+}
+
 // Len is the number of prefixes.
 func (s *Set) Len() int {
 	if s == nil {
@@ -62,9 +79,11 @@ type document struct {
 	CreateDate string `json:"createDate"`
 	Prefixes   []struct {
 		IPPrefix string `json:"ip_prefix"`
+		Region   string `json:"region"`
 	} `json:"prefixes"`
 	IPv6Prefixes []struct {
 		IPv6Prefix string `json:"ipv6_prefix"`
+		Region     string `json:"region"`
 	} `json:"ipv6_prefixes"`
 }
 
@@ -74,21 +93,27 @@ func Parse(raw []byte, loadedAt time.Time) (*Set, error) {
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return nil, fmt.Errorf("aws ip ranges: %w", err)
 	}
-	s := &Set{SyncToken: d.SyncToken, CreateDate: d.CreateDate, LoadedAt: loadedAt.UTC()}
+	s := &Set{SyncToken: d.SyncToken, CreateDate: d.CreateDate, LoadedAt: loadedAt.UTC(), regions: map[netip.Prefix]string{}}
 	seen := map[netip.Prefix]bool{}
-	add := func(v string) {
+	add := func(v, region string) {
 		p, err := netip.ParsePrefix(v)
-		if err != nil || seen[p.Masked()] {
+		if err != nil {
+			return
+		}
+		if region != "" && region != "GLOBAL" {
+			s.regions[p.Masked()] = region
+		}
+		if seen[p.Masked()] {
 			return
 		}
 		seen[p.Masked()] = true
 		s.prefixes = append(s.prefixes, p.Masked())
 	}
 	for _, p := range d.Prefixes {
-		add(p.IPPrefix)
+		add(p.IPPrefix, p.Region)
 	}
 	for _, p := range d.IPv6Prefixes {
-		add(p.IPv6Prefix)
+		add(p.IPv6Prefix, p.Region)
 	}
 	if len(s.prefixes) == 0 {
 		return nil, errors.New("aws ip ranges: no prefixes")

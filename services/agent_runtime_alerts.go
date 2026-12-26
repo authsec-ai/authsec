@@ -1129,7 +1129,7 @@ const (
 // (a secret read, a key created, an IAM or logging change, a role assumed):
 // a later run of exactly that call is the same thing again. Behavioural rules
 // (sweeps, chains, new places, rhythms) never fold: the same shape on another
-// day may be someone else.
+// day may be someone else. The one exception is agentAlertMovedKey.
 var agentAlertRecurring = map[detect.ID]bool{detect.D1: true, detect.D2: true, detect.D3: true, detect.D4: true, detect.D7: true}
 
 // agentAlertRecurObjectFacts are the request facts that name what a call acted
@@ -1145,6 +1145,9 @@ var agentAlertRecurObjectFacts = []string{agentruntime.FactSecretID, agentruntim
 // ECS task changes address between runs). "" when the rule never folds or
 // the hit has no user agent to tell a job by.
 func agentAlertRecurrenceKey(h agentAlertHit) string {
+	if h.f.Detection == detect.D8 {
+		return agentAlertMovedKey(h)
+	}
 	ua := strings.TrimSpace(agentruntime.RedactFree(h.e.UserAgent))
 	if !agentAlertRecurring[h.f.Detection] || ua == "" || h.e.EventSource == "" || h.e.EventName == "" {
 		return ""
@@ -1180,13 +1183,17 @@ func agentAlertRecurrence(tx *gorm.DB, ws uuid.UUID, key, recurKey string, h age
 	if recurKey == "" {
 		return nil, nil
 	}
+	latest := at.Add(-agentAlertRecurMinGap)
+	if h.f.Detection == detect.D8 {
+		latest = at.Add(agentAlertRecurWindow) // the next run is minutes away, and may arrive first
+	}
 	var open []agentAlertOpenRow
 	if err := tx.Raw(`SELECT id, severity, evidence, suppressed_by, session_key FROM agent_alert
 	                   WHERE workspace_id = ? AND dedupe_key = ? AND state <> 'resolved' AND NOT historical
 	                     AND recurrence_key = ? AND last_seen >= ? AND last_seen <= ?
 	                     AND `+agentAlertSameClassSQL+`
 	                   ORDER BY last_seen DESC LIMIT 1 FOR UPDATE`,
-		ws, key, recurKey, at.Add(-agentAlertRecurWindow), at.Add(-agentAlertRecurMinGap), h.sup, h.auto).Scan(&open).Error; err != nil {
+		ws, key, recurKey, at.Add(-agentAlertRecurWindow), latest, h.sup, h.auto).Scan(&open).Error; err != nil {
 		return nil, err
 	}
 	return open, nil
@@ -1319,6 +1326,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		}
 		recurring = len(open) == 1
 	}
+	moved := recurring && h.f.Detection == detect.D8
 	overCap := false
 	if len(open) == 0 && !h.historical {
 		// The rate cap, for every rule (DECISION L2-2), counted within the
@@ -1344,8 +1352,12 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		cur := open[0]
 		// Over the cap, another session's event is counted on the newest
 		// alert without adding its key or address to the alert (C5-1).
+		// A caller that only moved within AWS keeps its address: the alert is about those.
 		if !grouped && evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
-			keyID, ip = "", ""
+			keyID = ""
+			if !moved {
+				ip = ""
+			}
 		}
 		// A grouped run's credential: counted as a run when the alert does not
 		// hold it yet, and kept among the newest agentAlertGroupedKeyCap keys.
@@ -1369,7 +1381,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		if overCap {
 			capInc = 1
 		}
-		if recurring {
+		if recurring && !moved {
 			recurInc = 1
 		}
 		if err := tx.Exec(`UPDATE agent_alert SET last_seen = GREATEST(last_seen, ?), first_seen = LEAST(first_seen, ?),
