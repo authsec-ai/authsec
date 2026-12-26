@@ -191,7 +191,13 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recurs := map[string]bool{}
 	for _, c := range listed {
+		// One caller set off several rules here: still one recurring pattern.
+		if c.RecurrenceKey == "" || recurs[c.RecurrenceKey] {
+			t.Fatalf("case #%d has the recurrence key %q", c.Number, c.RecurrenceKey)
+		}
+		recurs[c.RecurrenceKey] = true
 		var reads int64
 		db.Raw(`SELECT count(*) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 			WHERE ca.workspace_id = ? AND ca.case_id = ? AND a.evidence @> '[{"name":"GetSecretValue"}]'`, a.g.ws, c.ID).Scan(&reads)

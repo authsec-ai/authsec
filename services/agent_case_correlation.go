@@ -374,16 +374,16 @@ func AgentCaseWhy(joinStrength string, matched []string) string {
 		}
 		return "A person added this alert to the incident; AuthSec found nothing tying it to the incident's other alerts."
 	case "", AgentCaseJoinUnrecorded:
-		return "Placed before correlation strength was recorded (shared identity or workload)."
+		return "Added before AuthSec recorded why: it shares an identity or workload with the incident's other alerts."
 	}
 	what := agentCaseMatchedWords(matched)
 	if what == "" {
-		what = "a shared indicator"
+		what = "what they share wasn't recorded"
 	}
 	if joinStrength == AgentCaseJoinMedium {
-		return fmt.Sprintf("Joined with medium confidence, a suggested link a person accepted: %s.", what)
+		return fmt.Sprintf("A link AuthSec suggested and a person accepted: %s.", what)
 	}
-	return fmt.Sprintf("Joined on a strong indicator: %s.", what)
+	return fmt.Sprintf("Added by AuthSec: %s.", what)
 }
 
 // AgentCaseMemberWhy is AgentCaseWhy naming the person who decided (an

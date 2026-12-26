@@ -55,6 +55,20 @@ func TestDisplayTitleOfAModelCall(t *testing.T) {
 	}
 }
 
+// Incidents that read the same secrets read alike, whichever came first.
+func TestDisplayTitleOfSecretsHasOneOrder(t *testing.T) {
+	read := []string{"prod/stripe", "prod/db"}
+	if got := displaySecrets(read); got != "Secrets prod/db and prod/stripe read" || got != displaySecrets([]string{"prod/db", "prod/stripe"}) {
+		t.Errorf("two secrets: %q", got)
+	}
+	if read[0] != "prod/stripe" {
+		t.Error("naming the secrets changed the order they were read in")
+	}
+	if got := displaySecrets([]string{"c", "b", "a"}); got != "Secrets a, b and others read" {
+		t.Errorf("three secrets: %q", got)
+	}
+}
+
 func iamCall(id, name, code string, at time.Time, facts map[string]string) agentruntime.Event {
 	return agentruntime.Event{EventID: id, EventSource: "iam.amazonaws.com", EventName: name, EventTime: at, AccountID: "111122223333",
 		PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111122223333:role/example-deploy", ErrorCode: code,

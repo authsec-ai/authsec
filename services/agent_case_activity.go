@@ -251,20 +251,29 @@ func setAgentCaseActivity(tx *gorm.DB, ws uuid.UUID, rows []AgentCase, known map
 	}
 	if err := tx.Raw(`SELECT DISTINCT ca.case_id, a.detection, a.identity_id
 	                    FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	                   WHERE ca.workspace_id = ? AND ca.case_id IN ?`, ws, agentCaseIDs(rows)).Scan(&subjects).Error; err != nil {
+	                   WHERE ca.workspace_id = ? AND ca.case_id IN ?
+	                   ORDER BY 1, 3, 2`, ws, agentCaseIDs(rows)).Scan(&subjects).Error; err != nil {
 		return err
 	}
-	of := map[uuid.UUID][]string{}
+	type subject struct {
+		identities, detections []string
+	}
+	of := map[uuid.UUID]subject{}
 	for _, s := range subjects {
-		of[s.CaseID] = append(of[s.CaseID], s.Detection+"|"+s.IdentityID.String())
+		c := of[s.CaseID]
+		if id := s.IdentityID.String(); !slices.Contains(c.identities, id) {
+			c.identities = append(c.identities, id)
+		}
+		c.detections = append(c.detections, s.Detection)
+		of[s.CaseID] = c
 	}
 	for i := range rows {
 		r := &rows[i]
 		if a, ok := known[r.ID]; ok {
 			r.ActivityClass, r.ActivityBasis = a.class, &a.basis
 		}
-		if s := of[r.ID]; len(s) == 1 && r.ActivityClass != "" {
-			r.RecurrenceKey = recurrenceKey(s[0], r.ActivityClass, r.Severity, r.State)
+		if s := of[r.ID]; len(s.identities) == 1 && r.ActivityClass != "" {
+			r.RecurrenceKey = recurrenceKey(strings.Join(s.detections, ","), s.identities[0], r.ActivityClass, r.Severity, r.State)
 		}
 	}
 	return nil
@@ -278,8 +287,8 @@ func (c *AgentCase) ownRoleSettled() bool {
 	return c.ActivityClass == "" || c.ActivityClass == AgentCaseActivityAuthSec
 }
 
-// recurrenceKey is the same for cases of one detection and one identity whose
-// class, severity and state agree, so what a group's row says is true of
+// recurrenceKey is the same for cases of one identity and the same detections
+// whose class, severity and state agree, so what a group's row says is true of
 // every case in it. It is opaque: it groups rows and names nothing.
 func recurrenceKey(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
