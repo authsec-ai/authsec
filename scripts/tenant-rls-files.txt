@@ -142,6 +142,7 @@ services/agent_case_from_call.go
 services/agent_case_iam_changes.go
 services/agent_display_title.go
 services/agent_display_title_report.go
+services/agent_usage_subject.go
 services/agent_case_auto_close.go
 services/agent_case_impact.go
 services/agent_case_search.go
