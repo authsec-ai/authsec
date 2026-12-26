@@ -16,6 +16,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentcore"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/igagov"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -1011,11 +1012,27 @@ type BrokerRoleRequest struct {
 	ConnectorID       string `json:"connector_id"`
 	RoleARN           string `json:"role_arn"`
 	MaxSessionSeconds int    `json:"max_session_seconds"`
+	// Dedicated asks for a dedicated broker role (decision Q8): it is bound
+	// only when its trust policy is verified exclusive to AuthSec's
+	// principal with the connector's ExternalId (iga_gov_r3_broker_trust.go).
+	// Without it the binding is shared: bound as before, its trust only
+	// flagged.
+	Dedicated bool `json:"dedicated"`
+	// ConfirmDedicatedConversion (decision Q3, round 2) is the
+	// administrator's explicit confirmation that the role's live legacy or
+	// shared binding is replaced by a dedicated one (iga_gov_r3_broker_suspend.go).
+	ConfirmDedicatedConversion bool `json:"confirm_dedicated_conversion"`
+	// Interactive is set by the controller: the caller is not an automation
+	// identity. Never read from the body.
+	Interactive bool `json:"-"`
 }
 
 // BindBrokerRole opts a role in to brokered sessions (governance:enforce):
 // the role must be in the account of an active AWS connector of the
-// workspace (DECISION R3-12).
+// workspace (DECISION R3-12). A dedicated binding also needs a verified
+// exclusive trust (422 broker_role_trust_not_exclusive /
+// broker_role_trust_unverified); a shared one is bound unchecked and flagged
+// by the trust worker.
 func (s *GovR3) BindBrokerRole(ctx context.Context, ws, actor uuid.UUID, req BrokerRoleRequest) (*models.IGAGovRuntimeBrokerRole, error) {
 	cid, err := uuid.Parse(req.ConnectorID)
 	if err != nil {
@@ -1025,6 +1042,7 @@ func (s *GovR3) BindBrokerRole(ctx context.Context, ws, actor uuid.UUID, req Bro
 	if acct == "" {
 		return nil, GovBadParam("role_arn", "role_arn must be an IAM role ARN.")
 	}
+	askedSeconds := req.MaxSessionSeconds
 	if req.MaxSessionSeconds == 0 {
 		req.MaxSessionSeconds = 900
 	}
@@ -1047,17 +1065,61 @@ func (s *GovR3) BindBrokerRole(ctx context.Context, ws, actor uuid.UUID, req Bro
 		return nil, govUnprocessable(GovCodeBrokerConnector, "The role must be in the account of an active AWS connector.",
 			map[string]any{"connector_account": c.ScopeID, "role_account": acct, "connector_status": c.Status})
 	}
+	// Decision Q3: dedicated: true on a role whose live binding is legacy or
+	// shared converts it (confirmed, interactive, trust exclusive now). A
+	// live dedicated binding stays a 409 broker_role_exists below.
+	var convert *models.IGAGovRuntimeBrokerRole
+	if req.Dedicated {
+		var live []models.IGAGovRuntimeBrokerRole
+		if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+			return tx.Where("workspace_id = ? AND role_arn = ? AND state = ?", ws, req.RoleARN, "active").Limit(1).Find(&live).Error
+		}); err != nil {
+			return nil, err
+		}
+		if len(live) == 1 && live[0].BindingKind != BrokerBindingDedicated {
+			if err := checkDedicatedConversion(&live[0], cid, req); err != nil {
+				return nil, err
+			}
+			convert = &live[0]
+			if askedSeconds == 0 {
+				req.MaxSessionSeconds = convert.MaxSessionSeconds
+			}
+		}
+	}
 	row := models.IGAGovRuntimeBrokerRole{ID: uuid.New(), WorkspaceID: ws, ConnectorID: cid, AccountID: acct, RoleARN: req.RoleARN,
-		MaxSessionSeconds: req.MaxSessionSeconds, State: "active", CreatedBy: actor}
+		MaxSessionSeconds: req.MaxSessionSeconds, State: "active", CreatedBy: actor,
+		BindingKind: BrokerBindingShared, TrustState: awsdiscovery.BrokerTrustUnverified,
+		TrustDetail: json.RawMessage(`{"reasons":["not_checked_yet"],"review":"required"}`)}
+	bound := map[string]any{"broker_role_id": row.ID, "role_arn": row.RoleARN, "account_id": acct, "max_session_seconds": row.MaxSessionSeconds}
+	if req.Dedicated {
+		v, read := brokerTrustRead(ctx, CurrentRuntimeBrokerDeps(), ws, cid, req.RoleARN)
+		detail := map[string]any{"trust_state": v.State, "reasons": v.Reasons, "other_principal_kinds": v.OtherPrincipalKinds}
+		if !read || v.State == awsdiscovery.BrokerTrustUnverified {
+			return nil, govUnprocessable(GovCodeBrokerTrustUnverified,
+				"The role's trust policy could not be verified; a dedicated broker role needs a trust verified exclusive to AuthSec.", detail)
+		}
+		if v.State != awsdiscovery.BrokerTrustExclusive {
+			return nil, govUnprocessable(GovCodeBrokerTrustNotExclusive,
+				"The role's trust policy is not exclusive to AuthSec's principal with this connector's ExternalId (with SourceIdentity and session tags); a dedicated broker role needs it.", detail)
+		}
+		now := s.now()
+		hash := v.Hash
+		row.BindingKind, row.TrustState, row.TrustHash = BrokerBindingDedicated, v.State, &hash
+		row.TrustCheckedAt, row.TrustExclusiveFrom, row.TrustExclusiveTo = &now, &now, &now
+		row.TrustDetail = brokerTrustDetail(v, BrokerBindingDedicated)
+		bound["binding_kind"], bound["trust_state"] = row.BindingKind, row.TrustState
+	}
 	err = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+		if convert != nil {
+			return s.convertBrokerRole(tx, ws, actor, convert.ID, &row, bound)
+		}
 		if err := tx.Create(&row).Error; err != nil {
 			if isUniqueViolation(err, "uq_iga_gov_runtime_broker_role_live") {
 				return govConflict(GovCodeBrokerRoleExists, "The role is already bound for brokered sessions.", nil)
 			}
 			return err
 		}
-		return s.event(tx, ws, GovEventBrokerRoleBound, &actor, nil, nil, map[string]any{"broker_role_id": row.ID,
-			"role_arn": row.RoleARN, "account_id": acct, "max_session_seconds": row.MaxSessionSeconds})
+		return s.event(tx, ws, GovEventBrokerRoleBound, &actor, nil, nil, bound)
 	})
 	if err != nil {
 		return nil, err

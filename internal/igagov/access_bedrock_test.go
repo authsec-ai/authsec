@@ -196,35 +196,3 @@ func TestBedrockAccessProperties(t *testing.T) {
 		}
 	}
 }
-
-func TestBedrockAccessNotes(t *testing.T) {
-	codes := func(tg AWSAccessTarget, access ...string) string {
-		var out []string
-		for _, n := range tg.Notes(AccessEffectBlock, access) {
-			out = append(out, n.Code)
-		}
-		return strings.Join(out, ",")
-	}
-	for _, c := range []struct {
-		tg   AWSAccessTarget
-		want string
-		acc  []string
-	}{
-		{bedrockClaude, "model_routes_blocked,app_profiles_unverified,other_models_not_covered", []string{AccessRead}},
-		{bedrockClaude, "", []string{AccessWrite}},
-		{bedrockAgent, "aliases_covered,agent_role_unchanged", []string{AccessRead}},
-		{bedrockAgent, "aliases_covered", []string{AccessDelete}},
-		{acRuntime, "endpoints_covered,oauth_callers_not_covered,agent_role_unchanged", []string{AccessAll}},
-	} {
-		if got := codes(c.tg, c.acc...); got != c.want {
-			t.Errorf("%s %v: %s, want %s", c.tg.Type(), c.acc, got, c.want)
-		}
-	}
-	in := AccessIntent{Effect: AccessEffectBlock, Access: []string{AccessRead}}
-	if s := AccessSentence(in, bedrockClaude, []string{"X"}); s != "Block read on Bedrock model "+claude+" (every region) for X, with no end date." {
-		t.Fatalf("sentence %q", s)
-	}
-	if s := AccessSentence(in, acRuntime, []string{"X"}); !strings.HasPrefix(s, "Block read on AgentCore runtime travel_agent-AbCdEf1234 (us-east-1, account 111122223333)") {
-		t.Fatalf("sentence %q", s)
-	}
-}

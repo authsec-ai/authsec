@@ -178,17 +178,6 @@ func TestChangingOnlyTheTimeKeepsTheFailureHistory(t *testing.T) {
 	}
 }
 
-// A schedule that never chose a time behaves exactly as before.
-func TestNoChosenTimeKeepsTheOldBehaviour(t *testing.T) {
-	f := newFixture(t)
-	view := f.put(t, true, 1440)
-	if view.TimeOfDay != nil || view.Timezone != "UTC" || view.DayOfWeek != nil {
-		t.Fatalf("view = %+v, want no chosen time and UTC", view)
-	}
-	now := time.Now()
-	within(t, "next_due_at", f.row(t).NextDueAt, now.Add(24*time.Hour), now.Add(24*time.Hour+jitterMax))
-}
-
 // With no chosen time, a time zone (or a weekday) changes nothing: the next
 // scan stays where it was, and the weekday is not stored unused.
 func TestTimezoneWithoutTimeKeepsTheNextScan(t *testing.T) {

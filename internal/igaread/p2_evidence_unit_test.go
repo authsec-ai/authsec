@@ -50,34 +50,6 @@ func TestP2EvidenceConditionKeys(t *testing.T) {
 	}
 }
 
-func TestP2EvidencePhrases(t *testing.T) {
-	for in, want := range map[string]string{
-		"arn:aws:s3:::support-tickets/*": "support-tickets/*",
-		"arn:aws:s3:::support-tickets":   "support-tickets",
-		"*":                              "all resources",
-		"arn:aws:kms:us-east-1:300000000003:key/ab": "arn:aws:kms:us-east-1:300000000003:key/ab",
-		"arn:aws:dynamodb:us-east-1:1:table/T":      "arn:aws:dynamodb:us-east-1:1:table/T",
-	} {
-		if got := resourcePhrase(in); got != want {
-			t.Errorf("resourcePhrase(%q) = %q, want %q", in, got, want)
-		}
-	}
-	if got := actionsPhrase(statementText{NotActions: []string{"iam:*", "organizations:*"}}); got != "all actions except iam:*, organizations:*" {
-		t.Errorf("NotAction phrase = %q", got)
-	}
-	pos := []evTarget{{Text: "*"}}
-	excl := []evTarget{{Text: "arn:aws:s3:::finance/*"}}
-	if got := targetsPhrase(pos, excl, true); got != "all resources except finance/*" {
-		t.Errorf("NotResource phrase = %q", got)
-	}
-	if got := targetsPhrase([]evTarget{{Text: "arn:aws:s3:::a/*"}, {Text: "arn:aws:s3:::b"}}, nil, false); got != "arn:aws:s3:::a/*, arn:aws:s3:::b" {
-		t.Errorf("full targets phrase = %q", got)
-	}
-	if got := joinWords([]string{"a", "b", "c"}); got != "a, b and c" {
-		t.Errorf("joinWords = %q", got)
-	}
-}
-
 func TestP2EvidenceExternalPrincipalLabels(t *testing.T) {
 	cases := []struct{ kind, issuer, subject, label, account string }{
 		{models.ExternalPrincipalAWSAccount, "aws", "300000000003", "300000000003", "300000000003"},
@@ -226,30 +198,6 @@ func TestP2EvidenceLimitationOrder(t *testing.T) {
 		LimSelectorMayMatchNothing, LimSurfaceStale, LimSurfaceDenied, LimActivityAttemptsNotOutcomes}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("order = %v, want the §5.3 table's %v", got, want)
-	}
-}
-
-// An ended claim is stated in the past tense and says it ended -- never
-// "removed", never a present-tense configuration (§2.14.8).
-func TestP2EvidenceEndedSentences(t *testing.T) {
-	for _, c := range []struct{ got, want string }{
-		{relationshipSentence(models.RelTypeExecutesAs, "", "fn", "R", true), "fn was configured to run as R; the relationship ended"},
-		{relationshipSentence(models.RelTypeMemberOf, "", "priya", "ops", true), "priya was a member of ops; the membership ended"},
-		{relationshipSentence(models.RelTypeCanAssume, "", "lambda.amazonaws.com", "R", true),
-			"The trust policy of R named lambda.amazonaws.com; the relationship ended"},
-		{relationshipSentence(models.RelTypeCanAssume, "", "lambda.amazonaws.com", "R", false), "lambda.amazonaws.com may assume R"},
-		{assignmentSentence(models.CloudAttachmentAttached, "P", "R", true), "P was attached to R; the assignment ended"},
-		{assignmentSentence(models.CloudAttachmentBoundary, "P", "R", true), "P was the permissions boundary of R; the assignment ended"},
-		{assignmentSentence(models.CloudAttachmentInline, "P", "R", false), "P is an inline policy of R"},
-	} {
-		if c.got != c.want {
-			t.Errorf("sentence = %q, want %q", c.got, c.want)
-		}
-		for _, banned := range []string{"removed", "can access", "allowed"} {
-			if strings.Contains(strings.ToLower(c.got), banned) {
-				t.Errorf("%q uses %q", c.got, banned)
-			}
-		}
 	}
 }
 

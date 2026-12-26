@@ -518,6 +518,9 @@ func (s *GovR2) TempGrantHandler(ctx context.Context, run *PolicyJobRun) error {
 		h.refs = govEventRefs{PolicyID: g.PolicyID, VersionID: g.VersionID}
 	}
 	h.endReason = g.EndReason
+	if g.EndReason == r2EndReasonFailed {
+		h.cause, _, _ = strings.Cut(g.StateReason, r2RemovalNote)
+	}
 	if g.DecidedBy != nil && *g.DecidedBy != g.RequestedBy {
 		h.users = append(h.users, *g.DecidedBy)
 	}
@@ -931,13 +934,29 @@ type r2Handler struct {
 	// refs: the event's policy / version (access policies).
 	refs      govEventRefs
 	endReason string
+	// cause: why the deployment failed, while it is being removed for that.
+	cause string
+}
+
+// r2RemovalNote joins why a deployment failed to why its removal isn't done.
+const r2RemovalNote = "; the policy's removal from AWS isn't confirmed yet: "
+
+// removalReason is the state_reason of a removal that isn't done: the latest
+// reason, after the failure that started it if there was one.
+func (h r2Handler) removalReason(latest string) string {
+	switch {
+	case h.cause == "" || h.cause == latest:
+		return latest
+	case latest == "":
+		return h.cause
+	}
+	return h.cause + r2RemovalNote + latest
 }
 
 // event appends a system event of the row.
 func (h r2Handler) event(tx *gorm.DB, ws uuid.UUID, name string, payload map[string]any) error {
 	return appendGovEvent(tx, ws, name, models.GovActorSystem, "policy-worker", h.refs, payload)
 }
-
 
 // move changes the row's state from `from`, fenced on the job and on the
 // state (0 rows: someone moved it -- a revoke or lift -- and the next run
@@ -998,7 +1017,7 @@ func (h r2Handler) fail(ctx context.Context, from, code, detail string) error {
 		if err != nil {
 			return h.settled(err)
 		}
-		h.endReason = r2EndReasonFailed
+		h.endReason, h.cause = r2EndReasonFailed, code+": "+detail
 		return h.absent(ctx, models.R2StateExpiring, models.R2StateFailed)
 	}
 	err := h.run.InTx(ctx, func(tx *gorm.DB) error {
@@ -1017,8 +1036,8 @@ func (h r2Handler) fail(ctx context.Context, from, code, detail string) error {
 func (h r2Handler) unknown(ctx context.Context, from string, out *r2Outcome) error {
 	if from != models.R2StateOutcomeUnknown {
 		err := h.run.InTx(ctx, func(tx *gorm.DB) error {
-			if err := h.moveTx(tx, from, models.R2StateOutcomeUnknown, map[string]any{"state_reason": "a write had no answer; held until " +
-				igagov.AWSTime(out.SettleAt)}); err != nil {
+			if err := h.moveTx(tx, from, models.R2StateOutcomeUnknown, map[string]any{"state_reason": h.removalReason("a write had no answer; held until " +
+				igagov.AWSTime(out.SettleAt))}); err != nil {
 				return err
 			}
 			return h.event(tx, h.ws, h.kind.EvUnknown, map[string]any{h.kind.IDKey: h.id, "from": from, "settle_after": out.SettleAt,
@@ -1094,7 +1113,7 @@ func (h r2Handler) absent(ctx context.Context, from, final string) error {
 		}
 		_ = h.run.InTx(ctx, func(tx *gorm.DB) error {
 			return tx.Table(h.kind.Table).Where("workspace_id = ? AND id = ?", h.ws, h.id).
-				Updates(map[string]any{"state_reason": strings.TrimPrefix(reason, ": "), "updated_at": time.Now().UTC()}).Error
+				Updates(map[string]any{"state_reason": h.removalReason(strings.TrimPrefix(reason, ": ")), "updated_at": time.Now().UTC()}).Error
 		})
 		wait := out.RetryAfter
 		if wait <= 0 {
@@ -1110,24 +1129,29 @@ func (h r2Handler) finish(ctx context.Context, from, final, endReason string, ou
 	err := h.run.InTx(ctx, func(tx *gorm.DB) error {
 		set := map[string]any{"ended_at": now, "state_reason": "", "pending_op": "", "pending_op_at": nil, "settle_after": nil}
 		if final == models.R2StateFailed {
-			delete(set, "state_reason") // the failure's reason stays
+			set["state_reason"] = h.cause // the failure's reason stays
 		}
 		if endReason != "" {
 			set["end_reason"] = endReason
 		}
 		pl := map[string]any{h.kind.IDKey: h.id, "from": from, "state": final}
 		if out != nil {
-			set["last_readback_at"] = now
-			if out.Drift != "" {
-				set["drift"] = out.Drift
-			}
+			// What the removal found, never a code from the row's life: an
+			// ended row's drift says what was left behind.
+			set["last_readback_at"], set["drift"] = now, out.Drift
 			pl["readback"], pl["ops"], pl["drift"] = out.Readback, out.Ops, out.Drift
 		}
 		if err := h.moveTx(tx, from, final, set); err != nil {
 			return err
 		}
 		name := h.kind.EvEnded
-		if h.kind.Name == r2AccessKind.Name && final == models.R2StateExpired {
+		switch {
+		case h.kind.Name != r2AccessKind.Name:
+		case out != nil && out.Drift == R2ReasonStillAttached:
+			// Nothing was removed: the role still has it.
+			name = h.kind.EvFailed
+			pl["reason"], pl["note"] = out.Drift, "AuthSec did not detach it: its tags no longer mark it as AuthSec's."
+		case final == models.R2StateExpired:
 			name = GovEventAccessExpired
 		}
 		pl["end_reason"] = h.endReason

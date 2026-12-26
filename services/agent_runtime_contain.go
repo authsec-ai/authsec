@@ -95,6 +95,9 @@ type AgentContainRequest struct {
 	// item 2; optional, DECISION A4-15): a stale or expired one is 409
 	// preview_stale with the new preview (preview_revision.go).
 	PreviewRevision string `json:"preview_revision"`
+	// RequireRevision: the request came from the new console, which must
+	// send PreviewRevision (DECISION N4-7). Never bound from a body.
+	RequireRevision bool `json:"-"`
 }
 
 // AgentContainReleaseRequest is POST /containments/:id/release.
@@ -117,6 +120,9 @@ type AgentContainmentView struct {
 	// provider effect, proof by the operation's rule, release approval
 	// (§5.4 item 7, agent_contain_stop_state.go). Additive.
 	StopState *StopState `json:"stop_state"`
+	// Retry is the containment's job: when it runs next and whether it will
+	// (detail only; N4-8, step_retry.go).
+	Retry *StepRetry `json:"retry,omitempty"`
 }
 
 // containView is a row as the API returns it, with its scope and its
@@ -511,6 +517,10 @@ func (s *AgentContain) contain(ctx context.Context, ws, actor uuid.UUID, req Age
 		if err := s.checkContainRevision(ctx, ws, req); err != nil {
 			return nil, err
 		}
+	} else if agentcontain.FamilyOf(level) == agentcontain.FamilyAWS && req.RequireRevision && PreviewRevisionsAvailable() {
+		// The new console sends the revision of the preview it showed
+		// (DECISION N4-7).
+		return nil, previewRevisionRequired("POST /api/iga/v1/agent-runtime/containments/preview")
 	}
 	if level != agentcontain.LevelWorkload && len(req.WorkloadIDs) > 0 {
 		// Identity and model levels act on the identity: workloads are not
@@ -698,6 +708,13 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 		if len(states) > 0 {
 			q = q.Where("state IN ?", states)
 		}
+		// DECISION PV-3: a removed integration's stops are history, listed
+		// only when only ended states (released, failed, ended) are asked for.
+		if historyStatesOnly(states, agentcontain.StateReleased, agentcontain.StateFailed, agentcontain.StateEnded) {
+			q = q.Where(notPurgedConnectorSQL("agent_containment", "connector_id"))
+		} else {
+			q = q.Where(notRemovedConnectorSQL("agent_containment", "connector_id"))
+		}
 		if err := q.Order("created_at DESC, id").Limit(limit).Find(&rows).Error; err != nil {
 			return err
 		}
@@ -724,7 +741,7 @@ func (s *AgentContain) List(ctx context.Context, ws uuid.UUID, state string, lim
 func validContainState(s string) bool {
 	switch s {
 	case agentcontain.StatePreviewed, agentcontain.StateRequested, agentcontain.StateContaining, agentcontain.StateContained, agentcontain.StatePartial,
-		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased:
+		agentcontain.StateFailed, agentcontain.StateReleasing, agentcontain.StateReleased, agentcontain.StateEnded:
 		return true
 	}
 	return false
@@ -758,6 +775,11 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 		if len(out.ReleaseRequests) > 0 {
 			out.StopState.Approval = stopApprovalOf(&out.ReleaseRequests[0])
 		}
+		job, err := loadContainJob(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		decorateContainRetry(out, job)
 		return nil
 	})
 	return out, err

@@ -24,6 +24,34 @@ import (
 // ErrNotFound is what an AWS adapter returns when the object does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrKeyReactivation refuses any request to set an access key Active again
+// (SPEC-authsec-iga-backend §7.1; SecOps F1): a stopped key may have leaked,
+// its recovery is rotation. Returned before AWS is called.
+var ErrKeyReactivation = errors.New("key_reactivation_refused: AuthSec never reactivates an access key; issue a new key to the owner (rotate)")
+
+// RefuseReactivation wraps an AWS so that SetAccessKeyStatus(active=true)
+// is refused (ErrKeyReactivation) without reaching AWS. Every containment
+// run's AWS is wrapped (services).
+func RefuseReactivation(a AWS) AWS {
+	if a == nil {
+		return nil
+	}
+	if _, ok := a.(noReactivation); ok {
+		return a
+	}
+	return noReactivation{a}
+}
+
+type noReactivation struct{ AWS }
+
+// SetAccessKeyStatus only ever deactivates.
+func (n noReactivation) SetAccessKeyStatus(ctx context.Context, userName, keyID string, active bool) error {
+	if active {
+		return ErrKeyReactivation
+	}
+	return n.AWS.SetAccessKeyStatus(ctx, userName, keyID, false)
+}
+
 // ErrDenied is what an AWS adapter returns for an authorisation refusal.
 var ErrDenied = errors.New("access denied")
 

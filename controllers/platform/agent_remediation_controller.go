@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -71,6 +72,10 @@ func RegisterRemediationRoutes(g gin.IRoutes, ctl *RemediationController, requir
 	g.POST("/remediations/:id/apply", read, ctl.Apply)
 	g.GET("/remediations/:id/proof", read, ctl.Proof)
 	g.POST("/remediations/:id/cancel", read, ctl.Cancel)
+	// SecOps F1: a rotation's old key, explicit actions only.
+	g.GET("/remediations/:id/old-key", read, ctl.OldKey)
+	g.POST("/remediations/:id/old-key/deactivate", read, ctl.DeactivateOldKey)
+	g.POST("/remediations/:id/old-key/delete", read, ctl.DeleteOldKey)
 }
 
 func (ctl *RemediationController) svc() *services.RemediationService {
@@ -235,7 +240,7 @@ func (ctl *RemediationController) Apply(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := ctl.svc().ApplyRevision(c.Request.Context(), ws, id, actor, note, revision)
+		res, err := ctl.svc().ApplyWithRevision(c.Request.Context(), ws, id, actor, note, revision, middlewares.GetAuthSecClient(c).Product == middlewares.ClientIGAConsole)
 		if err != nil {
 			return nil, nil, err
 		}

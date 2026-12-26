@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentcontain"
+	"github.com/authsec-ai/authsec/internal/authz"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -29,7 +32,7 @@ import (
 //	POST .../containments/:id/release-requests/:rid/review   governance:approve  review of a break-glass release
 //	POST .../containments/:id/probe                          governance:enforce  active probe with AuthSec's own credentials
 //	POST .../containments/:id/narrow                         governance:enforce  a narrower stop; the wider one ends once it is proven
-//	GET  .../alerts/:id/stop-scopes, .../cases/:id/stop-scopes governance:read  scopes offered, prefilled (C7, §7.3)
+//	GET  .../alerts/:id/stop-scopes, .../cases/:id/stop-scopes governance:read  scopes offered, prefilled, each with missing_permission (C7, §7.3)
 //	POST .../alerts/:id/stops, .../cases/:id/stops           governance:enforce  {scope, identity_id?, access_key_id?, reason}
 //
 // Mounted on their own /api/iga/v1 group with the policy surface's contract:
@@ -87,9 +90,53 @@ func (ctl *IGAGovPolicyController) StopScopesFrom(kind string) gin.HandlerFunc {
 				return nil, nil, err
 			}
 			out, err := ctl.contain().StopScopesFor(c.Request.Context(), ws, kind, id)
-			return out, nil, err
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, nil, ctl.setMissingPermissions(c, ws, out.Options)
 		})
 	}
+}
+
+// setMissingPermissions marks each option with the permission the person
+// reading lacks to take it, decided as StopFrom decides it: the route's
+// governance:enforce, then governance:emergency for a wide level. A caller
+// who is not a workspace member can start no stop and gets no mark.
+func (ctl *IGAGovPolicyController) setMissingPermissions(c *gin.Context, ws uuid.UUID, options []services.StopScopeOption) error {
+	// TENANT-EXEMPT: not a statement here: humanActor checks the membership under the token's workspace (tenancy.QueryRowContext).
+	uid, err := humanActor(c, ctl.db(), ws)
+	if errors.Is(err, errNotWorkspaceHuman) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	actor, err := uuid.Parse(uid)
+	if err != nil {
+		return err
+	}
+	emergency, err := ctl.contain().HoldsPermission(c.Request.Context(), ws, actor, "governance", "emergency")
+	if err != nil {
+		return err
+	}
+	enforce := authz.Allows(c, "governance", "enforce")
+	for i := range options {
+		missing := missingStopPermission(options[i].Level, enforce, emergency)
+		options[i].MissingPermission = &missing
+	}
+	return nil
+}
+
+// missingStopPermission is the first permission a stop at level still needs
+// ("" none).
+func missingStopPermission(level string, enforce, emergency bool) string {
+	switch {
+	case !enforce:
+		return "governance:enforce"
+	case wideLevels[level] && !emergency:
+		return "governance:emergency"
+	}
+	return ""
 }
 
 // StopFrom handles POST /alerts/:id/stops and /cases/:id/stops: a stop with
@@ -185,6 +232,8 @@ func (ctl *IGAGovPolicyController) CreateContainment(c *gin.Context) {
 		if err := bindBody(c, &req, "{identity_id, workload_ids?, level, reason, target?, case_id?}"); err != nil {
 			return nil, nil, err
 		}
+		// N4-7: the new console must send the preview's revision.
+		req.RequireRevision = middlewares.GetAuthSecClient(c).Product == middlewares.ClientIGAConsole
 		// W5: an automation identity names the case of its stop; a case
 		// named must be an open case of this workspace (W2 parses and stores
 		// it as the first hold).

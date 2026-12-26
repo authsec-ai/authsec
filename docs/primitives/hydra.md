@@ -10,7 +10,7 @@ AuthSec is **not** a Hydra wrapper — it's a dual-path AS:
 
 | Token family | Minted by | Hydra involved? | Validated by |
 |---|---|---|---|
-| `authorization_code` / `refresh_token` access token, sealer on (production) | `NativeIssuer` (family `auth_code`), after Hydra runs the grant | Yes — Hydra runs the protocol; its own access token is replaced | Native path |
+| `authorization_code` / `refresh_token` access token, sealer on (`XAA_NATIVE_SEALER`) | `NativeIssuer` (family `auth_code`), after Hydra runs the grant | Yes — Hydra runs the protocol; its own access token is replaced | Native path |
 | `authorization_code` access token, sealer off | Hydra | Yes | Hydra introspect |
 | `refresh_token` | Hydra | Yes | Hydra introspect |
 | `FamilyNative` (M2M / XAA / CIBA) | `NativeIssuer` | **No** | Native path (local RS256 verify + `revoked_tokens`) |
@@ -65,9 +65,11 @@ redirect_uris, response_types, token_endpoint_auth_method, scope, audience, meta
 
 Background goroutines started alongside the reconcile loop:
 - `runStaleDCRCleanup` — marks DCR clients with no recent token as `pending_delete` (daily, default 30-day threshold from `DCR_STALE_DAYS` env).
-- `runPendingApprovalExpiry` — expires pending access requests.
-- `runAccessRequestExpiryAndReminder` — reminder + expiry for role assignment requests.
-- `runPRMOverrideReverify` — re-checks policy override entries.
+- `runPendingApprovalExpiry` — sets `pending_approval` client registrations older than
+  `PENDING_APPROVAL_TTL_DAYS` (default 7) to `revoked`.
+- `runAccessRequestExpiryAndReminder` — hourly expiry + admin reminder e-mail for pending `access_requests`.
+- `runPRMOverrideReverify` — hourly re-fetch of PRM for resource servers on a manual metadata override.
+- `runReplayCachePrune` — hourly prune of the replay/revocation tables.
 
 ## Authorization code bridge
 
@@ -76,7 +78,8 @@ Background goroutines started alongside the reconcile loop:
 2. Captures Hydra's response.
 3. Introspects the returned access token to extract `context_id` from session claims.
 4. Validates + consumes the stored `AuthRequestContext`.
-5. Forwards the full Hydra response to the client.
+5. Forwards the Hydra response to the client; with the native sealer on, the access token
+   is replaced by a native one (`flows/oidc-login.md`).
 
 Failure modes: if `AuthRequestContext` is not found / already consumed, AuthSec revokes
 both tokens synchronously (`RevokeFullTokenSet`) and returns 403 — **Hydra downtime must

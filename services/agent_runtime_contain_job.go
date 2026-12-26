@@ -310,7 +310,8 @@ func (j *containJob) openAWS(ctx context.Context) (*agentcontain.Engine, error) 
 		j.note(ctx, "enforcement session: "+msg)
 		return nil, PolicyJobRetryLater(2*time.Minute, "enforcement session: "+msg)
 	}
-	return &agentcontain.Engine{AWS: aws, Run: j.engineRun()}, nil
+	// Never reactivate a key, whatever a step asks (§7.1, SecOps F1).
+	return &agentcontain.Engine{AWS: agentcontain.RefuseReactivation(aws), Run: j.engineRun()}, nil
 }
 
 func (j *containJob) steps(ctx context.Context) ([]AgentContainmentStep, error) {
@@ -951,6 +952,18 @@ func (j *containJob) reapply(ctx context.Context, eng agentcontain.StepRunner, d
 		if len(done) == 0 {
 			return nil
 		}
+		if j.row.Level == agentcontain.LevelKey {
+			// F2 (§7.1 key row): the window restarts after the key was
+			// deactivated AGAIN (this re-application, read back by Apply)
+			// plus the skew, not after the read-back that found it Active.
+			skew := int64(0)
+			if j.row.ProofSkewMs != nil {
+				skew = *j.row.ProofSkewMs
+			}
+			if err := j.liveUpdateTx(tx, map[string]any{"proof_window_from": j.now().Add(agentcontain.ProofAllowance(skew)).UTC()}); err != nil {
+				return err
+			}
+		}
 		return j.event(tx, j.ws, GovEventContainmentReapplied, map[string]any{"steps": done, "reapplied_at": now,
 			"reapplied_in_window": hist.Recent + 1, "window_seconds": int(containReapplyWindow.Seconds())})
 	})
@@ -1011,11 +1024,26 @@ func (j *containJob) verdict(ctx context.Context, now time.Time) error {
 	}
 	c := containedOf(*j.row)
 	decision, final, why := agentcontain.Pending(c, now)
+	if decision == agentcontain.PendingWait {
+		// AS-405: once past the cutoff, a scope no refusal can ever prove
+		// (no action it last performed successfully before the stop) is
+		// cannot_verify at once, not "inconclusive" when its window ends.
+		if now.After(c.CutOff()) && agentcontain.ScopeObservabilityLevel(c.Level) {
+			_, err := j.observabilityVerdict(ctx, now, c)
+			return err
+		}
+		return nil
+	}
 	if decision != agentcontain.PendingUnverifiable {
 		return nil
 	}
 	if final {
 		return j.markUnverifiable(ctx, now, why, true)
+	}
+	if agentcontain.ScopeObservabilityLevel(c.Level) {
+		if decided, err := j.observabilityVerdict(ctx, now, c); err != nil || decided {
+			return err
+		}
 	}
 	// Silence proves nothing; say which kind of silence it was.
 	var covered bool
@@ -1028,21 +1056,78 @@ func (j *containJob) verdict(ctx context.Context, now time.Time) error {
 	}
 	why = "No CloudTrail events were received for this account after the containment (neither the event stream nor every region's CloudTrail read reached it), so no call by the identity could have been seen. It is checked again whenever new events arrive."
 	if covered {
-		why = "CloudTrail events after the containment were received, but none was a call by the identity that AWS refused naming the containment's policy: the identity may simply be idle, so nothing proves the containment works. A refused call seen later still verifies it; a successful one marks it not effective."
+		why = "CloudTrail events after the containment were received, but none was a call by the identity that AWS refused naming the containment's policy: the identity may simply be idle, so nothing proves the containment works. A refused call seen later still verifies it; a successful one marks it not effective. A refusal of a data-plane call (for example DynamoDB GetItem) is seen only when data events for that resource type are logged and forwarded."
 	}
 	return j.markUnverifiable(ctx, now, why, false)
 }
 
+// observabilityVerdict (AS-405) records whether a refusal can ever prove the
+// stop, once events after the cutoff were received (the record of the
+// activity before T is then complete). Observable: recorded once, nothing
+// else changes (decided false). Not observable: the stop is cannot_verify
+// with reason_code scope_activity_not_observable, the actions and what
+// would make it verifiable (decided true). A qualifying refusal seen later
+// still proves it (prove removes the note).
+func (j *containJob) observabilityVerdict(ctx context.Context, now time.Time, c agentcontain.Contained) (bool, error) {
+	var prev struct {
+		Obs *struct {
+			Observable bool `json:"observable"`
+		} `json:"scope_observability"`
+	}
+	_ = json.Unmarshal(j.row.Verification, &prev)
+	if prev.Obs != nil && prev.Obs.Observable {
+		return false, nil
+	}
+	var obs agentcontain.ScopeObservability
+	var judged bool
+	if err := j.run.ReadTx(ctx, func(tx *gorm.DB) error {
+		covered, _, err := containEvidenceCovers(tx, j.ws, j.row.ConnectorID, c.CutOff())
+		if err != nil || !covered {
+			return err
+		}
+		obs, judged, err = containScopeObservabilityTx(tx, j.ws, *j.row, c, now)
+		return err
+	}); err != nil || !judged {
+		return false, err
+	}
+	if obs.Observable {
+		raw, _ := json.Marshal(map[string]any{"scope_observability": obs})
+		return false, j.run.InTx(ctx, func(tx *gorm.DB) error {
+			return tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ? AND effective IS NULL AND verified_at IS NULL", j.ws, j.row.ID).
+				Updates(map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}).Error
+		})
+	}
+	return true, j.markUnverifiableWith(ctx, now, obs.Explanation, true, obs.ReasonCode, map[string]any{"scope_observability": obs})
+}
+
 func (j *containJob) markUnverifiable(ctx context.Context, now time.Time, why string, final bool) error {
+	return j.markUnverifiableWith(ctx, now, why, final, "", nil)
+}
+
+// markUnverifiableWith records verification.unverifiable (with its
+// reason_code when one is given) and any extra verification keys.
+func (j *containJob) markUnverifiableWith(ctx context.Context, now time.Time, why string, final bool, code string, extra map[string]any) error {
 	return j.run.InTx(ctx, func(tx *gorm.DB) error {
-		raw, _ := json.Marshal(map[string]any{"unverifiable": map[string]any{"reason": why, "at": now, "final": final}})
+		u := map[string]any{"reason": why, "at": now, "final": final}
+		if code != "" {
+			u["reason_code"] = code
+		}
+		patch := map[string]any{"unverifiable": u}
+		for k, v := range extra {
+			patch[k] = v
+		}
+		raw, _ := json.Marshal(patch)
 		res := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ? AND state IN ? AND effective IS NULL", j.ws, j.row.ID,
 			[]string{agentcontain.StateContained, agentcontain.StatePartial}).
 			Updates(map[string]any{"updated_at": now, "verification": gorm.Expr("verification || ?::jsonb", string(raw))})
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error
 		}
-		return j.event(tx, j.ws, GovEventContainmentUnverifiable, map[string]any{"reason": why, "final": final})
+		pl := map[string]any{"reason": why, "final": final}
+		if code != "" {
+			pl["reason_code"] = code
+		}
+		return j.event(tx, j.ws, GovEventContainmentUnverifiable, pl)
 	})
 }
 
@@ -1230,12 +1315,22 @@ func (j *containJob) release(ctx context.Context) error {
 		return PolicyJobRetryLater(5*time.Minute, "release not complete")
 	}
 	rollback := rollbackVerifiedLevel(j.row.Level) && j.row.ContainedAt != nil
+	// F2: released_at is when the last restore was done (read after every
+	// restore call returned), not when this run started: the rollback's
+	// window starts there.
+	releasedAt := j.now()
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
-		set := map[string]any{"released_at": now, "state_reason": "", "pending_restore_at": next}
+		set := map[string]any{"released_at": releasedAt, "state_reason": "", "pending_restore_at": next}
 		if rollback {
 			// C7 (§7.1 identity row): the rollback is verified by a
-			// permitted call that succeeds after release.
+			// permitted call that succeeds after release -- after the
+			// release time plus the skew measured now (F2), fixed here.
 			set["rollback_state"] = RollbackPending
+			rb, err := containRollbackScopeTx(tx, j.ws, j.row, releasedAt)
+			if err != nil {
+				return err
+			}
+			set["verification"] = gorm.Expr("verification || ?::jsonb", rb)
 		}
 		if err := j.moveTx(tx, agentcontain.StateReleasing, agentcontain.StateReleased, set); err != nil {
 			return err
@@ -1349,9 +1444,13 @@ func dueContainments(ctx context.Context, db *gorm.DB, now time.Time) ([]Schedul
 	}
 	// TENANT-EXEMPT: the scheduler's due scan spans every workspace (rows
 	// carry workspace_id); each job runs under RLS for its row's workspace.
+	// A removed integration's stops are not run (the removal ended them;
+	// this keeps a half-removed one from being retried forever).
 	if err := db.WithContext(ctx).Model(&AgentContainment{}).Select("workspace_id, id").
-		Where("state IN ? OR (state = ? AND pending_restore_at IS NOT NULL AND pending_restore_at <= ?)",
-			agentcontain.LiveStates, agentcontain.StateReleased, now).Scan(&rows).Error; err != nil {
+		Where("(state IN ? OR (state = ? AND pending_restore_at IS NOT NULL AND pending_restore_at <= ?))",
+			agentcontain.LiveStates, agentcontain.StateReleased, now).
+		Where("NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = agent_containment.workspace_id AND c.id = agent_containment.connector_id AND c.status = ?)",
+			models.CloudConnectorRevoked).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("agent containment due scan: %w", err)
 	}
 	out := make([]ScheduledPolicyJob, 0, len(rows))

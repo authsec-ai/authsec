@@ -89,6 +89,19 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar := g.Group("/agent-runtime")
 	ar.GET("/evidence", read, ctl.requireSchema, ctl.ListEvidence)
 	ar.GET("/evidence/retention", read, ctl.requireSchema, ctl.GetRetention)
+	// tracking/1: every event with target, sensitivity and a shadow candidate.
+	ar.GET("/tracking/events", read, ctl.requireSchema, ctl.ListTracking)
+	// Read-only replay of one identity, session or case (AS-316).
+	ar.GET("/tracking/replay", read, ctl.requireSchema, ctl.Replay)
+	// Incident explanation of one event (AS-346): observed / inferred /
+	// unavailable statements with evidence refs. Read only.
+	ar.GET("/tracking/events/:event_ref/explain", read, ctl.requireSchema, ctl.ExplainTracking)
+	// Tracking shadow: AuthSec's own traffic in the stored evidence (AS-310).
+	ar.GET("/tracking/self-traffic", middlewares.Require("discovery", "read"), ctl.requireSchema, ctl.GetSelfTraffic)
+	// Training export (tracking_features/1, AS-331): NDJSON, no raw ids.
+	ar.GET("/tracking/export", discoveryAdmin, ctl.requireSchema, ctl.ExportTracking)
+	// The export's keyed references of provider event ids (Q10, AS-347).
+	ar.GET("/tracking/export/refs", discoveryAdmin, ctl.requireSchema, ctl.ExportTrackingRefs)
 	ar.PUT("/evidence/retention", enforce, ctl.requireSchema, ctl.PutRetention)
 	ar.POST("/backfill", enforce, ctl.requireSchema, ctl.RequestBackfill)
 	ar.GET("/backfill", read, ctl.requireSchema, ctl.ListBackfills)
@@ -104,6 +117,7 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	cov.POST("/declarations/:id/review", approve, ctl.requireSchema, ctl.Review)
 	// SecOps C4 reads (agent_detect_controller.go).
 	RegisterAgentDetectRoutes(ar, cov, ctl, read)
+	RegisterAgentIndicatorWriteRoutes(ar, ctl, enforce)
 }
 
 // MountAgentCollectorIngestRoutes mounts the two collectors on the
@@ -170,21 +184,9 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f := services.AgentEvidenceFilter{Principal: c.Query("principal"), Source: c.Query("source")}
-	if f.From, ok = optionalTime(c, "from"); !ok {
+	f, limit, ok := evidenceFilterOf(c)
+	if !ok {
 		return
-	}
-	if f.To, ok = optionalTime(c, "to"); !ok {
-		return
-	}
-	limit := 0
-	if v := c.Query("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 500 {
-			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 500."))
-			return
-		}
-		limit = n
 	}
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
@@ -192,6 +194,275 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
+}
+
+// ListTracking handles GET /agent-runtime/tracking/events (tracking/1): the
+// evidence list with target, sensitivity at the event's time, the alerts
+// citing each event and a shadow candidate decision. queue=true lists only
+// queued candidates; exclude_self=true leaves out AuthSec's routine calls,
+// except those an alert cites, and meta says it did. Read only.
+func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	f, limit, ok := evidenceFilterOf(c)
+	if !ok {
+		return
+	}
+	tf := services.TrackingFilter{AgentEvidenceFilter: f}
+	switch c.Query("queue") {
+	case "", "false":
+	case "true":
+		tf.Queue = true
+	default:
+		govErrorOut(c, services.GovBadParam("queue", "queue must be true or false."))
+		return
+	}
+	if tf.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
+		return
+	}
+	if tf.HasExistingFinding, ok = boolQuery(c, "has_existing_finding"); !ok {
+		return
+	}
+	if tf.ExcludeSelf, ok = boolQuery(c, "exclude_self"); !ok {
+		return
+	}
+	tf.View = c.Query("view")
+	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
+		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows(),
+		"exclude_self": tf.ExcludeSelf}})
+}
+
+// ExportTracking handles GET /agent-runtime/tracking/export?from=&to= (UTC,
+// at most 31 days)&features=: the training export, streamed as NDJSON in
+// pages. features is tracking_features/1 (the default) or aws_event/1 (the
+// stored live vectors, AS-362): every event of the window with a vector
+// (meta sampling "all"); kept_because is the first of attention, finding,
+// denied, ai_subject, sample (the real fnv32a 2% hit), else full_inclusion
+// (the row is there only because every event is, never "sample"). References
+// are the full 64-hex HMAC-SHA256 (one key version per export, read before
+// streaming); run_ref is always null. Read only; the workspace is the token's.
+func (ctl *AgentEvidenceController) ExportTracking(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	from, ok := optionalTime(c, "from")
+	if !ok {
+		return
+	}
+	to, ok := optionalTime(c, "to")
+	if !ok {
+		return
+	}
+	if err := services.ValidateTrackingExportRange(from, to); err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	features := c.DefaultQuery("features", services.TrackingFeaturesVersion)
+	if features != services.TrackingFeaturesVersion && features != services.AWSEventFeaturesVersion {
+		govErrorOut(c, services.GovBadParam("features", "features must be "+strings.Join(services.TrackingExportFeatureVersions, " or ")+"."))
+		return
+	}
+	svc := services.NewAgentEvidenceService(ctl.db())
+	ready := svc.TrackingExportReady
+	if features == services.AWSEventFeaturesVersion {
+		ready = svc.TrackingAWSEventExportReady
+	}
+	if err := ready(); err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	// Q10: the keyed references' secret, read before anything is written; no
+	// key, no export (never an unkeyed fallback).
+	key, err := svc.TrackingExportRefKey(ws)
+	if err != nil {
+		log.Printf("[tracking] export for %s refused: reference key unavailable", ws)
+		govErrorOut(c, err)
+		return
+	}
+	c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="authsec-tracking-export-`+from.UTC().Format("20060102")+`.ndjson"`)
+	c.Header("Cache-Control", "no-store")
+	c.Status(http.StatusOK)
+	export := svc.TrackingExport
+	if features == services.AWSEventFeaturesVersion {
+		export = svc.TrackingExportAWSEvent
+	}
+	n, err := export(c.Request.Context(), ws, key, *from, *to, c.Writer, c.Writer.Flush)
+	if err != nil {
+		// The status is already sent: the export ends with an error line, and
+		// the log says why (a class, never the text).
+		_, _ = c.Writer.Write([]byte(`{"error":{"code":"export_incomplete","rows":` + strconv.Itoa(n) + "}}\n"))
+		c.Writer.Flush()
+		log.Printf("[tracking] export for %s stopped after %d rows: %s", ws, n, services.TrackingErrClass(err))
+	}
+}
+
+// ExportTrackingRefs handles GET /agent-runtime/tracking/export/refs?event_id=
+// &principal= (0..100 each, at least one): the caller's workspace's export
+// references of those provider event ids and of the identities those
+// principals (an ARN or an identity name) name, and the key version (Q10,
+// AS-363). The workspace is the token's; a principal the workspace does not
+// know answers [].
+func (ctl *AgentEvidenceController) ExportTrackingRefs(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	out, err := services.NewAgentEvidenceService(ctl.db()).TrackingExportRefsOf(c.Request.Context(), ws, c.QueryArray("event_id"), c.QueryArray("principal"))
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+// ExplainTracking handles GET /agent-runtime/tracking/events/:event_ref/explain
+// (event_ref: the tracking item's event_ref). Read only; another workspace's
+// event, or a ref that is not a UUID, is 404.
+func (ctl *AgentEvidenceController) ExplainTracking(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	ref, err := uuid.Parse(c.Param("event_ref"))
+	if err != nil {
+		policyNotFound(c)
+		return
+	}
+	q := services.TrackingExplainQuery{EventRef: ref}
+	if v := c.Query("window_minutes"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 360 {
+			govErrorOut(c, services.GovBadParam("window_minutes", "window_minutes must be between 1 and 360."))
+			return
+		}
+		q.Window = time.Duration(n) * time.Minute
+	}
+	out, err := services.NewAgentEvidenceService(ctl.db()).Explain(c.Request.Context(), ws, q)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+// boolQuery reads an optional true/false query parameter; false when it
+// already answered 400.
+func boolQuery(c *gin.Context, name string) (bool, bool) {
+	switch c.Query(name) {
+	case "", "false":
+		return false, true
+	case "true":
+		return true, true
+	}
+	govErrorOut(c, services.GovBadParam(name, name+" must be true or false."))
+	return false, false
+}
+
+// Replay handles GET /agent-runtime/tracking/replay: exactly one of
+// identity_id, session ("sess:<issuer>/<name>@<issue time>" or
+// "key:<access key id>"), the session as three parameters (session_issuer =
+// the role ARN, session_name, session_created_at = RFC 3339; all three) and
+// case_id; from, to (RFC 3339), cursor, limit (1..1000, default 500). Read
+// only: it writes nothing and notifies no one.
+func (ctl *AgentEvidenceController) Replay(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	q := services.TrackingReplayQuery{Session: c.Query("session"), Cursor: c.Query("cursor")}
+	for _, p := range []struct {
+		name string
+		dst  **uuid.UUID
+	}{{"identity_id", &q.IdentityID}, {"case_id", &q.CaseID}} {
+		if v := c.Query(p.name); v != "" {
+			id, err := uuid.Parse(v)
+			if err != nil {
+				govErrorOut(c, services.GovBadParam(p.name, p.name+" must be a UUID."))
+				return
+			}
+			*p.dst = &id
+		}
+	}
+	if len(q.Session) > 2048 {
+		govErrorOut(c, services.GovBadParam("session", "session is too long."))
+		return
+	}
+	if key, given, err := services.TrackingSessionSelector(c.Query("session_issuer"), c.Query("session_name"),
+		c.Query("session_created_at")); err != nil {
+		govErrorOut(c, err)
+		return
+	} else if given {
+		if q.Session != "" {
+			govErrorOut(c, services.GovBadParam("session", "Name the session either as session or as session_issuer, session_name and session_created_at, not both."))
+			return
+		}
+		q.Session = key
+	}
+	if q.From, ok = optionalTime(c, "from"); !ok {
+		return
+	}
+	if q.To, ok = optionalTime(c, "to"); !ok {
+		return
+	}
+	if q.WouldHaveAlerted, ok = boolQuery(c, "would_have_alerted"); !ok {
+		return
+	}
+	if q.HasExistingFinding, ok = boolQuery(c, "has_existing_finding"); !ok {
+		return
+	}
+	q.View = c.Query("view")
+	if err := services.TrackingView(q.View, q.WouldHaveAlerted, q.HasExistingFinding); err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 1000."))
+			return
+		}
+		q.Limit = n
+	}
+	out, err := services.NewAgentEvidenceService(ctl.db()).Replay(c.Request.Context(), ws, q)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+// evidenceFilterOf reads the evidence and tracking list filters and limit
+// (1..500); false when it already answered 400.
+func evidenceFilterOf(c *gin.Context) (services.AgentEvidenceFilter, int, bool) {
+	f := services.AgentEvidenceFilter{Principal: c.Query("principal"), Source: c.Query("source"),
+		Outcome: c.Query("outcome"), EventSource: c.Query("event_source"), EventName: c.Query("event_name")}
+	var ok bool
+	if f.From, ok = optionalTime(c, "from"); !ok {
+		return f, 0, false
+	}
+	if f.To, ok = optionalTime(c, "to"); !ok {
+		return f, 0, false
+	}
+	limit := 0
+	if v := c.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			govErrorOut(c, services.GovBadParam("limit", "limit must be between 1 and 500."))
+			return f, 0, false
+		}
+		limit = n
+	}
+	return f, limit, true
 }
 
 // GetRetention handles GET /agent-runtime/evidence/retention.

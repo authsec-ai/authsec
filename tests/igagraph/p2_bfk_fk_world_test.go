@@ -727,8 +727,56 @@ func (s *bfkSide) snapshotSetting(set ...any) bfkRow {
 
 // operation is one Idempotency-Key operation (300); the key is fresh, so the
 // seed's rows never collide.
+func (s *bfkSide) leakedKey(set ...any) bfkRow {
+	key := "AKIA" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))[:16]
+	return bfkRowOf("agent_leaked_key", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn, "access_key_id", key,
+		"identity_id", nil, "owner_arn", "arn:aws:iam::111111111111:user/bfk", "origin_kind", "key", "reason", "bfk",
+		"created_by", uuid.New()}, set)
+}
+
 func (s *bfkSide) operation(set ...any) bfkRow {
 	return bfkRowOf("iga_operation", []any{"workspace_id", s.ws, "actor", "bfk-actor", "idempotency_key", bfkFresh("op"),
 		"method", "POST", "route", "/api/iga/v1/x", "path", "/api/iga/v1/x", "request_hash", "sha256:" + bfkHex,
 		"state", "in_progress", "expires_at", time.Now().Add(time.Hour)}, set)
+}
+
+// labelOverride is an analyst's AI-label correction of one of the account's
+// identities (390): keyed by connector and ARN, decided_by is a plain uuid.
+func (s *bfkSide) labelOverride(set ...any) bfkRow {
+	return bfkRowOf("agent_label_override", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"identity_arn", "arn:aws:iam::" + s.acct + ":role/bfk-label-" + uuid.NewString()[:8], "label", "ai_workload",
+		"reason", "bfk", "decided_by", uuid.New()}, set)
+}
+
+// secretDeletion is a removed integration's Vault ExternalId still to delete
+// (420): kind and path only, never the secret.
+func (s *bfkSide) secretDeletion(set ...any) bfkRow {
+	return bfkRowOf("integration_secret_deletion", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"kind", "discovery_external_id", "secret_path", "kv/data/secret/workspaces/" + s.ws.String() + "/cloud-discovery/aws/" + s.acct + "/" + uuid.NewString()[:8]}, set)
+}
+
+// onboardingRequest is an AWS unified onboarding request (450): hashes and
+// Vault refs only, never a secret.
+func (s *bfkSide) onboardingRequest(set ...any) bfkRow {
+	return bfkRowOf("aws_onboarding_request", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"regions", "{us-east-1}", "deployment_region", "us-east-1", "suffix", "bfk12345", "stack_name", "AuthSec-Integration-bfk12345",
+		"reserved_connector_id", uuid.New(), "account_id", s.acct,
+		"external_id_ref", "kv/data/secret/workspaces/" + s.ws.String() + "/aws-onboarding/x",
+		"discovery_external_id_hash", "0000000000000000000000000000000000000000000000000000000000000000"}, set)
+}
+
+// connectionTest is one test-connection run (455): identifiers only.
+func (s *bfkSide) connectionTest(set ...any) bfkRow {
+	return bfkRowOf("aws_connection_test", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"session_name", "authsec-test-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8], "deadline_at", time.Now().Add(15 * time.Minute)}, set)
+}
+
+// managedResource is one resource AuthSec's own event-stream stack created
+// (451): kind, ARN and stack only.
+func (s *bfkSide) managedResource(set ...any) bfkRow {
+	return bfkRowOf("aws_managed_resource", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,
+		"account_id", s.acct, "region", "us-east-1", "kind", "event_invoke_role",
+		"physical_arn", "arn:aws:iam::" + s.acct + ":role/bfk-" + uuid.NewString()[:8],
+		"stack_id", "arn:aws:cloudformation:us-east-1:" + s.acct + ":stack/bfk/1", "logical_id", "AuthSecEventInvokeRole",
+		"stack_created_at", time.Now(), "source", "cloudformation:DescribeStackResources"}, set)
 }

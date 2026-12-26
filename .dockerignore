@@ -1,0 +1,8 @@
+# Not needed to build or test the image; .git alone is most of the checkout's
+# size, and every build sends the whole context to the daemon.
+.git
+.claude
+.env
+.env.*
+*.test
+*.out

@@ -558,10 +558,13 @@ func (m *k8sRBACManager) resolveSource(workspaceID uuid.UUID,
 	}
 	// Fall back to the cluster name. The agent registers its source before it
 	// ever sweeps, so this resolves for every normally-deployed agent whose
-	// payload simply predates the discovery_source_id field.
+	// payload simply predates the discovery_source_id field. The webhook's
+	// connector only: the cluster's node-process connector (k8s_node) shares
+	// its cluster name and sends no snapshots.
 	var row struct{ ID uuid.UUID }
 	if err := m.db.Table("discovery_sources").Select("id").
-		Where("workspace_id = ? AND cluster_name = ?", workspaceID, cluster).
+		Where("workspace_id = ? AND cluster_name = ? AND kind = ?", workspaceID, cluster,
+			models.DiscoverySourceK8sWebhook).
 		Order("created_at ASC").Limit(1).Scan(&row).Error; err != nil {
 		return uuid.Nil
 	}

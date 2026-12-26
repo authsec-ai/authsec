@@ -79,9 +79,16 @@ var govActions = map[string]GovAction{
 	// Agent runtime: suggested agents, containment.
 	"agent_runtime.suggestion.confirm": gt1,
 	"agent_runtime.suggestion.dismiss": gt1,
-	"agent_containment.preview":        gt0, // a read with a body
-	"agent_containment.create":         gt1,
-	GovActionContainIdentity:           gt2, // stops every workload on the role and revokes its sessions
+	// An analyst's AI-label correction (migration 390): "AI workload" (and
+	// removing "not an AI workload") tightens, tier 1 at once; "not an AI
+	// workload" (and removing or shortening "AI workload") hides the
+	// AI-only detections: tier 3, a second person, no break-glass
+	// (agent_label_override.go).
+	"agent_runtime.label_override.set":   gt13,
+	"agent_runtime.label_override.clear": gt13,
+	"agent_containment.preview":          gt0, // a read with a body
+	"agent_containment.create":           gt1,
+	GovActionContainIdentity:             gt2, // stops every workload on the role and revokes its sessions
 	// DECISION (W5): releasing a containment is tier 1 as today. Releasing a
 	// case's hold on a stop is tier 3 and is W2's (agent_containment_hold).
 	"agent_containment.release": gt1,
@@ -143,6 +150,10 @@ var govActions = map[string]GovAction{
 	"pending_change.approve": gt3,
 	"pending_change.reject":  gt3,
 	"approvals.review":       gt3,
+
+	// N1: a workspace indicator entry; adding tightens, ending early loosens.
+	"agent_indicator.add":    gt1,
+	"agent_indicator.expire": gt3,
 
 	// Evidence and coverage (W1).
 	"agent_evidence.retention.change":    gt1,
@@ -239,6 +250,14 @@ var govActions = map[string]GovAction{
 	"remediation.binding.verify": gt1,
 	"remediation.binding.revoke": gt1,
 	GovActionRemediationApply:    gt4,
+	// SecOps F1: a rotation's old key. Deactivating is a tier-4 write
+	// offered once the switch is confirmed (no second person, DECISION
+	// F1-3); deleting is tier 4 with a second person and no break-glass
+	// (F1-4). Neither ever runs by time.
+	"remediation.old_key.deactivate": gt4,
+	"remediation.old_key.delete":     gt4,
+	// SecOps F1: flagging a leaked key starts its stops (tier 1, as a stop).
+	"agent_leaked_key.start": gt1,
 
 	// Exposures (track c6): scanning reads only; accepting a risk is a
 	// suppression (tier 3, a second person); reopening tightens.
@@ -262,11 +281,13 @@ const (
 // govRouteActions maps "METHOD fullpath" (gin's route path) of every write
 // route of the tiered surfaces to its action.
 var govRouteActions = map[string]string{
-	"POST " + arV1 + "/suggestions/:id/confirm":  "agent_runtime.suggestion.confirm",
-	"POST " + arV1 + "/suggestions/:id/dismiss":  "agent_runtime.suggestion.dismiss",
-	"POST " + arV1 + "/containments/preview":     "agent_containment.preview",
-	"POST " + arV1 + "/containments":             "agent_containment.create",
-	"POST " + arV1 + "/containments/:id/release": "agent_containment.release",
+	"POST " + arV1 + "/suggestions/:id/confirm":           "agent_runtime.suggestion.confirm",
+	"POST " + arV1 + "/suggestions/:id/dismiss":           "agent_runtime.suggestion.dismiss",
+	"PUT " + arV1 + "/ai-workloads/:id/label-override":    "agent_runtime.label_override.set",
+	"DELETE " + arV1 + "/ai-workloads/:id/label-override": "agent_runtime.label_override.clear",
+	"POST " + arV1 + "/containments/preview":              "agent_containment.preview",
+	"POST " + arV1 + "/containments":                      "agent_containment.create",
+	"POST " + arV1 + "/containments/:id/release":          "agent_containment.release",
 
 	"POST " + arV1 + "/alerts/:id/acknowledge":              "agent_alert.acknowledge",
 	"POST " + arV1 + "/alerts/:id/resolve":                  "agent_alert.resolve",
@@ -320,6 +341,9 @@ var govRouteActions = map[string]string{
 	"POST " + igaV1 + "/pending-changes/:id/approve": "pending_change.approve",
 	"POST " + igaV1 + "/pending-changes/:id/reject":  "pending_change.reject",
 	"POST " + igaV1 + "/approvals/reviews/:kind/:id": "approvals.review",
+
+	"POST " + arV1 + "/indicators":            "agent_indicator.add",
+	"POST " + arV1 + "/indicators/:id/expire": "agent_indicator.expire",
 
 	"PUT " + arV1 + "/evidence/retention":                  "agent_evidence.retention.change",
 	"POST " + arV1 + "/backfill":                           "agent_evidence.backfill.request",
@@ -405,12 +429,23 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/gateway-holds/:id/decide":         "agent_gateway.hold.decide",
 	"PUT " + arV1 + "/join-settings":                     "agent_join.settings.change",
 
-	"POST " + igaV1 + "/remediations":                     "remediation.prepare",
-	"POST " + igaV1 + "/remediations/:id/apply":           GovActionRemediationApply,
-	"POST " + igaV1 + "/remediations/:id/cancel":          "remediation.cancel",
-	"POST " + igaV1 + "/remediations/bindings":            "remediation.binding.set",
-	"POST " + igaV1 + "/remediations/bindings/:id/verify": "remediation.binding.verify",
-	"DELETE " + igaV1 + "/remediations/bindings/:id":      "remediation.binding.revoke",
+	"POST " + igaV1 + "/remediations":                        "remediation.prepare",
+	"POST " + igaV1 + "/remediations/:id/apply":              GovActionRemediationApply,
+	"POST " + igaV1 + "/remediations/:id/cancel":             "remediation.cancel",
+	"POST " + igaV1 + "/remediations/bindings":               "remediation.binding.set",
+	"POST " + igaV1 + "/remediations/bindings/:id/verify":    "remediation.binding.verify",
+	"DELETE " + igaV1 + "/remediations/bindings/:id":         "remediation.binding.revoke",
+	"POST " + igaV1 + "/remediations/:id/old-key/deactivate": "remediation.old_key.deactivate",
+	"POST " + igaV1 + "/remediations/:id/old-key/delete":     "remediation.old_key.delete",
+
+	// SecOps F1: compromise recovery of a leaked key; each step is the
+	// action of the engine it reuses.
+	"POST " + arV1 + "/leaked-keys":                    "agent_leaked_key.start",
+	"POST " + arV1 + "/leaked-keys/:id/stop":           "agent_containment.create",
+	"POST " + arV1 + "/leaked-keys/:id/sessions-stop":  "agent_containment.create",
+	"POST " + arV1 + "/leaked-keys/:id/rotate":         "remediation.prepare",
+	"POST " + arV1 + "/leaked-keys/:id/rotate/apply":   GovActionRemediationApply,
+	"POST " + arV1 + "/leaked-keys/:id/delete-old-key": "remediation.old_key.delete",
 
 	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
 	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",

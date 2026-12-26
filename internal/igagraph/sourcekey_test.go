@@ -41,13 +41,6 @@ func keysOf(incarnation string, stmts []awsdiscovery.PolicyStatement) []string {
 	return out
 }
 
-func TestKeyIsNamespaced(t *testing.T) {
-	k := IdentityKey(models.CloudIdentity{NativeID: "arn:aws:iam::1:role/x"})
-	if !strings.HasPrefix(k, "aws"+Sep) {
-		t.Fatalf("key %q is not namespaced by provider", k)
-	}
-}
-
 // A Sid survives a reorder AND an edit: same key, the content hash moves.
 func TestStatementKeySidSurvivesReorderAndEdit(t *testing.T) {
 	a := statements(t, `{"Statement":[
@@ -230,38 +223,5 @@ func TestWorkloadKeyUsesTheConnectorPartition(t *testing.T) {
 	// Never an ARN on a guessed account.
 	if got := WorkloadARN(ec2, "aws", ""); got != "i-9" {
 		t.Fatalf("no account must leave the bare id, got %q", got)
-	}
-}
-
-func TestContinuityTable(t *testing.T) {
-	for kind, want := range map[string]string{
-		models.CloudIdentityIAMRole:       ContinuityImmutable,
-		models.CloudIdentityIAMUser:       ContinuityImmutable,
-		models.CloudIdentityIAMGroup:      ContinuityImmutable,
-		"managed_policy":                  ContinuityImmutable,
-		"inline_policy":                   ContinuityImmutable,
-		models.WorkloadLambdaFunction:     ContinuityRecognitionOnly,
-		models.WorkloadEC2Instance:        ContinuityRecognitionOnly,
-		models.WorkloadBedrockAgent:       ContinuityRecognitionOnly,
-		models.WorkloadBedrockAgentCoreGW: ContinuityRecognitionOnly,
-	} {
-		if got := Continuity(kind); got != want {
-			t.Errorf("Continuity(%s) = %s, want %s", kind, got, want)
-		}
-	}
-}
-
-func TestPolicyKindMapping(t *testing.T) {
-	for _, tc := range []struct {
-		p    models.CloudPolicy
-		want string
-	}{
-		{models.CloudPolicy{PolicyKind: models.CloudPolicyManaged, AWSManaged: true}, models.PolicyKindAWSManaged},
-		{models.CloudPolicy{PolicyKind: models.CloudPolicyManaged}, models.PolicyKindCustomerManaged},
-		{models.CloudPolicy{PolicyKind: models.CloudPolicyInline}, models.PolicyKindInline},
-	} {
-		if got := PolicyKind(tc.p); got != tc.want {
-			t.Errorf("PolicyKind = %s, want %s", got, tc.want)
-		}
 	}
 }

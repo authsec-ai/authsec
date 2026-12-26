@@ -373,8 +373,8 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 		if err := tx.Raw(`SELECT provider, observed_at AS minute, sum(queries) AS queries,
 		                         array_agg(DISTINCT holder_workload_id) FILTER (WHERE holder_workload_id IS NOT NULL)::text AS holders,
 		                         (array_agg(connector_id))[1] AS connector, (array_agg(id))[1:5]::text AS ids
-		                    FROM agent_dns_lookup
-		                   WHERE workspace_id = ? AND host_kind = 'provider' AND provider <> ''
+		                    FROM agent_dns_lookup l
+		                   WHERE workspace_id = ? AND host_kind = 'provider' AND provider <> '' AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = l.workspace_id AND k.id = l.connector_id AND k.status = 'revoked')
 		                     AND observed_at >= ? AND observed_at < ?
 		                   GROUP BY provider, observed_at`, ws, from.Add(-time.Minute), to.Add(time.Minute)).Scan(&dns).Error; err != nil {
 			return err
@@ -400,8 +400,8 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 		if err := tx.Raw(`SELECT provider, minute, sum(bytes_out) AS bytes,
 		                         array_agg(DISTINCT holder_workload_id) FILTER (WHERE holder_workload_id IS NOT NULL)::text AS holders,
 		                         (array_agg(connector_id))[1] AS connector, (array_agg(id))[1:5]::text AS ids
-		                    FROM agent_flow_summary
-		                   WHERE workspace_id = ? AND provider <> '' AND minute >= ? AND minute < ?
+		                    FROM agent_flow_summary f
+		                   WHERE workspace_id = ? AND provider <> '' AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = f.workspace_id AND k.id = f.connector_id AND k.status = 'revoked') AND minute >= ? AND minute < ?
 		                   GROUP BY provider, minute`, ws, from.Add(-time.Minute), to.Add(time.Minute)).Scan(&flows).Error; err != nil {
 			return err
 		}
@@ -556,6 +556,19 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 	return res, err
 }
 
+// usageWorkloadName is the workload's name in the inventory, its id when the
+// inventory has none.
+func usageWorkloadName(tx *gorm.DB, ws, id uuid.UUID) (string, error) {
+	var names []string
+	if err := tx.Raw(`SELECT name FROM cloud_workload WHERE workspace_id = ? AND id = ? AND name <> ''`, ws, id).Scan(&names).Error; err != nil {
+		return "", err
+	}
+	if len(names) == 0 {
+		return id.String(), nil
+	}
+	return names[0], nil
+}
+
 // raiseUsageAlert opens (or keeps fresh) the USAGE-02 / USAGE-03 alert of a
 // key (outside use) or a workload / provider (bypass). One open alert per
 // dedupe key (uq_agent_alert_usage_open); a detection switched off in the
@@ -600,7 +613,11 @@ func raiseUsageAlert(tx *gorm.DB, ws uuid.UUID, km *usageKeyMinute, label string
 		if len(workloads) == 1 {
 			identity = workloads[0]
 			dedupe += "/" + workloads[0].String()
-			subjectName = "workload " + workloads[0].String() + " to " + km.provider
+			name, err := usageWorkloadName(tx, ws, workloads[0])
+			if err != nil {
+				return false, uuid.Nil, err
+			}
+			subjectName = "workload " + name + " to " + km.provider
 		}
 		title = "Model provider reached around the gateway: " + subjectName
 		detail = "estate lookup or flow to the provider with no gateway call in the minute"

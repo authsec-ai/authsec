@@ -66,6 +66,11 @@ type CloudPermissionRepository interface {
 	// migration 260): see CrownJewelTagApply.
 	ApplyCrownJewelTags(in CrownJewelTagApply) (CrownJewelTagApplied, error)
 
+	// ApplyInventoryResources applies one regional listing of one resource
+	// kind (the SSM parameter inventory, AS-306, migration 496): see
+	// InventoryResourceApply.
+	ApplyInventoryResources(in InventoryResourceApply) (InventoryResourceApplied, error)
+
 	// Fenced returns a view whose mutations refuse to commit unless the
 	// given run is still owned by the caller (§2.10A). Reads are unaffected.
 	Fenced(f ScanFence) CloudPermissionRepository
@@ -282,7 +287,7 @@ func (r *cloudPermissionRepository) UpsertPermission(p *models.CloudPermission) 
 }
 
 func (r *cloudPermissionRepository) ListAssumeEdges(workspaceID uuid.UUID, f CloudPermissionFilter) ([]models.CloudAssumeEdge, int64, error) {
-	q := r.db.Model(&models.CloudAssumeEdge{}).Where("workspace_id = ?", workspaceID)
+	q := r.db.Model(&models.CloudAssumeEdge{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_assume_edge"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}
@@ -301,7 +306,7 @@ func (r *cloudPermissionRepository) ListAssumeEdges(workspaceID uuid.UUID, f Clo
 }
 
 func (r *cloudPermissionRepository) ListPermissions(workspaceID uuid.UUID, f CloudPermissionFilter) ([]models.CloudPermission, int64, error) {
-	q := r.db.Model(&models.CloudPermission{}).Where("workspace_id = ?", workspaceID)
+	q := r.db.Model(&models.CloudPermission{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_permission"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}
@@ -328,7 +333,8 @@ func (r *cloudPermissionRepository) ListResources(workspaceID uuid.UUID, f Cloud
 	azureConnectors := r.db.Model(&models.CloudConnector{}).Select("id").
 		Where("workspace_id = ? AND provider = ?", workspaceID, models.CloudProviderAzure)
 	q := r.db.Model(&models.CloudResource{}).
-		Where("workspace_id = ? AND connector_id NOT IN (?)", workspaceID, azureConnectors)
+		Where("workspace_id = ? AND connector_id NOT IN (?)", workspaceID, azureConnectors).Where(liveConnectorSQL("cloud_resource")).
+		Where("deleted_at IS NULL") // deleted in AWS (migration 430, DECISION PV-8)
 	if f.ConnectorID != nil {
 		q = q.Where("connector_id = ?", *f.ConnectorID)
 	}

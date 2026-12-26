@@ -12,6 +12,7 @@ import (
 	"github.com/lib/pq"
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/internal/tenancy"
@@ -35,6 +36,13 @@ import (
 //     issue time (the record's session_created_at). A case whose alerts name
 //     no credential has an empty timeline (scope.reason says so): identity
 //     alone is not the attacker (§6.6 weak).
+//   - C5-6a: every call one of the case's alerts cites (its evidence refs and
+//     the case's pins with an alert) is always in the timeline, whatever
+//     session or key made it, as a person's pinned calls are. A rule that
+//     counts across an identity's sessions (D5's denials) cites calls the
+//     alerts' own credentials do not name; the timeline used to drop them.
+//     Only the cited records are added: the scope's keys and sessions (and
+//     so case correlation) are unchanged.
 //   - C5-7: reach identities come from the case's evidence and alerts: an IAM
 //     user by its ARN, a role session by its issuer (the role) ARN, matched
 //     to the published graph's identity by its source key. A long-term key
@@ -54,9 +62,12 @@ const (
 
 	agentCaseTimelineMaxKeys     = 100
 	agentCaseTimelineMaxSessions = 50
-	agentCaseReachMaxSubjects    = 10
-	agentCaseTimelineDefault     = 100
-	agentCaseTimelineMax         = 500
+	// agentCaseTimelineMaxCited bounds the cited calls a timeline adds
+	// (each alert's evidence is bounded by detect.MaxCites already).
+	agentCaseTimelineMaxCited = 500
+	agentCaseReachMaxSubjects = 10
+	agentCaseTimelineDefault  = 100
+	agentCaseTimelineMax      = 500
 )
 
 /* ------------------------------------------------------------------------- */
@@ -78,6 +89,111 @@ type AgentCaseIdentity struct {
 	PrincipalARN  string    `json:"principal_arn"`
 	SubjectName   string    `json:"subject_name"`
 	SubjectLabel  string    `json:"subject_label"`
+	// Lifecycle is where AuthSec's inventory has the identity NOW, read when
+	// the case is read and never stored on it (a case is never changed by
+	// it): the published graph's node lifecycle (active, retired,
+	// tombstoned), else active when the scan inventory holds it, else
+	// unknown (no record is not proof of deletion). RetiredReason and
+	// RetiredAt (the time of the scan pass that retired it, from the graph's
+	// lifecycle history; absent when that history has none) are set for a
+	// retired or tombstoned identity. GET
+	// /cases/:id only: an export leaves them out, so its hash does not move
+	// with the inventory.
+	Lifecycle     string     `json:"lifecycle,omitempty"`
+	RetiredReason string     `json:"retired_reason,omitempty"`
+	RetiredAt     *time.Time `json:"retired_at,omitempty"`
+}
+
+// AgentCaseSubjectUnknown is an identity's lifecycle when AuthSec holds no
+// record of it (AgentCaseIdentity.Lifecycle).
+const AgentCaseSubjectUnknown = "unknown"
+
+// agentCaseSubjectLifecycle sets each identity's current lifecycle, by its
+// ARN's node in the published graph (the active one first, as reach picks
+// it), else by its row in the scan inventory. Read through IGA's GORM models:
+// cases are SecOps code and name no IGA table in SQL.
+func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIdentity) error {
+	if len(idents) == 0 {
+		return nil
+	}
+	nodes := map[string]models.IGAIdentityAccount{} // by source key
+	retiredAt := map[uuid.UUID]time.Time{}
+	if tx.Migrator().HasTable(&models.IGAIdentityAccount{}) {
+		var keys []string
+		for _, id := range idents {
+			if strings.HasPrefix(id.PrincipalARN, "arn:") {
+				keys = append(keys, igagraph.IdentityARNKey(id.PrincipalARN))
+			}
+		}
+		var rows []models.IGAIdentityAccount
+		if len(keys) > 0 {
+			if err := tx.Select("id", "source_key", "lifecycle", "retired_reason", "last_seen_at").
+				Where("workspace_id = ? AND provider = 'aws' AND source_key IN ?", ws, keys).
+				Order("(lifecycle = 'active') DESC, last_seen_at DESC").Find(&rows).Error; err != nil {
+				return err
+			}
+		}
+		var retired []uuid.UUID
+		for _, n := range rows {
+			if _, seen := nodes[n.SourceKey]; !seen {
+				nodes[n.SourceKey] = n
+				if agentCaseNodeGone(n.Lifecycle) {
+					retired = append(retired, n.ID)
+				}
+			}
+		}
+		if len(retired) > 0 && tx.Migrator().HasTable(&models.IGALifecycleEvent{}) {
+			var events []models.IGALifecycleEvent
+			if err := tx.Select("identity_account_id", "occurred_at").
+				Where("workspace_id = ? AND event = ? AND identity_account_id IN ?", ws, models.LifecycleRetired, retired).
+				Find(&events).Error; err != nil {
+				return err
+			}
+			for _, e := range events {
+				if e.IdentityAccountID != nil && e.OccurredAt.After(retiredAt[*e.IdentityAccountID]) {
+					retiredAt[*e.IdentityAccountID] = e.OccurredAt
+				}
+			}
+		}
+	}
+	var inv []uuid.UUID
+	for _, id := range idents {
+		inv = append(inv, id.IdentityID)
+	}
+	var held []uuid.UUID
+	if err := tx.Model(&models.CloudIdentity{}).Where("workspace_id = ? AND id IN ?", ws, inv).
+		Pluck("id", &held).Error; err != nil {
+		return err
+	}
+	inInventory := map[uuid.UUID]bool{}
+	for _, h := range held {
+		inInventory[h] = true
+	}
+	for i := range idents {
+		id := &idents[i]
+		id.Lifecycle = AgentCaseSubjectUnknown
+		n, ok := nodes[igagraph.IdentityARNKey(id.PrincipalARN)]
+		switch {
+		case ok && strings.HasPrefix(id.PrincipalARN, "arn:"):
+			id.Lifecycle = n.Lifecycle
+			if agentCaseNodeGone(n.Lifecycle) {
+				id.RetiredReason = n.RetiredReason
+				if at, found := retiredAt[n.ID]; found {
+					utc := at.UTC()
+					id.RetiredAt = &utc
+				}
+			}
+		case inInventory[id.IdentityID]:
+			id.Lifecycle = models.IGALifecycleActive
+		}
+	}
+	return nil
+}
+
+// agentCaseNodeGone reports whether a graph node's lifecycle says it left the
+// inventory (retired or tombstoned).
+func agentCaseNodeGone(lifecycle string) bool {
+	return lifecycle == models.IGALifecycleRetired || lifecycle == models.IGALifecycleTombstoned
 }
 
 // AgentCaseAttribution is who did it: what the case's alerts name. The user
@@ -133,6 +249,43 @@ func agentCaseAttributionOf(alerts []AgentCaseAlert) AgentCaseAttribution {
 	return out
 }
 
+// readAgentCaseAttribution is who the case names: what its alerts and pinned
+// calls name, and the keys its cited calls used. An alert records one key,
+// while a rule can cite an identity's calls across its sessions: following
+// only the alert's key reported no later activity while the others went on.
+// A cited call counts only when an alert's own identity made it, so the key
+// that issued a new credential is not followed as the new one's.
+func readAgentCaseAttribution(tx *gorm.DB, ws uuid.UUID, alerts []AgentCaseAlert, calls []agentCasePinnedCall) (AgentCaseAttribution, error) {
+	att := agentCaseAttributionOf(alerts).withCalls(ws, calls)
+	var events, principals, conns []string
+	for _, a := range alerts {
+		if a.PrincipalARN == "" || a.ConnectorID == uuid.Nil {
+			continue
+		}
+		for _, r := range agentAlertRefs(a.Evidence) {
+			if id := strings.TrimSpace(r.EventID); id != "" && r.AccessKeyID != "" && r.AccessKeyID != a.AccessKeyID {
+				events = append(events, id)
+				principals, conns = append(principals, a.PrincipalARN), append(conns, a.ConnectorID.String())
+			}
+		}
+	}
+	if len(events) == 0 {
+		return att, nil
+	}
+	var keys []string
+	if err := tx.Raw(`SELECT DISTINCT e.access_key_id
+	                    FROM agent_evidence_event e
+	                    JOIN unnest(?::text[], ?::text[], ?::uuid[]) AS cited(event_id, principal, connector_id)
+	                      ON cited.event_id = e.event_id AND cited.connector_id = e.connector_id
+	                     AND cited.principal IN (e.session_issuer, e.principal)
+	                   WHERE e.workspace_id = ? AND e.provider = 'aws' AND e.access_key_id <> ''`,
+		pq.StringArray(events), pq.StringArray(principals), pq.StringArray(conns), ws).Scan(&keys).Error; err != nil {
+		return att, err
+	}
+	att.AccessKeys = agentCaseSet(append(att.AccessKeys, keys...))
+	return att, nil
+}
+
 /* ------------------------------------------------------------------------- */
 /*                                   Fixes                                    */
 /* ------------------------------------------------------------------------- */
@@ -183,7 +336,25 @@ type AgentCaseTimelineScope struct {
 	To         *time.Time         `json:"to"`
 	// Reason is set when the timeline is empty by construction.
 	Reason *string `json:"reason"`
+	// calls are the calls a person pinned to the case: always in the timeline.
+	calls []agentCasePinnedCall
+	// cites maps each event id the case's alerts cite to those alerts
+	// (agentCaseCitations); cited (its ids, sorted) are always in the timeline
+	// (DECISION C5-6a, at most agentCaseTimelineMaxCited of them), matched
+	// only on the alerts' connectors.
+	cites          map[string][]AgentCaseAlert
+	cited          []string
+	citeConnectors []uuid.UUID
+	// credReason is the reason the scope's credentials select nothing (the
+	// case holds no alert, or its alerts name no key or complete session and
+	// no call is pinned), whatever the alerts cite: readers that select by
+	// credential only (impact activity, replay) keep reporting it.
+	credReason *string
 }
+
+// agentCaseNoCredentialReason is the reason a case's alerts select no record
+// by credential.
+const agentCaseNoCredentialReason = "The incident's alerts name no access key or complete session, so there is nothing to search by."
 
 // AgentCaseTimelineEntry is one §5.1 record of the timeline: the stored,
 // redacted record (body, raw_hash over it) with its typed columns, the call's
@@ -191,9 +362,17 @@ type AgentCaseTimelineScope struct {
 // citing it.
 type AgentCaseTimelineEntry struct {
 	AgentEvidenceEvent
-	Result   string      `json:"result"`
-	Rules    []string    `json:"rules"`
-	AlertIDs []uuid.UUID `json:"alert_ids"`
+	// HashAlgorithm says how raw_hash re-computes from body, by
+	// record_version (agentruntime.RecordHashAlgorithm; SecOps N2):
+	// sha256/canonical-json (3: sha256 of the body as exported, or of
+	// agentruntime.CanonicalJSON of any copy), sha256/go-struct-json-v2 (2)
+	// or sha256/raw-record-v1 (1: over the raw record, not kept).
+	HashAlgorithm string      `json:"hash_algorithm"`
+	Result        string      `json:"result"`
+	Rules         []string    `json:"rules"`
+	AlertIDs      []uuid.UUID `json:"alert_ids"`
+	// Pinned: a person opened the case from this call; no alert cites it.
+	Pinned bool `json:"pinned"`
 }
 
 // agentCaseCallResult maps a record's outcome (agentruntime.EventOutcome).
@@ -227,8 +406,15 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 	for _, a := range alerts {
 		members = append(members, AgentCaseAlert{AgentAlert: a})
 	}
-	att := agentCaseAttributionOf(members)
-	sc := &AgentCaseTimelineScope{AccessKeys: att.AccessKeys, Sessions: att.Sessions}
+	calls, err := readAgentCasePinnedCalls(tx, ws, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	att, err := readAgentCaseAttribution(tx, ws, members, calls)
+	if err != nil {
+		return nil, nil, err
+	}
+	sc := &AgentCaseTimelineScope{AccessKeys: att.AccessKeys, Sessions: att.Sessions, calls: calls}
 	if len(sc.AccessKeys) > agentCaseTimelineMaxKeys {
 		sc.AccessKeys = sc.AccessKeys[:agentCaseTimelineMaxKeys]
 	}
@@ -244,13 +430,58 @@ func agentCaseScope(tx *gorm.DB, ws, id uuid.UUID) (*AgentCaseTimelineScope, []A
 			last = a.LastSeen
 		}
 	}
+	for _, c := range calls {
+		if first.IsZero() || c.EventTime.Before(first) {
+			first = c.EventTime
+		}
+		if c.EventTime.After(last) {
+			last = c.EventTime
+		}
+	}
+	// The calls the alerts cite (DECISION C5-6a), and their times as the
+	// evidence refs state them, so the window shows them too.
+	if sc.cites, err = agentCaseCitations(tx, ws, id, members); err != nil {
+		return nil, nil, err
+	}
+	for ev := range sc.cites {
+		sc.cited = append(sc.cited, ev)
+	}
+	sort.Strings(sc.cited)
+	conns := map[uuid.UUID]bool{}
+	for _, a := range members {
+		if a.ConnectorID != uuid.Nil && !conns[a.ConnectorID] {
+			conns[a.ConnectorID] = true
+			sc.citeConnectors = append(sc.citeConnectors, a.ConnectorID)
+		}
+		var refs []AgentAlertEventRef
+		if len(a.Evidence) == 0 || json.Unmarshal(a.Evidence, &refs) != nil {
+			continue
+		}
+		for _, r := range refs {
+			if r.Time.IsZero() || strings.TrimSpace(r.EventID) == "" {
+				continue
+			}
+			if first.IsZero() || r.Time.Before(first) {
+				first = r.Time
+			}
+			if r.Time.After(last) {
+				last = r.Time
+			}
+		}
+	}
 	switch {
+	case len(calls) > 0:
 	case len(alerts) == 0:
-		r := "the case holds no alert"
-		sc.Reason = &r
+		r := "The incident has no alert."
+		sc.credReason = &r
 	case len(sc.AccessKeys) == 0 && len(sc.Sessions) == 0:
-		r := "the case's alerts name no access key or complete session"
-		sc.Reason = &r
+		r := agentCaseNoCredentialReason
+		sc.credReason = &r
+	}
+	// Cited calls are in the timeline even when no credential selects a
+	// record, as pinned calls are.
+	if sc.credReason != nil && (len(sc.cited) == 0 || len(sc.citeConnectors) == 0) {
+		sc.Reason = sc.credReason
 	}
 	if !first.IsZero() {
 		f, t := first.Add(-AgentCaseTimelinePad).UTC(), last.Add(AgentCaseTimelinePad).UTC()
@@ -266,10 +497,57 @@ func agentCaseScopeWhere(sc *AgentCaseTimelineScope) (string, []any) {
 		return "", nil
 	}
 	cred, args := agentCaseCredentialWhere(sc)
-	if cred == "" {
+	// always: the case's own calls, outside the window and credentials.
+	always, alwaysArgs := agentCaseOwnWhere(sc, agentCaseTimelineMaxCited)
+	switch {
+	case cred == "" && always == "":
+		return "", nil
+	case cred == "":
+		return ` AND (` + always + `)`, alwaysArgs
+	}
+	where, args := ` event_time >= ? AND event_time <= ? AND `+cred, append([]any{*sc.From, *sc.To}, args...)
+	if always == "" {
+		return ` AND` + where, args
+	}
+	return ` AND ((` + where + `) OR ` + always + `)`, append(args, alwaysArgs...)
+}
+
+// agentCaseEvidenceWhere is agentCaseScopeWhere for the case's own calls only:
+// every call its alerts cite and every pinned call, whatever else its keys did.
+func agentCaseEvidenceWhere(sc *AgentCaseTimelineScope) (string, []any) {
+	own, args := agentCaseOwnWhere(sc, len(sc.cited))
+	if sc.Reason != nil || own == "" {
 		return "", nil
 	}
-	return ` AND event_time >= ? AND event_time <= ? AND ` + cred, append([]any{*sc.From, *sc.To}, args...)
+	return ` AND (` + own + `)`, args
+}
+
+// agentCaseOwnWhere is the ORed conditions selecting the pinned calls (by
+// record id) and at most maxCited cited calls (by event id, on the citing
+// alerts' connectors only, so another provider's or account's id can never
+// match), or "" when the case has neither.
+func agentCaseOwnWhere(sc *AgentCaseTimelineScope, maxCited int) (string, []any) {
+	var or []string
+	var args []any
+	if len(sc.calls) > 0 {
+		pinned := make([]string, 0, len(sc.calls))
+		for _, c := range sc.calls {
+			pinned = append(pinned, c.ID.String())
+		}
+		or = append(or, `id = ANY(?::uuid[])`)
+		args = append(args, pq.StringArray(pinned))
+	}
+	if cited := sc.cited[:min(len(sc.cited), maxCited)]; len(cited) > 0 && len(sc.citeConnectors) > 0 {
+		conns := make([]string, 0, len(sc.citeConnectors))
+		for _, c := range sc.citeConnectors {
+			conns = append(conns, c.String())
+		}
+		// provider IN (...) lets the (workspace_id, provider, event_id)
+		// unique key serve the lookup, as agentCasePinSQL's join does.
+		or = append(or, `(provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[]))`)
+		args = append(args, pq.StringArray(cited), pq.StringArray(conns))
+	}
+	return strings.Join(or, " OR "), args
 }
 
 // agentCaseCredentialWhere is the parenthesised condition selecting the
@@ -339,7 +617,7 @@ func agentCaseCitations(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 
 func agentCaseTimelineEntry(r AgentEvidenceEvent, cites map[string][]AgentCaseAlert) AgentCaseTimelineEntry {
 	e := AgentCaseTimelineEntry{AgentEvidenceEvent: r, Result: agentCaseCallResult(r.Outcome, r.ErrorCode),
-		Rules: []string{}, AlertIDs: []uuid.UUID{}}
+		HashAlgorithm: agentruntime.RecordHashAlgorithm(r.RecordVersion), Rules: []string{}, AlertIDs: []uuid.UUID{}}
 	var rules []string
 	for _, a := range cites[r.EventID] {
 		rules = append(rules, a.Detection)
@@ -349,41 +627,56 @@ func agentCaseTimelineEntry(r AgentEvidenceEvent, cites map[string][]AgentCaseAl
 	return e
 }
 
-// readAgentCaseTimeline reads up to limit records after the cursor (oldest
-// first) in a transaction under RLS for ws; more reports whether others follow.
-func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, cursorAt *time.Time, cursorID uuid.UUID, limit int) (
+// agentCasePage is which of a case's records to read: up to Limit after the
+// cursor, oldest first; EvidenceOnly leaves out what its keys did besides.
+type agentCasePage struct {
+	At           *time.Time
+	ID           uuid.UUID
+	Limit        int
+	EvidenceOnly bool
+}
+
+// readAgentCaseTimeline reads one page of the case's records in a transaction
+// under RLS for ws; more reports whether others follow.
+func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, page agentCasePage) (
 	[]AgentCaseTimelineEntry, *AgentCaseTimelineScope, bool, error) {
-	sc, alerts, err := agentCaseScope(tx, ws, id)
+	sc, _, err := agentCaseScope(tx, ws, id)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	out := []AgentCaseTimelineEntry{}
 	where, args := agentCaseScopeWhere(sc)
+	if page.EvidenceOnly {
+		where, args = agentCaseEvidenceWhere(sc)
+	}
 	if where == "" {
 		return out, sc, false, nil
 	}
 	q := `SELECT ` + agentEvidenceColumns + ` FROM agent_evidence_event WHERE workspace_id = ?` + where
 	args = append([]any{ws}, args...)
-	if cursorAt != nil {
+	if page.At != nil {
 		q += ` AND (event_time, id) > (?, ?)`
-		args = append(args, *cursorAt, cursorID)
+		args = append(args, *page.At, page.ID)
 	}
 	q += ` ORDER BY event_time, id LIMIT ?`
-	args = append(args, limit+1)
+	args = append(args, page.Limit+1)
 	var rows []AgentEvidenceEvent
 	if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 		return nil, nil, false, err
 	}
-	more := len(rows) > limit
+	more := len(rows) > page.Limit
 	if more {
-		rows = rows[:limit]
+		rows = rows[:page.Limit]
 	}
-	cites, err := agentCaseCitations(tx, ws, id, alerts)
-	if err != nil {
-		return nil, nil, false, err
+	cites := sc.cites
+	pinned := map[uuid.UUID]bool{}
+	for _, c := range sc.calls {
+		pinned[c.ID] = true
 	}
 	for _, r := range rows {
-		out = append(out, agentCaseTimelineEntry(r, cites))
+		e := agentCaseTimelineEntry(r, cites)
+		e.Pinned = pinned[r.ID]
+		out = append(out, e)
 	}
 	return out, sc, more, nil
 }
@@ -392,27 +685,36 @@ func readAgentCaseTimeline(tx *gorm.DB, ws, id uuid.UUID, cursorAt *time.Time, c
 // they were made, keyset-paginated (limit 1..500, default 100).
 func (s *AgentCaseService) Timeline(ctx context.Context, ws, id uuid.UUID, cursor string, limit int) (
 	[]AgentCaseTimelineEntry, *AgentCaseTimelineScope, string, error) {
-	if limit <= 0 {
-		limit = agentCaseTimelineDefault
+	return s.readTimeline(ctx, ws, id, cursor, agentCasePage{Limit: limit})
+}
+
+// Evidence is Timeline for the case's own calls only (?scope=evidence): what
+// its alerts cite and what a person pinned. A case is accounted for from one
+// read, however much its keys and sessions did besides.
+func (s *AgentCaseService) Evidence(ctx context.Context, ws, id uuid.UUID, cursor string, limit int) (
+	[]AgentCaseTimelineEntry, *AgentCaseTimelineScope, string, error) {
+	return s.readTimeline(ctx, ws, id, cursor, agentCasePage{Limit: limit, EvidenceOnly: true})
+}
+
+func (s *AgentCaseService) readTimeline(ctx context.Context, ws, id uuid.UUID, cursor string, page agentCasePage) (
+	[]AgentCaseTimelineEntry, *AgentCaseTimelineScope, string, error) {
+	if page.Limit <= 0 {
+		page.Limit = agentCaseTimelineDefault
 	}
-	if limit > agentCaseTimelineMax {
-		limit = agentCaseTimelineMax
-	}
-	var at *time.Time
-	var cid uuid.UUID
+	page.Limit = min(page.Limit, agentCaseTimelineMax)
 	if cursor != "" {
 		t, i, err := decodeAgentAlertCursor(cursor)
 		if err != nil {
 			return nil, nil, "", GovBadParam("cursor", "The cursor is not valid.")
 		}
-		at, cid = &t, i
+		page.At, page.ID = &t, i
 	}
 	var rows []AgentCaseTimelineEntry
 	var sc *AgentCaseTimelineScope
 	var more bool
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		var err error
-		rows, sc, more, err = readAgentCaseTimeline(tx, ws, id, at, cid, limit)
+		rows, sc, more, err = readAgentCaseTimeline(tx, ws, id, page)
 		return err
 	}); err != nil {
 		return nil, nil, "", err

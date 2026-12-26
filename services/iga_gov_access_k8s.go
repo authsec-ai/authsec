@@ -54,6 +54,17 @@ const (
 	k8sDriftMargin = 15 * time.Minute
 	k8sPoll        = 30 * time.Second
 	k8sStale       = 30 * time.Minute
+
+	// k8sEndRestoreFailed: the agent could not put the subject back, so the
+	// ServiceAccount still lacks its access. Rows from before this end reason
+	// say it only in their reason's text (k8sNotPutBack).
+	k8sEndRestoreFailed = "restore_failed"
+	k8sNotPutBack       = "the cluster agent could not put the subject back: "
+	// k8sWaiting starts the reason of a row whose change the agent has not
+	// picked up: it waits, nothing went wrong.
+	k8sWaiting = "waiting for the agent in cluster "
+	// k8sStillHeld: the policy's newer version keeps the subject out (handOver).
+	k8sStillHeld = "not put back: the policy's newer version keeps the subject out of this binding"
 )
 
 // k8sPlan is the Kubernetes part of an access plan.
@@ -491,7 +502,8 @@ func endK8sRowsTx(tx *gorm.DB, ws, policyID uuid.UUID, keep *uuid.UUID, reason s
 		case r.State == models.R2StateExpiring:
 			continue
 		default:
-			set["state"] = models.R2StateExpiring
+			// The reason was about the removal; putting back writes its own.
+			set["state"], set["state_reason"] = models.R2StateExpiring, ""
 		}
 		if err := tx.Model(&models.IGAGovK8sAccess{}).Where("workspace_id = ? AND id = ? AND state = ?", ws, r.ID, r.State).
 			Updates(set).Error; err != nil {
@@ -658,6 +670,7 @@ func (h k8sHandler) instruct(ctx context.Context, from, to, kind string, set map
 		}
 		ops = append(ops, map[string]any{"op": kind, "instruction_id": inst.ID, "at": time.Now().UTC()})
 		set["ops"], set["instruction_id"], set["state"], set["updated_at"] = mustOps(ops), inst.ID, to, time.Now().UTC()
+		set["state_reason"] = "" // the last one was about an earlier instruction
 		upd := tx.Model(&models.IGAGovK8sAccess{}).Where("workspace_id = ? AND id = ? AND state = ?", h.row.WorkspaceID, h.row.ID, from).Updates(set)
 		if upd.Error != nil {
 			return upd.Error
@@ -690,7 +703,7 @@ func (h k8sHandler) instruction(ctx context.Context) (*models.ProvisioningInstru
 // waiting notes an instruction the agent has not finished and polls again.
 func (h k8sHandler) waiting(ctx context.Context, inst *models.ProvisioningInstruction) error {
 	if time.Since(inst.CreatedAt) > k8sStale {
-		reason := "waiting for the agent in cluster " + h.row.Cluster + " to pick up the change since " + igagov.AWSTime(inst.CreatedAt)
+		reason := k8sWaiting + h.row.Cluster + " to pick up the change since " + igagov.AWSTime(inst.CreatedAt)
 		if err := h.run.InTx(ctx, func(tx *gorm.DB) error {
 			return tx.Model(&models.IGAGovK8sAccess{}).Where("workspace_id = ? AND id = ?", h.row.WorkspaceID, h.row.ID).
 				Updates(map[string]any{"state_reason": reason, "updated_at": time.Now().UTC()}).Error
@@ -747,7 +760,7 @@ func (h k8sHandler) active(ctx context.Context) error {
 			return h.waiting(ctx, inst)
 		case models.InstructionApplied:
 			now := time.Now().UTC()
-			set := map[string]any{"drift": "", "state_reason": "", "deployed_at": now, "verified_at": now, "updated_at": now}
+			set := map[string]any{"drift": "", "state_reason": "", "deployed_at": now, "verified_at": now, "last_readback_at": now, "updated_at": now}
 			// This removal took the subject out: it is what the end puts back.
 			var rm k8sRemoved
 			_ = json.Unmarshal(inst.Result, &rm)
@@ -800,7 +813,7 @@ func (h k8sHandler) subjectBack(ctx context.Context) (bool, error) {
 func (h k8sHandler) startRestore(ctx context.Context, from, endReason string) error {
 	err := h.run.InTx(ctx, func(tx *gorm.DB) error {
 		res := tx.Model(&models.IGAGovK8sAccess{}).Where("workspace_id = ? AND id = ? AND state = ?", h.row.WorkspaceID, h.row.ID, from).
-			Updates(map[string]any{"state": models.R2StateExpiring, "end_reason": endReason, "updated_at": time.Now().UTC()})
+			Updates(map[string]any{"state": models.R2StateExpiring, "end_reason": endReason, "state_reason": "", "updated_at": time.Now().UTC()})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -849,28 +862,16 @@ func (h k8sHandler) expiring(ctx context.Context) error {
 				}
 			}
 		}
-		var rm k8sRemoved
-		_ = json.Unmarshal(h.row.Removed, &rm)
-		if rm.BindingUID == "" {
-			// Nothing was taken out (never applied, or the subject was absent):
-			// nothing to put back.
-			return h.finish(ctx, models.R2StateExpired, h.row.EndReason, "")
-		}
-		return h.instruct(ctx, models.R2StateExpiring, models.R2StateExpiring, models.InstructionRestoreBindingSubject, nil)
+		return h.putBack(ctx)
 	}
 	if inst == nil || inst.Status == models.InstructionSuperseded {
-		var rm k8sRemoved
-		_ = json.Unmarshal(h.row.Removed, &rm)
-		if rm.BindingUID == "" {
-			return h.finish(ctx, models.R2StateExpired, h.row.EndReason, "")
-		}
-		return h.instruct(ctx, models.R2StateExpiring, models.R2StateExpiring, models.InstructionRestoreBindingSubject, nil)
+		return h.putBack(ctx)
 	}
 	switch inst.Status {
 	case models.InstructionPending, models.InstructionLeased:
 		return h.waiting(ctx, inst)
 	case models.InstructionFailed:
-		return h.finish(ctx, models.R2StateFailed, r2EndReasonFailed, "the cluster agent could not put the subject back: "+inst.Error)
+		return h.finish(ctx, models.R2StateFailed, k8sEndRestoreFailed, k8sNotPutBack+inst.Error)
 	}
 	var out struct {
 		Outcome string `json:"outcome"`
@@ -884,6 +885,48 @@ func (h k8sHandler) expiring(ctx context.Context) error {
 		note = "not restored: the binding was deleted and re-created outside AuthSec"
 	}
 	return h.finish(ctx, models.R2StateExpired, h.row.EndReason, note)
+}
+
+// putBack asks the agent to put the subject back, unless nothing was taken
+// out (never applied, or the subject was absent) or the policy's newer version
+// still keeps it out.
+func (h k8sHandler) putBack(ctx context.Context) error {
+	var rm k8sRemoved
+	_ = json.Unmarshal(h.row.Removed, &rm)
+	if rm.BindingUID == "" {
+		return h.finish(ctx, models.R2StateExpired, h.row.EndReason, "")
+	}
+	held, err := h.handOver(ctx)
+	if err != nil {
+		return err
+	}
+	if held {
+		return h.finish(ctx, models.R2StateExpired, h.row.EndReason, k8sStillHeld)
+	}
+	return h.instruct(ctx, models.R2StateExpiring, models.R2StateExpiring, models.InstructionRestoreBindingSubject, nil)
+}
+
+// handOver leaves the subject out when a newer version of the policy, in force,
+// keeps it out of the same binding, and gives that row what this one took out:
+// it puts it back at its own end. Without it an edit gave the access back while
+// the policy still read active, and the agent took it out again only after a
+// later sweep had listed it. A row that took the subject out itself keeps its
+// own record, the later one. Another policy never holds the same binding
+// (GovCodeK8sPolicyConflict).
+func (h k8sHandler) handOver(ctx context.Context) (held bool, err error) {
+	err = h.run.InTx(ctx, func(tx *gorm.DB) error {
+		res := tx.Exec(`UPDATE iga_gov_k8s_access SET updated_at = now(),
+				removed = CASE WHEN removed->>'removed' = 'true' THEN removed ELSE ?::jsonb END
+			WHERE id = (SELECT id FROM iga_gov_k8s_access
+				WHERE workspace_id = ? AND policy_id = ? AND id <> ? AND state = ? AND expires_at > now() AND cluster = ?
+					AND binding_kind = ? AND binding_namespace = ? AND binding_name = ? AND subject = ?::jsonb
+				ORDER BY created_at DESC LIMIT 1 FOR UPDATE)`,
+			string(h.row.Removed), h.row.WorkspaceID, h.row.PolicyID, h.row.ID, models.R2StateActive, h.row.Cluster,
+			h.row.BindingKind, h.row.BindingNamespace, h.row.BindingName, string(h.row.Subject))
+		held = res.RowsAffected == 1
+		return res.Error
+	})
+	return held, err
 }
 
 func (h k8sHandler) finish(ctx context.Context, final, endReason, note string) error {
@@ -900,12 +943,14 @@ func (h k8sHandler) finish(ctx context.Context, final, endReason, note string) e
 		if res.RowsAffected != 1 {
 			return PolicyJobRetryLater(time.Second, "the row's state moved; reloading")
 		}
+		// A removal is named by why it happened, as AWS and Azure name it: the
+		// row's state is expired whether the window passed or a person ended it.
 		name := GovEventAccessRemoved
-		switch final {
-		case models.R2StateExpired:
-			name = GovEventAccessExpired
-		case models.R2StateFailed:
+		switch {
+		case final == models.R2StateFailed:
 			name = GovEventAccessFailed
+		case grantFinal(endReason) == models.R2StateExpired:
+			name = GovEventAccessExpired
 		}
 		return h.event(tx, name, map[string]any{"state": final, "end_reason": endReason, "note": note})
 	})

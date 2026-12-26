@@ -3,12 +3,16 @@ package services
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 
+	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/awsbroker"
+	"github.com/authsec-ai/authsec/internal/awsenforce"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
@@ -65,6 +69,14 @@ func (s *AWSOnboardingService) BrokerAssumeInputs(ctx context.Context, ws, conne
 type RuntimeBrokerDeps struct {
 	Inputs func(ctx context.Context, ws, connectorID uuid.UUID) (*RuntimeBrokerInputs, error)
 	Broker awsbroker.Broker
+	// TrustDocument reads a role's trust policy (iam:GetRole through the
+	// connector's discovery role) for the broker trust check (decision Q8).
+	// nil: trust cannot be read on this server (every check is unverified,
+	// and a dedicated binding is refused).
+	TrustDocument func(ctx context.Context, ws, connectorID uuid.UUID, roleName string) (string, error)
+	// Principal is the AWS principal AuthSec assumes broker roles with (the
+	// one the templates trust, AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN).
+	Principal string
 }
 
 var (
@@ -95,5 +107,17 @@ func LiveRuntimeBrokerDeps(onboarding *AWSOnboardingService) *RuntimeBrokerDeps 
 			return onboarding.BrokerAssumeInputs(ctx, ws, connectorID)
 		},
 		Broker: awsbroker.NewLive(),
+		TrustDocument: func(ctx context.Context, ws, connectorID uuid.UUID, roleName string) (string, error) {
+			cfg, _, err := onboarding.ConfigForConnector(ctx, ws, connectorID, "")
+			if err != nil {
+				return "", err
+			}
+			info, err := awsenforce.NewLiveDiscoveryIAM(iam.NewFromConfig(cfg)).GetRole(ctx, roleName)
+			if err != nil {
+				return "", err
+			}
+			return info.TrustDocument, nil
+		},
+		Principal: strings.TrimSpace(os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN")),
 	}
 }

@@ -17,10 +17,13 @@ AuthSec holds no long-lived Google credential, and neither path stores key
 material. (A legacy JSON-key path still exists for connectors created before
 these — see below.)
 
-> **Discovery is not implemented yet.** Onboarding establishes and proves the
-> connection. Enumerating service accounts, IAM bindings, keys and resources is
-> later work. See [Implementation status](#implementation-status) — nothing in
-> this document describes discovery as working today.
+> **Discovery covers service accounts and their keys only.**
+> `POST /authsec/discovery/gcp/connectors/:id/scan` (`routes/routes.go:1918`,
+> `services/cloud_gcp_scan.go`) writes `cloud_identity` (`gcp_service_account`)
+> and `cloud_secret` (`gcp_service_account_key`). There is no GCP list route;
+> the rows appear in `/authsec/discovery/aws/identities` and `/aws/secrets`,
+> which have no provider filter. IAM bindings, resources and workloads are not
+> built. See [Implementation status](#implementation-status).
 
 **Scope:** this document covers GCP only. AWS onboarding and discovery are a
 separate implementation with their own flow, and nothing here describes them.
@@ -318,7 +321,8 @@ before anything is created.
 Cloud Asset Inventory bills each call against a quota project, and the caller
 must hold `serviceusage.services.use` there. This is a per-call concern, not a
 per-client one — the connector's own reader project is the appropriate quota
-project. The value is recorded at onboarding for use when discovery is built.
+project. The value is recorded at onboarding for use when Cloud Asset Inventory
+reads are built.
 
 ---
 
@@ -450,23 +454,21 @@ Stated plainly so nothing here is mistaken for a promise.
 
 ### Partially implemented
 
-- **Scan generation tracking** — the column exists and is initialised to zero,
-  but nothing advances it, because no scan exists. Coverage is now pre-created
-  rather than empty, but every surface reads `unknown` until something scans.
+- **Discovery scan** — `POST /authsec/discovery/gcp/connectors/:id/scan` reads
+  service accounts and their keys; each run allocates the next scan generation
+  (`services/cloud_gcp_scan.go:220`). Only those two surfaces are scanned; the
+  other probed surfaces read `unknown`. No GCP read route exists.
 
 ### Planned — not built
 
-- Service-account discovery
-- Service-account key metadata
 - IAM binding and resource discovery, and role expansion
 - Impersonation and federation edges
 - Workload and agent signals
 - Audit-log activity and usage aggregation
 
 The shared discovery schema exists and is already written by other providers.
-GCP discovery is not implemented, so **GCP writes only `cloud_connector`
-today** — no `cloud_identity`, `cloud_permission`, `cloud_resource` or
-`cloud_secret` row originates from GCP.
+GCP writes `cloud_connector`, `cloud_identity` and `cloud_secret`; no
+`cloud_permission` or `cloud_resource` row originates from GCP.
 
 ### Deliberately not done
 
@@ -506,21 +508,20 @@ settled by the tests:
 
 ## Future discovery — planned shape
 
-Not implemented. Shown only so the intended direction is clear; dashed elements
-do not exist.
+Service accounts and keys are implemented; dashed elements do not exist.
 
 ```mermaid
 flowchart LR
     CC[("cloud_connector<br/>implemented")] --> CRED["Federated credential<br/>implemented"]
-    CRED -.-> SA["Enumerate service accounts"]
+    CRED --> SA["Enumerate service accounts"]
     CRED -.-> CAI["Read IAM policy across the scope"]
-    SA -.-> T1[("cloud_identity")]
-    SA -.-> T2[("cloud_secret")]
+    SA --> T1[("cloud_identity")]
+    SA --> T2[("cloud_secret")]
     CAI -.-> T3[("cloud_permission")]
     CAI -.-> T4[("cloud_resource")]
 
     classDef planned fill:#f7f7f7,stroke:#999,stroke-dasharray:5 3
-    class SA,CAI,T1,T2,T3,T4 planned
+    class CAI,T3,T4 planned
 ```
 
 Provider differences belong in column **values**, not in new tables — GCP adds no

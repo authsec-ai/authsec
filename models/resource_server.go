@@ -54,6 +54,11 @@ type ResourceServer struct {
 	// that is not an admin-created Application. The Applications UI filters it out.
 	Managed bool `json:"managed" gorm:"not null;default:false"`
 
+	// IsSandbox marks a Playground RS (services/playground_service.go). It is
+	// left out of every Applications list and count; only the Playground
+	// shows it.
+	IsSandbox bool `json:"is_sandbox" gorm:"column:is_sandbox;not null;default:false"`
+
 	CreatedAt time.Time `json:"created_at" gorm:"default:CURRENT_TIMESTAMP"`
 	UpdatedAt time.Time `json:"updated_at" gorm:"default:CURRENT_TIMESTAMP"`
 

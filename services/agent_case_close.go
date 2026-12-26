@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
 // The case close rule (PR #114 review fix L4; the reviewer's §1.6 / plan
@@ -106,8 +108,8 @@ func ValidAgentCaseOutcome(o string) bool {
 }
 
 // AgentCaseAlertOutcome is the outcome a case close gives its alerts: the
-// alert outcome of the same name (DECISION L4-2); not_recorded only for a
-// close that named none.
+// alert outcome of the same name (DECISION L4-2); not_recorded for a system
+// close (integration_removed, subject_deleted), which classifies nothing.
 func AgentCaseAlertOutcome(caseOutcome string) string {
 	switch caseOutcome {
 	case AgentCaseOutcomeTruePositive:
@@ -118,6 +120,8 @@ func AgentCaseAlertOutcome(caseOutcome string) string {
 		return AgentAlertOutcomeFalsePositive
 	case AgentCaseOutcomeDuplicate:
 		return AgentAlertOutcomeDuplicate
+	case AgentCaseOutcomeIntegrationRemoved:
+		return AgentAlertOutcomeIntegrationRemoved
 	}
 	return AgentAlertOutcomeNotRecorded
 }
@@ -147,6 +151,10 @@ type AgentCaseCloseResult struct {
 	Case    *AgentCase
 	Changed AgentCaseCloseChanges
 	Impact  *AgentCaseImpact
+	// HeldStops are the case's stops still in force after the close, each
+	// with its release step (AS-407; closing releases nothing, L4-3).
+	// Empty when none; nil when they could not be read.
+	HeldStops []AgentCaseHeldStop
 }
 
 // ExpectRevision makes the service's next case write conditional on the
@@ -169,7 +177,7 @@ func checkAgentCaseRevision(c *AgentCase, expect *int64) error {
 	if expect == nil || *expect == c.Revision {
 		return nil
 	}
-	return govErr(http.StatusConflict, GovCodeCaseChanged, "The case changed since you read it; read it again.",
+	return govErr(http.StatusConflict, GovCodeCaseChanged, "The incident changed since you read it; read it again.",
 		map[string]any{"revision": c.Revision, "expected": *expect})
 }
 
@@ -267,6 +275,25 @@ func readAgentCasePending(tx *gorm.DB, ws, id uuid.UUID, now time.Time) ([]Agent
 	return append(out, fixes...), nil
 }
 
+// agentCaseLiveAsks lists the live asks of case id: its own, about the case,
+// or about one of its alerts (members). None when agent_ask is absent.
+func agentCaseLiveAsks(tx *gorm.DB, ws, id uuid.UUID, members []uuid.UUID) ([]uuid.UUID, error) {
+	ok, err := agentCaseTableExists(tx, "agent_ask")
+	if err != nil || !ok {
+		return nil, err
+	}
+	alertRefs := make(pq.StringArray, 0, len(members))
+	for _, m := range members {
+		alertRefs = append(alertRefs, m.String())
+	}
+	var asks []uuid.UUID
+	err = tx.Raw(`SELECT id FROM agent_ask
+	               WHERE workspace_id = ? AND state IN ?
+	                 AND (case_id = ? OR (about_kind = 'case' AND about_id = ?) OR (about_kind = 'alert' AND about_id = ANY(?::text[])))
+	               ORDER BY id`, ws, []string{AskStateOpen, AskStatePendingStepUp}, id, id.String(), alertRefs).Scan(&asks).Error
+	return asks, err
+}
+
 // clipReason cuts s to at most n bytes on a character boundary.
 func clipReason(s string, n int) string {
 	if len(s) <= n {
@@ -286,6 +313,19 @@ type agentCaseCloseSpec struct {
 	duplicateOf *uuid.UUID
 	// emptied: the system closes a case left without alerts (L4-6).
 	emptied bool
+	// system: the system closes the case (outcome integration_removed, an AWS
+	// integration removed, integration_lifecycle.go; outcome subject_deleted,
+	// every identity of the case deleted, agent_case_auto_close.go):
+	// closed_by stays NULL and no classification is recorded. alertActor is
+	// the person whose act caused it (the removal), named on the alerts the
+	// close resolves; nil when no person did (subject_deleted): the alerts
+	// then resolve by the system, outcome not_recorded (migration 385).
+	system     bool
+	alertActor *uuid.UUID
+	// ignorePending: the case closes even with something pending (the
+	// integration was removed: removal wins, and its stops, fixes and
+	// requests were ended or withdrawn first; DECISION PR-3).
+	ignorePending bool
 }
 
 // closeAgentCaseTx closes open case c of ws by the rule above (the case
@@ -293,16 +333,20 @@ type agentCaseCloseSpec struct {
 // case_has_pending (nothing changed).
 func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseCloseSpec, act agentCaseActor, now time.Time) (AgentCaseCloseChanges, error) {
 	ch := AgentCaseCloseChanges{AlertIDs: []uuid.UUID{}, AskIDs: []uuid.UUID{}, AlertOutcome: AgentCaseAlertOutcome(spec.outcome)}
-	if act.user == nil {
+	alertActor := act
+	switch {
+	case spec.system && spec.alertActor != nil:
+		alertActor = agentCaseUserActor(*spec.alertActor)
+	case !spec.system && act.user == nil:
 		return ch, errors.New("a case is closed by a person")
 	}
 	pending, err := readAgentCasePending(tx, ws, c.ID, now)
 	if err != nil {
 		return ch, err
 	}
-	if len(pending) > 0 {
+	if len(pending) > 0 && !spec.ignorePending {
 		return ch, govErr(http.StatusConflict, GovCodeCaseHasPending,
-			"The case has approvals or fixes still pending; finish or withdraw them, then close it.",
+			"The incident has approvals or fixes still pending; finish or withdraw them, then close it.",
 			map[string]any{"pending": pending, "revision": c.Revision})
 	}
 	// Alerts: every member still open, acknowledged or reopened.
@@ -312,7 +356,7 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 	                   WHERE ca.workspace_id = ? AND ca.case_id = ? ORDER BY a.id`, ws, c.ID).Scan(&members).Error; err != nil {
 		return ch, err
 	}
-	why := fmt.Sprintf("Case #%d closed as %s", c.Number, spec.outcome)
+	why := fmt.Sprintf("Incident #%d closed as %s", c.Number, spec.outcome)
 	if spec.reason != "" {
 		why += ": " + spec.reason
 	}
@@ -325,50 +369,42 @@ func closeAgentCaseTx(tx *gorm.DB, ws uuid.UUID, c *AgentCase, spec agentCaseClo
 			return ch, err
 		}
 		for _, aid := range open {
-			if _, err := transitionAgentAlertTx(tx, ws, aid, *act.user, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
+			if _, err := transitionAgentAlertTx(tx, ws, aid, alertActor, AgentAlertResolved, ch.AlertOutcome, alertReason, now,
 				map[string]any{"case_id": c.ID, "via": agentCaseCloseVia}); err != nil {
 				return ch, err
 			}
 			ch.AlertIDs = append(ch.AlertIDs, aid)
 		}
 	}
-	// Asks: the case's own, about the case, or about one of its alerts.
-	ok, err := agentCaseTableExists(tx, "agent_ask")
+	asks, err := agentCaseLiveAsks(tx, ws, c.ID, members)
 	if err != nil {
 		return ch, err
 	}
-	if ok {
-		alertRefs := make(pq.StringArray, 0, len(members))
-		for _, m := range members {
-			alertRefs = append(alertRefs, m.String())
-		}
-		var asks []uuid.UUID
-		if err := tx.Raw(`SELECT id FROM agent_ask
-		                   WHERE workspace_id = ? AND state IN ?
-		                     AND (case_id = ? OR (about_kind = 'case' AND about_id = ?) OR (about_kind = 'alert' AND about_id = ANY(?::text[])))
-		                   ORDER BY id`, ws, []string{AskStateOpen, AskStatePendingStepUp}, c.ID, c.ID.String(), alertRefs).
-			Scan(&asks).Error; err != nil {
+	askReason := truncateRunes(why, AskMaxReason)
+	for _, qid := range asks {
+		row, err := readAgentAsk(tx, ws, qid, true)
+		if err != nil {
 			return ch, err
 		}
-		askReason := truncateRunes(why, AskMaxReason)
-		for _, qid := range asks {
-			row, err := readAgentAsk(tx, ws, qid, true)
-			if err != nil {
-				return ch, err
-			}
-			if !row.live() {
-				continue
-			}
-			if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, act.user, askReason, now); err != nil {
-				return ch, err
-			}
-			ch.AskIDs = append(ch.AskIDs, qid)
+		if !row.live() {
+			continue
 		}
+		if _, err := closeAskTx(tx, ws, row, AskStateWithdrawn, act.user, askReason, now); err != nil {
+			return ch, err
+		}
+		ch.AskIDs = append(ch.AskIDs, qid)
 	}
 	if err := pinAgentCaseEvidenceNow(tx, ws, c.ID, act.by, now); err != nil {
 		return ch, err
 	}
-	if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
+	if act.user == nil {
+		// A system close (migrations 370, 385): no person closed it, and
+		// nothing about the case was classified.
+		if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = NULL, closed_at = ?, close_reason = ?, updated_at = ?
+		                    WHERE workspace_id = ? AND id = ?`, spec.outcome, now, spec.reason, now, ws, c.ID).Error; err != nil {
+			return ch, err
+		}
+	} else if err := tx.Exec(`UPDATE agent_case SET state = 'closed', outcome = ?, closed_by = ?, closed_at = ?, close_reason = ?,
 	                          classified_at = COALESCE(classified_at, ?), classified_by = COALESCE(classified_by, ?), updated_at = ?
 	                    WHERE workspace_id = ? AND id = ?`,
 		spec.outcome, *act.user, now, spec.reason, now, *act.user, now, ws, c.ID).Error; err != nil {
@@ -399,7 +435,7 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 	in.Outcome = strings.TrimSpace(in.Outcome)
 	in.Reason = strings.TrimSpace(in.Reason)
 	if in.Outcome == "" {
-		return nil, GovBadParam("outcome", "Closing a case needs an outcome: true_positive, benign, false_positive or duplicate.")
+		return nil, GovBadParam("outcome", "Closing an incident needs an outcome: true_positive, benign, false_positive or duplicate.")
 	}
 	if !ValidAgentCaseOutcome(in.Outcome) {
 		return nil, GovBadParam("outcome", "outcome must be true_positive, benign, false_positive or duplicate.")
@@ -408,13 +444,13 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 		return nil, GovBadParam("reason", "reason must be at most 1000 characters.")
 	}
 	if in.Outcome == AgentCaseOutcomeDuplicate && in.DuplicateOf == nil {
-		return nil, GovBadParam("duplicate_of", "outcome duplicate needs duplicate_of: the case this one duplicates.")
+		return nil, GovBadParam("duplicate_of", "outcome duplicate needs duplicate_of: the incident this one duplicates.")
 	}
 	if in.Outcome != AgentCaseOutcomeDuplicate && in.DuplicateOf != nil {
 		return nil, GovBadParam("duplicate_of", "duplicate_of goes with outcome duplicate only.")
 	}
 	if in.DuplicateOf != nil && *in.DuplicateOf == id {
-		return nil, GovBadParam("duplicate_of", "A case cannot duplicate itself.")
+		return nil, GovBadParam("duplicate_of", "An incident cannot duplicate itself.")
 	}
 	if err := ValidAgentCaseRevision(in.Revision); err != nil {
 		return nil, err
@@ -450,12 +486,28 @@ func (s *AgentCaseService) Close(ctx context.Context, ws, id, actor uuid.UUID, i
 		return nil, err
 	}
 	res.Impact = s.impactBestEffort(ctx, ws, id)
+	res.HeldStops = s.heldStopsBestEffort(ctx, ws, id)
 	return res, nil
+}
+
+// heldStopsBestEffort reads the case's held stops after a close; nil (and a
+// log line) when they cannot be read: the close itself is done.
+func (s *AgentCaseService) heldStopsBestEffort(ctx context.Context, ws, id uuid.UUID) []AgentCaseHeldStop {
+	var out []AgentCaseHeldStop
+	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		var err error
+		out, err = readAgentCaseHeldStops(tx, ws, id, nil)
+		return err
+	}); err != nil {
+		log.Printf("[agent-cases] workspace %s case %s: held stops: %v", ws, id, err)
+		return nil
+	}
+	return out
 }
 
 // closeEmptiedAgentCase closes an open case left without alerts as a
 // duplicate of into (DECISIONS C5-9, L4-6) by the close rule; a case with
-// something pending stays open.
+// something pending, or a call a person opened it on, stays open.
 func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseActor, now time.Time) error {
 	c, err := getAgentCase(tx, ws, id)
 	if err != nil {
@@ -464,7 +516,11 @@ func closeEmptiedAgentCase(tx *gorm.DB, ws, id, into uuid.UUID, act agentCaseAct
 	if c.State != AgentCaseOpen || c.AlertCount > 0 || act.user == nil {
 		return nil
 	}
-	const why = "Its only alert joined another case through an accepted suggested link."
+	calls, err := readAgentCasePinnedCalls(tx, ws, id)
+	if err != nil || len(calls) > 0 {
+		return err // a person opened it on a call it still holds
+	}
+	const why = "Its only alert joined another incident through an accepted suggested link."
 	_, err = closeAgentCaseTx(tx, ws, c, agentCaseCloseSpec{outcome: AgentCaseOutcomeDuplicate, reason: why, duplicateOf: &into, emptied: true}, act, now)
 	var ge *GovError
 	if errors.As(err, &ge) && ge.Code == GovCodeCaseHasPending {

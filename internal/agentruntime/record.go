@@ -14,14 +14,20 @@ import (
 // trail-bucket backfill, the Azure and Kubernetes collectors -- stores in
 // agent_evidence_event.body, and that exports return. It is built from the
 // normalised Event, redacted, then hashed: raw_hash is sha256 over the
-// record's canonical JSON (RecordHash), never over the raw CloudTrail record.
+// record's canonical JSON (Canonical, canonical.go), never over the raw
+// CloudTrail record. The stored body is that canonical JSON; jsonb reorders
+// its keys, and CanonicalJSON of the body read back (or exported) restores
+// the hashed bytes.
 // No requestParameters or responseElements blob, no error message (it can
 // echo input), no free text beyond the redacted fields below.
 
-// EvidenceRecordVersion is the record shape's version (body.v). Rows written
-// before the contract (migration 270's record_version 1) carry the older
-// shape and a hash over the raw record.
-const EvidenceRecordVersion = 2
+// EvidenceRecordVersion is the record's version (body.v and
+// agent_evidence_event.record_version). 3: the allowlisted record, hashed
+// over its canonical JSON (SecOps N2). 2: the same record, hashed over Go's
+// encoding of the struct (written before N2; still verifiable,
+// VerifyRecordHashVersion). 1: written before the contract (migration 270),
+// the older shape and a hash over the raw record.
+const EvidenceRecordVersion = 3
 
 // Provenance is where a record came from.
 type Provenance struct {
@@ -31,36 +37,57 @@ type Provenance struct {
 	SkewMS      int64  `json:"skew_ms"`     // received_at - event_time
 }
 
-// EvidenceRecord is the stored and exported evidence record. Field order is
-// the canonical order (encoding/json writes struct fields in order and map
-// keys sorted), so RecordHash is stable.
+// EvidenceRecord is the stored and exported evidence record.
 type EvidenceRecord struct {
-	V                  int               `json:"v"`
-	Provider           string            `json:"provider"`
-	EventID            string            `json:"event_id"`
-	EventTime          string            `json:"event_time"`
-	EventSource        string            `json:"event_source"`
-	EventName          string            `json:"event_name"`
-	EventType          string            `json:"event_type,omitempty"`
-	EventCategory      string            `json:"event_category,omitempty"` // Management | Data (coverage C2 reads it)
-	ReadOnly           *bool             `json:"read_only,omitempty"`
-	Outcome            string            `json:"outcome"`
-	ErrorCode          string            `json:"error_code,omitempty"`
-	PrincipalType      string            `json:"principal_type,omitempty"`
-	PrincipalARN       string            `json:"principal_arn,omitempty"`
-	PrincipalAccountID string            `json:"principal_account_id,omitempty"`
-	AccessKeyID        string            `json:"access_key_id,omitempty"`
-	SessionIssuer      string            `json:"session_issuer,omitempty"`
-	SessionName        string            `json:"session_name,omitempty"`
-	SessionCreatedAt   string            `json:"session_created_at,omitempty"`
-	InvokedBy          string            `json:"invoked_by,omitempty"`
-	SourceIP           string            `json:"source_ip,omitempty"`
-	UserAgent          string            `json:"user_agent,omitempty"`
-	AccountID          string            `json:"account_id,omitempty"`
-	Region             string            `json:"region,omitempty"`
-	Facts              map[string]string `json:"facts,omitempty"`
-	Resources          []string          `json:"resources,omitempty"`
-	Provenance         Provenance        `json:"provenance"`
+	V                  int    `json:"v"`
+	Provider           string `json:"provider"`
+	EventID            string `json:"event_id"`
+	EventTime          string `json:"event_time"`
+	EventSource        string `json:"event_source"`
+	EventName          string `json:"event_name"`
+	EventType          string `json:"event_type,omitempty"`
+	EventCategory      string `json:"event_category,omitempty"` // Management | Data (coverage C2 reads it)
+	ReadOnly           *bool  `json:"read_only,omitempty"`
+	Outcome            string `json:"outcome"`
+	ErrorCode          string `json:"error_code,omitempty"`
+	PrincipalType      string `json:"principal_type,omitempty"`
+	PrincipalARN       string `json:"principal_arn,omitempty"`
+	PrincipalAccountID string `json:"principal_account_id,omitempty"`
+	// PrincipalID is the unique id (AIDA... or AROA..., without the session)
+	// of a caller in another account, whom AWS names by nothing else but the
+	// account. Absent for every other caller, and on records written before
+	// it was kept (AS-422).
+	PrincipalID      string            `json:"principal_id,omitempty"`
+	AccessKeyID      string            `json:"access_key_id,omitempty"`
+	SessionIssuer    string            `json:"session_issuer,omitempty"`
+	SessionName      string            `json:"session_name,omitempty"`
+	SessionCreatedAt string            `json:"session_created_at,omitempty"`
+	InvokedBy        string            `json:"invoked_by,omitempty"`
+	SourceIP         string            `json:"source_ip,omitempty"`
+	UserAgent        string            `json:"user_agent,omitempty"`
+	AccountID        string            `json:"account_id,omitempty"`
+	Region           string            `json:"region,omitempty"`
+	Facts            map[string]string `json:"facts,omitempty"`
+	Resources        []string          `json:"resources,omitempty"`
+	// Target, TargetBasis, TargetReason: the operation's one target and its
+	// provenance (target.go, tracking/1). Absent on records written before
+	// they were kept, and for operations whose target is not recovered.
+	Target       string     `json:"target,omitempty"`
+	TargetBasis  string     `json:"target_basis,omitempty"`
+	TargetReason string     `json:"target_reason,omitempty"`
+	Provenance   Provenance `json:"provenance"`
+
+	// FromConsole: the call was signed with an AWS console sign-in's
+	// credentials (userIdentity.sessionCredentialFromConsole): a person.
+	// Absent (false) on records written before it was kept.
+	FromConsole bool `json:"from_console,omitempty"`
+
+	// SourceIdentity is the session's sourceIdentity (set by whoever opened
+	// the role session, kept through role chaining, never changed by the
+	// holder): tracking reads it to tie an event to the AuthSec broker session
+	// that set it (services/agent_tracking_link.go). Absent on records written
+	// before it was kept.
+	SourceIdentity string `json:"source_identity,omitempty"`
 }
 
 // recordFacts is the allowlist of fact keys a record keeps.
@@ -72,7 +99,7 @@ var recordFacts = map[string]bool{
 	FactClientID: true, FactIdentityPoolID: true, FactCognitoIdentityID: true, FactCognitoLogins: true,
 	FactCognitoLoginPools: true,
 	FactTargetAccount:     true, FactRoleSessionName: true, FactPassedRole: true, FactInstanceProfile: true,
-	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true,
+	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true, FactLoggingEffect: true,
 	// Collectors' facts (Azure, Kubernetes).
 	FactNamespace: true, FactImpersonatedUser: true, FactCorrelationID: true, FactAppID: true,
 }
@@ -115,13 +142,18 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 		PrincipalType: clipRecord(e.PrincipalType), PrincipalARN: clipRecord(RedactPrincipalARN(e.PrincipalARN)),
 		PrincipalAccountID: clipRecord(e.PrincipalAccountID), AccessKeyID: clipRecord(RedactMarkers(e.AccessKeyID)),
 		SessionIssuer: clipRecord(RedactMarkers(e.SessionIssuerARN)), SessionName: clipRecord(RedactFree(e.SessionName)),
-		InvokedBy: clipRecord(RedactMarkers(e.InvokedBy)), SourceIP: clipRecord(RedactFree(e.SourceIP)),
+		InvokedBy: clipRecord(RedactMarkers(e.InvokedBy)), FromConsole: e.FromConsole, SourceIP: clipRecord(RedactFree(e.SourceIP)),
 		UserAgent: clipRecord(RedactFree(e.UserAgent)), AccountID: clipRecord(e.AccountID), Region: clipRecord(e.Region),
 		Provenance: Provenance{Producer: producer, ReceivedAt: receivedAt.UTC().Format(time.RFC3339Nano),
 			SkewMS: receivedAt.Sub(at).Milliseconds()},
 	}
 	if connector != uuid.Nil {
 		r.Provenance.ConnectorID = connector.String()
+	}
+	r.SourceIdentity = clipRecord(RedactMarkers(e.SourceIdentity))
+	if e.PrincipalType == "AWSAccount" {
+		id, _, _ := strings.Cut(e.PrincipalID, ":")
+		r.PrincipalID = clipRecord(RedactMarkers(id))
 	}
 	if e.SessionCreatedAt != nil {
 		r.SessionCreatedAt = e.SessionCreatedAt.UTC().Format(time.RFC3339)
@@ -140,6 +172,10 @@ func NewEvidenceRecord(e Event, producer string, connector uuid.UUID, receivedAt
 			break
 		}
 		r.Resources = append(r.Resources, clipRecord(RedactResource(res)))
+	}
+	if e.TargetBasis != "" {
+		r.Target = clipRecord(RedactResource(e.Target))
+		r.TargetBasis, r.TargetReason = clipRecord(e.TargetBasis), clipRecord(e.TargetReason)
 	}
 	return r
 }
@@ -217,26 +253,35 @@ func RedactEvent(e Event) Event {
 	return e
 }
 
-// Canonical is the record's canonical JSON (what is hashed and stored).
+// Canonical is the record's canonical JSON (CanonicalJSON): what is hashed,
+// stored and exported. Nil when the record does not encode (never for a
+// record of valid strings, bools and ints).
 func (r EvidenceRecord) Canonical() []byte {
 	b, err := json.Marshal(r)
-	if err != nil { // a record of strings, bools and ints always marshals
+	if err != nil {
 		return nil
 	}
-	return b
+	c, err := CanonicalJSON(b)
+	if err != nil {
+		return nil
+	}
+	return c
 }
 
 // Hash is sha256 of the canonical record, lower-case hex.
 func (r EvidenceRecord) Hash() string { return RawHash(r.Canonical()) }
 
-// VerifyRecordHash reports whether body (a stored record, e.g. read back from
-// jsonb, which reorders keys) hashes to hash once re-canonicalised.
+// VerifyRecordHash reports whether body (a stored or exported record, in any
+// key order, e.g. read back from jsonb) hashes to hash under the algorithm of
+// the record version it states (body.v).
 func VerifyRecordHash(body []byte, hash string) bool {
-	var r EvidenceRecord
-	if err := json.Unmarshal(body, &r); err != nil || r.V != EvidenceRecordVersion {
+	var v struct {
+		V int `json:"v"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil {
 		return false
 	}
-	return r.Hash() == strings.ToLower(hash)
+	return VerifyRecordHashVersion(v.V, body, hash)
 }
 
 // FactKeys lists the fact keys a record may keep, sorted (docs and tests).

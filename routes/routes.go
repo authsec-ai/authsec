@@ -94,6 +94,8 @@ func SetupRoutes(
 
 	// Phase A: tenant memberships & end-user states
 	membershipController := adminCtrl.NewMembershipController()
+	// Settings -> Members and invitations (AS-252, AS-253).
+	membersController := adminCtrl.NewMembersController()
 
 	// Legacy / existing controllers
 	groupController := &adminCtrl.GroupController{}
@@ -207,6 +209,13 @@ func SetupRoutes(
 	identityProvidersController := adminCtrl.NewIdentityProvidersController()
 	applicationIDPPoliciesController := adminCtrl.NewApplicationIDPPoliciesController()
 
+	// WebAuthn Related Origin Requests (SecOps review fix F4, DECISION F4-4):
+	// the IGA console's origin may use the app's RP ID. 404 without a console
+	// (IGA_UI_ORIGIN unset), as before. The ingress must route
+	// https://<RP ID>/.well-known/webauthn here when the console is outside
+	// the RP ID (startup logs that URL).
+	r.GET("/.well-known/webauthn", WebAuthnRelatedOrigins)
+
 	// RFC 8414 — AS Metadata discovery (must be at root)
 	r.GET("/.well-known/oauth-authorization-server", oauthASController.CanonicalIssuerOnly(), oauthASController.ASMetadata)
 	// OpenID Connect Discovery 1.0 — same superset metadata. Relaxed host
@@ -295,6 +304,11 @@ func SetupRoutes(
 		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "up"})
 	})
 	{
+		authenticators := authsec.Group("/me/authenticators", middlewares.AuthMiddleware(), middlewares.RequireWorkspaceRole("owner", "admin"), middlewares.ValidateWorkspaceFromToken())
+		deviceHandler := handlers.NewTOTPHandler()
+		authenticators.GET("", deviceHandler.Authenticators)
+		authenticators.POST("/:action", deviceHandler.Authenticators)
+
 		workspaces := authsec.Group("/workspaces")
 		workspaces.Use(middlewares.AuthMiddleware())
 		{
@@ -563,6 +577,40 @@ func SetupRoutes(
 			agents.POST("", applicationsController.RegisterAgent)
 		}
 
+		// Playground (PLAYGROUND_ENABLED): the console's sandbox page. Every
+		// route 404s while the flag is off. The callback is the built-in
+		// agent's OAuth redirect: public, bound to its run by state + PKCE.
+		playgroundCtl := platformCtrl.NewPlaygroundController(config.DB)
+		authsec.GET("/playground/callback", playgroundCtl.Callback)
+		playground := authsec.Group("/playground")
+		playground.Use(
+			middlewares.AuthMiddleware(),
+			middlewares.RequireWorkspaceRole("owner", "admin"),
+			middlewares.ValidateWorkspaceFromToken(),
+		)
+		{
+			playground.GET("", playgroundCtl.State)
+			playground.POST("/reset", playgroundCtl.Reset)
+			playground.PUT("/people/:person/role", playgroundCtl.SetRole)
+			playground.PUT("/tools/:tool/scope", playgroundCtl.SetToolScope)
+			playground.PUT("/agent-access", playgroundCtl.SetAgentAccess)
+			playground.POST("/agents/:client_id/approve", playgroundCtl.ApproveAgent)
+			playground.DELETE("/agents/:client_id", playgroundCtl.RemoveAgent)
+			playground.GET("/activity", playgroundCtl.Activity)
+			playground.POST("/runs", playgroundCtl.StartRun)
+			playground.GET("/runs/:id", playgroundCtl.GetRun)
+			playground.POST("/runs/:id/id-jag", playgroundCtl.IDJAG)
+			playground.POST("/runs/:id/token", playgroundCtl.Token)
+			playground.POST("/runs/:id/call", playgroundCtl.CallTool)
+			playground.POST("/runs/:id/think", playgroundCtl.Think)
+			playground.POST("/runs/:id/revoke", playgroundCtl.RevokeRun)
+			playground.GET("/servers", playgroundCtl.Servers)
+			playground.PUT("/servers/:rs/people/:person/role", playgroundCtl.SetServerRole)
+			playground.PUT("/servers/:rs/agent-access", playgroundCtl.SetServerAgentAccess)
+			playground.POST("/runs/:id/servers/:rs/steps/:step", playgroundCtl.ServerStep)
+			playground.POST("/runs/:id/servers/:rs/call", playgroundCtl.CallServerTool)
+		}
+
 		// v1 IAM cockpit aggregate/read-model aliases. These routes expose the
 		// product vocabulary used by the AI/MCP access-control UI while reusing
 		// the existing scope matrix, bindings, and runtime resolver backends.
@@ -818,6 +866,10 @@ func SetupRoutes(
 				adminAuth.POST("/forgot-password", adminAuthController.AdminForgotPassword)
 				adminAuth.POST("/forgot-password/verify-otp", adminAuthController.AdminVerifyOTP)
 				adminAuth.POST("/forgot-password/reset", adminAuthController.AdminResetPassword)
+				adminAuth.POST("/forgot-password/complete", adminAuthController.AdminCompletePasswordReset)
+				// Invitation links (public; the workspace is the invitation's).
+				adminAuth.POST("/invitations/validate", membersController.ValidateInvitation)
+				adminAuth.POST("/invitations/accept", membersController.AcceptInvitation)
 			}
 
 			// End-user authentication (strict rate limit: 10 req/min)
@@ -957,6 +1009,17 @@ func SetupRoutes(
 			admin.POST("/invite/cancel", adminInviteController.CancelInvite)
 			admin.POST("/invite/resend", adminInviteController.ResendInvite)
 			admin.GET("/invite/pending", adminInviteController.ListPendingInvites)
+
+			// Members and invitations (wt/CONTRACT-members.md). The workspace
+			// is the session's; another workspace's member is 404.
+			admin.GET("/members", membersController.ListMembers)
+			admin.POST("/members/:user_id/suspend", membersController.SuspendMember)
+			admin.POST("/members/:user_id/reactivate", membersController.ReactivateMember)
+			admin.DELETE("/members/:user_id", membersController.RemoveMember)
+			admin.GET("/invitations", membersController.ListInvitations)
+			admin.POST("/invitations", membersController.CreateInvitation)
+			admin.POST("/invitations/:id/resend", membersController.ResendInvitation)
+			admin.POST("/invitations/:id/cancel", membersController.CancelInvitation)
 
 			adminDomains := admin.Group("/tenants/:workspace_id/domains")
 			{
@@ -1704,6 +1767,17 @@ func SetupRoutes(
 			// because the link it returns connects an account. Reading one is not.
 			discovery.POST("/aws/onboarding/sessions", middlewares.Require("discovery", "admin"), cloudAWS.StartOnboardingSession)
 			discovery.GET("/aws/onboarding/sessions/:id", middlewares.Require("discovery", "read"), cloudAWS.GetOnboardingSession)
+			// AWS unified onboarding (wt/CONTRACT-aws-unified.md Part A): one
+			// durable request, one launch. Writes are admin (the link connects an
+			// account); reads are discovery:read, the launch link only for the
+			// person who created the request. Not a tiered surface.
+			awsReq := platformCtrl.NewAWSOnboardingRequestController()
+			discovery.POST("/aws/onboarding/requests", middlewares.Require("discovery", "admin"), awsReq.Create)
+			discovery.GET("/aws/onboarding/requests", middlewares.Require("discovery", "read"), awsReq.List)
+			discovery.GET("/aws/onboarding/requests/:id", middlewares.Require("discovery", "read"), awsReq.Get)
+			discovery.POST("/aws/onboarding/requests/:id/launch", middlewares.Require("discovery", "admin"), awsReq.Launch)
+			discovery.POST("/aws/onboarding/requests/:id/secret", middlewares.Require("discovery", "admin"), awsReq.RegenerateSecret)
+			discovery.POST("/aws/onboarding/requests/:id/cancel", middlewares.Require("discovery", "admin"), awsReq.Cancel)
 			discovery.POST("/aws/connectors", middlewares.Require("discovery", "admin"), cloudAWS.CreateConnector)
 			discovery.GET("/aws/connectors", middlewares.Require("discovery", "read"), cloudAWS.ListConnectors)
 			discovery.GET("/aws/connectors/:id", middlewares.Require("discovery", "read"), cloudAWS.GetConnector)
@@ -1726,10 +1800,27 @@ func SetupRoutes(
 			discovery.DELETE("/aws/connectors/:id/event-stream", middlewares.Require("discovery", "admin"), agentRuntimeIngest.RevokeEventStream)
 			discovery.GET("/aws/connectors/:id/event-stream/template", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetEventStreamTemplate)
 			discovery.GET("/aws/templates/model-access", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetModelAccessTemplate)
-			// DELETE verb, revoke semantics: the connector row and everything it
-			// discovered stay for audit, aligned with GCP's planned behaviour. See
-			// CloudConnectorRepository.Revoke.
+			// Integration health and Test connection (P3 health,
+			// wt/CONTRACT-aws-health.md Part H). Not a tiered surface.
+			discovery.GET("/aws/connectors/:id/health", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetAWSHealth)
+			discovery.POST("/aws/connectors/:id/health/test", middlewares.Require("discovery", "admin"), agentRuntimeIngest.StartAWSConnectionTest)
+			discovery.GET("/aws/connectors/:id/health/test", middlewares.Require("discovery", "read"), agentRuntimeIngest.ListAWSConnectionTests)
+			discovery.GET("/aws/connectors/:id/health/test/:tid", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetAWSConnectionTest)
+			// Complete setup (AWS unified onboarding P3, wt/CONTRACT-aws-health.md
+			// Part U): the targeted stacks an existing integration is missing
+			// (trail-only, detector-only, event stream updates), keeping the
+			// connector, secret, bindings, scans and graph.
+			discovery.GET("/aws/connectors/:id/complete-setup", middlewares.Require("discovery", "read"), agentRuntimeIngest.GetCompleteSetup)
+			discovery.POST("/aws/connectors/:id/complete-setup", middlewares.Require("discovery", "admin"), agentRuntimeIngest.PostCompleteSetup)
+			// Remove the integration (D-89 as revised 2026-12-08): the connector
+			// is revoked (collection stops) and what it discovered is ARCHIVED out
+			// of the screens -- graph retired as integration_removed, findings
+			// resolved, exposures closed, its cases closed, stream and bindings
+			// revoked -- never deleted; the audit log keeps everything. Purge
+			// (removed connectors only, the account id typed back) deletes the
+			// collected data. services/integration_lifecycle.go.
 			discovery.DELETE("/aws/connectors/:id", middlewares.Require("discovery", "admin"), cloudAWS.RevokeConnector)
+			discovery.POST("/aws/connectors/:id/purge", middlewares.Require("discovery", "admin"), cloudAWS.PurgeConnector)
 			// Phase 3 enforcement binding (SPEC-iga-phase3-policy.md §7.9,
 			// T3.09): the separate, customer-consented enforcement stack of a
 			// connected account. Behind the policy gate, with
@@ -2083,6 +2174,21 @@ func SetupRoutes(
 			brokerMCP.GET("/tools", connectorBroker.MCPListTools)
 			brokerMCP.POST("/call", connectorBroker.MCPCallTool)
 		}
+
+		// Playground Notes server — an MCP server hosted by AuthSec. Like the
+		// broker it checks the bearer token itself (no auth middleware).
+		playgroundMCP := platformCtrl.NewPlaygroundMCPController(config.DB)
+		r.POST("/playground/:workspace_id/notes/mcp", playgroundMCP.Serve)
+		r.GET("/playground/:workspace_id/notes/mcp", playgroundMCP.MethodNotAllowed)
+		r.DELETE("/playground/:workspace_id/notes/mcp", playgroundMCP.MethodNotAllowed)
+		r.GET("/playground/:workspace_id/notes/.well-known/oauth-protected-resource", playgroundMCP.Metadata)
+		r.GET("/.well-known/oauth-protected-resource/playground/:workspace_id/notes/mcp", playgroundMCP.Metadata)
+		// The sample MCP server (Notes), served by AuthSec itself.
+		r.POST("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.SampleServe)
+		r.GET("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.MethodNotAllowed)
+		r.DELETE("/playground/:workspace_id/sample/:app/mcp", playgroundMCP.MethodNotAllowed)
+		r.GET("/playground/:workspace_id/sample/:app/.well-known/oauth-protected-resource", playgroundMCP.SampleMetadata)
+		r.GET("/.well-known/oauth-protected-resource/playground/:workspace_id/sample/:app/mcp", playgroundMCP.SampleMetadata)
 
 		// Legacy login/register endpoints
 		uflow.POST("/register/verify", userController.VerifyOTPAndCompleteRegistration)

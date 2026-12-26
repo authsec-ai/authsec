@@ -3,10 +3,10 @@ package awsremediate_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/authsec-ai/authsec/internal/awsremediate"
 	"github.com/authsec-ai/authsec/internal/awsremediate/remediatetest"
@@ -77,8 +77,16 @@ func TestDetachAuthSecPolicyRefusedByTemplate(t *testing.T) {
 	r.Attached = []string{pol}
 	p, _ := awsremediate.PrincipalOf(a.RoleARN("agent-role"))
 	st := awsremediate.DetachStep(p, pol)
-	if _, err := run(t, a, &st); awsremediate.CodeOf(err) != awsremediate.CodeDenied {
+	// The engine refuses before AWS is called (F3) ...
+	if _, err := run(t, a, &st); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
 		t.Fatalf("detaching an AuthSec containment policy: %v", err)
+	}
+	if a.Count("iam:DetachRolePolicy") != 0 {
+		t.Fatal("the engine called AWS")
+	}
+	// ... and the role refuses it too.
+	if err := (remediatetest.Writer{A: a}).DetachPolicy(context.Background(), p, pol); err == nil {
+		t.Fatal("the role detached an AuthSec policy")
 	}
 	if len(r.Attached) != 1 {
 		t.Fatal("the containment policy was detached")
@@ -114,12 +122,19 @@ func TestRemoveInlineStatement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := run(t, a, &st)
-	if err != nil || !ok {
-		t.Fatalf("put: ok=%v err=%v", ok, err)
+	// F3: rewriting an inline policy is a prepared change; the engine
+	// refuses it, and the role cannot write an inline policy at all.
+	if _, err := run(t, a, &st); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+		t.Fatalf("put: %v", err)
 	}
-	if strings.Contains(r.Inline["inline-s3"], "DeleteBucket") {
-		t.Fatal("statement still there")
+	if err := (remediatetest.Writer{A: a}).PutInlinePolicy(context.Background(), p, "inline-s3", newDoc); err == nil {
+		t.Fatal("the role wrote an inline policy")
+	}
+	if !strings.Contains(r.Inline["inline-s3"], "DeleteBucket") {
+		t.Fatal("the inline policy changed")
+	}
+	if prep := awsremediate.Prepare(st); !strings.Contains(prep.CLI[0], "put-role-policy") || !strings.Contains(prep.Document, "s3:GetObject") {
+		t.Fatalf("prepared %+v", prep)
 	}
 	// The before-state keeps the old document for a revert.
 	if !awsremediate.SameDocument(st.Before["document"].(string), s3Doc) {
@@ -153,27 +168,88 @@ func TestRewriteManagedPolicyAndReadbackMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := run(t, a, &st); err != nil || !ok {
-		t.Fatalf("version: %v %v", ok, err)
+	// F3: a new policy version is a prepared change; the engine refuses
+	// it, and the role cannot create a version of any policy.
+	if _, err := run(t, a, &st); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+		t.Fatalf("version: %v", err)
 	}
-	if st.After["version_id"] != "v2" {
-		t.Fatalf("after %v", st.After)
+	w := remediatetest.Writer{A: a}
+	if _, err := w.CreatePolicyVersion(context.Background(), pol, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`, true); err == nil {
+		t.Fatal("the role created a policy version")
 	}
-	// A read that still shows the old default is a readback mismatch.
-	b := fake(t)
-	bp := b.AddPolicy(pol, s3Doc, nil)
-	bv, bdoc := bp.Default()
-	b.LieOnRead[pol] = true
-	st2, _ := awsremediate.PolicyVersionStep(pol, bv, bdoc, newDoc)
-	ok, err := run(t, b, &st2)
-	if err != nil || ok {
-		t.Fatalf("lying read: ok=%v err=%v (want ok=false)", ok, err)
+	if len(p.Versions) != 1 {
+		t.Fatalf("versions %v", p.Versions)
+	}
+	del, _ := awsremediate.DeletePolicyVersionStep(pol, "v1", doc)
+	if _, err := run(t, a, &del); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+		t.Fatalf("delete version: %v", err)
+	}
+	if prep := awsremediate.Prepare(st); !strings.Contains(prep.CLI[0], "create-policy-version") {
+		t.Fatalf("prepared %+v", prep)
 	}
 }
 
+// F3: what a reviewer would try with the role's session directly (no
+// engine): every escalation is refused by the simulated template.
+func TestRoleCannotEscalate(t *testing.T) {
+	a := fake(t)
+	ctx := context.Background()
+	w := remediatetest.Writer{A: a}
+	a.AddRole("AuthSecRemediation-"+remediatetest.Suffix, map[string]string{"ManagedBy": "AuthSec"})
+	a.AddRole("AuthSecRemediation-untagged", nil)
+	self, _ := awsremediate.PrincipalOf(a.RoleARN("AuthSecRemediation-" + remediatetest.Suffix))
+	untagged, _ := awsremediate.PrincipalOf(a.RoleARN("AuthSecRemediation-untagged"))
+	admin := "arn:aws:iam::aws:policy/AdministratorAccess"
+	allowAll := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
+	a.AddPolicy(admin, allowAll, nil)
+	a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: false})
+	bot, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
+	if err := w.AttachPolicy(ctx, self, admin); err == nil {
+		t.Error("attached AdministratorAccess to itself")
+	}
+	if err := w.AttachPolicy(ctx, untagged, admin); err == nil {
+		t.Error("attached AdministratorAccess to a remediation role without its tag")
+	}
+	if err := w.AttachPolicy(ctx, bot, admin); err == nil {
+		t.Error("attached AdministratorAccess to a user")
+	}
+	if err := w.PutInlinePolicy(ctx, bot, "pwn", allowAll); err == nil {
+		t.Error("put an inline Allow * on a user")
+	}
+	if err := w.PutInlinePolicy(ctx, self, "pwn", allowAll); err == nil {
+		t.Error("put an inline Allow * on itself")
+	}
+	if err := w.DeleteInlinePolicy(ctx, untagged, "AuthSecRemediationWrites"); err == nil {
+		t.Error("deleted its own inline policy (and its denies)")
+	}
+	if _, err := w.CreatePolicyVersion(ctx, admin, allowAll, true); err == nil {
+		t.Error("created a version of an arbitrary policy")
+	}
+	if _, err := w.CreatePolicy(ctx, "/authsec/remediation/", "Pwn", allowAll, nil); err == nil {
+		t.Error("created a policy")
+	}
+	if _, err := w.CreateAccessKey(ctx, "bot"); err == nil {
+		t.Error("created a key for a user who did not opt in")
+	}
+	if err := w.UpdateAccessKey(ctx, "bot", "AKIAOLD0000000000001", true); !errors.Is(err, awsremediate.ErrKeyReactivation) {
+		t.Errorf("reactivated a key: %v", err)
+	}
+	if err := w.AttachPolicy(ctx, self, a.RetireDenyARN()); err == nil {
+		t.Error("attached the deny to itself")
+	}
+	for _, c := range a.Calls {
+		if c.Err == "" {
+			t.Errorf("%s on %s succeeded", c.Action, c.Resource)
+		}
+	}
+}
+
+// optIn is the tag that lets the role create a user's key (F3).
+var optIn = map[string]string{"authsec:key-rotation": "true"}
+
 func TestRotateAccessKeyHandsOverThroughSecretOnly(t *testing.T) {
 	a := fake(t)
-	u := a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	u := a.AddUser("bot", optIn, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	sec := a.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	p, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
 	keys, _ := a.ListAccessKeys(context.Background(), "bot")
@@ -199,9 +275,16 @@ func TestRotateAccessKeyHandsOverThroughSecretOnly(t *testing.T) {
 	if !strings.Contains(sec.Values[sec.Current], newID) || !strings.Contains(sec.Values[sec.Current], "SecretAccessKey") {
 		t.Fatal("the handover secret does not hold the new key")
 	}
-	// The old key is deactivated after its grace.
-	due := time.Now().Add(time.Hour)
-	d := awsremediate.DeactivateKeyStep(p, "AKIAOLD0000000000001", &due)
+	// The old key cannot be deleted while Active.
+	del := awsremediate.DeleteKeyStep(p, "AKIAOLD0000000000001")
+	if _, err := run(t, a, &del); awsremediate.CodeOf(err) != awsremediate.CodeKeyActive {
+		t.Fatalf("delete an active key: %v", err)
+	}
+	// Deactivated (an explicit step; never scheduled).
+	d := awsremediate.DeactivateKeyStep(p, "AKIAOLD0000000000001", true)
+	if d.DueAt != nil {
+		t.Fatal("a deactivation step carries a due time")
+	}
 	if ok, err := run(t, a, &d); err != nil || !ok {
 		t.Fatalf("deactivate: %v %v", ok, err)
 	}
@@ -210,11 +293,56 @@ func TestRotateAccessKeyHandsOverThroughSecretOnly(t *testing.T) {
 			t.Fatal("old key still active")
 		}
 	}
+	if pr := awsremediate.Prepare(d); pr.NotBefore != "" {
+		t.Fatalf("a prepared deactivation names a time: %q", pr.NotBefore)
+	}
+	// Then deleted, and the readback sees it gone.
+	del = awsremediate.DeleteKeyStep(p, "AKIAOLD0000000000001")
+	if ok, err := run(t, a, &del); err != nil || !ok {
+		t.Fatalf("delete: %v %v", ok, err)
+	}
+	if len(u.Keys) != 1 || u.Keys[0].ID != newID {
+		t.Fatalf("after delete: %v", u.Keys)
+	}
+	if src, name := awsremediate.EventOf(awsremediate.OpDeleteAccessKey, awsremediate.PrincipalUser); src != awsremediate.SourceIAM || name != "DeleteAccessKey" {
+		t.Fatalf("delete event %s %s", src, name)
+	}
+}
+
+// No account the executor writes through reactivates a key: the wrapper
+// refuses before the fake (or AWS) is called.
+func TestRefuseReactivation(t *testing.T) {
+	a := fake(t)
+	u := a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: false})
+	inner := a.Session("authsec-remediate-test")
+	acct := awsremediate.RefuseReactivation(inner)
+	err := acct.UpdateAccessKey(context.Background(), "bot", "AKIAOLD0000000000001", true)
+	if awsremediate.CodeOf(err) != awsremediate.CodeKeyReactivation {
+		t.Fatalf("reactivation: %v", err)
+	}
+	if u.Keys[0].Active || a.Count("iam:UpdateAccessKey") != 0 {
+		t.Fatalf("the key was reactivated or AWS was called: %v %d", u.Keys, a.Count("iam:UpdateAccessKey"))
+	}
+	if err := acct.UpdateAccessKey(context.Background(), "bot", "AKIAOLD0000000000001", false); err != nil {
+		t.Fatalf("deactivating still works: %v", err)
+	}
+	if awsremediate.RefuseReactivation(acct) != acct {
+		t.Fatal("wrapped twice")
+	}
+	// The wrapper keeps the exposure reads and writes the account has (C6
+	// fixes type-assert them).
+	_, iw := inner.(awsremediate.ExposureWriter)
+	_, ir := inner.(awsremediate.ExposureReader)
+	_, ow := acct.(awsremediate.ExposureWriter)
+	_, or := acct.(awsremediate.ExposureReader)
+	if iw != ow || ir != or {
+		t.Fatalf("the wrapper changed the exposure interfaces: writer %v->%v reader %v->%v", iw, ow, ir, or)
+	}
 }
 
 func TestRotateAccessKeyUntaggedSecretDeletesNewKey(t *testing.T) {
 	a := fake(t)
-	u := a.AddUser("bot", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	u := a.AddUser("bot", optIn, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
 	sec := a.AddSecret("not-for-handover", nil, false) // not tagged: the template refuses
 	p, _ := awsremediate.PrincipalOf(a.UserARN("bot"))
 	keys, _ := a.ListAccessKeys(context.Background(), "bot")
@@ -234,6 +362,16 @@ func TestRotateAccessKeyUntaggedSecretDeletesNewKey(t *testing.T) {
 	st2 := awsremediate.RotateKeyStep(p, "AKIAOLD0000000000001", sec.ARN, u.Keys)
 	if _, err := run(t, a, &st2); awsremediate.CodeOf(err) != awsremediate.CodeKeyLimit {
 		t.Fatalf("key limit: %v", err)
+	}
+	// A user who did not opt in: the role refuses the new key (F3).
+	c := fake(t)
+	c.AddUser("admin", nil, awsremediate.AccessKey{ID: "AKIAOLD0000000000001", Active: true})
+	tagged := c.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
+	pa, _ := awsremediate.PrincipalOf(c.UserARN("admin"))
+	ka, _ := c.ListAccessKeys(context.Background(), "admin")
+	st3 := awsremediate.RotateKeyStep(pa, "AKIAOLD0000000000001", tagged.ARN, ka)
+	if _, err := run(t, c, &st3); awsremediate.CodeOf(err) != awsremediate.CodeDenied {
+		t.Fatalf("not opted in: %v", err)
 	}
 }
 
@@ -272,19 +410,23 @@ func TestRetireBlockAndAWSRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := run(t, a, &cp); err != nil || !ok {
-		t.Fatalf("create: %v %v", ok, err)
+	// The pre-F3 retire (create a deny, attach it) is a prepared change.
+	if _, err := run(t, a, &cp); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+		t.Fatalf("create: %v", err)
 	}
-	at := awsremediate.AttachStep(p, arn)
+	if old := awsremediate.AttachStep(p, arn); awsremediate.PreparedOnlyReason(old) == "" {
+		t.Fatal("attaching a per-retire policy must be prepared")
+	}
+	// F3: the retire attaches the stack's own deny-all policy.
+	at := awsremediate.RetargetAttach(awsremediate.AttachStep(p, arn), a.RetireDenyARN())
 	if ok, err := run(t, a, &at); err != nil || !ok {
 		t.Fatalf("attach: %v %v", ok, err)
 	}
 	// A stack without the attach statement refuses (AWS refusal).
 	b := fake(t)
 	b.AddRole("agent-role", nil)
-	b.AddPolicy(arn, `{"Version":"2012-10-17","Statement":[]}`, nil)
-	b.RemoveStatement("AttachRemediationPolicies")
-	at2 := awsremediate.AttachStep(p, arn)
+	b.RemoveStatement("AttachRetireDeny")
+	at2 := awsremediate.AttachStep(p, b.RetireDenyARN())
 	if _, err := run(t, b, &at2); awsremediate.CodeOf(err) != awsremediate.CodeDenied {
 		t.Fatalf("no attach statement: %v", err)
 	}

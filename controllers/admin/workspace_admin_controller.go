@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,9 +11,12 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
 	"github.com/authsec-ai/authsec/internal/clients/icp"
+	"github.com/authsec-ai/authsec/internal/lockout"
 	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	sharedmodels "github.com/authsec-ai/authsec/internal/sharedmodels"
 	spireservices "github.com/authsec-ai/authsec/internal/spire/services"
 	"github.com/authsec-ai/authsec/internal/tenancy"
@@ -197,11 +201,16 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 		PasswordHash    string
 	}{
 		WorkspaceID:     pendingReg.WorkspaceID,
-		Name:            fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName),
+		Name:            strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName)),
 		Email:           pendingReg.Email,
 		WorkspaceDomain: pendingReg.WorkspaceDomain,
 		Status:          "active",
 		PasswordHash:    pendingReg.PasswordHash,
+	}
+	if err := config.CheckWorkspaceDomain(pendingReg.WorkspaceDomain); err != nil { // F4
+		tx.Rollback()
+		shared.RespondReservedWorkspaceName(c, err)
+		return
 	}
 	workspaceSlug := strings.SplitN(pendingReg.WorkspaceDomain, ".", 2)[0]
 	workspaceName := strings.TrimSpace(workspace.Name)
@@ -216,7 +225,7 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 			ClientID:        pendingReg.WorkspaceID,
 			WorkspaceID:     pendingReg.WorkspaceID,
 			Email:           pendingReg.Email,
-			Name:            fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName),
+			Name:            strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName)),
 			Username:        &username, // Use email as username
 			PasswordHash:    pendingReg.PasswordHash,
 			WorkspaceDomain: pendingReg.WorkspaceDomain,
@@ -400,6 +409,9 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 		}
 	}(workspace.WorkspaceID.String(), workspace.Name, workspace.WorkspaceDomain, pendingReg.ProjectID.String(), pendingReg.WorkspaceID.String(), pendingReg.Email, pendingReg.WorkspaceDomain)
 
+	// The Playground (PLAYGROUND_ENABLED) is ready on first login; best effort.
+	services.EnsurePlaygroundAfterSignup(workspace.WorkspaceID)
+
 	log.Printf("User registration completed successfully: %s", workspace.Email)
 
 	// Generate JWT token for immediate login after registration
@@ -456,12 +468,14 @@ func (uc *UserController) Login(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	input.Email = strings.ToLower(input.Email)
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
 
 	// The workspace comes from the workspace_domain the request names (its
 	// own domain or a verified custom domain), never from the email: the
-	// same email can exist in several workspaces. As before, this login is
-	// for the workspace's owner account.
+	// same email can exist in several workspaces. The workspace only
+	// supplies context; the account is the one this email names in it, and
+	// every identity below is that account's (AS-250: this used to accept
+	// only the workspace creator's email and answer with the creator's).
 	tenant, err := uc.resolveLoginWorkspace(input.WorkspaceDomain)
 	if err != nil {
 		log.Printf("Login failed for %s: workspace domain %q did not resolve: %v", input.Email, input.WorkspaceDomain, err)
@@ -469,169 +483,166 @@ func (uc *UserController) Login(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid tenant domain"})
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(tenant.Email), input.Email) {
-		log.Printf("Login failed for %s: not the owner of workspace %s", input.Email, tenant.WorkspaceID)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-
-	user, err := uc.userRepo.GetUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), tenant.WorkspaceID), input.Email)
-	if err != nil {
-		log.Printf("Login failed for %s: user not found in workspace %s, error: %v", input.Email, tenant.WorkspaceID, err)
-		c.Set("error", fmt.Sprintf("User not found: %s", input.Email))
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-
-	// Check if user is active
-	if !user.Active {
-		log.Printf("Login failed for %s: account is disabled", input.Email)
-		c.Set("error", fmt.Sprintf("Account disabled for user: %s", input.Email))
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Account is disabled"})
-		return
-	}
-
-	// Validate tenant domain: check against original domain OR any verified custom domain
-	// This allows login via custom domains while keeping tenants.workspace_domain immutable for WebAuthn
 	if !validateWorkspaceDomain(config.DB, tenant.WorkspaceID, input.WorkspaceDomain, tenant.WorkspaceDomain) {
-		log.Printf("Login failed for %s: invalid tenant domain. Provided: %s, Tenant ID: %s",
-			input.Email, input.WorkspaceDomain, tenant.WorkspaceID)
-		c.Set("error", fmt.Sprintf("Invalid tenant domain: '%s' is not associated with this tenant",
-			input.WorkspaceDomain))
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid tenant domain"})
 		return
 	}
 
-	// Verify password using user's password hash (not tenant's)
-	if !utils.CheckPassword(user.PasswordHash, input.Password) {
-		log.Printf("Login failed for %s: invalid password", input.Email)
-		c.Set("error", "Invalid password")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
+	db := config.GetDatabase().DB
+	principal, _, err := operatorauth.PasswordSignIn(c.Request.Context(), db, adminPasswordGate(db), tenant.WorkspaceID, input.Email, input.Password)
+	if err != nil {
+		auditSignInRefusal(c, tenant.WorkspaceID, nil, "admin_login", err)
+		respondSignInRefusal(c, err)
 		return
 	}
 
-	// Check if this is first-time login by examining last_login column
+	user, err := uc.userRepo.GetUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), tenant.WorkspaceID), input.Email)
+	if err != nil || user.ID != principal.UserID {
+		c.JSON(http.StatusUnauthorized, operatorauth.ErrInvalidCredentials.Body())
+		return
+	}
+
+	resp, status, msg := consoleSecondFactor(c.Request.Context(), uc.otpRepo, tenant.WorkspaceID, tenant.WorkspaceDomain, user, "password")
+	if status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	auditSignIn(c, tenant.WorkspaceID, user.ID, "admin_login", true, "")
+	c.JSON(http.StatusOK, resp)
+}
+
+// consoleSecondFactor is the answer to a verified first factor of an
+// eligible operator (the password step, or an accepted invitation): a login
+// ticket naming THAT person, and the step that follows -- enrolment on a
+// first sign-in, the person's MFA method, or an admin sign-in code emailed
+// to the person's own address. It returns the status and error sentence
+// when it cannot.
+func consoleSecondFactor(ctx context.Context, otpRepo *database.OTPRepository, ws uuid.UUID, wsDomain string, user *models.ExtendedUser, firstFactor string) (*models.LoginResponse, int, string) {
 	isFirstLogin := user.LastLogin == nil
 
-	tenantDB := config.DB
-
-	// Get the underlying SQL database connection
-	sqlDB, err := tenantDB.DB()
-	if err != nil {
-		log.Printf("Failed to get SQL database connection: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database connection error"})
-		return
-	}
-
-	// Check user's enabled MFA methods
-	var mfaMethods []map[string]interface{}
-	var defaultMFAMethod string
-
+	var mfaMethods []string
+	defaultMFAMethod := ""
 	if !isFirstLogin {
-		// Query MFA methods from mfa_methods table
-		mfaQuery := `
+		// TENANT-EXEMPT: the signing-in person's own MFA methods, keyed by their verified user id.
+		rows, queryErr := config.GetDatabase().DB.QueryContext(ctx, `
 			SELECT method_type, is_primary
 			FROM mfa_methods
 			WHERE user_id = $1 AND client_id = $2 AND verified = true
-			ORDER BY is_primary DESC, created_at ASC
-		`
-		rows, queryErr := sqlDB.Query(mfaQuery, user.ID, user.ClientID)
+			ORDER BY is_primary DESC, created_at ASC`, user.ID, user.ClientID)
 		if queryErr == nil {
-			defer rows.Close()
 			for rows.Next() {
 				var methodType string
 				var isPrimary bool
-				if scanErr := rows.Scan(&methodType, &isPrimary); scanErr == nil {
-					mfaMethods = append(mfaMethods, map[string]interface{}{
-						"method_type": methodType,
-						"is_primary":  isPrimary,
-					})
-					// Set default method if this is the primary or first method
+				if rows.Scan(&methodType, &isPrimary) == nil {
+					mfaMethods = append(mfaMethods, methodType)
 					if defaultMFAMethod == "" || isPrimary {
 						defaultMFAMethod = methodType
 					}
 				}
 			}
+			rows.Close()
 		}
-
-		// If no MFA methods found in mfa_methods table, fall back to user's mfa_default_method field
 		if len(mfaMethods) == 0 && user.MFADefaultMethod != nil && *user.MFADefaultMethod != "" {
 			defaultMFAMethod = *user.MFADefaultMethod
 		}
 	}
 
-	// Prepare base response
-	response := models.LoginResponse{
-		WorkspaceID:     tenant.WorkspaceID.String(),
-		WorkspaceDomain: tenant.WorkspaceDomain, // Include original domain for WebAuthn RP ID
-		Email:           tenant.Email,
+	response := &models.LoginResponse{
+		WorkspaceID:     ws.String(),
+		WorkspaceDomain: wsDomain, // the original domain: the WebAuthn RP ID
+		Email:           user.Email,
+		UserID:          user.ID.String(),
 		FirstLogin:      isFirstLogin,
-		OTPRequired:     false,
 	}
-
-	// The password is verified: hand the client a ticket that the MFA step and
-	// the session callback require. The password was checked on a user found
-	// by email alone, so the ticket is issued only if that is this
-	// workspace's user (the same email may exist in another workspace).
-	if wsUser, wsErr := uc.userRepo.GetUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), tenant.WorkspaceID), user.Email); wsErr != nil || wsUser.ID != user.ID {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-	ticket, err := logintickets.Issue(config.GetDatabase().DB, logintickets.RealmAdmin, tenant.WorkspaceID, user.ID, user.Email, "password")
+	ticket, err := logintickets.Issue(config.GetDatabase().DB, logintickets.RealmAdmin, ws, user.ID, user.Email, firstFactor)
 	if err != nil {
-		log.Printf("Login: failed to issue login ticket for %s: %v", input.Email, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
-		return
+		log.Printf("Login: failed to issue login ticket for %s: %v", user.ID, err)
+		return nil, http.StatusInternalServerError, "Failed to start sign-in"
 	}
 	response.LoginTicket = ticket
 
-	// Determine next step based on user status and MFA methods
-	if isFirstLogin {
-		// First-time login - NO TOKEN, just return basic info
-		// Client should redirect to WebAuthn enrollment
-		log.Printf("First-time login for: %s - user needs to set up WebAuthn MFA", tenant.Email)
-		c.JSON(http.StatusOK, response)
-	} else if len(mfaMethods) > 0 || defaultMFAMethod != "" {
-		// Subsequent login with MFA configured - require MFA verification
-		log.Printf("User %s has MFA methods configured, requiring MFA verification", tenant.Email)
-
-		// Determine which MFA method to use based on default method
+	switch {
+	case isFirstLogin:
+		// No second factor yet: the client enrols one with this ticket.
+	case len(mfaMethods) > 0 || defaultMFAMethod != "":
 		mfaMethod := defaultMFAMethod
-		if mfaMethod == "" && len(mfaMethods) > 0 {
-			// Fallback to first available method
-			if methodData, ok := mfaMethods[0]["method_type"].(string); ok {
-				mfaMethod = methodData
-			}
+		if mfaMethod == "" {
+			mfaMethod = mfaMethods[0]
 		}
-
-		// Return MFA requirement with specific method (no token - must verify MFA first)
 		response.MFARequired = true
 		response.MFAMethod = mfaMethod
-		if mfaMethod == "webauthn" {
-			response.WebAuthnRequired = true
-		}
+		response.WebAuthnRequired = mfaMethod == "webauthn"
 		response.Methods = []string{mfaMethod}
-		c.JSON(http.StatusOK, response)
-	} else {
-		// User doesn't have MFA configured but has logged in before - require OTP as fallback
-		log.Printf("User %s has no MFA methods configured, falling back to OTP verification", tenant.Email)
-		// Generate and send OTP for users without MFA setup
-		if err := uc.generateAndSendOTP(database.OTPScopeFor(database.OTPPurposeAdminLogin, tenant.WorkspaceID), tenant.Email); err != nil {
+	default:
+		// Signed in before but no MFA method: an admin sign-in code, sent to
+		// this person's own address, scoped to this workspace.
+		if err := sendAdminSignInCode(otpRepo, database.OTPScopeFor(database.OTPPurposeAdminLogin, ws), user.Email); err != nil {
 			log.Printf("Failed to send OTP for user without MFA: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send verification code"})
-			return
+			return nil, http.StatusInternalServerError, "Failed to send verification code"
 		}
 		response.OTPRequired = true
-		c.JSON(http.StatusOK, response)
 	}
+	return response, http.StatusOK, ""
+}
+
+// respondSignInRefusal answers a refused console sign-in step.
+func respondSignInRefusal(c *gin.Context, err error) {
+	var locked *operatorauth.Locked
+	if errors.As(err, &locked) {
+		c.Header("Retry-After", lockout.RetryAfterSeconds(locked.Until))
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": lockout.Message, "code": "account_locked"})
+		return
+	}
+	if r, ok := operatorauth.AsRefusal(err); ok {
+		c.AbortWithStatusJSON(r.Status, r.Body())
+		return
+	}
+	log.Printf("console sign-in: %v", err)
+	c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Sign-in failed"})
+}
+
+// auditSignIn records a console sign-in step for the resolved person.
+func auditSignIn(c *gin.Context, ws, user uuid.UUID, action string, ok bool, reason string) {
+	if config.AuditLogger == nil {
+		return
+	}
+	uid := ""
+	if user != uuid.Nil {
+		uid = user.String()
+	}
+	config.AuditLogger.LogAuthentication(c.GetString("request_id"), ws.String(), "admin", uid, action,
+		c.ClientIP(), c.GetHeader("User-Agent"), ok, reason)
+}
+
+// auditSignInRefusal records a refused console sign-in step.
+func auditSignInRefusal(c *gin.Context, ws uuid.UUID, user *uuid.UUID, action string, err error) {
+	reason := err.Error()
+	if r, ok := operatorauth.AsRefusal(err); ok {
+		reason = r.Code
+	}
+	uid := uuid.Nil
+	if user != nil {
+		uid = *user
+	}
+	auditSignIn(c, ws, uid, action, false, reason)
 }
 
 // resolveLoginWorkspace returns the one workspace whose own domain, or one of
 // whose verified custom domains, is domain.
 func (uc *UserController) resolveLoginWorkspace(domain string) (*models.Tenant, error) {
+	id, err := resolveWorkspaceIDByDomain(domain)
+	if err != nil {
+		return nil, err
+	}
+	return uc.workspaceRepo.GetWorkspaceByWorkspaceID(id.String())
+}
+
+// resolveWorkspaceIDByDomain returns the id of the one workspace whose own
+// domain, or one of whose verified custom domains, is domain.
+func resolveWorkspaceIDByDomain(domain string) (uuid.UUID, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if domain == "" {
-		return nil, fmt.Errorf("workspace_domain is required")
+		return uuid.Nil, fmt.Errorf("workspace_domain is required")
 	}
 	rows, err := config.GetDatabase().Query(`
 		SELECT id FROM workspaces WHERE LOWER(workspace_domain) = $1 -- TENANT-EXEMPT: pre-auth login resolves the workspace from its domain
@@ -639,24 +650,24 @@ func (uc *UserController) resolveLoginWorkspace(domain string) (*models.Tenant, 
 		SELECT workspace_id FROM workspace_domains WHERE LOWER(domain) = $1 AND is_verified = true -- TENANT-EXEMPT: pre-auth login resolves the workspace from its domain
 		LIMIT 2`, domain)
 	if err != nil {
-		return nil, err
+		return uuid.Nil, err
 	}
 	defer rows.Close()
 	var ids []uuid.UUID
 	for rows.Next() {
 		var id uuid.UUID
 		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return uuid.Nil, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return uuid.Nil, err
 	}
 	if len(ids) != 1 {
-		return nil, fmt.Errorf("domain matches %d workspaces", len(ids))
+		return uuid.Nil, fmt.Errorf("domain matches %d workspaces", len(ids))
 	}
-	return uc.workspaceRepo.GetWorkspaceByWorkspaceID(ids[0].String())
+	return ids[0], nil
 }
 
 // WebAuthnCallback godoc
@@ -699,6 +710,13 @@ func (uc *UserController) WebAuthnCallback(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Account is disabled"})
 		return
 	}
+	// The session is issued only to an operator who is still eligible now
+	// (suspended or removed since the password step: refused).
+	if _, err := operatorauth.Check(c.Request.Context(), config.GetDatabase().DB, tenant.WorkspaceID, user.ID); err != nil {
+		auditSignInRefusal(c, tenant.WorkspaceID, &user.ID, "admin_session", err)
+		respondSignInRefusal(c, err)
+		return
+	}
 
 	// Check if this is first-time login by examining last_login column
 	isFirstLogin := user.LastLogin == nil
@@ -733,8 +751,10 @@ func (uc *UserController) WebAuthnCallback(c *gin.Context) {
 		"first_login":  isFirstLogin,
 		"workspace_id": tenant.WorkspaceID.String(),
 		"email":        user.Email,
+		"user_id":      user.ID.String(),
 		"last_login":   user.LastLogin,
 	}
+	auditSignIn(c, tenant.WorkspaceID, user.ID, "admin_session", true, "")
 
 	c.JSON(http.StatusOK, response)
 }
@@ -779,54 +799,33 @@ func (uc *UserController) WebAuthnCallback(c *gin.Context) {
 
 // Helper function to generate and send OTP
 func (uc *UserController) generateAndSendOTP(scope database.OTPScope, email string) error {
+	return sendAdminSignInCode(uc.otpRepo, scope, email)
+}
+
+// sendAdminSignInCode issues (or re-sends the live) admin sign-in code for
+// email in scope and emails it.
+func sendAdminSignInCode(otpRepo *database.OTPRepository, scope database.OTPScope, email string) error {
 	log.Printf("generateAndSendOTP: starting flow for %s", email)
-	// Generate OTP
-	otp, err := utils.GenerateOTP()
+	// The live code again if one is still running, else a new one.
+	entry, reused, err := otpRepo.IssueOTP(scope, email, 30*time.Minute, utils.GenerateOTP)
 	if err != nil {
-		log.Printf("generateAndSendOTP: Failed to generate OTP for %s: %v", email, err)
-		return fmt.Errorf("failed to generate OTP: %w", err)
+		log.Printf("generateAndSendOTP: Failed to issue OTP for %s: %v", email, err)
+		return fmt.Errorf("failed to issue OTP: %w", err)
 	}
-
-	log.Printf("generateAndSendOTP: Generated OTP for %s", email)
-
-	// Delete any existing OTP for this email
-	if err := uc.otpRepo.DeleteOTPsByEmail(scope, email); err != nil {
-		log.Printf("generateAndSendOTP: Warning - failed to delete old OTPs for %s: %v", email, err)
-	} else {
-		log.Printf("generateAndSendOTP: Cleared previous OTPs for %s", email)
-	}
-
-	// Create new OTP entry
-	otpEntry := models.OTPEntry{
-		Email:       email,
-		OTP:         otp,
-		Purpose:     scope.Purpose,
-		WorkspaceID: scope.WorkspaceID,
-		ExpiresAt:   time.Now().Add(30 * time.Minute), // OTP expires in 30 minutes
-		Verified:    false,
-	}
-
-	log.Printf("generateAndSendOTP: Attempting to insert OTP for %s into database", email)
-
-	if err := uc.otpRepo.CreateOTP(&otpEntry); err != nil {
-		log.Printf("generateAndSendOTP: Failed to insert OTP into database for %s: %v", email, err)
-		return fmt.Errorf("failed to save OTP: %w", err)
-	}
-
-	log.Printf("generateAndSendOTP: Successfully inserted OTP (ID: %s) for %s", otpEntry.ID.String(), email)
+	log.Printf("generateAndSendOTP: OTP (ID: %s, reused=%t) for %s", entry.ID.String(), reused, email)
 
 	// Send OTP email asynchronously. The OTP is already persisted in the DB,
 	// so the HTTP response can return immediately. SMTP can take 10+ seconds.
 	// Failures are logged; users can request "resend OTP" if the email never
 	// arrives. Don't make the HTTP caller wait on SMTP.
-	go func(addr, code string) {
+	go func(addr, code string, expiresAt time.Time) {
 		log.Printf("generateAndSendOTP[async]: Sending OTP email to %s", addr)
-		if err := utils.SendOTPEmail(addr, code); err != nil {
+		if err := utils.SendOTPEmail(addr, code, utils.AdminSignInCode, expiresAt); err != nil {
 			log.Printf("generateAndSendOTP[async]: Failed to send OTP email to %s: %v (OTP remains valid in DB)", addr, err)
 			return
 		}
 		log.Printf("generateAndSendOTP[async]: Successfully sent OTP email to %s", addr)
-	}(email, otp)
+	}(email, entry.OTP, entry.ExpiresAt)
 	log.Printf("generateAndSendOTP: completed flow for %s (email send in progress)", email)
 
 	return nil

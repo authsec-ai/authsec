@@ -389,6 +389,10 @@ func (c *containAWS) ListAccessKeys(ctx context.Context, user string) ([]agentco
 }
 
 func (c *containAWS) SetAccessKeyStatus(ctx context.Context, user, key string, active bool) error {
+	if active {
+		// Never reactivate a key (§7.1): refused before AWS.
+		return agentcontain.ErrKeyReactivation
+	}
 	if c.wc == nil {
 		return errNoWorkloadCalls
 	}

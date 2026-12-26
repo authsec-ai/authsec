@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,12 +23,13 @@ import (
 //	GET  /cases                     governance:read or discovery:read
 //	     ?state=&severity=&assignee=<uuid>|none&agent=<identity or workload id>&cursor=&limit=
 //	GET  /cases/:id                 governance:read or discovery:read
-//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5)
+//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit=&scope=evidence (C5; tracking block, AS-317; the case's own calls only, AS-419)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
 //	POST /cases/:id/suggestions/:sid/reject  governance:enforce  {reason?}      tier 1
-//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?}       tier 1
+//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?} or
+//	                                                   {event_ref, title?, severity?, note?, exercise_id?}  tier 1
 //	POST /cases/:id/assign          governance:enforce  {assignee_user_id|null}                tier 1
 //	POST /cases/:id/notes           governance:enforce  {body}                                 tier 1
 //	POST /cases/:id/split           governance:enforce  {alert_ids, title?}                    tier 1
@@ -193,13 +195,14 @@ func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 	return true
 }
 
-// ListCases handles GET /cases.
+// ListCases handles GET /cases. q finds a case by number, title, an alert's
+// title or a call its alerts cite; meta.searched says so when q was applied.
 func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity")}
+	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity"), Q: strings.TrimSpace(c.Query("q"))}
 	switch v := c.Query("assignee"); v {
 	case "":
 	case "none":
@@ -234,7 +237,11 @@ func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
+	meta := gin.H{"next_cursor": next}
+	if f.Q != "" {
+		meta["searched"] = []string{"number", "title", "alert_titles", "cited_calls"}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": meta})
 }
 
 // GetCase handles GET /cases/:id.
@@ -258,6 +265,7 @@ func (ctl *AgentRuntimeCasesController) GetCase(c *gin.Context) {
 
 // CaseTimeline handles GET /cases/:id/timeline (C5): the case's §5.1
 // records, oldest first, with each call's result and the rules citing it.
+// ?scope=evidence leaves out what the case's keys did besides its own calls.
 func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -276,12 +284,32 @@ func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 		}
 		limit = n
 	}
-	rows, scope, next, err := ctl.svc().Timeline(c.Request.Context(), ws, id, c.Query("cursor"), limit)
+	read := ctl.svc().Timeline
+	switch c.Query("scope") {
+	case "":
+	case "evidence":
+		read = ctl.svc().Evidence
+	default:
+		govErrorOut(c, services.GovBadParam("scope", "scope must be evidence, or left out for every call by the incident's keys and sessions."))
+		return
+	}
+	rows, scope, next, err := read(c.Request.Context(), ws, id, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope}})
+	// Tracking (additive): each record's tracked view and access kind, the
+	// case's notes, handoffs and window coverage. Read only; a failure
+	// leaves the timeline as it was.
+	tracked, block, terr := ctl.svc().TimelineTracking(c.Request.Context(), ws, id, rows, scope)
+	if terr != nil {
+		log.Printf("[tracking] workspace %s: case %s timeline tracking: %v", ws, id, terr)
+		reason := "tracking_unavailable"
+		c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope},
+			"tracking": gin.H{"available": false, "reason": reason}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": tracked, "meta": gin.H{"next_cursor": next, "scope": scope}, "tracking": block})
 }
 
 // CaseReach handles GET /cases/:id/reach (C5): what the case's identities
@@ -388,7 +416,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	}
 	var body services.AgentCaseCreate
 	if err := c.ShouldBindJSON(&body); err != nil {
-		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"}."))
+		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"} or {\"event_ref\": \"<uuid>\"}."))
 		return
 	}
 	cs, err := ctl.svc().Create(c.Request.Context(), ws, actor, body)
@@ -396,7 +424,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	if cs != nil {
 		id = cs.ID.String()
 	}
-	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs}, err)
+	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs, "event_ref": body.EventRef}, err)
 }
 
 type agentCaseAssignBody struct {
@@ -544,7 +572,7 @@ func (ctl *AgentRuntimeCasesController) CloseCase(c *gin.Context) {
 			"revision": res.Case.Revision, "expected_revision": rev, "alert_ids": res.Changed.AlertIDs,
 			"alert_outcome": res.Changed.AlertOutcome, "ask_ids": res.Changed.AskIDs})
 	agentCaseETag(c, res.Case)
-	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact})
+	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact, "held_stops": res.HeldStops})
 }
 
 type agentCaseReasonBody struct {

@@ -185,8 +185,9 @@ func indexObservations(obs []models.CloudObservation) map[SubjectRef][]uuid.UUID
 //
 //	live    -- lifecycle <> 'retired', keyed by source_key. Exactly what an
 //	           upsert can hit (it matches the partial unique index).
-//	retired -- lifecycle = 'retired' AND retired_reason = 'unsupported', keyed
-//	           by (source_key, immutable_key). Candidates for RESTORATION.
+//	retired -- lifecycle = 'retired' AND retired_reason restorable
+//	           (unsupported, integration_removed), keyed by (source_key,
+//	           immutable_key). Candidates for RESTORATION.
 //
 // Retired-as-RECREATED rows are deliberately NOT candidates: restoring one
 // would carry the old history onto a different principal wearing the name.
@@ -226,7 +227,7 @@ func LoadExisting(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*existing, er
 	}
 	d := db.WithContext(ctx)
 	live := "workspace_id = ? AND provider = 'aws' AND source_key <> '' AND lifecycle <> 'retired'"
-	retired := `workspace_id = ? AND provider = 'aws' AND lifecycle = 'retired' AND retired_reason = ?
+	retired := `workspace_id = ? AND provider = 'aws' AND lifecycle = 'retired' AND retired_reason IN ?
 	            AND source_key <> '' AND immutable_key <> ''`
 
 	var ids []models.IGAIdentityAccount
@@ -237,7 +238,7 @@ func LoadExisting(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*existing, er
 		ex.identity[ids[i].SourceKey] = &ids[i]
 	}
 	var rids []models.IGAIdentityAccount
-	if err := d.Where(retired, ws, models.RetiredUnsupported).Find(&rids).Error; err != nil {
+	if err := d.Where(retired, ws, models.RestorableRetiredReasons).Find(&rids).Error; err != nil {
 		return nil, err
 	}
 	for i := range rids {
@@ -270,7 +271,7 @@ func LoadExisting(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*existing, er
 		ex.policy[pols[i].SourceKey] = &pols[i]
 	}
 	var rpols []models.IGAPolicy
-	if err := d.Where(retired, ws, models.RetiredUnsupported).Find(&rpols).Error; err != nil {
+	if err := d.Where(retired, ws, models.RestorableRetiredReasons).Find(&rpols).Error; err != nil {
 		return nil, err
 	}
 	for i := range rpols {
@@ -285,7 +286,7 @@ func LoadExisting(ctx context.Context, db *gorm.DB, ws uuid.UUID) (*existing, er
 		ex.entitlement[ents[i].SourceKey] = &ents[i]
 	}
 	var rents []models.IGAEntitlement
-	if err := d.Where(retired, ws, models.RetiredUnsupported).Find(&rents).Error; err != nil {
+	if err := d.Where(retired, ws, models.RestorableRetiredReasons).Find(&rents).Error; err != nil {
 		return nil, err
 	}
 	for i := range rents {

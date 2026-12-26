@@ -23,19 +23,17 @@ import (
 // every enforcement-session call is recorded there and read back through
 // the access's LookupEvents path; tests edit it with d.fake.EditTrail and
 // make it unreadable with d.fake.TrailErr. The per-dispatch binding check is
-// the production one over the lab's binding (review P1-8); beforeDispatch,
-// when set, runs first.
+// the production one over the lab's binding (review P1-8).
 type dLab struct {
 	*x3Lab
-	approver       uuid.UUID
-	dep            *services.GovDeployments
-	env            services.GovDeployEnv
-	mu             sync.Mutex
-	offset         time.Duration
-	bindErr        error
-	beforeDispatch func() error
-	scanGen        int
-	rev            int64
+	approver uuid.UUID
+	dep      *services.GovDeployments
+	env      services.GovDeployEnv
+	mu       sync.Mutex
+	offset   time.Duration
+	bindErr  error
+	scanGen  int
+	rev      int64
 }
 
 func newDLab(t *testing.T) *dLab {
@@ -45,15 +43,8 @@ func newDLab(t *testing.T) *dLab {
 	d.fake.Now = d.now
 	dispatch := services.NewEnforcementBindingDispatchCheck(d.enf.svc)
 	d.env = services.GovDeployEnv{AWS: d.access,
-		Binding: func(context.Context, uuid.UUID, uuid.UUID) error { return d.bindErr },
-		BindingState: func(ctx context.Context, ws, conn uuid.UUID) error {
-			if d.beforeDispatch != nil {
-				if err := d.beforeDispatch(); err != nil {
-					return err
-				}
-			}
-			return dispatch(ctx, ws, conn)
-		}}
+		Binding:      func(context.Context, uuid.UUID, uuid.UUID) error { return d.bindErr },
+		BindingState: dispatch}
 	env := d.env
 	d.dep = services.NewGovDeployments(d.db, &env).WithClock(d.now).WithSleep(noSleep)
 	d.dep.Executor = func(e *services.IGAGovAWSExecutor) { e.WithSleep(noSleep) }

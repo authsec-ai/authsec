@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -298,4 +300,116 @@ func (f *cappedP1aTrail) DescribeTrails(context.Context, *cloudtrail.DescribeTra
 
 func (f *cappedP1aTrail) GetTrailStatus(context.Context, *cloudtrail.GetTrailStatusInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailStatusOutput, error) {
 	return &cloudtrail.GetTrailStatusOutput{}, nil
+}
+
+// pagedP1aTrail is p1aTrail in pages of pageSize (NextToken is the offset):
+// a busy account whose window is larger than one read's page budget.
+type pagedP1aTrail struct {
+	p1aTrail
+	pageSize int
+	calls    int
+}
+
+func (f *pagedP1aTrail) LookupEvents(ctx context.Context, in *cloudtrail.LookupEventsInput, opts ...func(*cloudtrail.Options)) (*cloudtrail.LookupEventsOutput, error) {
+	f.calls++
+	all, _ := f.p1aTrail.LookupEvents(ctx, in, opts...)
+	start := 0
+	if in.NextToken != nil {
+		start, _ = strconv.Atoi(*in.NextToken)
+	}
+	end := start + f.pageSize
+	out := &cloudtrail.LookupEventsOutput{}
+	if end < len(all.Events) {
+		out.NextToken = aws.String(strconv.Itoa(end))
+	} else {
+		end = len(all.Events)
+	}
+	out.Events = all.Events[start:end]
+	return out, nil
+}
+
+// AS-400: a scan that cannot read everything since the mark leaves a backlog
+// on the cursor, says so on the cloudtrail-events surface (partial, how far
+// behind, backlog_from/backlog_to), and the next scan reads it: every model
+// call counted exactly once, the cursor whole again, the surface reached.
+func TestP1aBacklogIsReadOnTheNextScan(t *testing.T) {
+	db := igaDB(t)
+	env := newP1aEnv(t, db, "p1a-model-calls-backlog")
+	now := time.Now().UTC().Truncate(time.Second)
+	const calls = 1000 // more than one read's budget at 2 events a page
+	trail := &pagedP1aTrail{pageSize: 2}
+	for i := 0; i < calls; i++ {
+		trail.events = append(trail.events, p1aEvent(t, "p1a-backlog-"+strconv.Itoa(i), agentruntime.SourceBedrock, "Converse",
+			"AwsApiCall", "AROAEXAMPLEAGENT", now.Add(-30*time.Minute-time.Duration(i)*time.Minute), nil))
+	}
+	scan := func(at time.Time) *services.WorkloadSnapshot {
+		l, ec, c, p := populatedWorkloads()
+		out, err := services.NewAWSWorkloadScanner(db, env.svc).WithWorkloadAPIs(l, ec, c, p).
+			WithCloudTrailAPI(trail).WithTrailClock(func() time.Time { return at }).
+			ScanFromSnapshot(context.Background(), env.ws, env.snap)
+		if err != nil {
+			t.Fatalf("workload scan: %v", err)
+		}
+		return out
+	}
+	cursor := func(stream string) (partial bool, windowFrom, coveredFrom, readTo time.Time) {
+		t.Helper()
+		if err := db.Raw(`SELECT partial, window_from, covered_from, read_to FROM cloud_trail_cursor
+		                   WHERE workspace_id = ? AND connector_id = ? AND region = 'us-east-1' AND stream = ?`,
+			env.ws, env.conn, stream).Row().Scan(&partial, &windowFrom, &coveredFrom, &readTo); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	key := models.SurfaceRegional(models.SurfaceCloudTrailEventsPrefix, "us-east-1")
+
+	// Scan 1: the budget runs out; the gap is the backlog.
+	out := scan(now)
+	sc := out.Surfaces[key]
+	if sc.State != models.CloudCoveragePartial || sc.BacklogFrom == nil || sc.BacklogTo == nil ||
+		!strings.HasPrefix(sc.Error, "catching up: ") || strings.Contains(sc.Error, "pagination did not terminate") {
+		t.Fatalf("scan 1 surface = %+v; want partial, catching up, with the backlog", sc)
+	}
+	for _, stream := range []string{"general", "bedrock"} {
+		partial, wf, cf, _ := cursor(stream)
+		if !partial || !cf.After(wf) {
+			t.Fatalf("scan 1 %s cursor partial %v window_from %s covered_from %s; want the backlog stored", stream, partial, wf, cf)
+		}
+	}
+	usage, role := p1aUsage(t, db, env.ws)
+	if u := usage[role]; !u.Partial || u.Calls == 0 || u.Calls >= calls {
+		t.Fatalf("scan 1 usage calls %d partial %v; want some calls, partial", u.Calls, u.Partial)
+	}
+
+	// Scan 2, an hour later: the window, then the backlog.
+	out = scan(now.Add(time.Hour))
+	sc = out.Surfaces[key]
+	if sc.State != models.CloudCoverageReached || sc.BacklogFrom != nil || sc.Error != "" {
+		t.Fatalf("scan 2 surface = %+v; want reached", sc)
+	}
+	for _, stream := range []string{"general", "bedrock"} {
+		// No backlog left. Still partial for this read: the first read's
+		// backlog started at the 90-day limit, and the hour since then has
+		// lapsed past it (never read, and no longer readable).
+		_, wf, cf, readTo := cursor(stream)
+		if cf.After(wf) || !readTo.Equal(now.Add(time.Hour-awsdiscovery.TrailIngestDelay)) {
+			t.Fatalf("scan 2 %s cursor window_from %s covered_from %s read_to %s; want caught up", stream, wf, cf, readTo)
+		}
+	}
+	usage, _ = p1aUsage(t, db, env.ws)
+	if u := usage[role]; u.Calls != calls {
+		t.Fatalf("scan 2 usage calls %d; want every call once (%d)", u.Calls, calls)
+	}
+
+	// Scan 3: whole, and nothing is counted again.
+	scan(now.Add(2 * time.Hour))
+	for _, stream := range []string{"general", "bedrock"} {
+		if partial, wf, cf, _ := cursor(stream); partial || cf.After(wf) {
+			t.Fatalf("scan 3 %s cursor partial %v window_from %s covered_from %s; want whole", stream, partial, wf, cf)
+		}
+	}
+	usage, _ = p1aUsage(t, db, env.ws)
+	if u := usage[role]; u.Calls != calls || u.Partial {
+		t.Fatalf("scan 3 usage calls %d partial %v; want %d, whole", u.Calls, u.Partial, calls)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -15,6 +16,12 @@ import (
 // workspace and id. Kept distinct from gorm.ErrRecordNotFound so a caller can
 // map it to a 404 without importing GORM.
 var ErrCloudConnectorNotFound = errors.New("cloud connector not found")
+
+// ErrCloudConnectorNotReconnectable is Upsert's refusal to reactivate a row
+// that is being removed or purged (wt/CONTRACT-lifecycle.md: such a row is
+// never reactivated; the onboarding service answers the lifecycle's 409
+// before it gets here, and this is the backstop in the statement itself).
+var ErrCloudConnectorNotReconnectable = errors.New("cloud connector is being removed or purged; it cannot be reconnected")
 
 // CloudConnectorRepository provides workspace-scoped storage for onboarded
 // cloud scopes. Every method takes workspaceID and every query filters on it:
@@ -64,6 +71,9 @@ type CloudConnectorRepository interface {
 	// says "we can no longer read this account", not "what we already found is
 	// gone" -- the same distinction status='error' already makes, and the reason
 	// hydra_reconciler.go revokes rather than deletes elsewhere in this codebase.
+	// For AWS the removal then archives that data out of the screens
+	// (services.ArchiveAWSIntegration) and a separate purge deletes it
+	// (services.PurgeAWSIntegration). revoked_at records the FIRST revoke.
 	//
 	// The purge is the CALLER's job, not this method's: the repository has no
 	// secrets client, and doing it here would put a network call inside a
@@ -112,20 +122,34 @@ func (r *cloudConnectorRepository) Upsert(c *models.CloudConnector) (*models.Clo
 		"verified_at":     c.VerifiedAt,
 		"last_error":      c.LastError,
 		"last_error_code": c.LastErrorCode,
-		"updated_at":      time.Now(),
+		// A re-onboard makes the integration live again: it is no longer
+		// removed, and what it collects from now on is not purged.
+		"revoked_at":  c.RevokedAt,
+		"purged_at":   c.PurgedAt,
+		"archived_at": c.ArchivedAt,
+		"updated_at":  time.Now(),
 	}
 
-	err := r.db.Clauses(
+	res := r.db.Clauses(
 		clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "workspace_id"}, {Name: "provider"}, {Name: "scope_id"},
 			},
+			// Never reactivate a row being removed (revoked, archive not
+			// committed) or purged (purge started, or an older purge's
+			// purged_at): the update is skipped and nothing is returned.
+			Where: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: `cloud_connector.purge_started_at IS NULL
+			    AND cloud_connector.purged_at IS NULL
+			    AND NOT (cloud_connector.status = 'revoked' AND cloud_connector.archived_at IS NULL)`}}},
 			DoUpdates: clause.Assignments(assignments),
 		},
 		clause.Returning{},
-	).Create(c).Error
-	if err != nil {
-		return nil, false, err
+	).Create(c)
+	if res.Error != nil {
+		return nil, false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, false, ErrCloudConnectorNotReconnectable
 	}
 	// RETURNING hands back the row that actually ended up in the table. Its id
 	// differs from the one we proposed exactly when the conflict clause updated
@@ -160,8 +184,11 @@ func (r *cloudConnectorRepository) GetByScope(workspaceID uuid.UUID, provider, s
 	return &c, nil
 }
 
+// List is the workspace's connectors of provider (all when ""). A purged
+// integration has no row; a purging one (purge started, or an older purge's
+// purged_at) is listed so its purge can be resumed (wt/CONTRACT-lifecycle.md).
 func (r *cloudConnectorRepository) List(workspaceID uuid.UUID, provider string) ([]models.CloudConnector, error) {
-	q := r.db.Where("workspace_id = ?", workspaceID)
+	q := r.db.Where("workspace_id = ?", workspaceID).Scopes(readscope.Connectors(readscope.IntegrationManagement))
 	if provider != "" {
 		q = q.Where("provider = ?", provider)
 	}
@@ -227,6 +254,7 @@ func (r *cloudConnectorRepository) Revoke(workspaceID, id uuid.UUID) (string, er
 		Updates(map[string]interface{}{
 			"status":     models.CloudConnectorRevoked,
 			"auth_ref":   "",
+			"revoked_at": gorm.Expr("COALESCE(revoked_at, now())"),
 			"updated_at": time.Now(),
 		}).Error
 	if err != nil {

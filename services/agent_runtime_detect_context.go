@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/agentruntime/awsranges"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 )
 
 // What the alert sink knows around one batch (SecOps C4,
@@ -95,39 +97,258 @@ func storedSubjectLabel(label string) string {
 
 // agentDetectEnv is what one batch's evaluation shares.
 type agentDetectEnv struct {
-	connectorAccount string
-	ownRoles         map[string]bool
-	indicators       *detect.Indicators
-	chain            *detect.Chain
-	coverage         map[detect.ID]RuleCoverage
+	connectorAccount                string
+	discoveryRole, discoverySession string
+	// ownRoles are AuthSec's own roles (lower-cased ARNs); actuatorRoles the
+	// subset AuthSec writes with (enforcement, self-test, remediation). Every
+	// other own role -- the discovery roles and the roles learned from trust
+	// or from AuthSec's principal assuming them -- is read-only by design.
+	ownRoles      map[string]bool
+	actuatorRoles map[string]bool
+	// connectorActuators: the enforcement, self-test and remediation role
+	// ARNs (lower-cased) of the batch's connector's own bindings only
+	// (connectorRoleAssume, AS-385).
+	connectorActuators map[string]bool
+	indicators         *detect.Indicators
+	chain              *detect.Chain
+	coverage           map[detect.ID]RuleCoverage
+	// profileRoles: EC2 instance profile -> role ARNs, from the inventory
+	// (instanceProfileKey); only the profiles the batch attaches.
+	profileRoles map[string][]string
 	// L2: the workspace's connected AWS accounts, its automation
 	// declarations and its suppressions in force.
 	ownAccounts  map[string]bool
 	automations  []detect.Automation
 	suppressions agentSuppressionSet
+	// monitoringSince is when AuthSec started watching the batch's account
+	// (the connector's attrs.monitoring_since; zero before it existed): an
+	// alert on activity before it is historical. Zero: unknown (nothing is
+	// historical).
+	monitoringSince time.Time
+	// principalARN / principalAccount: AuthSec's own AWS principal (the one
+	// every customer's discovery role trusts), from
+	// AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN; "" when not configured.
+	principalARN, principalAccount string
+	// principalID: the principal's unique id (AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ID,
+	// optional), what cross-account CloudTrail records name it by.
+	principalID string
+	// managed: the connector's resources AuthSec's own event-stream stacks
+	// created (aws_managed_resource, AS-260): ownProvisioning's provenance.
+	managed []awsManagedResource
+	// Tracking shadow only (AS-310..312; nothing live reads these): the
+	// batch's connector, whether it was removed in AuthSec and when, and the
+	// customer's trails AuthSec's monitoring reuses (attrs.reused_monitoring).
+	connectorID        uuid.UUID
+	connectorRemoved   bool
+	connectorRevokedAt *time.Time
+	reusedTrails       []string
+	// Tracking shadow only (round 2 Q9, agent_tracking_policy3.go): when the
+	// connector's event stream was revoked in AuthSec, read by the decision
+	// writer after the alert transaction, never by a live decision.
+	trackingStreamRevokedAt *time.Time
+	trackingStreamLoaded    bool
+}
+
+// authsecAWSPrincipal is AuthSec's AWS principal ARN, its account and its
+// unique id ("" when not configured).
+func authsecAWSPrincipal() (arn, account, id string) {
+	arn = strings.TrimSpace(os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN"))
+	id = strings.TrimSpace(os.Getenv("AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ID"))
+	return arn, agentruntime.AccountOfARN(arn), id
+}
+
+// principalIDOf is the unique-id part of a CloudTrail principalId ("AIDA..."
+// for a user, "AROA...:session" for a role session).
+func principalIDOf(pid string) string {
+	if i := strings.IndexByte(pid, ':'); i >= 0 {
+		return pid[:i]
+	}
+	return pid
 }
 
 // isOwn reports whether e was made by one of AuthSec's own roles.
 func (env *agentDetectEnv) isOwn(e agentruntime.Event) bool {
-	if env == nil || len(env.ownRoles) == 0 {
+	return env.ownRoleIn(e, env.ownRoles)
+}
+
+// isActuator reports whether e was made by one of the own roles AuthSec
+// writes with (enforcement, self-test, remediation).
+func (env *agentDetectEnv) isActuator(e agentruntime.Event) bool {
+	return env.ownRoleIn(e, env.actuatorRoles)
+}
+
+func (env *agentDetectEnv) ownRoleIn(e agentruntime.Event, set map[string]bool) bool {
+	if env == nil || len(set) == 0 {
 		return false
 	}
 	for _, arn := range []string{e.SessionIssuerARN, e.PrincipalARN} {
-		if arn != "" && env.ownRoles[strings.ToLower(arn)] {
+		if arn != "" && set[strings.ToLower(arn)] {
 			return true
 		}
 	}
 	return false
 }
 
+// assumedByAuthSec reports the role a successful sts:AssumeRole by AuthSec's
+// own principal assumed ("" otherwise). In the same account CloudTrail names
+// the caller's ARN. Cross-account it names only the caller's account and
+// unique id (type AWSAccount): the account alone is not enough -- anyone in
+// AuthSec's platform account would pass -- so the unique id must equal
+// AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ID (the principal's AIDA.../AROA... id),
+// and without it cross-account assumptions teach nothing.
+func (env *agentDetectEnv) assumedByAuthSec(e agentruntime.Event) string {
+	if env == nil || env.principalARN == "" || e.EventSource != "sts.amazonaws.com" || e.EventName != "AssumeRole" ||
+		e.ErrorCode != "" {
+		return ""
+	}
+	byAuthSec := strings.EqualFold(e.PrincipalARN, env.principalARN) ||
+		(e.PrincipalType == "AWSAccount" && env.principalAccount != "" && e.PrincipalAccountID == env.principalAccount &&
+			env.principalID != "" && principalIDOf(e.PrincipalID) == env.principalID)
+	if !byAuthSec {
+		return ""
+	}
+	return strings.TrimSpace(e.RequestFacts[agentruntime.FactRoleARN])
+}
+
+// discoveryAssume deliberately excludes learned and historical roles. CloudTrail
+// in the recipient account identifies the remote caller by its unique ID.
+// Session names are supplemental evidence only, never proof of identity.
+func (env *agentDetectEnv) discoveryAssume(e agentruntime.Event) bool {
+	if env == nil || env.discoveryRole == "" || env.connectorAccount == "" ||
+		env.principalAccount == "" || env.principalID == "" || e.PrincipalType != "AWSAccount" ||
+		e.PrincipalAccountID != env.principalAccount || principalIDOf(e.PrincipalID) != env.principalID ||
+		(e.PrincipalARN != "" && e.PrincipalARN != env.principalARN) ||
+		e.AccountID != env.connectorAccount || e.RequestFacts[agentruntime.FactTargetAccount] != env.connectorAccount ||
+		agentruntime.AccountOfARN(env.discoveryRole) != env.connectorAccount || env.assumedByAuthSec(e) != env.discoveryRole {
+		return false
+	}
+	session := e.RequestFacts[agentruntime.FactRoleSessionName]
+	if session != "" && session == env.discoverySession {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(session, "authsec-onboarding-")
+	return ok && len(suffix) == 8 && strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
+// connectorRoleAssume reports whether e is AuthSec's own principal
+// (assumedByAuthSec: the exact ARN, or cross-account its account AND its
+// unique id) opening one of the roles THIS connector's bindings record:
+// the enforcement role, the self-test role or the remediation role
+// (AS-385). The self-test runs right after connect, before any scan records
+// provenance, so the binding rows are the source; the role is matched by its
+// exact ARN in the connector's own account, never by a name, path, prefix or
+// tag. Any other role AuthSec's principal opens is still R-XACCOUNT.
+func (env *agentDetectEnv) connectorRoleAssume(e agentruntime.Event) bool {
+	if env == nil || len(env.connectorActuators) == 0 || env.connectorAccount == "" ||
+		e.AccountID != env.connectorAccount || e.RequestFacts[agentruntime.FactTargetAccount] != env.connectorAccount {
+		return false
+	}
+	role := env.assumedByAuthSec(e)
+	return role != "" && agentruntime.AccountOfARN(role) == env.connectorAccount && env.connectorActuators[strings.ToLower(role)]
+}
+
+// authsecTemplatePolicies are the inline policies AuthSec's role templates
+// (discovery, enforcement v1/v2, remediation) put on their own roles.
+var authsecTemplatePolicies = map[string]bool{
+	"AuthSecCloudDiscoveryAdditionalReads": true, "AuthSecCloudDiscoveryHardDenies": true,
+	"AuthSecEnforcementBoundaryWrites": true, "AuthSecSelfTestGrantsNothing": true, "AuthSecRemediationWrites": true,
+}
+
+// ownSetupWrite reports whether e is CloudFormation building one of the
+// connector's own AuthSec roles from AuthSec's template: the account owner
+// deploying the Quick Create, enforcement or remediation stack, which makes
+// the role (CreateRole), its template's inline policies (PutRolePolicy by
+// name) and its managed policies (SecurityAudit, or AuthSec's own under
+// /authsec/). Anything else on those roles -- a trust change, a policy of
+// another name, a call not made by CloudFormation, a role that is not this
+// integration's -- is D3 as before. The document is not compared: a stack
+// that rewrites a template policy under its own name is the owner's own
+// stack update of AuthSec's role.
+func (env *agentDetectEnv) ownSetupWrite(e agentruntime.Event) bool {
+	if env == nil || env.connectorAccount == "" || e.EventSource != "iam.amazonaws.com" || e.ErrorCode != "" ||
+		e.AuthorizationDenied || !strings.EqualFold(e.InvokedBy, "cloudformation.amazonaws.com") || e.AccountID != env.connectorAccount {
+		return false
+	}
+	if !env.ownRoleNamed(e.RequestFacts[agentruntime.FactRoleName]) {
+		return false
+	}
+	switch e.EventName {
+	case "CreateRole":
+		return true
+	case "PutRolePolicy":
+		return authsecTemplatePolicies[strings.TrimSpace(e.RequestFacts[agentruntime.FactPolicyName])]
+	case "AttachRolePolicy":
+		p := strings.TrimSpace(e.RequestFacts[agentruntime.FactPolicyARN])
+		return strings.HasSuffix(p, ":iam::aws:policy/SecurityAudit") ||
+			strings.Contains(p, ":iam::"+env.connectorAccount+":policy/authsec/")
+	}
+	return false
+}
+
+// ownRoleNamed reports whether name is one of the own roles in the
+// connector's account (own roles are kept by ARN; IAM writes name the role).
+func (env *agentDetectEnv) ownRoleNamed(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	acct := ":iam::" + env.connectorAccount + ":role/"
+	for arn := range env.ownRoles {
+		if strings.Contains(arn, acct) && strings.HasSuffix(arn, "/"+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// learnOwnAssumes adds to the own roles every role the batch shows AuthSec's
+// principal assuming (assumedByAuthSec): the stable signal that survives a
+// reconnect onto a new role, a purge, and a role renamed by its stack.
+func (env *agentDetectEnv) learnOwnAssumes(events []agentruntime.Event) {
+	if env == nil {
+		return
+	}
+	for _, e := range events {
+		if r := env.assumedByAuthSec(e); r != "" {
+			env.ownRoles[strings.ToLower(r)] = true
+		}
+	}
+}
+
+// agentHistoryGrace: activity in the hour before monitoring started is still
+// current -- what a person did while connecting (or just before, to try the
+// product) is what they expect to see, and clocks and CloudTrail delivery
+// are not exact. Older activity is history.
+const agentHistoryGrace = time.Hour
+
+// historical reports whether an event happened before AuthSec started
+// watching the account (less agentHistoryGrace).
+func (env *agentDetectEnv) historical(e agentruntime.Event) bool {
+	return env != nil && !env.monitoringSince.IsZero() && !e.EventTime.IsZero() &&
+		e.EventTime.Before(env.monitoringSince.Add(-agentHistoryGrace))
+}
+
 // evalContext is the detect context for one subject.
-func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own bool) detect.EvalContext {
-	x := detect.EvalContext{AI: AgentAlertLabels[subj.Label], Compute: len(subj.WorkloadIDs) > 0, AuthSecOwn: own,
-		Unresolved: subj.Label == AgentAlertLabelUnresolved}
+func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator bool) detect.EvalContext {
+	x := detect.EvalContext{AI: AgentAlertLabels[subj.Label] || subj.DormantAI, Compute: len(subj.WorkloadIDs) > 0, AuthSecOwn: own,
+		AuthSecActuator: own && actuator,
+		Unresolved:      subj.Label == AgentAlertLabelUnresolved}
 	if env == nil {
 		return x
 	}
+	x.DiscoveryAssume = env.discoveryAssume
+	if len(env.connectorActuators) > 0 {
+		x.ConnectorRoleAssume = env.connectorRoleAssume
+	}
+	x.OwnSetupWrite = env.ownSetupWrite
+	if len(env.managed) > 0 {
+		x.OwnProvisioning = env.ownProvisioning
+	}
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
+	if len(env.profileRoles) > 0 {
+		m := env.profileRoles
+		x.ProfileRoles = func(account, profile string) []string { return m[instanceProfileKey(account, profile)] }
+	}
 	x.OwnAccounts, x.Automations = env.ownAccounts, env.automations
 	if set := awsranges.Current(); set != nil {
 		x.Outside = func(ip string) (bool, bool) {
@@ -141,29 +362,115 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own bool) dete
 // loadAgentDetectEnv reads the connected account, AuthSec's own roles and
 // the indicator list for ws.
 func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, now time.Time) (*agentDetectEnv, error) {
-	env := &agentDetectEnv{ownRoles: map[string]bool{}, ownAccounts: map[string]bool{}}
+	env := &agentDetectEnv{ownRoles: map[string]bool{}, actuatorRoles: map[string]bool{}, ownAccounts: map[string]bool{}}
+	env.principalARN, env.principalAccount, env.principalID = authsecAWSPrincipal()
 	var feed []agentIndicatorRow
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		if connectorID != uuid.Nil {
-			var accts []string
-			if err := tx.Raw(`SELECT scope_id FROM cloud_connector WHERE workspace_id = ? AND id = ? AND provider = 'aws'`,
-				ws, connectorID).Scan(&accts).Error; err != nil {
+			var conns []struct {
+				ScopeID   string
+				Attrs     json.RawMessage
+				Status    string
+				RevokedAt *time.Time
+			}
+			if err := tx.Raw(`SELECT scope_id, attrs, status, revoked_at FROM cloud_connector WHERE workspace_id = ? AND id = ? AND provider = 'aws'`,
+				ws, connectorID).Scan(&conns).Error; err != nil {
 				return err
 			}
-			if len(accts) == 1 {
-				env.connectorAccount = accts[0]
+			if len(conns) == 1 {
+				env.connectorAccount = conns[0].ScopeID
+				// Tracking shadow (S12): an integration removed in AuthSec
+				// expects its stacks to be deleted.
+				env.connectorID = connectorID
+				env.connectorRemoved, env.connectorRevokedAt = conns[0].Status == models.CloudConnectorRevoked, conns[0].RevokedAt
+				reused := models.CloudConnector{Attrs: conns[0].Attrs}
+				for _, m := range reused.AWSAttrs().ReusedMonitoring {
+					if m.TrailARN != "" {
+						env.reusedTrails = append(env.reusedTrails, m.TrailARN)
+					}
+				}
+				// Only a connector onboarded since monitoring_since exists
+				// has one. An older connector has long finished its first
+				// read, so nothing it delivers now is history.
+				cc := models.CloudConnector{Attrs: conns[0].Attrs}
+				env.discoveryRole, env.discoverySession = cc.AWSAttrs().RoleARN, scanSessionName(connectorID)
+				if ms := cc.AWSAttrs().MonitoringSince; ms != nil {
+					env.monitoringSince = ms.UTC()
+				}
+			}
+			var err error
+			if env.managed, err = loadAWSManagedResources(tx, ws, connectorID); err != nil {
+				return err
+			}
+			// AS-385: the roles THIS connector's bindings record (they exist
+			// from connect, before the first scan), whatever their state: a
+			// late CloudTrail record of an assumption made before a revoke
+			// is still AuthSec's own.
+			var mine []string
+			if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND role_arn <> ''
+			                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND selftest_role_arn <> ''
+			                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND connector_id = ? AND provider = 'aws' AND role_arn <> ''`,
+				ws, connectorID, ws, connectorID, ws, connectorID).Scan(&mine).Error; err != nil {
+				return err
+			}
+			for _, a := range mine {
+				if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+					if env.connectorActuators == nil {
+						env.connectorActuators = map[string]bool{}
+					}
+					env.connectorActuators[a] = true
+				}
 			}
 		}
-		// AuthSec's own roles: the discovery role of every AWS connector, the
-		// enforcement and self-test roles, the remediation role.
+		// AuthSec's own roles, by what is stable about them:
+		//   - the discovery role of every AWS connector, and every discovery
+		//     role it used before (attrs.role_arn_history: a reconnect onto a
+		//     new role leaves the old one's activity in CloudTrail);
+		//   - the enforcement and self-test roles, the remediation role;
+		//   - every role whose trust policy lets AuthSec's own principal, and
+		//     no one else, assume it (the inventory's trust edges). A role
+		//     another principal may also assume is not AuthSec's alone, and its
+		//     activity is still evaluated.
+		// Roles the batch shows AuthSec's principal assuming are added per
+		// batch (learnOwnAssumes).
 		var arns []string
 		if err := tx.Raw(`SELECT attrs->>'role_arn' FROM cloud_connector WHERE workspace_id = ? AND provider = 'aws'
 		                    AND COALESCE(attrs->>'role_arn', '') <> ''
-		                  UNION SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND role_arn <> ''
+		                  UNION SELECT jsonb_array_elements_text(attrs->'role_arn_history') FROM cloud_connector
+		                   WHERE workspace_id = ? AND provider = 'aws' AND jsonb_typeof(attrs->'role_arn_history') = 'array'
+`,
+			ws, ws).Scan(&arns).Error; err != nil {
+			return err
+		}
+		// The roles AuthSec writes with (stops, access policies, fixes):
+		// their writes are AuthSec's own work, recorded with intent in
+		// AuthSec and proven by CloudTrail.
+		var actuators []string
+		if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND role_arn <> ''
 		                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND selftest_role_arn <> ''
 		                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND role_arn <> ''`,
-			ws, ws, ws, ws).Scan(&arns).Error; err != nil {
+			ws, ws, ws).Scan(&actuators).Error; err != nil {
 			return err
+		}
+		for _, a := range actuators {
+			a = strings.ToLower(strings.TrimSpace(a))
+			env.ownRoles[a], env.actuatorRoles[a] = true, true
+		}
+		if env.principalARN != "" {
+			var trusted []string
+			if err := tx.Raw(`SELECT ci.native_id FROM cloud_identity ci
+			                   WHERE ci.workspace_id = ? AND ci.kind = ?
+			                     AND EXISTS (SELECT 1 FROM cloud_assume_edge e
+			                                  WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
+			                                    AND lower(e.subject) = lower(?))
+			                     AND NOT EXISTS (SELECT 1 FROM cloud_assume_edge e
+			                                      WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
+			                                        AND lower(e.subject) <> lower(?) AND e.subject_kind <> ?)`,
+				ws, models.CloudIdentityIAMRole, env.principalARN, env.principalARN, models.AssumeSubjectCloudService).
+				Scan(&trusted).Error; err != nil {
+				return err
+			}
+			arns = append(arns, trusted...)
 		}
 		for _, a := range arns {
 			env.ownRoles[strings.ToLower(strings.TrimSpace(a))] = true
@@ -196,8 +503,101 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	for _, f := range feed {
 		list = append(list, detect.Indicator{Kind: f.Kind, Value: f.Value, Source: f.Source})
 	}
+	// N1-8: the workspace's own live entries (agent_indicator_entries.go).
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		own, err := readWorkspaceIndicators(tx, ws, now)
+		list = append(list, own...)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	env.indicators = detect.NewIndicators(list)
 	return env, nil
+}
+
+// instanceProfileKey keys an instance profile reference: a profile ARN by
+// itself (lower case), a bare name with the account it was attached in.
+func instanceProfileKey(account, profile string) string {
+	profile = strings.TrimSpace(profile)
+	if strings.HasPrefix(profile, "arn:") {
+		return "arn:" + strings.ToLower(profile)
+	}
+	return "name:" + account + "|" + profile
+}
+
+// loadInstanceProfileRoles resolves the EC2 instance profiles the batch's
+// events attach (agentruntime.FactInstanceProfile, with no role named) to the
+// role(s) they hold, from the IAM scan's inventory: each iam_role identity
+// keeps the instance profiles it is in (attrs.instance_profiles, D-52). A
+// name resolves only to roles of the account the call was made in. Nil when
+// no event attaches a profile; one statement under RLS for ws otherwise.
+func loadInstanceProfileRoles(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []agentAlertTarget) (map[string][]string, error) {
+	want := map[string]bool{}
+	var arns, names []string
+	for _, t := range targets {
+		for _, e := range t.events {
+			p := strings.TrimSpace(e.RequestFacts[agentruntime.FactInstanceProfile])
+			if p == "" || e.RequestFacts[agentruntime.FactPassedRole] != "" {
+				continue
+			}
+			k := instanceProfileKey(e.AccountID, p)
+			if want[k] {
+				continue
+			}
+			want[k] = true
+			if strings.HasPrefix(k, "arn:") {
+				arns = append(arns, strings.ToLower(p))
+			} else {
+				names = append(names, p)
+			}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	if arns == nil {
+		arns = []string{""}
+	}
+	if names == nil {
+		names = []string{""}
+	}
+	var rows []struct {
+		RoleARN    string
+		ProfileARN string
+		Name       string
+	}
+	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		return tx.Raw(`SELECT ci.native_id AS role_arn, COALESCE(p->>'arn', '') AS profile_arn, COALESCE(p->>'name', '') AS name
+		                 FROM cloud_identity ci
+		                 CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(ci.attrs->'instance_profiles') = 'array'
+		                                                              THEN ci.attrs->'instance_profiles' ELSE '[]'::jsonb END) p
+		                WHERE ci.workspace_id = ? AND ci.kind = ?
+		                  AND (lower(p->>'arn') IN ? OR p->>'name' IN ?)
+		                ORDER BY ci.native_id`, ws, models.CloudIdentityIAMRole, arns, names).Scan(&rows).Error
+	}); err != nil {
+		return nil, err
+	}
+	out := map[string][]string{}
+	add := func(k, role string) {
+		if !want[k] {
+			return
+		}
+		for _, r := range out[k] {
+			if r == role {
+				return
+			}
+		}
+		out[k] = append(out[k], role)
+	}
+	for _, r := range rows {
+		if r.ProfileARN != "" {
+			add(instanceProfileKey("", r.ProfileARN), r.RoleARN)
+		}
+		if r.Name != "" {
+			add(instanceProfileKey(agentruntime.AccountOfARN(r.RoleARN), r.Name), r.RoleARN)
+		}
+	}
+	return out, nil
 }
 
 /* ------------------------------------------------------------------------- */
@@ -251,6 +651,7 @@ func ListAgentIndicators(ctx context.Context, db *gorm.DB) ([]AgentIndicator, er
 /* ------------------------------------------------------------------------- */
 
 type chainIssued struct {
+	EventID   string    `json:"event_id,omitempty"` // N1-3: the issuing call, cited by R-FAST-PIVOT
 	At        time.Time `json:"at"`
 	Issuer    string    `json:"issuer"`
 	Via       string    `json:"via"`
@@ -375,6 +776,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for ua := range places.uas {
 					c.IssuerUAs = append(c.IssuerUAs, ua)
 				}
+				c.EventID = e.EventID
 				st, _ := json.Marshal(c)
 				if err := upsertDetectState(tx, ws, uuid.Nil, "issued", e.RequestFacts[agentruntime.FactIssuedKeyID], st, now, true); err != nil {
 					return err
@@ -455,6 +857,7 @@ func recordAgentChain(ctx context.Context, db *gorm.DB, ws uuid.UUID, targets []
 				for _, ua := range c.IssuerUAs {
 					is.IssuerUAs[ua] = true
 				}
+				is.EventID = c.EventID
 				chain.Issued[r.Key] = is
 			case "signup":
 				// Rows written before L2 are keyed by account and name no
@@ -529,17 +932,13 @@ func loadAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Basel
 func saveAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Baseline, now time.Time) error {
 	for key, w := range b.DirtyWindows() {
 		w.Prune(now, 24*time.Hour)
+		// DECISION N1-2: a window past the row's bound drops its oldest
+		// entries, never the whole window (review §2: windows over 15 KB were
+		// wiped, so a long sweep lost what it had counted).
+		w.Bound(detect.WindowBudget)
 		st, err := json.Marshal(w)
 		if err != nil {
 			return err
-		}
-		if len(st) > 15000 {
-			// A window that grew past the row's bound keeps its scalar state
-			// and restarts its sets (never fails the batch).
-			*w = detect.Window{ListAt: w.ListAt, ModelAt: w.ModelAt, First: w.First, Rhythm: w.Rhythm, Fired: w.Fired}
-			if st, err = json.Marshal(w); err != nil {
-				return err
-			}
 		}
 		if err := upsertDetectState(tx, ws, identity, "window", key, st, now, false); err != nil {
 			return err

@@ -98,7 +98,8 @@ func (ctl *CloudGCPOAuthController) StartGoogleOAuth(c *gin.Context) {
 		return
 	}
 
-	authorizeURL, state, err := ctl.service().Start(c.Request.Context(), workspaceID, actor)
+	// The browser's Origin: kept only when it is the IGA console's (F4).
+	authorizeURL, state, err := ctl.service().StartFrom(c.Request.Context(), workspaceID, actor, c.GetHeader("Origin"))
 	if err != nil {
 		status, body := mapGoogleOAuthError(err)
 		c.JSON(status, body)
@@ -144,9 +145,10 @@ func (ctl *CloudGCPOAuthController) GoogleOAuthCallback(c *gin.Context) {
 	state := c.Query("state")
 	oauthErr := c.Query("error")
 
+	origin := "" // the configured UI origin, until the state names the console
 	redirectTo := func(query url.Values) string {
 		if config.AppConfig != nil {
-			if u := config.AppConfig.BuildUIRouteURL("/discovery/cloud/gcp/google-oauth/callback", query); u != "" {
+			if u := config.AppConfig.BuildReturnURL(origin, "/discovery/cloud/gcp/google-oauth/callback", query); u != "" {
 				return u
 			}
 		}
@@ -164,7 +166,8 @@ func (ctl *CloudGCPOAuthController) GoogleOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	sessionID, err := ctl.service().HandleCallback(c.Request.Context(), code, state)
+	sessionID, returnOrigin, err := ctl.service().HandleCallbackFrom(c.Request.Context(), code, state)
+	origin = returnOrigin
 	if err != nil {
 		q := url.Values{"error": {"exchange_failed"}}
 		c.Redirect(http.StatusFound, redirectTo(q))

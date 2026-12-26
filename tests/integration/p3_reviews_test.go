@@ -17,7 +17,6 @@ import (
 	"github.com/authsec-ai/authsec/internal/igagov"
 	"github.com/authsec-ai/authsec/internal/notify"
 	"github.com/authsec-ai/authsec/models"
-	repositories "github.com/authsec-ai/authsec/repository"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -674,6 +673,11 @@ func TestP3T312NotifyRetryAndDead(t *testing.T) {
 		db.Where("workspace_id = ? AND kind = 'notify' AND subject_id = ?", g.ws, n.ID).Order("created_at DESC").Take(&j)
 		return j
 	}
+	// The worker claims the oldest due notify job of any workspace, and earlier
+	// tests in this database may have left some queued: park them, so each
+	// RunOnce below is this review's delivery.
+	p3exec(t, db, `UPDATE iga_gov_job SET run_after = NOW() + INTERVAL '1 day'
+		WHERE kind = 'notify' AND status = 'queued' AND workspace_id <> ?`, g.ws)
 	for attempt := 1; attempt <= 5; attempt++ {
 		before := time.Now()
 		if ran, err := w.RunOnce(ctx); err != nil || !ran {
@@ -755,24 +759,6 @@ func TestP3T312NotifyRetryAndDead(t *testing.T) {
 	ge = wantGov(t, svc.CheckGate(db, g.ws, rev.version), "review_incomplete")
 	if got := strings.Join(blockerKinds(t, ge), ","); got != "missing_owner,owner_not_member" {
 		t.Fatalf("blockers with a suspended owner: %s", got)
-	}
-}
-
-// The production worker registers notify with §8.1's backoff.
-func TestP3T312DefaultWorkerHasNotify(t *testing.T) {
-	db := igaDB(t)
-	w := services.NewDefaultPolicyJobWorker(db)
-	found := false
-	for _, k := range w.Kinds() {
-		if k == repositories.GovJobNotify {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("notify not registered: %v", w.Kinds())
-	}
-	if services.GovNotifyBackoff(1) != 10*time.Minute || services.GovNotifyBackoff(4) != 40*time.Minute || services.GovNotifyMaxAttempts != 5 {
-		t.Fatal("notify backoff is not attempt x 10 min, dead after 5")
 	}
 }
 

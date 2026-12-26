@@ -135,8 +135,11 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		{"lambda", "ListFunctions20150331"}} {
 		p1 = append(p1, attacker.rec(i*10, c[0]+".amazonaws.com", c[1], deny))
 	}
+	// The log search is refused too (N3-2: the split reads outcomes, so a
+	// succeeded search would make phase 1 more than attempts).
 	p1 = append(p1, attacker.rec(120, "logs.amazonaws.com", "FilterLogEvents", map[string]any{"requestParameters": map[string]any{
-		"logGroupName": "/aws/lambda/payments", "limit": 1000, "filterPattern": `"AKIA" ?"password" ` + c4MarkerSecret}}))
+		"logGroupName": "/aws/lambda/payments", "limit": 1000, "filterPattern": `"AKIA" ?"password" ` + c4MarkerSecret},
+		"errorCode": "AccessDenied", "errorMessage": "User is not authorized; " + c4MarkerPass}))
 	c5Post(t, a, p1...)
 	al := c5Alerts(t, db, a.g.ws)
 	if len(al) < 2 {
@@ -184,6 +187,25 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 		t.Fatalf("a success after refusals must open its own case: %+v", sweep)
 	}
 	case2 := *sweep.CaseID
+	listed, _, err := services.NewAgentCaseService(db).List(context.Background(), a.g.ws, services.AgentCaseFilter{}, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range listed {
+		var reads int64
+		db.Raw(`SELECT count(*) FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
+			WHERE ca.workspace_id = ? AND ca.case_id = ? AND a.evidence @> '[{"name":"GetSecretValue"}]'`, a.g.ws, c.ID).Scan(&reads)
+		want := ""
+		if reads > 0 {
+			want = "prod/db prod/stripe prod/github"
+		}
+		if got := strings.Join(c.SecretsRead, " "); got != want || (c.ID == case2 && reads == 0) {
+			t.Fatalf("case #%d has %d alerts on secret reads and lists the secrets %q, want %q", c.Number, reads, got, want)
+		}
+	}
+	if v, err := services.NewAgentCaseService(db).Get(context.Background(), a.g.ws, case2); err != nil || len(v.SecretsRead) != 3 {
+		t.Fatalf("the case names its secrets as its list row does: %v %v", v, err)
+	}
 	var linkReason string
 	db.Raw(`SELECT reason FROM agent_case_link WHERE workspace_id = ? AND case_id = ? AND other_case_id = ? AND relation = 'related'`,
 		a.g.ws, case2, *case1).Scan(&linkReason)
@@ -296,7 +318,7 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 			break
 		}
 	}
-	// 8 refused + search + list + 3 reads + put + delete.
+	// 8 refused + refused search + list + 3 reads + put + delete.
 	if len(timeline) != 15 {
 		t.Fatalf("timeline holds %d records, want 15", len(timeline))
 	}
@@ -318,8 +340,8 @@ func TestC5CaseCorrelationTimelineExportThroughTheStream(t *testing.T) {
 			}
 		}
 	}
-	if refused != 8 || citedRefused == 0 {
-		t.Fatalf("refused records %d (want 8), cited by the sweep %d", refused, citedRefused)
+	if refused != 9 || citedRefused == 0 {
+		t.Fatalf("refused records %d (want 9), cited by the sweep %d", refused, citedRefused)
 	}
 	rawTL, _ := json.Marshal(timeline)
 	for _, m := range []string{c4MarkerSecret, c4MarkerPass, `?\"password\"`, "requestParameters", "responseElements"} {

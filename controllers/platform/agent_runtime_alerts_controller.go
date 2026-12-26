@@ -199,11 +199,22 @@ func (ctl *AgentRuntimeAlertsController) ListAlerts(c *gin.Context) {
 		govErrorOut(c, services.GovBadParam("suppressed", "suppressed must be true or false."))
 		return
 	}
+	// historical=false is the incident queue (activity since monitoring
+	// started); historical=true the context alerts on earlier activity.
+	switch c.Query("historical") {
+	case "":
+	case "true", "false":
+		v := c.Query("historical") == "true"
+		f.Historical = &v
+	default:
+		govErrorOut(c, services.GovBadParam("historical", "historical must be true or false."))
+		return
+	}
 	limit, ok := queryLimit(c)
 	if !ok {
 		return
 	}
-	rows, next, err := ctl.svc().List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
+	rows, next, err := ctl.svc().ListWithCases(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return

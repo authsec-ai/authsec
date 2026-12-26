@@ -44,6 +44,8 @@ func TestAccessEnded(t *testing.T) {
 	}{
 		{"expired on its own, lifecycle active", deleteBundle(t, "active", past, models.R2StateExpired, r2EndReasonExpired), true},
 		{"end time passed, still coming out of AWS", deleteBundle(t, "active", past, models.R2StateExpiring, ""), true},
+		{"a failed apply still being undone, end time passed", deleteBundle(t, "active", past, models.R2StateExpiring, r2EndReasonFailed), true},
+		{"a failed apply still being undone, ends later", deleteBundle(t, "active", future, models.R2StateExpiring, r2EndReasonFailed), false},
 		{"ended by the user (archived)", deleteBundle(t, "archived", future, models.R2StateRevoked, "ended"), true},
 		{"running, ends later", deleteBundle(t, "active", future, models.R2StateActive, ""), false},
 		{"paused", deleteBundle(t, "paused", future, models.R2StateRevoked, "paused"), false},
@@ -55,5 +57,41 @@ func TestAccessEnded(t *testing.T) {
 				t.Fatalf("accessEnded = %v, want %v (status %q, reason %q)", got, c.want, status, reason)
 			}
 		})
+	}
+}
+
+// Once the window has passed, a policy that failed on one role is ending while
+// it comes off the others: applying it again is no longer the way out.
+func TestAccessWindowEndsBeforeAFailureIsResolved(t *testing.T) {
+	for _, c := range []struct {
+		ends time.Time
+		want string
+	}{{deleteTestNow.Add(time.Hour), AccessStatusFailed}, {deleteTestNow.Add(-time.Hour), AccessStatusEnding}} {
+		b := deleteBundle(t, "active", c.ends, models.R2StateFailed, r2EndReasonFailed)
+		still := b.rows[0]
+		still.RoleID, still.State, still.EndReason, still.EndedAt = "r2", models.R2StateExpiring, r2EndReasonExpired, nil
+		b.rows = append(b.rows, still)
+		if status, reason, _, _ := accessStatus(b, deleteTestNow); status != c.want {
+			t.Errorf("ends %v: %s (%s), want %s", c.ends, status, reason, c.want)
+		}
+	}
+}
+
+// A policy whose window passed ended when the window did, or when its removal
+// finished after that; not when its deployment failed days earlier.
+func TestAccessEndedAtItsWindow(t *testing.T) {
+	ends := deleteTestNow.Add(-time.Hour)
+	for name, c := range map[string]struct {
+		state, endReason string
+		rowEnded, want   time.Time
+	}{
+		"failed before its window ended": {models.R2StateFailed, r2EndReasonFailed, ends.Add(-240 * time.Hour), ends},
+		"removed after its window ended": {models.R2StateExpired, r2EndReasonExpired, ends.Add(time.Minute), ends.Add(time.Minute)},
+	} {
+		b := deleteBundle(t, "active", ends, c.state, c.endReason)
+		b.rows[0].EndedAt = &c.rowEnded
+		if status, _, reason, at := accessStatus(b, deleteTestNow); status != AccessStatusEnded || reason != r2EndReasonExpired || at == nil || !at.Equal(c.want) {
+			t.Errorf("%s: %s %s at %v, want %v", name, status, reason, at, c.want)
+		}
 	}
 }

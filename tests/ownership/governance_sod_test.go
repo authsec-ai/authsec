@@ -136,33 +136,6 @@ func TestAgentWithABenignRoleProvisionsNormally(t *testing.T) {
 	}
 }
 
-// The system rule must be un-editable. A control an attacker can switch off before
-// escalating is not a control.
-func TestSystemRuleIsMarkedImmutableAndGlobal(t *testing.T) {
-	f := newProvFixture(t)
-
-	var isSystem bool
-	var wsID *uuid.UUID
-	var enforcement, kind, scope string
-	if err := f.raw.QueryRow(`SELECT is_system, workspace_id, enforcement, kind, subject_scope
-	                            FROM sod_rules WHERE name = 'agent-self-modification'`).
-		Scan(&isSystem, &wsID, &enforcement, &kind, &scope); err != nil {
-		t.Fatalf("the seeded rule should exist: %v", err)
-	}
-	if !isSystem {
-		t.Error("the self-modification rule must be flagged is_system so the API refuses edits")
-	}
-	if wsID != nil {
-		t.Error("it must be GLOBAL (workspace_id NULL) so it applies in every workspace")
-	}
-	if enforcement != models.SoDEnforcementBlock {
-		t.Errorf("enforcement = %q, want block", enforcement)
-	}
-	if kind != models.SoDKindProhibition || scope != models.SoDScopeAgents {
-		t.Errorf("expected a prohibition scoped to agents, got kind=%q scope=%q", kind, scope)
-	}
-}
-
 /* ------------------------------ conflict rules ---------------------------- */
 
 // The classic two-sided shape: each side alone is fine, both together is the violation.

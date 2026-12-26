@@ -1,7 +1,9 @@
 # SPEC: Agent runtime — model provider usage (OpenAI, Anthropic)
 
-> **Status: built 2026-11-05 on `feat/agent-runtime-provider-usage`** (migration
-> 154). Opt-in per workspace. Pending Aditya's review (decision record below).
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built, opt-in per workspace:** migration 154, the OpenAI and Anthropic readers (`internal/modelprovider`), the §7 routes (`controllers/platform/agent_runtime_provider_controller.go:78-85`) and the hourly sync worker (`cmd/main.go:399`). Signed off 2026-11-06.
+> - **Not demonstrated:** no live run against a provider organisation is recorded here. The console screens are in another repository and were not checked.
 >
 > Context: [SPEC-agent-runtime-visibility.md](SPEC-agent-runtime-visibility.md)
 > (rev 2 + §10; this spec is one of the sources §2 deferred: "OpenAI/Anthropic
@@ -266,7 +268,7 @@ characters, no whitespace.
 
 ## 11. Open questions
 
-1. **Aditya:** sign off the opt-in build (decision record).
+1. Resolved: the opt-in build was signed off on 2026-11-06 (decision record).
 2. Move Anthropic to the Usage and Cost Analytics API before the legacy
    endpoint is retired.
 3. Should `unaccounted_model_usage` raise an alert (Slack / SIEM)?

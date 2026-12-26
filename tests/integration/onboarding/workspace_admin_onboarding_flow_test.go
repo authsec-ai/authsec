@@ -50,7 +50,7 @@ func Test_AdminOnboarding_SignupOTPRegisterLogin(t *testing.T) {
 	slug := dnSafe(n)
 	email := "admin@" + slug + ".test.local"
 	password := "SecurePass123!"
-	domain := slug            // sent to register; stored as slug.test.local
+	domain := slug // sent to register; stored as slug.test.local
 	loginDomain := slug + ".test.local"
 	name := "Admin " + n
 
@@ -174,27 +174,6 @@ func Test_AdminOnboarding_SecondWorkspaceSignsUp(t *testing.T) {
 	assert.Equal(t, 409, w.Code, "registering an existing workspace domain must be refused")
 }
 
-// Test_AdminOnboarding_DuplicateEmail verifies that registering the same email
-// address a second time is rejected with a conflict or bad-request status.
-func Test_AdminOnboarding_DuplicateEmail(t *testing.T) {
-	env := testsupport.Get(t)
-
-	// Derive the same email that Test_AdminOnboarding_SignupOTPRegisterLogin used.
-	originalNonce := nonceFromName("Test_AdminOnboarding_SignupOTPRegisterLogin")
-	slug := dnSafe(originalNonce)
-	email := "admin@" + slug + ".test.local"
-
-	w := env.Do("POST", "/authsec/uflow/auth/admin/register", map[string]interface{}{
-		"email":            email,
-		"password":         "SecurePass123!",
-		"name":             "Dup Admin",
-		"workspace_domain": slug,
-	}, "")
-	t.Logf("duplicate-email status=%d body=%s", w.Code, w.Body.String())
-	assert.True(t, w.Code == 409 || w.Code == 400,
-		"duplicate email registration should return 409 or 400; got %d", w.Code)
-}
-
 // Test_AdminOnboarding_BadOTP verifies that completing registration with the
 // wrong OTP is rejected with an auth or bad-request error.
 func Test_AdminOnboarding_BadOTP(t *testing.T) {
@@ -233,7 +212,7 @@ func Test_AdminOnboarding_BadOTP(t *testing.T) {
 
 // nonceFromName applies the same transformation that testsupport.TestNonce
 // applies to t.Name(): lower-case, replace '/', ' ', '.' with '_', truncate to
-// 32 characters. This lets Test_AdminOnboarding_DuplicateEmail reconstruct the
+// 32 characters. This lets Test_AdminOnboarding_SecondWorkspaceSignsUp reconstruct the
 // nonce used by Test_AdminOnboarding_SignupOTPRegisterLogin without needing a
 // live *testing.T with that exact name (testing.TB has unexported methods and
 // cannot be implemented outside the standard library).

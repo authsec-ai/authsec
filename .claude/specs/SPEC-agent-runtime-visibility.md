@@ -1,9 +1,14 @@
 # SPEC: Agent runtime visibility on AWS — discover, detect, contain
 
-> **Status: revision 2, build started 2026-11-05 on `feat/agent-runtime-aws`** (Q1–Q4 answered in review 2, §10; Q6 decided; Q5, Q7 at the build defaults in §10) (Ritam, 2026-11-05). Reviewer:
-> Aditya Agarwal and his agents. Revision 1 (AWS, Azure, Kubernetes, gateways)
-> was reviewed the same day; this revision is **AWS only** and answers that
-> review point by point (§9). Nothing here is built.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built, P1:** AI workloads, suggestions and findings (`controllers/platform/agent_runtime_controller.go:67`).
+> - **Built, P2:** event ingest and streams (`routes/routes.go:1576,1797`), alerts, Slack and SIEM delivery (migration 150).
+> - **Built, P3 and §11:** containments (`controllers/platform/agent_runtime_contain_controller.go:51`, migration 151); DNS query-log reads (`services/cloud_aws_workload_scan.go:515`).
+> - **Not demonstrated:** no §7 acceptance run is recorded; only the dated lab observations in §11 and §12.1.
+> - **Proposed, not decided:** §12.3. P4 is [SPEC-agent-runtime-activity.md](SPEC-agent-runtime-activity.md).
+>
+> Revision 2 (Q1–Q4 answered in review 2, §10; Q6 decided; Q5, Q7 at the build defaults in §10); AWS only, answering review 1 point by point (§9).
 >
 > "Today" statements cite `origin/authsec-staging` at `910c491`. Read them with
 > `git show 910c491:<path>`; a local branch older than that lacks some files.
@@ -199,6 +204,18 @@ The one certain way to tell declared agents from everything else:
 | AI workload on a human session | Identity Center or federated session calling a model |
 | Model-key secret | Secrets Manager names matching `openai|anthropic|gemini|llm|api[-_]?key`, and which roles may read them (graph) — names only, no `GetSecretValue` |
 | Shared role | §5.2 step 3 |
+| `user_key_in_workload` (built 2026-12-08) | A long-term key (`AKIA…`, userIdentity `IAMUser`) whose CloudTrail records in the last 30 days (`agent_evidence_event`, every event of the connector) carry `exec-env/AWS_Lambda…`, `exec-env/AWS_ECS…` or a `bedrock-agentcore` token in the user agent (the SDK's `api/` and the CLI's `command/` tokens are not hints; the AgentCore token is unverified against a lab record), or an AWS service name as source on a call no service made for the caller. Evidence: per hint family the key ids, counts, first/last seen, user-agent families and sources; whether the user has a console password (then "a person's key"). High when a person's key or the user calls models |
+| `orphaned_machine_identity` (built 2026-12-08) | Every IAM user with an active access key, `password_enabled` false in its newest credential-report observation (no observation: unknown, nothing raised) and no tag whose key contains `owner`. Evidence: key ids, ages, last-used date (service and region are not collected: the IAM reader drops what `GetAccessKeyLastUsed` returns). High when the user called models in the window. Which secrets hold the key, and who may read them, is never claimed |
+
+Both rest on tags, the credential report and CloudTrail
+(`services/agent_runtime_credential_findings.go`). Ownership management is off
+(2026-10-13): "no owner" is the absence of an owner tag; nothing is asked or
+assigned. Every inference kind resolves when no longer derived, recording
+`agent_finding.resolved_reason` (370): `subject_retired` when the identity left
+the inventory (or was recreated under its ARN) or the secret left a read
+inventory, else `condition_cleared`; a re-opened finding clears it. Kinds other
+writers resolve (`ai_config_hint`, `ai_network_traffic`,
+`unaccounted_model_usage`) record none.
 
 ### 5.6 Event stream (P2)
 
@@ -235,6 +252,34 @@ Response 202; 401 unknown secret; 413; 429 per-connector limit
   eventID, so a second dispatch changes nothing. Before 161 the row was
   committed before dispatch and only a normal error removed it, so a crash in
   between lost the event for the live consumers.
+- **The inventory reacts, the event only hints (built 2026-12-08).** After the
+  sinks accept a delivery, its successful management calls that change what a
+  scan inventories ask for a debounced scan of the connector (trigger `event`,
+  at most one per 15 minutes, never while one runs;
+  [SPEC-aws-scheduled-scans.md](SPEC-aws-scheduled-scans.md), "Trigger and
+  audit"). The event never edits the inventory: a deletion is recorded when that
+  scan publishes. The event never changes a case either: `GET /cases/:id` reads
+  each attributed identity's lifecycle now (`attribution.identities[].lifecycle`
+  `active` / `retired` / `tombstoned` / `unknown`, with `retired_reason` and
+  `retired_at` from the graph's lifecycle history;
+  `services/agent_case_investigate.go`, `agentCaseSubjectLifecycle`), and the
+  console says so. Exports leave it out.
+- **A case closes itself when everything in it is gone (decision
+  2026-12-10, migration 385).** After each successful, complete AWS scan
+  (published, `ScanCoverage.Complete()`), the projection worker's hook
+  (`completeAndInfer`, after reconcile and inference) closes an open case with
+  an alert of that connector when every identity its alerts name is retired or
+  tombstoned as deleted (`unsupported` or `recreated`, with a recorded
+  retirement time), no alert joined it or saw a call after that time, and
+  nothing is in flight: no stop still acting, no fix outside a final state, no
+  live ask, no release request or pending change waiting for a second person,
+  no open leaked-key response. It closes through the case close rule as the
+  system (`closed_by` null), outcome `subject_deleted`, reason "Every identity
+  in this case was deleted in AWS; the scan on <time> confirmed it"; its open
+  alerts resolve by the system with outcome `not_recorded` (the one transition
+  whose `actor_id` may be null). Lost access or a partial scan never closes a
+  case; `unknown` or `active` keeps it open. System outcomes are left out of
+  the outcome mix (`soc.outcome_mix` v3). `services/agent_case_auto_close.go`.
 
 ### 5.7 Detections and alerts (P2)
 
@@ -259,6 +304,77 @@ are AI workloads or agents:
   `internal/safehttp`; JSON; retries; delivery audited).
 - Thresholds per workspace; each detection can be turned off.
 - **Q3:** alerts as a new table, or as `iga_gov_event` kinds in the Logs view?
+
+**Titles (built 2026-12-14, `services/agent_alert_title.go`).** One grammar,
+from the event's facts and the inventory's, never guessed:
+`<Actor kind> <name> (<identity>) <outcome> <action> on <resource>`, e.g.
+"Role `aad-lab-scheduler-stop-role` (IAM role, deleted on 2026-12-03) turned
+off CloudTrail logging on trail `aad-test-trail` (`StopLogging`)".
+
+- Actor kind, first match: **AuthSec** (one of AuthSec's own roles,
+  `agentDetectEnv.isOwn`; such a role raises nothing, so only a case summary
+  over older alerts says it); **Person** (CloudTrail
+  `sessionCredentialFromConsole`, an `AWSReservedSSO_*` role session, or a SAML
+  user; "signed in to the AWS console" when the first); **AI agent**, **AI
+  workload** (the subject's label); **Workload** (compute runs as the role:
+  the one workload's name and kind, "runs as role X"); **Machine user** (an IAM
+  user whose newest credential report says no console password); **Unknown
+  principal** ("not in AuthSec's inventory"); else the CloudTrail type (Role,
+  User, Root user, Anonymous caller, Principal). A graph-retired identity says
+  "deleted on <date>"; another account's principal "in account N".
+- Outcome: "was refused `svc:Name`" for an authorization denial; "tried
+  `svc:Name` … and it failed (<code>)" for another error; else the action's
+  phrase (read, created an access key for, attached policy … to, turned off
+  CloudTrail logging on, assumed, called model, searched … for credential-like
+  text, …) with the call's name, or "called `svc:Name`".
+- Resource: the parsed request facts, else the record's resource ARNs (an S3
+  object, a DynamoDB table, …), else the service's account-level data ("Cost
+  Explorer billing data", "the account's IAM users").
+- Multi-event rules state count and window: D5 "was refused N calls in M
+  minutes, the last …"; R-REFUSED-SWEEP "across N services"; R-SECRET-SWEEP
+  "listed secrets, then read N of them in M minutes"; R-WRITE-DELETE; R-RHYTHM.
+- A title never names a Secrets Manager secret or SSM parameter ("read a
+  secret", "3 secrets"): it goes to Slack and the SIEM, which never get a
+  secret's name. The case summary, read in the console only, names them.
+- The rule stays its own field (`detection`, `detect.Name`): settings,
+  suppressions and filters read it, never the title. A title is stored when the
+  alert opens and rebuilt only when a call that succeeded extends an alert
+  whose calls had all been refused or failed. Existing rows keep their old
+  title (no backfill). A case still takes its title from the alert that opened
+  it.
+- **The console's own reads.** A refused read of `ce`, `cost-optimization-hub`,
+  `budgets`, `freetier`, `billing`, `billingconsole`, `health`,
+  `notifications`, `trustedadvisor`, `account`, `resource-explorer-2` or
+  `uxc` (Get/List/Describe/View/Search/BatchGet) by a person signed in to the
+  console is what the console home, the bell, the account menu and search fetch
+  by themselves. When the alert's call and every call it cites are such reads of
+  one console session (same temporary key, from the evidence store), the alert
+  is low and its title adds "a read the AWS console makes by itself while a
+  person browses". People are never suppressed.
+
+**Case summary (built 2026-12-14, `services/agent_case_summary.go`).**
+`GET /cases/:id` carries `summary` (absent when it cannot be read; never
+stored, never exported):
+`{sentence, likely_harmless: [{code, text}], next_steps: [{action, label,
+available, detail, how_to_enable, connector_id?}]}`.
+
+- `sentence`: the strongest alert's title in the grammar above, rebuilt from
+  its evidence record (so older cases read the same way), plus ", and N more
+  alerts until <time>".
+- `likely_harmless`, each only when it holds for every alert: `authsec_own`,
+  `person_in_console` (every cited call a refused console read, from the
+  record's `from_console`), `identity_deleted` (every identity retired, with
+  the date), `before_monitoring` (every alert `historical`, migration 390),
+  `declared_automation` (every alert lowered by an automation declaration).
+- `next_steps`, in order: `close_benign`, `stop_access` (the case's stop
+  scopes), `contain_workload` (the containment preview's workload level),
+  `plan_fix` (remediation readiness), `leaked_key_response` (a cited AKIA key of
+  an inventoried user), `ask`. When not available, `how_to_enable` names what to
+  add and where ("Add the enforcement stack to AWS 123456789012 (Integrations →
+  AWS 123456789012 → Enforcement) …"), or why it cannot be; a closed case says
+  to reopen it.
+- The evidence record (`agentruntime.EvidenceRecord`) keeps `from_console`
+  (omitted when false; older records lack it).
 
 ### 5.8 Containment (P3)
 
@@ -309,7 +425,7 @@ released`.
 ## 7. Plan
 
 Backend estimates include tests and docs; "live" adds UI, lab-account testing
-(220171243705) and review.
+and review.
 
 | Phase | Deliverable | Covers | Backend | Live |
 |---|---|---|---|---|
@@ -642,7 +758,7 @@ first to grant the DNS query-log reads; this connector's stack reports ...".
 Deliberately **not** granted: `route53resolver:Get*` and
 `logs:DescribeLogGroups` (never called).
 Template 2026-11-06 changes only that scope; 2026-11-07 adds `AgentActivitySpans`
-(the activity timeline's `aws/spans` reads), and `PermissionsVersion` is 2026-11-07. A query refused on a 2026-11-06 stack says to add the log group's
+(the activity timeline's `aws/spans` reads); the current `PermissionsVersion` is in `internal/awsdiscovery/onboarding.go:154`. A query refused on a 2026-11-06 stack says to add the log group's
 ARN to `DnsQueryLogGroupArns`. A 2026-11-05 stack still grants `StartQuery`
 on every log group until the customer updates it. The 2026-11-06 template
 must be published to `<base>/aws/2026-11-06/authsec-aws-discovery-role.yaml`
@@ -650,7 +766,7 @@ before release.
 
 ### 11.7 Customer setup
 
-1. Update the AuthSec discovery stack to template 2026-11-05.
+1. Update the AuthSec discovery stack to template 2026-11-05 or later.
 2. In each region, create a Route 53 Resolver **query logging configuration**
    whose destination is a **CloudWatch Logs log group** in the same account
    (Route 53 > Resolver > Query logging), and associate every VPC whose
@@ -679,9 +795,9 @@ claims were checked against the code and AWS's documentation on 2026-11-11.
 
 ### 12.2 Verified, not changed (needs a product decision)
 
-- **Detections run only for labelled identities** (`AgentAlertLabels`,
-  `agent_runtime_alerts.go`): an unlabelled or newly seen identity raises
-  nothing until a scan labels it.
+- **Labels gate only the AI-only detections** (D1, D6, D8): every identity is
+  evaluated, and `AgentAlertLabels` (`services/agent_runtime_alerts.go:172`)
+  decides only whether a subject counts as AI (decided in C4).
 - **Containment success is configuration, not effect.** `contained` means the
   steps were applied; behavioural verification is separate (`effective`, late
   events). Lambda concurrency 0 stops **new invocations** only; restricting an

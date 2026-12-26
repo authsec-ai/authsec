@@ -63,9 +63,12 @@ Three properties fall out of this shape and are worth stating:
 
 One CloudFormation stack, from
 `internal/awsdiscovery/authsec-aws-discovery-role.yaml`. It creates a single
-IAM role and nothing else. The template is embedded in the binary rather than
-hosted, so the template a customer runs is exactly the one their AuthSec build
-expects, and an air-gapped deployment needs no outbound fetch to onboard.
+IAM role, plus the `Custom::AuthSecRegistration` callback resource when the
+Launch link fills in `CallbackTopicArn`. The template is embedded in the binary,
+so the template a customer runs in the manual flow is exactly the one their
+AuthSec build expects, and an air-gapped deployment needs no outbound fetch to
+onboard. Quick Create links point at a copy published to S3 (see
+[Quick Create](#quick-create-automatic-onboarding)).
 
 Two required parameters, filled in by the console (by the Launch link, or
 copied by hand in the manual flow):
@@ -174,7 +177,7 @@ ticket [4] and not by the role. Worth carrying into that ticket's review.
 
 | Thing | Where | Notes |
 |---|---|---|
-| ExternalId | Secrets store, `kv/data/secret/workspaces/<ws>/cloud-discovery/aws/<account>` | The only secret. Keyed by account, so re-onboarding overwrites rather than orphaning. |
+| ExternalId | Secrets store, `kv/data/secret/workspaces/<ws>/cloud-discovery/aws/<account>/g-<random>` | The only secret. A new path per connection (`services/cloud_aws_onboarding.go:1205`); re-onboarding destroys the previous path, and removal and purge delete it. |
 | `auth_ref` | `cloud_connector.auth_ref` | The path above. A handle, never material. `json:"-"` — never serialised, because an API response is the wrong place to publish where a workspace's credentials live. |
 | Role ARN, regions, partition, caller ARN | `cloud_connector.attrs` | Not secret. In the row so a scan does not pay a secrets-store read to learn which role to assume. |
 | Account id | `cloud_connector.scope_id` | From `GetCallerIdentity`. |
@@ -198,14 +201,14 @@ All under `/authsec/discovery/aws`, authenticated, workspace-scoped.
 | `GET` | `/connectors` | `discovery:read` | List. |
 | `GET` | `/connectors/:id` | `discovery:read` | One. |
 | `POST` | `/connectors/:id/verify` | `discovery:admin` | Re-prove; records the verdict on the row. |
-| `DELETE` | `/connectors/:id` | `discovery:admin` | Removes the row and purges the ExternalId. The customer's stack is theirs to delete. |
-| `POST` | `/connectors/:id/scan` | `discovery:admin` | Starts the IAM identity scan. 202; poll the connector. |
+| `DELETE` | `/connectors/:id` | `discovery:admin` | Marks the connector `revoked`, destroys the ExternalId, turns its schedule off and archives what it discovered. The row stays; `POST /connectors/:id/purge` deletes. The customer's stack is theirs to delete. |
+| `POST` | `/connectors/:id/scan` | `discovery:admin` | Queues a scan (`cloud_scan_run`). 202 with `run_id`; 409 when one is already queued or running. Poll `/scan-runs/:id`. |
 | `GET` | `/connectors/:id/regions` | `discovery:read` | The regions ENABLED in the account (`ec2:DescribeRegions` through the discovery role, live): `[{name, opt_in_status, enabled, selected}]`. A selected region the account no longer enables is listed `enabled: false`. When AWS cannot be asked: 200 with the selection, `enabled: null`, and `meta.error {code, api, error_code, message, fault}` (IGA P2 T2.1, D-54, D-90). |
 | `PATCH` | `/connectors/:id` | `discovery:admin` | `{"regions": [...]}` only. Validated against the enabled list; stored de-duplicated and sorted; applies from the next scan to START (a running scan keeps the regions it was claimed with). Every region a selection ever held is kept in `attrs.regions_ever_selected`: a DESELECTED region is reported `compute:<region>: not_selected` on every later scan, and the EKS Pod Identity bindings found there are kept (not deleted, not re-confirmed) with `eks_pod_identity: not_selected` until it is selected again (§2.14.13 "kept and marked stale"). STS is signed for a selected region the account cannot disable when there is one, never merely the first of the sorted list. |
 | `GET` | `/connectors/:id/scan-runs` | `discovery:read` | Run history, newest first: `limit` 1–100 (default 20), `cursor` (signed, bound to the connector). Each run: times, coverage summary, `projection {status, rev, attempts, retrying, last_error}` or null (T2.2, D-91). |
 | `GET` | `/scan-runs/:id` | `discovery:read` | One run, with `projection` as above. |
-| `GET` | `/identities` | `discovery:read` | Discovered identities. Candidates, not agents. |
-| `GET` | `/secrets` | `discovery:read` | Access keys, oldest first. Metadata only. |
+| `GET` | `/identities` | `discovery:read` | Discovered identities. Candidates, not agents. No provider filter: Azure and GCP rows in `cloud_identity` appear too unless `connector_id` is passed. |
+| `GET` | `/secrets` | `discovery:read` | Secrets, oldest first. Metadata only. Same: no provider filter; filter by `connector_id`. |
 
 `GET /onboarding` is `discovery:read` even though it mints an ExternalId: the
 id is worthless until a role that trusts it exists, and gating it on admin
@@ -350,26 +353,23 @@ returns 202 and runs in the background: a full IAM read on a large account is
 thousands of calls under a retrying client, and running that inside an HTTP
 request is the mistake migration `007` documents fixing for the GitHub channel.
 
-The durable record is the connector's own `coverage` blob, written as the scan
-proceeds — so polling is just a `GET` of the connector, and the report survives
-a page refresh.
+The scan worker runs the queued `cloud_scan_run`; `GET /scan-runs/:id` says
+when it finished. The connector's own `coverage` blob is the durable report and
+survives a page refresh, but it is written after publication, so it lags the
+run.
 
 ### What it writes
 
 | Surface | Reads | Becomes |
 |---|---|---|
-| Roles | `ListRoles`, then `GetRole` per role | `cloud_identity` (`kind=iam_role`) |
-| Users | `ListUsers` | `cloud_identity` (`kind=iam_user`) |
-| Access keys | `ListAccessKeys`, `GetAccessKeyLastUsed` per key | `cloud_secret` (`kind=access_key`) |
-| Policies | attached + inline, per identity | **not persisted** — handed to ticket [2] |
+| Roles, users, groups | `GetAccountAuthorizationDetails` (one paginated read per filter) | `cloud_identity` (`kind=iam_role`, `iam_user`, `iam_group`) |
+| Access keys | `ListAccessKeys` per user, `GetAccessKeyLastUsed` per key | `cloud_secret` (`kind=access_key`) |
+| Policies | managed and inline documents from the same read | `cloud_policy` (migration 035) |
 
-`GetRole` is a second call per role and is not avoidable with these operations:
-`ListRoles` returns neither `RoleLastUsed` nor tags, and both matter — the first
-is liveness without paying for CloudTrail, the second is the only ownership hint
-available at this stage. `iam:GetAccountAuthorizationDetails` would collapse
-most of this into one paginated call and the template already grants it;
-comparing the two on a real account is an open item, and the resulting rows are
-identical either way.
+`RoleLastUsed` and tags come from the same authorization-details read
+(`internal/awsdiscovery/authdetails.go:155`, `services/cloud_aws_iam_scan.go:263`):
+the first is liveness without paying for CloudTrail, the second is the only
+ownership hint available at this stage.
 
 ### Rules the scan holds itself to
 
@@ -412,6 +412,12 @@ identical either way.
 non-reached surface is a floor — how many we read before being stopped — not a
 total.
 
+## AuthSec's own event-stream resources (provenance, AS-260..AS-264)
+
+What AuthSec's own event-stream stacks create in the account (the invoke role, the StackSet roles, the region planner, the trail, the connection) is recorded in `aws_managed_resource` from CloudFormation itself: `DescribeStacks` finds the connector's stacks by their `ConnectorId` parameter and `DescribeStackResources` lists their resources. It is refreshed after each scan and, at most once per connector every five minutes, when an alert would fire on something named like AuthSec's setup that is not recorded yet. Detection then stays quiet on exactly AuthSec's own setup calls (`services/aws_own_provisioning.go`); anything else on the same resources alerts as before.
+
+**Incidents raised before provenance existed** (for example UberX's D3 on the invoke role and its D1 on the connection secret) are listed, read only, by `services.ListAWSOwnSetupAlertsForReview(ctx, db, workspace, connector)`: the connector's D1, D3 and D4 alerts whose stored evidence names a recorded AuthSec resource (a role by name or as a passed role, the trail, or EventBridge's API destinations role reading a secret). A person checks each one and resolves it with the outcome `benign`. Nothing rewrites or deletes an alert or its evidence. The list is empty until the connector's provenance has been recorded (its next scan).
+
 ## How this is tested
 
 | What | Where | Needs |
@@ -453,10 +459,9 @@ Everything below needs a live AWS account.
 3. **A real CloudFormation deploy.** `cfn-lint` validates structure, intrinsics
    and every IAM action. It does not prove the stack creates cleanly in an
    account.
-4. **Bulk versus per-identity IAM.** Compare `GetAccountAuthorizationDetails`
-   against the per-role calls on a real account and keep whichever is faster.
-   The rows are identical either way, so this is a change to
-   `IAMReader.ListRoles` alone.
+4. **Bulk versus per-identity IAM.** Settled in code: the scan reads
+   `GetAccountAuthorizationDetails` (`internal/awsdiscovery/authdetails.go:102`).
+   Its speed on a large real account is not measured here.
 5. **CloudTrail cost.** Not this ticket, but the template already grants
    `GenerateServiceLastAccessedDetails`, which supplies most of
    `last_exercised_at` without CloudTrail volume. Measure both before

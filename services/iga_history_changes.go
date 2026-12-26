@@ -726,16 +726,27 @@ func (s *HistoryService) DownloadExport(ctx context.Context, ws, actor, id uuid.
 	return &meta, content, nil
 }
 
+// historyChangeSubject names a history change's object for the inbox: a hold
+// by why it was placed, a snapshot by what it is of and its day.
+const historyChangeSubject = `COALESCE(
+	    (SELECT h.reason FROM iga_snapshot_hold h
+	      WHERE h.workspace_id = iga_history_approval.workspace_id AND h.id = iga_history_approval.subject_id),
+	    (SELECT n.kind || ' ' || n.stable_id || ', ' || n.snapshot_date::text FROM iga_snapshot n
+	      WHERE n.workspace_id = iga_history_approval.workspace_id AND n.id = iga_history_approval.subject_id), '') AS subject_name,
+	  '' AS subject_kind, '' AS subject_from, '' AS subject_to`
+
 // historyApprovalKind is how the approvals inbox (governance_approvals.go)
 // reads W9's history approvals: kept here, with the IGA history code, so the
 // inbox names no iga_* table.
 var historyApprovalKind = approvalKindSpec{
 	table: "iga_history_approval", requester: "requested_by",
 	pending: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
-	                 requested_at, expires_at
+	                 requested_at, expires_at,
+	                     ` + historyChangeSubject + `
 	            FROM iga_history_approval WHERE workspace_id = ? AND state = 'pending' AND expires_at > ?`,
 	breakGlass: `SELECT 'history_change' AS kind, action AS subkind, id, COALESCE(subject_id::text, '') AS target, reason, requested_by,
-	                    requested_at, review_due_at
+	                    requested_at, review_due_at,
+	                        ` + historyChangeSubject + `
 	               FROM iga_history_approval WHERE workspace_id = ? AND break_glass AND reviewed_at IS NULL AND review_due_at IS NOT NULL`,
 	approve: "/history-approvals/%s/approve", reject: "/history-approvals/%s/reject",
 }

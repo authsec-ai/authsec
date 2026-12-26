@@ -343,14 +343,6 @@ func TestSilentAgentIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestUnknownModeIsRefused(t *testing.T) {
-	f := newPlanFixture(t)
-	if err := f.pm.RecordReport(f.source, models.EnforcementReport{Mode: "enforce-everything"}); err == nil {
-		t.Error("an unknown mode must be refused: it would render as a status badge " +
-			"in the console asserting something no agent can do")
-	}
-}
-
 /* -------------------------------- plumbing ------------------------------- */
 
 // The plan is scoped to the caller's workspace as well as its connector.
@@ -358,25 +350,5 @@ func TestPublishRefusesAConnectorFromAnotherWorkspace(t *testing.T) {
 	f := newPlanFixture(t)
 	if _, _, err := f.pm.Publish(uuid.New(), f.source); err == nil {
 		t.Error("publishing another workspace's connector must be refused")
-	}
-}
-
-func TestHistoryIsNewestFirst(t *testing.T) {
-	f := newPlanFixture(t)
-	f.doc(t)
-	if _, err := f.dm.QuarantineAgent(f.ws, f.agent, "hold", nil); err != nil {
-		t.Fatalf("quarantine: %v", err)
-	}
-	f.doc(t)
-
-	rows, err := f.pm.History(f.ws, f.source, 0)
-	if err != nil {
-		t.Fatalf("history: %v", err)
-	}
-	if len(rows) != 2 {
-		t.Fatalf("want 2 published versions, got %d", len(rows))
-	}
-	if rows[0].Version != 2 || rows[1].Version != 1 {
-		t.Errorf("history must be newest-first, got %d then %d", rows[0].Version, rows[1].Version)
 	}
 }

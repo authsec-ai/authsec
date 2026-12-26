@@ -130,7 +130,18 @@ const (
 	// RetiredConnectionRemoved -- the discovery source (connection) that
 	// supported this object was deleted, and no other source supports it.
 	RetiredConnectionRemoved = "connection_removed"
+	// RetiredIntegrationRemoved -- the AWS integration (connector) that
+	// supported this object was removed, and no other source supports it
+	// (igagraph.RetireConnector). Restorable, as unsupported is: the same
+	// object seen again after a re-onboard comes back with its history.
+	RetiredIntegrationRemoved = "integration_removed"
 )
+
+// RestorableRetiredReasons are the retirements a later projection may undo
+// when it sees the same object (same recognition AND immutable key) again.
+// recreated and policy_recreated are never restored: a different principal
+// wearing the old name must not inherit the old history.
+var RestorableRetiredReasons = []string{RetiredUnsupported, RetiredIntegrationRemoved}
 
 // Why an edge, assignment or support row ended.
 const (
@@ -143,6 +154,9 @@ const (
 	// EndedConnectionRemoved -- the discovery source that made this claim was
 	// deleted. The row is kept, ended, so its history survives the source.
 	EndedConnectionRemoved = "connection_removed"
+	// EndedIntegrationRemoved -- the AWS integration that made this claim (or
+	// supported this object) was removed. The row is kept, ended.
+	EndedIntegrationRemoved = "integration_removed"
 )
 
 // Workload classification (§2.14.3).

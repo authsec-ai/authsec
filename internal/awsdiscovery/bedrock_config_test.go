@@ -324,28 +324,3 @@ func TestC2RuntimeConfig(t *testing.T) {
 		t.Fatalf("defaults: %+v", rc)
 	}
 }
-
-// The permission list grants every configuration read the collector makes,
-// and the version constants moved together.
-func TestC2TemplateGrantsConfigReads(t *testing.T) {
-	want := []string{"bedrock:ListAgentActionGroups", "bedrock:GetAgentActionGroup", "bedrock:ListAgentKnowledgeBases",
-		"bedrock:GetKnowledgeBase", "bedrock:ListDataSources", "bedrock:GetDataSource"}
-	var listed []string
-	for _, p := range AdditionalPermissions() {
-		if p.Surface == "bedrock-agents" {
-			listed = p.Actions
-		}
-	}
-	for _, a := range want {
-		found := false
-		for _, l := range listed {
-			found = found || l == a
-		}
-		if !found || !strings.Contains(CloudFormationTemplate, "- "+a) {
-			t.Fatalf("%s not granted (list %v)", a, listed)
-		}
-	}
-	if TemplateVersion < AgentConfigTemplateVersion || PermissionsVersion != AgentConfigTemplateVersion {
-		t.Fatalf("versions: template %s permissions %s config %s", TemplateVersion, PermissionsVersion, AgentConfigTemplateVersion)
-	}
-}

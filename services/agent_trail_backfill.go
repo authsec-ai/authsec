@@ -443,7 +443,9 @@ func (s *TrailBackfillService) ListFor(ctx context.Context, ws uuid.UUID, connec
 			return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ? AND connector_id = ?
 			               ORDER BY created_at DESC, id DESC LIMIT 100`, ws, *connectorID).Scan(&out).Error
 		}
+		// A removed integration's backfills are not current (DECISION PV-3).
 		return tx.Raw(`SELECT `+cols+` FROM agent_trail_backfill WHERE workspace_id = ?
+		               AND `+notRemovedConnectorSQL("agent_trail_backfill", "connector_id")+`
 		               ORDER BY created_at DESC, id DESC LIMIT 100`, ws).Scan(&out).Error
 	})
 	if out == nil {
@@ -461,7 +463,10 @@ func (s *TrailBackfillService) RunDue(ctx context.Context, max int) (int, error)
 	}
 	// TENANT-EXEMPT: the backfill worker runs across workspaces (no request tenant) and lists due backfill ids only; each is claimed, run and recorded in its own workspace_id-bound RLS transaction.
 	if err := s.db.WithContext(ctx).Raw(`SELECT workspace_id, id FROM agent_trail_backfill
-	                                    WHERE state = 'queued' OR (state = 'running' AND leased_until < now())
+	                                    WHERE (state = 'queued' OR (state = 'running' AND leased_until < now()))
+	                                      -- never for a removed integration
+	                                      AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = agent_trail_backfill.workspace_id
+	                                                        AND c.id = agent_trail_backfill.connector_id AND c.status = 'revoked')
 	                                    ORDER BY created_at LIMIT ?`, max).Scan(&due).Error; err != nil {
 		return 0, err
 	}

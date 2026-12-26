@@ -1,7 +1,6 @@
 package middlewares
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -209,23 +208,4 @@ func TestSlidingWindowBehavior(t *testing.T) {
 		router.ServeHTTP(resp, req)
 		assert.Equal(t, http.StatusOK, resp.Code, "Should allow request after window expires")
 	})
-}
-
-func BenchmarkRateLimitMiddleware(b *testing.B) {
-	gin.SetMode(gin.ReleaseMode)
-	router := gin.New()
-	router.Use(RequestIDMiddleware())
-	router.Use(MennovRateLimitMiddleware())
-
-	router.GET("/test", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		req, _ := http.NewRequest("GET", "/test", bytes.NewBuffer(nil))
-		req.RemoteAddr = "127.0.0.1:1234"
-		resp := httptest.NewRecorder()
-		router.ServeHTTP(resp, req)
-	}
 }

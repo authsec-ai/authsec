@@ -110,7 +110,7 @@ const (
 	// account's own quota, so it warns; at the most, it refuses.
 	accessAttachedQuota    = 10
 	accessAttachedQuotaMax = 20
-	accessMaxList       = 1000
+	accessMaxList          = 1000
 )
 
 /* ---------------------------------------------------------------------------- */
@@ -270,21 +270,28 @@ type (
 		UsedBy            []AccessWorkloadRef `json:"used_by"`
 	}
 	AccessDeploymentView struct {
-		IdentityAccountID uuid.UUID  `json:"identity_account_id"`
-		RoleName          string     `json:"role_name"`
-		VersionNo         int        `json:"version_no"`
-		State             string     `json:"state"`
-		AWSPolicyARN      string     `json:"aws_policy_arn"`
+		IdentityAccountID uuid.UUID `json:"identity_account_id"`
+		RoleName          string    `json:"role_name"`
+		VersionNo         int       `json:"version_no"`
+		State             string    `json:"state"`
+		AWSPolicyARN      string    `json:"aws_policy_arn"`
 		// TargetRef is what the deployment changes: the AWS policy ARN, or
 		// the ARM scope of the Azure resource.
 		TargetRef      string     `json:"target_ref"`
 		DocumentHash   string     `json:"document_hash"`
-		DeployedAt        *time.Time `json:"deployed_at"`
-		VerifiedAt        *time.Time `json:"verified_at"`
-		LastReadbackAt    *time.Time `json:"last_readback_at"`
-		Drift             string     `json:"drift"`
-		Error             string     `json:"error"`
-		EndReason         string     `json:"end_reason,omitempty"`
+		DeployedAt     *time.Time `json:"deployed_at"`
+		VerifiedAt     *time.Time `json:"verified_at"`
+		LastReadbackAt *time.Time `json:"last_readback_at"`
+		Drift          string     `json:"drift"`
+		// Error is what went wrong; StateReason is why a row that is still
+		// moving waits or is retried; Left is what a finished row's removal
+		// left behind, "" for nothing (accessRowReasons, accessRowLeft).
+		Error       string `json:"error"`
+		StateReason string `json:"state_reason,omitempty"`
+		Left        string `json:"left"`
+		EndReason   string `json:"end_reason,omitempty"`
+		// CreatedAt is shared by the rows deployed together.
+		CreatedAt time.Time `json:"created_at"`
 	}
 	AccessDocumentView struct {
 		IdentityAccountID uuid.UUID       `json:"identity_account_id"`
@@ -1118,13 +1125,14 @@ func endRowsTx(tx *gorm.DB, ws, policyID uuid.UUID, keep *uuid.UUID, reason stri
 	n := 0
 	for _, g := range rows {
 		set := map[string]any{"end_reason": reason, "ended_by": actor, "updated_at": now}
-		switch g.State {
-		case models.R2StateApproved:
+		switch {
+		case g.State == models.R2StateApproved:
 			set["state"], set["ended_at"] = models.R2StateRevoked, now
-		case models.R2StateExpiring:
-			continue // already ending
+		case g.State == models.R2StateExpiring, g.State == models.R2StateOutcomeUnknown && g.EndReason != "":
+			continue // already ending; one that failed keeps why
 		default:
-			set["state"] = models.R2StateExpiring
+			// The reason was about the apply; the removal writes its own.
+			set["state"], set["state_reason"] = models.R2StateExpiring, ""
 		}
 		if err := tx.Model(&models.IGAGovTempGrant{}).Where("workspace_id = ? AND id = ? AND state = ?", ws, g.ID, g.State).
 			Updates(set).Error; err != nil {
@@ -1497,6 +1505,9 @@ func loadAccessBundles(db *gorm.DB, ws uuid.UUID, ids []uuid.UUID, q string) ([]
 		return nil, err
 	}
 	for _, r := range rows {
+		if accessTerminal(r.State) && accessDeleted(r) {
+			r.Drift = "" // rows that ended before finish reset it kept an old code
+		}
 		by[*r.PolicyID].rows = append(by[*r.PolicyID].rows, r)
 	}
 	if ok, _ := K8sAccessSchemaStatus(db); ok {
@@ -1560,6 +1571,24 @@ func accessEnded(b *accessBundle, now time.Time) bool {
 	return status == AccessStatusEnded || status == AccessStatusEnding
 }
 
+// accessDeleted is whether the row's own record says AuthSec deleted its AWS
+// policy, which it does only when removing the row: nothing was left behind.
+func accessDeleted(r models.IGAGovTempGrant) bool {
+	var ops []struct {
+		Op, Outcome string
+		Read        struct {
+			PolicyPresent bool `json:"policy_present"`
+		}
+	}
+	_ = json.Unmarshal(r.Ops, &ops)
+	for _, o := range ops {
+		if o.Op == "DeletePolicy" && (o.Outcome == "ok" || o.Outcome == "resolved_by_read" && !o.Read.PolicyPresent) {
+			return true
+		}
+	}
+	return false
+}
+
 func accessTerminal(state string) bool {
 	switch state {
 	case models.R2StateExpired, models.R2StateRevoked, models.R2StateFailed, models.R2StateRejected, models.R2StateCancelled:
@@ -1604,9 +1633,11 @@ func accessStatus(b *accessBundle, now time.Time) (status, reason, endReason str
 	}
 	switch b.pol.Lifecycle {
 	case "archived":
+		// The later of End (nothing writes an archived policy again but
+		// Delete) and the last removal: a pause or a failure before End had
+		// already ended the rows.
 		t := latestEnd(b.rows)
-		if t == nil {
-			u := b.pol.UpdatedAt
+		if u := b.pol.UpdatedAt; t == nil || u.After(*t) {
 			t = &u
 		}
 		if removing {
@@ -1630,21 +1661,44 @@ func accessStatus(b *accessBundle, now time.Time) (status, reason, endReason str
 	if len(rows) == 0 {
 		return AccessStatusFailed, "no deployment exists for the current version", "", nil
 	}
-	// The newest generation of rows (a Resume deploys the version again).
+	// The newest generation of rows (a Resume deploys the version again). In
+	// Kubernetes a role has a row per binding, all written at once.
 	gen := map[string]models.IGAGovTempGrant{}
+	var k8sNewest time.Time
 	for _, r := range rows {
-		gen[r.RoleID] = r
+		if _, ok := b.k8sRows[r.ID]; ok && r.CreatedAt.After(k8sNewest) {
+			k8sNewest = r.CreatedAt
+		}
 	}
+	for _, r := range rows {
+		key := r.RoleID
+		if a, ok := b.k8sRows[r.ID]; ok {
+			if r.CreatedAt.Before(k8sNewest) {
+				continue
+			}
+			key += " " + k8sBindingRef(a)
+		}
+		gen[key] = r
+	}
+	ended := in.EndsAt != nil && !now.Before(*in.EndsAt)
 	var failed, applying, drift []string
 	allEnded, expired := true, true
 	for _, r := range gen {
-		switch r.State {
+		state := r.State
+		if r.EndReason == r2EndReasonFailed && !accessTerminal(state) {
+			state = models.R2StateFailed // it failed; AuthSec is undoing it
+		}
+		switch state {
 		case models.R2StateFailed:
 			failed = append(failed, r.RoleARN+": "+r.StateReason)
 		case models.R2StateApproved, models.R2StateDeploying, models.R2StateOutcomeUnknown:
-			// An Azure row waits approved until its start: that is scheduled,
-			// not applying.
-			if r.State == models.R2StateApproved && r.StartsAt != nil && now.Before(*r.StartsAt) {
+			// An Azure or Kubernetes row waits approved until its start: that
+			// is scheduled, not applying. An AWS row is put in place at once
+			// (its document carries the start), so one still approved is
+			// applying.
+			_, az := b.azureRows[r.ID]
+			_, k8s := b.k8sRows[r.ID]
+			if (az || k8s) && r.State == models.R2StateApproved && r.StartsAt != nil && now.Before(*r.StartsAt) {
 				break
 			}
 			applying = append(applying, r.RoleARN)
@@ -1663,14 +1717,19 @@ func accessStatus(b *accessBundle, now time.Time) (status, reason, endReason str
 	sort.Strings(failed)
 	sort.Strings(applying)
 	sort.Strings(drift)
-	ended := in.EndsAt != nil && !now.Before(*in.EndsAt)
 	switch {
 	case allEnded && (expired || ended):
-		return AccessStatusEnded, "", r2EndReasonExpired, latestEnd(rows)
-	case len(failed) > 0:
-		return AccessStatusFailed, strings.Join(failed, "; "), "", nil
+		// Not before its window did: a row that failed earlier had already
+		// ended by then.
+		t := latestEnd(rows)
+		if ended && (t == nil || t.Before(*in.EndsAt)) {
+			t = in.EndsAt
+		}
+		return AccessStatusEnded, "", r2EndReasonExpired, t
 	case ended:
 		return AccessStatusEnding, accessRemovingText(b, in), r2EndReasonExpired, nil
+	case len(failed) > 0:
+		return AccessStatusFailed, strings.Join(failed, "; "), "", nil
 	case len(applying) > 0:
 		return AccessStatusApplying, "applying to " + strings.Join(applying, ", "), "", nil
 	case len(drift) > 0:
@@ -1679,6 +1738,63 @@ func accessStatus(b *accessBundle, now time.Time) (status, reason, endReason str
 		return AccessStatusScheduled, "", "", nil
 	}
 	return AccessStatusActive, "", "", nil
+}
+
+// accessRowReasons is what a deployment row's reason says: a problem (it
+// failed, its write had no answer, it drifted, or it is being undone because
+// it failed), or why a row that is still moving waits or is retried.
+func accessRowReasons(r models.IGAGovTempGrant) (problem, waiting string) {
+	switch r.State {
+	case models.R2StateFailed, models.R2StateOutcomeUnknown:
+		return r.StateReason, ""
+	case models.R2StateActive:
+		switch {
+		case strings.HasPrefix(r.StateReason, k8sWaiting):
+			return "", r.StateReason // the agent has yet to take the subject out again
+		case r.Drift != "":
+			return r.StateReason, ""
+		}
+	case models.R2StateExpiring:
+		if r.EndReason == r2EndReasonFailed {
+			return r.StateReason, ""
+		}
+		return "", r.StateReason
+	case models.R2StateApproved, models.R2StateDeploying:
+		return "", r.StateReason
+	}
+	return "", ""
+}
+
+// What a finished deployment's removal left behind.
+const (
+	// accessLeftBlocked: the agent could not put the ServiceAccount back.
+	accessLeftBlocked = "still_blocked"
+	// accessLeftElsewhere: the AWS policy is attached to another identity too,
+	// so it was detached from this role only.
+	accessLeftElsewhere = "attached_elsewhere"
+	// accessLeftInCloud: the AWS policy's document was changed outside
+	// AuthSec, so it was detached, not deleted.
+	accessLeftInCloud = "left_in_cloud"
+	// accessLeftAttached: the AWS policy lost or changed the tags that mark it
+	// as AuthSec's, so it was not detached and the role still has it.
+	accessLeftAttached = "still_attached"
+)
+
+// accessRowLeft is what a finished row's removal left behind, "" for nothing.
+// A finished AWS row's drift is what its removal found.
+func accessRowLeft(r models.IGAGovTempGrant) string {
+	switch {
+	case !accessTerminal(r.State):
+	case r.EndReason == k8sEndRestoreFailed || strings.HasPrefix(r.StateReason, k8sNotPutBack):
+		return accessLeftBlocked
+	case r.Drift == R2ReasonAttachedElsewhere:
+		return accessLeftElsewhere
+	case r.Drift == R2ReasonDocumentChanged:
+		return accessLeftInCloud
+	case r.Drift == R2ReasonStillAttached:
+		return accessLeftAttached
+	}
+	return ""
 }
 
 // views builds the views of bundles; detail adds deployments, documents and
@@ -1695,7 +1811,8 @@ func (s *GovAccess) views(ctx context.Context, ws uuid.UUID, bs []*accessBundle,
 }
 
 func (s *GovAccess) viewsTx(ctx context.Context, db *gorm.DB, ws uuid.UUID, bs []*accessBundle, detail bool, now time.Time) ([]AccessPolicyView, error) {
-	// Names: creators (members) and role identities.
+	// Names: creators (a record keeps its author's after they leave) and role
+	// identities.
 	var users []uuid.UUID
 	idents := map[uuid.UUID]bool{}
 	for _, b := range bs {
@@ -1710,13 +1827,13 @@ func (s *GovAccess) viewsTx(ctx context.Context, db *gorm.DB, ws uuid.UUID, bs [
 			}
 		}
 	}
-	members, err := WorkspaceMemberDirectory{}.ActiveMembers(db, ws, users)
+	people, err := WorkspaceMemberDirectory{}.PeopleNamed(db, ws, users)
 	if err != nil {
 		return nil, err
 	}
 	nameOf := func(u uuid.UUID) AccessUserRef {
-		m := members[u]
-		n := m.Name
+		m := people[u]
+		n := strings.TrimSpace(m.Name) // sign-up once stored " " for no name
 		if n == "" {
 			n = m.Email
 		}
@@ -1894,21 +2011,21 @@ func (s *GovAccess) viewsTx(ctx context.Context, db *gorm.DB, ws uuid.UUID, bs [
 			v.Deployments = []AccessDeploymentView{}
 			v.Documents = []AccessDocumentView{}
 			docs := map[string]json.RawMessage{}
+			// Newest first: by ServiceAccount and binding, whether a newer row
+			// shows it has been back since an older one couldn't put it back.
+			wasBack := map[string]bool{}
 			for i := len(b.rows) - 1; i >= 0; i-- {
 				r := b.rows[i]
 				name := identName[r.IdentityAccountID]
 				if name == "" {
 					name = roleNameOfARN(r.RoleARN)
 				}
-				errText := ""
-				if r.State == models.R2StateFailed || r.State == models.R2StateOutcomeUnknown {
-					errText = r.StateReason
-				}
+				problem, waiting := accessRowReasons(r)
 				no := 0
 				if r.VersionID != nil {
 					no = verNo[*r.VersionID]
 				}
-				awsARN, target := r.PolicyARN, r.PolicyARN
+				awsARN, target, left := r.PolicyARN, r.PolicyARN, accessRowLeft(r)
 				if a, az := b.azureRows[r.ID]; az {
 					awsARN, target = "", a.Scope
 					if name == "" || name == r.RoleARN {
@@ -1920,10 +2037,21 @@ func (s *GovAccess) viewsTx(ctx context.Context, db *gorm.DB, ws uuid.UUID, bs [
 					if name == "" || name == r.RoleARN {
 						name = k8sSubjectName(a)
 					}
+					key := k8sSubjectName(a) + " " + target
+					if left == accessLeftBlocked && wasBack[key] {
+						left = ""
+					}
+					var rm k8sRemoved
+					_ = json.Unmarshal(a.Removed, &rm)
+					// The row took it out again, or put it back at its own end
+					// (a finished row says why when it did not).
+					putBack := accessTerminal(a.State) && a.State != models.R2StateFailed && rm.BindingUID != "" && a.StateReason == ""
+					wasBack[key] = wasBack[key] || rm.Removed || putBack
 				}
 				v.Deployments = append(v.Deployments, AccessDeploymentView{IdentityAccountID: r.IdentityAccountID, RoleName: name,
 					VersionNo: no, State: r.State, AWSPolicyARN: awsARN, TargetRef: target, DocumentHash: r.DocumentHash, DeployedAt: r.DeployedAt,
-					VerifiedAt: r.VerifiedAt, LastReadbackAt: r.LastReadbackAt, Drift: r.Drift, Error: errText, EndReason: r.EndReason})
+					VerifiedAt: r.VerifiedAt, LastReadbackAt: r.LastReadbackAt, Drift: r.Drift, Error: problem, StateReason: waiting,
+					Left: left, EndReason: r.EndReason, CreatedAt: r.CreatedAt})
 				if cur != nil && r.VersionID != nil && *r.VersionID == cur.ID {
 					if d, ok := b.azureDocs[r.DocumentHash]; ok {
 						docs[r.DocumentHash] = d

@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	repositories "github.com/authsec-ai/authsec/repository"
 	"github.com/authsec-ai/authsec/services"
 )
@@ -94,6 +95,9 @@ func (ctl *CloudAWSController) GetScanSchedule(c *gin.Context) {
 func (ctl *CloudAWSController) UpdateScanSchedule(c *gin.Context) {
 	ws, id, ok := ctl.p2Target(c)
 	if !ok {
+		return
+	}
+	if !ctl.p2LifecycleGuard(c, ws, id, integrationlifecycle.ActionSetup) {
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 64<<10))

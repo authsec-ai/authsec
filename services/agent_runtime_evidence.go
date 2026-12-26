@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/awsranges"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
@@ -87,6 +89,23 @@ type modelCallDayBucket struct {
 	Denied        int            `json:"denied"`
 	Models        map[string]int `json:"models,omitempty"`
 	OtherServices map[string]int `json:"other_services,omitempty"`
+	// The human signals among the day's model calls (ModelCallUsage).
+	Interactive int `json:"interactive,omitempty"`
+	OffAWS      int `json:"off_aws,omitempty"`
+}
+
+// modelCallHumanSignals reports whether a model call was signed with a
+// console sign-in's credentials, and whether it came from an address outside
+// AWS (false when AWS's ranges are not loaded or the address is unreadable:
+// never claimed without evidence).
+func modelCallHumanSignals(ev agentruntime.Event) (interactive, offAWS bool) {
+	interactive = ev.FromConsole
+	if set := awsranges.Current(); set != nil {
+		if inside, ok := awsranges.InsideAWSOrPrivate(set, strings.TrimSpace(ev.SourceIP)); ok && !inside {
+			offAWS = true
+		}
+	}
+	return interactive, offAWS
 }
 
 func modelCallDayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -99,6 +118,7 @@ func modelCallDayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
 func (d modelCallDoc) windowedUsage(now time.Time) agentruntime.ModelCallUsage {
 	u := d.ModelCallUsage
 	u.Calls, u.Errors, u.Denied = 0, 0, 0
+	u.Interactive, u.OffAWS = 0, 0
 	u.Models, u.OtherServices = nil, nil
 	cutoff := modelCallDayKey(now.UTC().AddDate(0, 0, -(AgentRuntimeWindowDays - 1)))
 	days := d.Days
@@ -112,6 +132,8 @@ func (d modelCallDoc) windowedUsage(now time.Time) agentruntime.ModelCallUsage {
 		u.Calls += b.Calls
 		u.Errors += b.Errors
 		u.Denied += b.Denied
+		u.Interactive += b.Interactive
+		u.OffAWS += b.OffAWS
 		for k, n := range b.Models {
 			u.Models = addModelCallCount(u.Models, k, n)
 		}
@@ -228,11 +250,17 @@ func (d *modelCallDelta) counted(id string, t time.Time) {
 	d.EventIDs[id] = t.UTC()
 }
 
-// trailCoverage is one region's coverage on a row.
+// trailCoverage is one region's coverage on a row. Partial is sticky: a gap
+// lost for good inside what the region claims. Behind is the latest read's
+// backlog (AS-400): later reads fill it, so it is never sticky.
 type trailCoverage struct {
 	CoveredFrom time.Time `json:"covered_from"`
 	CoveredTo   time.Time `json:"covered_to"`
 	Partial     bool      `json:"partial"`
+	Behind      bool      `json:"behind,omitempty"`
+	// lostTo: the read lost everything unread before it (past the 90-day
+	// limit); Partial once that falls inside the merged coverage.
+	lostTo time.Time
 }
 
 // modelCallDoc is the stored attrs: the shared contract plus the incarnation
@@ -336,7 +364,7 @@ func upsertRootFinding(tx *gorm.DB, w modelCallWrite, now time.Time) error {
 		      'last_call_at', CASE WHEN agent_finding.state = 'resolved' THEN excluded.evidence->'last_call_at'
 		          ELSE to_jsonb(GREATEST((agent_finding.evidence->>'last_call_at')::timestamptz,
 		                                 (excluded.evidence->>'last_call_at')::timestamptz)) END),
-		  state = 'open', resolved_at = NULL,
+		  state = 'open', resolved_at = NULL, resolved_reason = NULL,
 		  last_seen = GREATEST(agent_finding.last_seen, excluded.last_seen), updated_at = excluded.updated_at`,
 		w.WorkspaceID, w.ConnectorID, FindingHumanCredentials, rootFindingKey(w.ConnectorID),
 		string(subj), string(ev), last, last, now, now, r.Calls, r.Denied, r.Errors).Error
@@ -409,6 +437,17 @@ func aggregateModelCalls(
 				u.Errors++
 				day.Errors++
 			}
+			if ev.ErrorCode == "" || ev.AuthorizationDenied {
+				interactive, offAWS := modelCallHumanSignals(ev)
+				if interactive {
+					u.Interactive++
+					day.Interactive++
+				}
+				if offAWS {
+					u.OffAWS++
+					day.OffAWS++
+				}
+			}
 			if !streamingModelCalls[ev.EventName] {
 				u.Tokens += rec.Tokens
 			}
@@ -457,11 +496,21 @@ func modelCallCoverage(general, bedrock awsdiscovery.TrailWindowRead) (trailCove
 	if !bedrock.Settled {
 		return trailCoverage{}, false
 	}
+	from := bedrock.CoveredFrom
+	if bedrock.BacklogRead && bedrock.BacklogCoveredFrom.Before(from) {
+		// The backlog read is contiguous with what was read above it.
+		from = bedrock.BacklogCoveredFrom
+	}
+	lost := bedrock.LostTo
+	if general.Settled && general.LostTo.After(lost) {
+		lost = general.LostTo
+	}
 	return trailCoverage{
-		CoveredFrom: bedrock.CoveredFrom,
+		CoveredFrom: from,
 		CoveredTo:   bedrock.ReadTo,
 		// The general pass's gap is a gap in other_services.
-		Partial: bedrock.Partial || (general.Settled && general.Partial),
+		Behind: bedrock.Behind() || (general.Settled && general.Behind()),
+		lostTo: lost,
 	}, true
 }
 
@@ -485,6 +534,8 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 		u.Calls += du.Calls
 		u.Errors += du.Errors
 		u.Denied += du.Denied
+		u.Interactive += du.Interactive
+		u.OffAWS += du.OffAWS
 		u.Tokens += du.Tokens
 		u.Models = mergeModelCallCounts(u.Models, du.Models)
 		u.Endpoints = mergeModelCallCounts(u.Endpoints, du.Endpoints)
@@ -523,6 +574,8 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 				c.Calls += b.Calls
 				c.Errors += b.Errors
 				c.Denied += b.Denied
+				c.Interactive += b.Interactive
+				c.OffAWS += b.OffAWS
 				c.Models = mergeModelCallCounts(c.Models, b.Models)
 				c.OtherServices = mergeModelCallCounts(c.OtherServices, b.OtherServices)
 			}
@@ -542,9 +595,14 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 			if was.CoveredTo.After(c.CoveredTo) {
 				c.CoveredTo = was.CoveredTo
 			}
-			// Sticky: a gap once left in this region is never read later.
+			// Sticky: a gap lost in this region is never read later. A
+			// backlog is (Behind, from the latest read only: AS-400).
 			c.Partial = c.Partial || was.Partial
 		}
+		if !c.lostTo.IsZero() && c.lostTo.After(c.CoveredFrom) {
+			c.Partial = true
+		}
+		c.lostTo = time.Time{}
 		regions[region] = c
 		doc.Regions = regions
 	}
@@ -586,7 +644,7 @@ func (doc *modelCallDoc) recomputeCoverage() {
 		if u.CoveredTo == nil || to.Before(*u.CoveredTo) {
 			u.CoveredTo = &to
 		}
-		u.Partial = u.Partial || c.Partial
+		u.Partial = u.Partial || c.Partial || c.Behind
 	}
 	if u.CoveredFrom != nil && u.CoveredTo != nil && u.CoveredFrom.After(*u.CoveredTo) {
 		// The regions' windows do not overlap: nothing is known for all of
@@ -595,6 +653,7 @@ func (doc *modelCallDoc) recomputeCoverage() {
 	}
 	if liveCoveredByScan(*doc) {
 		u.LiveCalls, u.LiveDenied, u.LiveModels, u.LiveRegions = 0, 0, nil, nil
+		u.LiveInteractive, u.LiveOffAWS = 0, 0
 	}
 }
 
@@ -713,10 +772,29 @@ func laterCall(cur *time.Time, t time.Time) *time.Time {
 // would add a window twice; the whole write is refused instead.
 var errTrailCursorMoved = errors.New("cloudtrail cursor moved since it was read")
 
-// trailCursor is one stored mark.
+// trailCursor is one stored mark, with the backlog an earlier read left:
+// [window_from, covered_from) while partial (the table's contract, 147).
 type trailCursor struct {
-	Stream string
-	ReadTo time.Time
+	Stream      string
+	ReadTo      time.Time
+	WindowFrom  time.Time
+	CoveredFrom time.Time
+	Partial     bool
+}
+
+// Backlog is the part [from, to) an earlier read left unread (AS-400); zero
+// times when there is none (a lapsed-only partial read leaves no backlog).
+func (c trailCursor) Backlog() (from, to time.Time) {
+	if c.Partial && c.CoveredFrom.After(c.WindowFrom) {
+		return c.WindowFrom.UTC(), c.CoveredFrom.UTC()
+	}
+	return time.Time{}, time.Time{}
+}
+
+// Request is the read that continues from this cursor.
+func (c trailCursor) Request(stream string, floor time.Time) awsdiscovery.TrailWindowRequest {
+	from, to := c.Backlog()
+	return awsdiscovery.TrailWindowRequest{Stream: stream, Since: c.ReadTo.UTC(), Floor: floor, BacklogFrom: from, BacklogTo: to}
 }
 
 // trailEvidenceStore lands model-call evidence and CloudTrail cursors, each
@@ -727,17 +805,19 @@ type trailEvidenceStore struct {
 	fence *repositories.ScanFence
 }
 
-// Cursors reads one region's marks, by stream; a stream never read has none.
-func (st trailEvidenceStore) Cursors(ctx context.Context, ws, connectorID uuid.UUID, region string) (map[string]time.Time, error) {
-	out := map[string]time.Time{}
+// Cursors reads one region's marks and backlogs, by stream; a stream never
+// read has none.
+func (st trailEvidenceStore) Cursors(ctx context.Context, ws, connectorID uuid.UUID, region string) (map[string]trailCursor, error) {
+	out := map[string]trailCursor{}
 	var rows []trailCursor
 	err := tenancy.InWorkspaceRead(ctx, st.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT stream, read_to FROM cloud_trail_cursor
+		return tx.Raw(`SELECT stream, read_to, window_from, covered_from, partial FROM cloud_trail_cursor
 		                WHERE workspace_id = ? AND connector_id = ? AND region = ?`,
 			ws, connectorID, region).Scan(&rows).Error
 	})
 	for _, r := range rows {
-		out[r.Stream] = r.ReadTo.UTC()
+		r.ReadTo = r.ReadTo.UTC()
+		out[r.Stream] = r
 	}
 	return out, err
 }
@@ -875,22 +955,28 @@ func (st trailEvidenceStore) Record(ctx context.Context, w modelCallWrite) (int,
 			if err := lockModelCallUsage(tx, w.WorkspaceID, w.ConnectorID); err != nil {
 				return err
 			}
-			// 1. The marks this write moves must be the ones the reads began
-			// at. Locked, so a concurrent writer waits and then fails here.
+			// 1. The marks (and backlogs) this write moves must be the ones the
+			// reads began at. Locked, so a concurrent writer waits and then
+			// fails here.
 			var stored []trailCursor
-			if err := tx.Raw(`SELECT stream, read_to FROM cloud_trail_cursor
+			if err := tx.Raw(`SELECT stream, read_to, window_from, covered_from, partial FROM cloud_trail_cursor
 			                   WHERE workspace_id = ? AND connector_id = ? AND region = ?
 			                   FOR UPDATE`, w.WorkspaceID, w.ConnectorID, w.Region).Scan(&stored).Error; err != nil {
 				return err
 			}
-			marks := map[string]time.Time{}
+			marks := map[string]trailCursor{}
 			for _, c := range stored {
-				marks[c.Stream] = c.ReadTo.UTC()
+				marks[c.Stream] = c
 			}
 			for stream, read := range w.Reads {
-				if read.Settled && !marks[stream].Equal(read.Since) {
+				if !read.Settled {
+					continue
+				}
+				mark := marks[stream]
+				bFrom, bTo := mark.Backlog()
+				if !mark.ReadTo.Equal(read.Since) || !bFrom.Equal(read.BacklogFrom) || !bTo.Equal(read.BacklogTo) {
 					return fmt.Errorf("%w: %s %s: stored %s, read from %s", errTrailCursorMoved,
-						w.Region, stream, marks[stream].Format(time.RFC3339), read.Since.Format(time.RFC3339))
+						w.Region, stream, mark.ReadTo.UTC().Format(time.RFC3339), read.Since.Format(time.RFC3339))
 				}
 			}
 
@@ -1025,6 +1111,9 @@ func (st trailEvidenceStore) Record(ctx context.Context, w modelCallWrite) (int,
 					}
 					continue
 				}
+				// window_from/covered_from: the backlog left while behind
+				// (AS-400), else the window read.
+				windowFrom, coveredFrom := read.StoredWindow()
 				if err := tx.Exec(`INSERT INTO cloud_trail_cursor
 				                      (workspace_id, connector_id, region, stream, window_from, covered_from,
 				                       read_to, partial, pages, events, last_error, last_attempt_at, updated_at)
@@ -1034,8 +1123,8 @@ func (st trailEvidenceStore) Record(ctx context.Context, w modelCallWrite) (int,
 				                          read_to = EXCLUDED.read_to, partial = EXCLUDED.partial,
 				                          pages = EXCLUDED.pages, events = EXCLUDED.events, last_error = '',
 				                          last_attempt_at = EXCLUDED.last_attempt_at, updated_at = EXCLUDED.updated_at`,
-					w.WorkspaceID, w.ConnectorID, w.Region, stream, read.WindowFrom, read.CoveredFrom,
-					read.ReadTo, read.Partial, read.Pages, len(read.Records), now, now).Error; err != nil {
+					w.WorkspaceID, w.ConnectorID, w.Region, stream, windowFrom, coveredFrom,
+					read.ReadTo, read.Partial, read.Pages+read.BacklogPages, len(read.Records), now, now).Error; err != nil {
 					return err
 				}
 			}

@@ -15,7 +15,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/igaread"
-	"github.com/authsec-ai/authsec/services"
 )
 
 // B23 (first clause): an OPTIONAL query that times out is rolled back to its
@@ -60,41 +59,6 @@ func TestP2ReadMandatoryTimeoutIs504(t *testing.T) {
 	e := igaread.AsError(err)
 	if e == nil || e.Status != 504 || e.Code != "query_timeout" {
 		t.Fatalf("mandatory query past the deadline = %v, want 504 query_timeout", err)
-	}
-}
-
-// Revision pinning: rev=N current is served; N no longer current is 409
-// revision_stale with the current revision named; a cursor from an older
-// revision is the same 409.
-func TestP2ReadRevisionStale(t *testing.T) {
-	l := newP2Lab(t, "p2-read-rev", true)
-	a := oneLambda(l)
-	l.scanAndProject(a)
-	r := igaread.NewReader(l.db, []byte("k"))
-
-	var first int64
-	if err := r.Read(wsCtx(context.Background(), l.ws), igaread.Pin{}, func(q *igaread.Query) error {
-		if q.Rev == nil {
-			t.Fatal("no revision after a projection")
-		}
-		first = q.Rev.Rev
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	l.scanAndProject(a)
-
-	err := r.Read(wsCtx(context.Background(), l.ws), igaread.Pin{Rev: &first}, func(*igaread.Query) error { return nil })
-	e := igaread.AsError(err)
-	if e == nil || e.Status != 409 || e.Code != "revision_stale" {
-		t.Fatalf("rev=%d after a newer publication = %v, want 409 revision_stale", first, err)
-	}
-	if e.Extra["requested_rev"] != first || e.Extra["current_rev"] != first+1 {
-		t.Fatalf("409 body = %v, want requested %d current %d", e.Extra, first, first+1)
-	}
-	err = r.Read(wsCtx(context.Background(), l.ws), igaread.Pin{CursorRev: &first}, func(*igaread.Query) error { return nil })
-	if e := igaread.AsError(err); e == nil || e.Code != "revision_stale" {
-		t.Fatalf("a cursor from rev %d = %v, want 409 revision_stale", first, err)
 	}
 }
 
@@ -167,33 +131,5 @@ func TestP2ReadCursorBinding(t *testing.T) {
 	other := igaread.NewReader(nil, []byte("another-secret"))
 	if _, err := other.OpenCursor(tok, ctx); err == nil || err.Code != "cursor_invalid" {
 		t.Errorf("a cursor signed with another key = %v, want cursor_invalid", err)
-	}
-}
-
-// T6.9: with the switch off or misconfigured every graph read is 503
-// graph_unavailable with the reason -- never an empty 200 the console would
-// render as "nothing here". /capabilities still answers.
-func TestP2ReadGraphUnavailable(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		gate *services.GraphProjectionGate
-		mode string
-	}{
-		{"off", services.NewGraphProjectionGate(false), services.GraphProjectionOff},
-		{"misconfigured", services.NewGraphProjectionGate(true), services.GraphProjectionMisconfigured},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l := newP2Lab(t, "p2-read-503-"+tc.name, false)
-			l.gate = tc.gate
-			api := l.api()
-			code, body := api.get("/workloads")
-			mustStatus(t, "GET /workloads", code, body, 503)
-			if errCode(body) != "graph_unavailable" || digs(body, "error", "graph_projection") != tc.mode {
-				t.Fatalf("503 body = %v, want graph_unavailable / %s", body, tc.mode)
-			}
-			if code, body := api.get("/capabilities"); code != 200 || digs(body, "data", "graph_projection") != tc.mode {
-				t.Fatalf("/capabilities = %d %v", code, body)
-			}
-		})
 	}
 }

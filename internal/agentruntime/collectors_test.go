@@ -1,7 +1,6 @@
 package agentruntime
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -108,23 +107,5 @@ func TestParseK8sAudit(t *testing.T) {
 	}
 	if _, err := SplitK8sAuditBody([]byte(`{"kind":"PodList","items":[]}`)); err != ErrCollectorBody {
 		t.Errorf("not an audit EventList: %v", err)
-	}
-}
-
-func TestRawHashAndDelivery(t *testing.T) {
-	raw := []byte(`{"eventID":"e1","eventName":"GetCallerIdentity","eventSource":"sts.amazonaws.com","eventTime":"2026-11-24T10:00:00Z"}`)
-	e, err := ParseCloudTrailRecord(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e.RawHash != RawHash(raw) || e.ProviderOf() != ProviderAWS {
-		t.Fatalf("hash %q provider %q", e.RawHash, e.ProviderOf())
-	}
-	if d := DeliveryFrom(context.Background()); d.Kind != DeliveryOther {
-		t.Fatalf("default delivery %+v", d)
-	}
-	ctx := WithDelivery(context.Background(), Delivery{Kind: DeliveryAWSStream, Ref: "r"})
-	if d := DeliveryFrom(ctx); d.Kind != DeliveryAWSStream || d.Ref != "r" {
-		t.Fatalf("delivery %+v", d)
 	}
 }

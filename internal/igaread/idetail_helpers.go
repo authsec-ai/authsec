@@ -169,7 +169,7 @@ func SupportSources(q *Query, accts *Accounts, column string, id uuid.UUID) ([]S
 	}
 	if err := q.DB().Raw(`SELECT s.id, s.connector_id, s.state, s.first_seen_at, s.last_confirmed_at, s.ended_reason
 	                        FROM iga_object_support s
-	                       WHERE s.workspace_id = ? AND s.`+column+` = ?
+	                       WHERE s.workspace_id = ? AND s.`+column+` = ? AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY s.id`, q.WS, id).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func idetailAccountID(a *Account) string {
 type idetailSurfaces struct {
 	exact    map[string]string
 	regional map[string]string
-	// revoked is what a revoked account's "*" note says.
+	// revoked is what an access-lost account's "*" note says.
 	revoked string
 }
 
@@ -229,8 +229,8 @@ type idetailSurfaces struct {
 // the object's rows came from. Per account and surface the newest such run
 // decides. reached, unsupported and not_selected are not gaps (see
 // idetailGapState: an unselected region is scope, not a collection gap). A
-// revoked account adds {account_id, surface: "*", state: "revoked"} (D-73,
-// D-89). Mandatory: dropping it would present an incomplete answer as
+// current account whose access is lost adds {account_id, surface: "*",
+// state: "access_lost"}; a removed account's runs add nothing. Mandatory: dropping it would present an incomplete answer as
 // complete.
 func idetailCoverage(q *Query, accts *Accounts, pairs string, pairArgs []any, want idetailSurfaces) ([]CoverageNote, error) {
 	var runs []struct {
@@ -255,13 +255,13 @@ func idetailCoverage(q *Query, accts *Accounts, pairs string, pairArgs []any, wa
 	type key struct{ account, surface string }
 	decided := map[key]bool{}
 	notes := []CoverageNote{}
-	accounts := map[string]bool{}
+	accounts := map[uuid.UUID]bool{}
 	for _, run := range runs { // newest first
-		conn := accts.Connector(run.ConnectorID)
+		conn := accts.CurrentConnector(run.ConnectorID)
 		if conn == nil {
 			continue
 		}
-		accounts[conn.AccountID] = true
+		accounts[conn.ID] = true
 		cov := models.DecodeScanCoverage(run.Coverage)
 		for surface, s := range cov.Surfaces {
 			k := key{conn.AccountID, surface}
@@ -282,10 +282,9 @@ func idetailCoverage(q *Query, accts *Accounts, pairs string, pairArgs []any, wa
 			}
 		}
 	}
-	for account := range accounts {
-		if live := accts.ConnectorForAccount(account); live != nil && live.Status == models.CloudConnectorRevoked && want.revoked != "" {
-			notes = append(notes, CoverageNote{AccountID: account, Surface: "*",
-				State: models.CloudConnectorRevoked, Affects: want.revoked})
+	for conn := range accounts {
+		if n := accts.StaleNote(conn, want.revoked); n != nil {
+			notes = append(notes, *n)
 		}
 	}
 	sort.Slice(notes, func(i, j int) bool {
@@ -333,8 +332,8 @@ func (w idetailSurfaces) affects(surface string) string {
 
 // idetailSupportPairs is the (connector_id, partition_key) subquery of one
 // identity's support rows, for idetailCoverage.
-const idetailSupportPairs = `SELECT s.connector_id, s.partition_key FROM iga_object_support s
-                              WHERE s.workspace_id = ? AND s.identity_account_id = ?`
+var idetailSupportPairs = `SELECT s.connector_id, s.partition_key FROM iga_object_support s
+                              WHERE s.workspace_id = ? AND s.identity_account_id = ? AND ` + CurrentSourceSQL("s")
 
 /* ----------------------------- claim staleness ---------------------------- */
 

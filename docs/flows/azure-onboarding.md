@@ -234,7 +234,8 @@ step are involved.
 
 ## What is stored
 
-Nothing secret. `cloud_connector.auth_ref` is the handle `azure-app:<client id>`.
+Nothing secret in Postgres (a customer's own app keeps its client secret in
+Vault; see "Your own app"). `cloud_connector.auth_ref` is the handle `azure-app:<client id>`.
 
 | Row | scope_kind | scope_id | parent_scope_id | attrs |
 |---|---|---|---|---|
@@ -655,6 +656,7 @@ All routes are under `/authsec/discovery`, require authentication, and need
 | GET | `/azure/evidence?object_id=` | read | How AuthSec knows: the API, run and coverage behind an Entra object and each grant it holds |
 | GET | `/azure/graph/summary` | read | The Azure rows of the IGA graph, by kind and state |
 | GET | `/azure/graph/blast-radius?object_id=` | read | Every live grant an Entra object reaches: its own, its groups' (nested) and those of identities it can become |
+| GET | `/azure/graph/neighbourhood?ref=` | read | One access-graph node and everything one hop from it. `ref` is `<type>:<id>`: `object:`, `identity:`, `resource:`, `workload:`, `external:` or `scope:` |
 
 The callback is `GET /api/v1/auth/azure/callback`, unauthenticated, on the root
 engine.

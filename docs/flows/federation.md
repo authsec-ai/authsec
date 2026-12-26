@@ -13,13 +13,16 @@ local user via `oidc_user_identities`.
 **Table:** `trusted_issuers`
 ```sql
 iss          text UNIQUE NOT NULL     -- issuer URL that signed the ID-JAG
-provider_name text                    -- slug used in JIT provisioning
-jwks_uri      text                    -- where to fetch signing keys
+provider_name text NOT NULL           -- slug used in JIT provisioning
+jwks_uri      text NOT NULL           -- where to fetch signing keys
 status        text NOT NULL           -- 'active' | 'revoked'
 allowed_algs  text[]                  -- RS256, ES256, etc.
+allowed_auds  text[]
 clock_skew_secs int DEFAULT 30
 jit_provisioning boolean DEFAULT false -- auto-create oidc_user_identities on first use
 workspace_claim_mapping text          -- claim name that carries the issuance workspace
+subject_mapping text                  -- optional transformation of the external sub
+workspace_id  uuid                    -- owning workspace; NULL = platform-owned (migration 102)
 ```
 
 **Validation** (`XAAService.ValidateIDJAG`):
@@ -27,8 +30,10 @@ workspace_claim_mapping text          -- claim name that carries the issuance wo
 2. Look up `trusted_issuers` where `iss = ? AND status = 'active'`.
 3. Fetch JWKS from `jwks_uri` (cached in-memory, 5-min TTL).
 4. Verify signature, `aud=selfIssuer`, `client_id=authenticatedClient`, `exp`.
-5. If `jit_provisioning=true`: look up `oidc_user_identities` by `(iss, sub)`; if not
-   found, provision a local user identity atomically.
+5. Map the subject (`XAAService.MapSubject`): look up `oidc_user_identities` by
+   `(workspace, provider_name, sub)`; if not found and `jit_provisioning=true`, provision a
+   local user identity atomically. A workspace-owned issuer maps subjects only into its
+   own workspace.
 
 **CRUD:** `controllers/platform/trusted_issuers_controller.go` → `trusted_issuers` table.
 Admin UI: `Authsec-ui/src/features/trusted-issuers/`.
@@ -41,52 +46,60 @@ Azure Managed Identity, AWS IRSA, or any OIDC provider issuing short-lived token
 **Table:** `workload_identity_providers`
 ```sql
 workspace_id uuid NOT NULL
-name         text
-issuer_url   text           -- OIDC issuer URL (for OIDC discovery)
-jwks_uri     text           -- explicit JWKS (overrides discovery)
+name         text NOT NULL
+kind         text NOT NULL   -- 'spiffe' | 'oidc'
+issuer       text NOT NULL   -- OIDC issuer URL (for OIDC discovery)
+jwks_uri     text            -- explicit JWKS (overrides discovery)
+trust_domain text
+allowed_audiences text[]
 subject_claim text DEFAULT 'sub'
-audience     text[]
-external_subject_template text  -- claim mapping template
-status        text NOT NULL      -- 'active' | 'revoked'
+status        text NOT NULL  -- 'active' | 'disabled'
 ```
 
-**Flow:** The CI/cloud platform tokens are validated at `POST /oauth/token` using the
-same `AuthenticateClient` SPIFFE branch or a dedicated `workload-identity-providers`
-dispatch. Subject mapping resolves the external `sub` to a local service account.
+**Flow:** The CI/cloud platform tokens are validated at `POST /oauth/token` by the
+workload branch of `AuthenticateClient` (`authenticateSPIFFESVID`,
+`services/client_auth.go`): the issuer must be an active provider, and the subject maps
+to an active service account (`service_accounts.spiffe_id` for `spiffe`,
+`service_accounts.external_subject` for `oidc`) and its linked OAuth client.
 
 **CRUD:** `controllers/platform/workload_identity_providers_controller.go`.
 
 ## 3. A2A Brokering Policies
 
-**What:** A workspace admin can define which agent client identities (by SPIFFE ID or
-`client_id`) are permitted or denied access to which resource servers, independent of
-standard RBAC role bindings. An extra permit/deny layer for cross-app agent governance.
+**What:** A workspace admin can define which agent clients (by `client_id`, or all) are
+permitted or denied ID-JAG issuance or redemption for which resource servers (one, or all),
+independent of standard RBAC role bindings. An extra permit/deny layer for cross-app agent
+governance.
 
 **Tables:** `a2a_brokering_policies`, `delegation_policies`
 
 ```sql
 -- a2a_brokering_policies
-workspace_id uuid
-name         text
-client_selector jsonb    -- matcher: {type: 'spiffe_id'|'client_id', value: '...'}
-resource_selector jsonb  -- matcher: {type: 'resource_uri', value: '...'}
-effect       text NOT NULL CHECK (effect IN ('allow', 'deny'))
+workspace_id uuid NOT NULL
+side         text NOT NULL CHECK (side IN ('redemption', 'issuance'))
+client_id    text            -- NULL = every client
+resource_server_id uuid      -- NULL = every resource server
+effect       text NOT NULL CHECK (effect IN ('permit', 'deny'))
+conditions   jsonb
 ```
 
-**Evaluation:** Called inside `tokenExchangeGrant` / `tokenJWTBearerGrant` before
-scope resolution. A `deny` policy blocks token issuance with `access_denied`.
+**Evaluation:** `side='issuance'` rows are checked in `tokenExchangeGrant` before the ID-JAG
+is minted: any matching `deny` blocks issuance with `access_denied`; no row means permit; a
+failed lookup refuses. `side='redemption'` rows join the token-issuance PDP
+(`internal/policy/simple_pdp.go`, `POLICY_ENGINE_MODE`, default `enforce`), which also reads
+`delegation_policies`.
 
 **CRUD:** `controllers/platform/a2a_brokering_controller.go`.
 
 ## When you're building
 
-- **New trusted issuer?** `POST /workspaces/:wsid/trusted-issuers` — inserts the row.
+- **New trusted issuer?** `POST /authsec/trusted-issuers` (workspace from the admin token) — inserts the row.
   No restart needed; `ValidateIDJAG` does a live DB lookup on every jwt-bearer attempt.
 - **Debugging "untrusted_issuer"?** Check `trusted_issuers.status='active'` and that
   `iss` in the JWT exactly matches `trusted_issuers.iss`.
-- **Debugging JIT provisioning?** Check `oidc_user_identities` for the (iss, sub) pair.
+- **Debugging JIT provisioning?** Check `oidc_user_identities` for the (workspace, provider_name, sub) triple.
   `jit_provisioning=true` is required on the `trusted_issuers` row.
-- **New brokering policy?** `POST /workspaces/:wsid/a2a-brokering-policies`.
+- **New brokering policy?** `POST /authsec/brokering-policies`.
 
 ## Related
 

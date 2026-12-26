@@ -117,7 +117,7 @@ func decorateAccessKeys(tx *gorm.DB, ws uuid.UUID, rows []AccessKeySummary) erro
 			r.Accounts = pq.StringArray{}
 		}
 		if err := tx.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND access_key_ids @> ARRAY[?]::text[]
-		                    AND state IN ('open', 'reopened', 'acknowledged')`, ws, r.AccessKeyID).Scan(&r.OpenAlerts).Error; err != nil {
+		                    AND state IN ('open', 'reopened', 'acknowledged') AND NOT historical`, ws, r.AccessKeyID).Scan(&r.OpenAlerts).Error; err != nil {
 			return err
 		}
 		if r.Principal != "" {
@@ -230,9 +230,11 @@ type AccessKeyAlert struct {
 // AccessKeyDetail is GET /access-keys/:key.
 type AccessKeyDetail struct {
 	AccessKeySummary
-	Sessions  []AccessKeySession    `json:"sessions"`
-	Alerts    []AccessKeyAlert      `json:"alerts"`
-	GuardDuty []GuardDutyFindingRow `json:"guardduty_findings"`
+	// Compromise is the key's "suspected compromised" flag (SecOps F1).
+	Compromise LeakedKeyCompromise   `json:"compromise"`
+	Sessions   []AccessKeySession    `json:"sessions"`
+	Alerts     []AccessKeyAlert      `json:"alerts"`
+	GuardDuty  []GuardDutyFindingRow `json:"guardduty_findings"`
 }
 
 // GetAccessKey is GET /access-keys/:key over the last days (1..90, 0 = 90).
@@ -278,7 +280,7 @@ func GetAccessKey(ctx context.Context, db *gorm.DB, ws uuid.UUID, key string, da
 			Scan(&d.Alerts).Error; err != nil {
 			return err
 		}
-		if err := tx.Raw(`SELECT `+guardDutyColumns+` FROM agent_guardduty_finding WHERE workspace_id = ? AND access_key_id = ?
+		if err := tx.Raw(`SELECT `+guardDutyColumnsOf(tx)+` FROM agent_guardduty_finding WHERE workspace_id = ? AND access_key_id = ?
 		                   ORDER BY aws_updated_at DESC LIMIT 50`, ws, key).Scan(&d.GuardDuty).Error; err != nil {
 			return err
 		}
@@ -291,9 +293,15 @@ func GetAccessKey(ctx context.Context, db *gorm.DB, ws uuid.UUID, key string, da
 		if d.GuardDuty == nil {
 			d.GuardDuty = []GuardDutyFindingRow{}
 		}
+		labelGuardDutyRows(d.GuardDuty)
 		if len(rows) == 0 && len(d.Alerts) == 0 && len(d.GuardDuty) == 0 {
 			return GovNotFound()
 		}
+		c, err := KeyCompromiseTx(tx, ws, key)
+		if err != nil {
+			return err
+		}
+		d.Compromise = c
 		out = d
 		return nil
 	})

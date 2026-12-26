@@ -60,8 +60,8 @@ const (
 )
 
 // ErrScheduleInterval is an interval outside the allowed range.
-var ErrScheduleInterval = fmt.Errorf("interval_minutes must be %d (daily) or %d (weekly)",
-	models.ScanScheduleDailyMinutes, models.ScanScheduleWeeklyMinutes)
+var ErrScheduleInterval = fmt.Errorf("interval_minutes must be %d (every 6 hours), %d (daily) or %d (weekly)",
+	models.ScanScheduleSixHourMinutes, models.ScanScheduleDailyMinutes, models.ScanScheduleWeeklyMinutes)
 
 /* ------------------------------- pure helpers ------------------------------ */
 
@@ -131,10 +131,11 @@ func auditSchedule(workspaceID, connectorID uuid.UUID, action string, after map[
 }
 
 // specOf turns a schedule's chosen time into a scanslot.Spec. ok is false when
-// no time was chosen, or the stored zone cannot be loaded; either way the
+// no time was chosen, the schedule runs more often than daily (a time of day
+// names one slot a day), or the stored zone cannot be loaded; either way the
 // caller falls back to "one interval later", so a bad row never stops scans.
 func specOf(intervalMinutes int, tod *int, tz string, dow *int) (scanslot.Spec, bool) {
-	if tod == nil {
+	if tod == nil || intervalMinutes < models.ScanScheduleDailyMinutes {
 		return scanslot.Spec{}, false
 	}
 	loc, err := scanslot.LoadLocation(tz)
@@ -541,6 +542,10 @@ func (s *AWSScanScheduleService) PutWithTiming(
 		if !weekly {
 			newDow = nil
 		}
+		if interval < models.ScanScheduleDailyMinutes {
+			// Every 6 hours has no time of day: it runs one interval apart.
+			newTod = nil
+		}
 		if weekly && newTod != nil && newDow == nil {
 			paramErr = &ScheduleParamError{
 				Param: "day_of_week", Msg: "day_of_week is required for a weekly schedule with a chosen time"}
@@ -604,4 +609,48 @@ func (s *AWSScanScheduleService) DisableForConnector(ctx context.Context, ws, id
 	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		return s.sched.Disable(tx, ws, id, s.now())
 	})
+}
+
+// ReEnableScanSchedule turns a reconnected connector's schedule on again
+// (wt/CONTRACT-lifecycle.md §4): the removal turned it off, and a removed
+// integration reconnected is watched as before. A connector without a
+// schedule gets the default one. The interval and time chosen are kept; the
+// next run is one interval (plus the connector's jitter) from now. It
+// reports whether anything changed.
+func ReEnableScanSchedule(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, actor string) (bool, error) {
+	if db == nil {
+		return false, errors.New("no database")
+	}
+	repo := repositories.NewCloudScanScheduleRepository(db)
+	missing, changed := false, false
+	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+		cur, gerr := repo.GetForUpdate(tx, ws, connectorID)
+		if errors.Is(gerr, repositories.ErrCloudScanScheduleNotFound) {
+			missing = true
+			return nil
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if cur.Enabled && cur.PausedReason == "" {
+			return nil
+		}
+		now := time.Now()
+		interval := time.Duration(cur.IntervalMinutes) * time.Minute
+		if interval <= 0 {
+			interval = time.Duration(models.ScanScheduleDefaultIntervalMinutes) * time.Minute
+		}
+		due := now.Add(interval + scheduleJitter(connectorID, interval))
+		cur.Enabled, cur.PausedReason, cur.NextDueAt, cur.StreakSince, cur.UpdatedBy = true, "", &due, &now, connectActor
+		changed = true
+		return repo.Upsert(tx, cur)
+	})
+	if err != nil {
+		return false, err
+	}
+	if missing {
+		_, created, err := EnableDefaultScanSchedule(ctx, db, ws, connectorID, actor)
+		return created, err
+	}
+	return changed, nil
 }

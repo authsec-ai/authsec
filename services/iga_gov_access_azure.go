@@ -1064,7 +1064,8 @@ func endAzureRowsTx(tx *gorm.DB, ws, policyID uuid.UUID, keep *uuid.UUID, reason
 		case r.State == models.R2StateExpiring:
 			continue
 		default:
-			set["state"] = models.R2StateExpiring
+			// The reason was about the apply; the removal writes its own.
+			set["state"], set["state_reason"] = models.R2StateExpiring, ""
 		}
 		if err := tx.Model(&models.IGAGovAzureAccess{}).Where("workspace_id = ? AND id = ? AND state = ?", ws, r.ID, r.State).
 			Updates(set).Error; err != nil {
@@ -1158,7 +1159,7 @@ func (s *GovAccess) AzureAccessHandler(ctx context.Context, run *PolicyJobRun) e
 				return h.finish(ctx, models.R2StateExpired, r2EndReasonNeverDeployed)
 			}
 			// Handed assignments (handOver) are restored, as on any end.
-			if err := h.move(ctx, models.R2StateApproved, models.R2StateExpiring, map[string]any{"end_reason": r2EndReasonExpired}); err != nil {
+			if err := h.move(ctx, models.R2StateApproved, models.R2StateExpiring, map[string]any{"end_reason": r2EndReasonExpired, "state_reason": ""}); err != nil {
 				return err
 			}
 			h.row.State, h.row.EndReason = models.R2StateExpiring, r2EndReasonExpired
@@ -1176,7 +1177,7 @@ func (s *GovAccess) AzureAccessHandler(ctx context.Context, run *PolicyJobRun) e
 		return h.apply(ctx, false)
 	case models.R2StateActive:
 		if !now.Before(row.ExpiresAt) {
-			if err := h.move(ctx, models.R2StateActive, models.R2StateExpiring, map[string]any{"end_reason": r2EndReasonExpired}); err != nil {
+			if err := h.move(ctx, models.R2StateActive, models.R2StateExpiring, map[string]any{"end_reason": r2EndReasonExpired, "state_reason": ""}); err != nil {
 				return err
 			}
 			h.row.State, h.row.EndReason = models.R2StateExpiring, r2EndReasonExpired

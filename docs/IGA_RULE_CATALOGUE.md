@@ -1,5 +1,7 @@
 # GitHub agent discovery — detection rule catalogue
 
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** catalogue `1.0.0` with the 14 rules below is built (`services/iga_provider.go:539-755`); its fixture tests run in Go CI's `go test ./...` and the Jenkins test stage (`Jenkinsfile:95`). Precision is unmeasured, and the served artefact is not built.
+
 **Catalogue version: `1.0.0`** · implemented in `services/iga_provider.go` and
 `services/iga_rules_v1.go` · fixtures in `services/iga_rules_fixtures_test.go`
 
@@ -154,8 +156,12 @@ the fetch must refuse an empty or unsafe payload so detection can never get
 `agentFrameworkTokens`, `agentActionMarkers` and `providerCredentialNames` in
 `services/iga_provider.go`, shared by both the `/api/iga/v1` pipeline and the
 repo-scan channel through one `IGARuleCatalog`. The served-artefact half is
-**not built**. Until it is, the two in-process consumers cannot drift, but
-agent-shield is not yet wired to this source.
+**not built**, and agent-shield is not yet wired to this source. The repo-scan
+channel also applies a per-workspace overlay (migration `009`,
+`services/iga_rule_catalog_config.go`, `/authsec/discovery/rule-catalog` at
+`routes/routes.go:1724-1727`); the `/api/iga/v1` pipeline runs the built-in
+catalogue only (`services/iga_service.go:213`). The two in-process consumers
+therefore agree only for workspaces with no overlay.
 
 ## Rescan consequence — design for it
 

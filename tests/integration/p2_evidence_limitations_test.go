@@ -3,13 +3,12 @@ package integration
 // E4 / T6.5 gate: EACH limitation code of the §5.3 vocabulary has one fixture
 // that produces it and one that does not (SPEC §6.1 T6.5; E4 "Fails if: a
 // limitation that does not apply"). Everything below is collected by the real
-// scan worker and projected by the real projector; the one state the fakes
-// cannot produce (a GitHub-provider row, organizations_not_collected's only
-// "does not") is inserted directly and says so.
+// scan worker and projected by the real projector. organizations_not_collected
+// has no "does not" here: its only one, a GitHub-provider row, is no graph row
+// at all (TestP2EvidenceOnlyProjectorRows).
 
 import (
 	"context"
-	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -131,7 +130,7 @@ func TestP2EvidenceLimitationVocabulary(t *testing.T) {
 
 		{name: "always, for AWS", code: "organizations_not_collected",
 			produces: grant("PlainRole", "PlainRead", "PlainGet"),
-			lacks:    nil}, // see TestP2EvidenceNonAWSRowIsNotFound: a non-AWS row has no evidence at all
+			lacks:    nil}, // see TestP2EvidenceOnlyProjectorRows: a non-AWS row has no evidence at all
 
 		{name: "a target whose resource policy was read", code: "resource_policy_not_projected",
 			produces: grant("SharedToolRole", "TicketRead", "ListTickets"),
@@ -301,24 +300,6 @@ func TestP2EvidencePlainGrantCarriesOnlyWhatApplies(t *testing.T) {
 	want = []string{"organizations_not_collected", "caller_permission_not_evaluated"}
 	if got := evidenceCodes(body); !reflect.DeepEqual(got, want) {
 		t.Fatalf("plain can_assume limitations = %v, want exactly %v", got, want)
-	}
-}
-
-// organizations_not_collected is "always, for AWS", so its only "does not" is
-// a claim that is not AWS -- and such a row is not a graph row at all (D-6):
-// 404, no evidence, no limitations. The fakes cannot produce a GitHub row, so
-// it is inserted directly.
-func TestP2EvidenceNonAWSRowIsNotFound(t *testing.T) {
-	e := evidenceE4Lab(t, "p2-evidence-github")
-	id := uuid.New()
-	if err := e.l.db.Exec(`INSERT INTO iga_identity_accounts (id, workspace_id, display_name, account_kind, provider, source_key)
-	                        VALUES (?, ?, 'octocat', 'github_user', 'github', ?)`,
-		id, e.l.ws, "github\x1foctocat-"+id.String()).Error; err != nil {
-		t.Fatalf("insert github identity: %v", err)
-	}
-	code, body := e.api.get("/evidence" + qs("claim", refOf("identity", id)))
-	if code != http.StatusNotFound || errCode(body) != "not_found" || dig(body, "data") != nil {
-		t.Fatalf("github identity = %d %v, want 404 not_found and no evidence", code, body)
 	}
 }
 

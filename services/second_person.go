@@ -212,7 +212,7 @@ func CheckApprover(ctx context.Context, tx *gorm.DB, ws, requester, approver uui
 	}
 	if subject {
 		return govErr(http.StatusForbidden, GovCodeCaseSubject,
-			"You are the subject of an open case this change concerns; another person must decide it.", nil)
+			"You are the subject of an open incident this change concerns; another person must decide it.", nil)
 	}
 	return nil
 }
@@ -294,12 +294,12 @@ func BreakGlassAllowed(ctx context.Context, tx *gorm.DB, ws, requester uuid.UUID
 /* ------------------------------------------------------------------------- */
 
 // IsCaseSubject reports whether user is the subject of an open agent case
-// among cases, or among the open cases one of whose alerts names one of
-// identities. Nothing named: false.
+// among cases, or among the open cases whose alerts or pinned calls name one
+// of identities. Nothing named: false.
 //
 // DECISION (W5): a case has no subject column. A workspace user is a case's
-// subject when one of the case's alerts names a cloud identity that is an
-// IAM user (cloud_identity.kind = 'iam_user') whose name is the user's: the
+// subject when one of the case's alerts, or a call a person opened it on,
+// names a cloud identity that is an IAM user (cloud_identity.kind = 'iam_user') whose name is the user's: the
 // user's e-mail or its local part, or the external id, e-mail or e-mail
 // local part of a directory (SCIM/Entra/Okta) record linked to the user
 // (directory_person.user_id). Roles, service principals and workloads name
@@ -310,22 +310,28 @@ func IsCaseSubject(tx *gorm.DB, ws, user uuid.UUID, cases, identities []uuid.UUI
 	}
 	caseIDs, identityIDs := uuidStrings(cases), uuidStrings(identities)
 	var subject bool
-	err := tx.Raw(`SELECT EXISTS (
-	        SELECT 1 FROM agent_case c
-	          JOIN agent_case_alert ca ON ca.workspace_id = c.workspace_id AND ca.case_id = c.id
+	err := tx.Raw(`WITH named AS (
+	        SELECT ca.case_id, a.identity_id FROM agent_case_alert ca
 	          JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
-	          JOIN cloud_identity ci ON ci.workspace_id = a.workspace_id AND ci.id = a.identity_id
+	          JOIN agent_case o ON o.workspace_id = ca.workspace_id AND o.id = ca.case_id AND o.state = 'open'
+	         WHERE ca.workspace_id = ?
+	        UNION
+	        SELECT p.case_id, ci.id FROM `+agentCasePinCallerSQL+`
+	          JOIN agent_case o ON o.workspace_id = p.workspace_id AND o.id = p.case_id AND o.state = 'open'
+	         WHERE p.workspace_id = ?)
+	        SELECT EXISTS (
+	        SELECT 1 FROM agent_case c
+	          JOIN named n ON n.case_id = c.id
+	          JOIN cloud_identity ci ON ci.workspace_id = c.workspace_id AND ci.id = n.identity_id
 	         WHERE c.workspace_id = ? AND c.state = 'open' AND ci.kind = 'iam_user' AND ci.name <> ''
 	           AND (c.id::text = ANY(?::text[])
-	                OR c.id IN (SELECT ca2.case_id FROM agent_case_alert ca2
-	                              JOIN agent_alert a2 ON a2.workspace_id = ca2.workspace_id AND a2.id = ca2.alert_id
-	                             WHERE ca2.workspace_id = ? AND a2.identity_id::text = ANY(?::text[])))
+	                OR c.id IN (SELECT n2.case_id FROM named n2 WHERE n2.identity_id::text = ANY(?::text[])))
 	           AND (EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.email <> ''
 	                         AND lower(ci.name) IN (lower(u.email), lower(split_part(u.email, '@', 1))))
 	                OR EXISTS (SELECT 1 FROM directory_person d WHERE d.workspace_id = c.workspace_id AND d.user_id = ?
 	                         AND lower(ci.name) IN (lower(d.external_id), lower(NULLIF(d.email, '')),
 	                                                lower(NULLIF(split_part(d.email, '@', 1), ''))))))`,
-		ws, pq.Array(caseIDs), ws, pq.Array(identityIDs), user, user).Scan(&subject).Error
+		ws, ws, ws, pq.Array(caseIDs), pq.Array(identityIDs), user, user).Scan(&subject).Error
 	return subject, err
 }
 
@@ -357,7 +363,7 @@ func CheckStopCase(ctx context.Context, db *gorm.DB, ws uuid.UUID, caseID *uuid.
 		return GovNotFound()
 	}
 	if states[0] != "open" {
-		return govConflict(GovCodeStopCaseClosed, "The case is closed; reopen it or name an open case.", nil)
+		return govConflict(GovCodeStopCaseClosed, "The incident is closed; reopen it or name an open incident.", nil)
 	}
 	return nil
 }

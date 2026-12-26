@@ -67,16 +67,7 @@ var (
 // BootOption configures Boot.
 type BootOption func(*bootCfg)
 
-type bootCfg struct {
-	xaaFlagsOff bool
-}
-
-// WithXAAFlagsOff sets all XAA feature flags to false so that controllers
-// reject the corresponding grant types. Use this in the flagsoff/ sibling
-// binary's TestMain to exercise denial paths.
-func WithXAAFlagsOff() BootOption {
-	return func(c *bootCfg) { c.xaaFlagsOff = true }
-}
+type bootCfg struct{}
 
 // Boot starts the test environment exactly once per test binary. Call it from
 // TestMain (after config.ResetForTest and tokens.ResetForTest), then run
@@ -323,12 +314,8 @@ func setHarnessEnv(f *fakes.Fakes, cfg *bootCfg) {
 	os.Setenv("REDIS_URL", f.RedisURL())
 
 	// XAA feature flags — config.go reads XAA_NATIVE_SEALER, XAA_M2M, XAA_REDEMPTION,
-	// XAA_CIBA, XAA_ISSUANCE via getEnvBool (default false). All ON for the main flows
-	// binary; OFF for the flagsoff/ sibling binary (WithXAAFlagsOff option).
+	// XAA_CIBA, XAA_ISSUANCE via getEnvBool (default false). All ON for the flows.
 	xaaVal := "true"
-	if cfg != nil && cfg.xaaFlagsOff {
-		xaaVal = "false"
-	}
 	os.Setenv("XAA_NATIVE_SEALER", xaaVal)
 	os.Setenv("XAA_M2M", xaaVal)
 	os.Setenv("XAA_REDEMPTION", xaaVal)

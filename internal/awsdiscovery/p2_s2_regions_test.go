@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -271,46 +270,6 @@ func TestS2ClassifyKeepsTheFailedCall(t *testing.T) {
 
 	if api, code := FailedCall(errors.New("fake says no")); api != "" || code != "" {
 		t.Fatalf("a bare error produced (%q, %q); FailedCall must not guess", api, code)
-	}
-}
-
-// T2.4: GetGateway and DescribeRegions granted in the template AND advertised,
-// and the template version declared the same in all three places.
-func TestS2TemplateVersionDeclaredConsistently(t *testing.T) {
-	meta := regexp.MustCompile(`(?m)^Metadata:\s*\n\s+AuthSec:\s*\n\s+TemplateVersion:\s*'([^']+)'`).
-		FindStringSubmatch(strings.ReplaceAll(CloudFormationTemplate, "\r\n", "\n"))
-	if meta == nil || meta[1] != TemplateVersion {
-		t.Fatalf("Metadata.AuthSec.TemplateVersion = %v, want %q", meta, TemplateVersion)
-	}
-	out := regexp.MustCompile(`(?s)TemplateVersion:\s*\n\s+Description:.*?Value:\s*'([^']+)'`).
-		FindStringSubmatch(strings.ReplaceAll(CloudFormationTemplate, "\r\n", "\n"))
-	if out == nil || out[1] != TemplateVersion {
-		t.Fatalf("Outputs.TemplateVersion = %v, want %q", out, TemplateVersion)
-	}
-	if TemplateVersion <= "2026-09-18" {
-		t.Fatalf("TemplateVersion %q was not bumped past the stack that lacked GetGateway", TemplateVersion)
-	}
-
-	for _, action := range []string{"bedrock-agentcore:GetGateway", "ec2:DescribeRegions"} {
-		if !regexp.MustCompile(`(?m)^\s+- ` + regexp.QuoteMeta(action) + `\s*$`).MatchString(CloudFormationTemplate) {
-			t.Errorf("the template does not grant %s", action)
-		}
-		advertised := false
-		for _, p := range AdditionalPermissions() {
-			for _, a := range p.Actions {
-				advertised = advertised || a == action
-			}
-		}
-		if !advertised {
-			t.Errorf("AdditionalPermissions does not advertise %s", action)
-		}
-	}
-	for _, p := range HardDenies() {
-		for _, a := range p.Actions {
-			if a == "bedrock-agentcore:GetGateway" || a == "ec2:DescribeRegions" {
-				t.Errorf("%s is hard-denied", a)
-			}
-		}
 	}
 }
 

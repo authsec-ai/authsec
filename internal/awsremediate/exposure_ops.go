@@ -21,9 +21,11 @@ import (
 //
 // Reads go through the discovery role (ExposureReader), writes through the
 // remediation role (ExposureWriter); the remediation template grants only
-// UpdateUserPool, UpdateIdentityPool, SetIdentityPoolRoles (with
-// iam:PassRole to cognito-identity only) and PutBucketPublicAccessBlock for
-// these, and never a read.
+// UpdateUserPool, UpdateIdentityPool and PutBucketPublicAccessBlock for
+// these, and never a read. SetIdentityPoolRoles (and the iam:PassRole it
+// needs) was granted by template 2026-11-27 and is not any more (SecOps
+// review fix F3): IAM cannot limit PassRole to the pool's own roles, so
+// cognito_set_identity_pool_roles is a prepared change (PreparedOnlyReason).
 
 // Exposure-fix ops.
 const (

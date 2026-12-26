@@ -1,15 +1,15 @@
 # SPEC: AWS scheduled scans (automatic rediscovery)
 
-> Status: implemented 2026-10-16; builds, unit tests and the real-Postgres suite
-> (`tests/awsschedule`) pass. Ships dark (gate off). Items under "Unverified" are
-> not proven and must be before the default is turned on.
-> Built differently from the first draft below: the API offers daily (1440) and
-> weekly (10080) only (the table still accepts 360..10080); a slot skipped because
-> a scan was already running is retried after 1 hour, not a whole interval later.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the schedule table (migrations 139, 140), the scheduler (`services/cloud_aws_scan_schedule.go`, started at `cmd/main.go:355`, no environment switch), `GET|PUT /authsec/discovery/aws/connectors/:id/schedule`, and event-triggered rescans (`services/cloud_aws_event_rescan.go`).
+> - **Default:** since 2026-12-08 a new connection scans every 6 hours (`models.ScanScheduleDefaultIntervalMinutes`). Existing schedules keep theirs; reconnecting a removed connector turns its schedule back on.
+> - **Differs from the draft below:** intervals are every 6 hours, daily or weekly only; a time of day applies to daily and weekly; a slot skipped because a scan was running is retried after 1 hour.
+> - **Not demonstrated:** event-triggered rescans ran on a scratch Postgres, not a live AWS account. The "Unverified" list below still stands.
 
 ## Summary
 
-Today an AWS connector is scanned only when a person clicks **Scan now**
+Without a schedule or the event stream, an AWS connector is scanned only when a person clicks **Scan now**
 (`POST /discovery/aws/connectors/:id/scan`, which enqueues a `cloud_scan_run`
 with trigger `"manual"`). This feature lets a connected account rescan itself on
 a schedule, so the inventory, change feed and governance findings stay current
@@ -33,9 +33,9 @@ Manual scan stays unchanged.
 - Env gate, default OFF, so it ships dark.
 
 **Out of scope (deferred):**
-- Event-driven refresh (EventBridge/CloudTrail forwarding). It needs a customer-side
-  resource, a new template version and customer stack updates (see B11 of
-  SPEC-aws-quick-create-onboarding.md). Separate spec.
+- Event-driven inventory edits. A CloudTrail event on the agent-runtime event stream
+  (SPEC-agent-runtime-visibility.md §5.6) only asks for a scan ("Trigger and audit");
+  the scan confirms and is the only writer of the inventory.
 - GCP and GitHub scheduling. They use their own pipelines (`DiscoveryScanRun` for
   GitHub). The table is provider-neutral so they can adopt it later.
 - A platform-wide default schedule for new connectors. Decide after the soak (see Rollout).
@@ -77,7 +77,7 @@ Manual scan stays unchanged.
   The scheduler does not need to know; jitter keeps it from piling up.
 - Background workers are started in `cmd/main.go` behind env switches
   (`AUTHSEC_DISABLE_AWS_SCAN_WORKER`, Vault required). The scheduler starts in the
-  same block, only if the scan worker starts and the new gate is on.
+  same block, only if the scan worker starts.
 - The tenant ratchet applies: a cross-workspace statement needs a `TENANT-EXEMPT`
   reason (as the scan claim has); per-workspace writes go through
   `tenancy.InWorkspace`.
@@ -124,7 +124,7 @@ runs (see algorithm), so it cannot drift from the run history.
 Also update `001_bootstrap.sql` to the same final state, then run
 `scripts/schema-parity.sh`. No row means "never scheduled" (same as `enabled=false`).
 
-### Scheduler algorithm (`services/cloud_aws_scan_scheduler.go`)
+### Scheduler algorithm (`services/cloud_aws_scan_schedule.go`)
 
 Tick every 60s (injectable clock, like `AWSScanWorker.WithClock`). Each tick:
 
@@ -163,9 +163,10 @@ A connector whose `status` is `error` (its last verify failed) is still scanned,
 because the scan is the thing that will prove or disprove it.
 
 **Revoke and re-onboard.** `RevokeConnector` also sets the schedule
-`enabled = false` (same request, audited). Re-onboarding therefore never silently
-resumes an old schedule; the admin turns it on again. The scheduler additionally
-skips any connector whose status is `revoked`.
+`enabled = false` (same request, audited). Reconnecting a removed connector turns
+its schedule back on with its interval and time kept (`ReEnableScanSchedule`,
+`services/cloud_aws_onboarding.go:545`). The scheduler additionally skips any
+connector whose status is `revoked`.
 
 **Tenant layer (check-tenant-exempt.sh).** The main baseline is 0, so every
 unscoped statement in the new files needs a `TENANT-EXEMPT: <reason>` comment or
@@ -181,8 +182,8 @@ statement (`ClaimDue`) carries its `TENANT-EXEMPT` reason.
 
 There is no environment switch (envs reset on a Helm upgrade and there are already
 too many). The scheduler starts with the scan worker and reads what to scan from the
-database: a connection has no schedule until an administrator turns Auto-scan on, so
-with none on it finds nothing due. If the scan worker is disabled or has no Vault the
+database: a new connection gets the default schedule (every 6 hours); one with
+Auto-scan turned off is never due. If the scan worker is disabled or has no Vault the
 loop does not start; the schedule endpoints still read and write but the response says
 `scheduler_active: false` and the UI says nothing will run yet.
 
@@ -198,7 +199,7 @@ Errors: 400 (bad id), 401, 403, 404 (not this workspace's connector), 500
 
 PUT /authsec/discovery/aws/connectors/:id/schedule
 Auth: discovery:admin
-Request body: { enabled: bool, interval_minutes: int }   // 1440 or 10080, unknown fields rejected
+Request body: { enabled: bool, interval_minutes: int }   // 360, 1440 or 10080, unknown fields rejected
 Response 200: same shape as GET
 Errors: 400, 401, 403, 404, 409 (connector revoked), 422 (interval out of range)
 Audit: auditAdminMutation "update_scan_schedule" with before/after
@@ -211,6 +212,31 @@ fields).
 ### Trigger and audit
 
 - Scheduled runs carry `trigger = "scheduled"` (the column already exists).
+- Event-triggered runs carry `trigger = "event"` (`services/cloud_aws_event_rescan.go`).
+  The stream ingest (`services/agent_runtime_ingest.go`, after its sinks accept a
+  delivery's new events) hands them to the rescanner, which `cmd/main.go` installs with
+  the scan worker and the scheduler. A successful (`errorCode` empty) management call
+  from the list `inventoryChangeEvents` (IAM identities, policies, keys, tags and trust;
+  Lambda, S3, DynamoDB, Secrets Manager, ECS, Bedrock agents, AgentCore, Cognito
+  identity pool roles) asks for a scan of its connector; it is queued through
+  `CloudScanRunRepository.Enqueue`, the path Scan now and the scheduler use, when:
+  the connector is active; its schedule is not paused and its last 3 runs did not all
+  fail; no run is queued, and none started after the change (that run covers it; a
+  run still going that started before it is waited out, retried every 5 minutes); no
+  event-triggered run was requested in the last 15 minutes (a trailing request waits
+  out the window); and the process has queued fewer than 20 such scans in the last
+  minute (the scheduler's batch per tick). Only the live stream triggers: the poller
+  runs inside a scan and the trail backfill reads history. Pending requests are held
+  in memory, so a restart forgets them; the next event or the schedule scans.
+- The change that started it (event name, source, time, region, caller ARN with
+  credential-shaped text removed as on alerts, and how many qualifying events it
+  answers) is written as the audit row `scan.event_triggered` (resource `cloud_scan_run`, the run
+  id, system actor) in the enqueue's transaction, and logged `[aws-event-scan]`.
+  `cloud_scan_run` has no column for it: `GET .../connectors/:id/scan-runs` reads it
+  back as `trigger_event` (null for other runs, or once audit retention removed the row).
+- Unverified: which events arrive depends on the stream stack (DynamoDB and ECS only
+  with `ForwardAllManagementEvents`); AgentCore's control-plane event source and
+  names are not checked against a lab record.
 - Scheduler audit entries use a system actor (`system:scheduler`), following the
   `auditConnected` pattern in `cloud_aws_quickcreate.go`, so they are distinguishable
   from a person's scan.
@@ -305,7 +331,7 @@ projection job lag, queue age, runs ending `failed`, and how many connectors pau
 
 ## Related docs
 
-- `AWS-AUTO-ONBOARDING.md`, `SPEC-aws-quick-create-onboarding.md`
+- `SPEC-aws-quick-create-onboarding.md`
 - `SPEC-iga-phase1-collect.md` (SCAN_SCHEDULE model), `SPEC-iga-phase2-graph.md` (scan worker, barrier, "scheduled scans" deferral)
 
 ## Addendum: choosing a time of day (migration 140)

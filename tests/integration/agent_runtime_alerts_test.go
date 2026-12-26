@@ -118,8 +118,11 @@ func TestAgentRuntimeAlertsPerWorkspaceAndIsolation(t *testing.T) {
 	r.set(a.ws, humanRole, agentruntime.Subject{IdentityID: uuid.New(), ConnectorID: a.conn, Label: ""})
 
 	read := arEvent("ev-a1", role, "secretsmanager.amazonaws.com", "GetSecretValue", now.Add(-20*time.Minute))
+	// The human's call in the same batch is never on the agent's alert. It
+	// is a listing, not a read: since N1-5 a secret read raises D1 for every
+	// principal (TestN1D1EveryPrincipal), which would open a second alert.
 	if err := agentruntime.Dispatch(ctx, a.ws, a.conn, []agentruntime.Event{read,
-		arEvent("ev-h1", humanRole, "secretsmanager.amazonaws.com", "GetSecretValue", now.Add(-20*time.Minute))}); err != nil {
+		arEvent("ev-h1", humanRole, "secretsmanager.amazonaws.com", "ListSecrets", now.Add(-20*time.Minute))}); err != nil {
 		t.Fatal(err)
 	}
 	// The same event again (the poller after the stream): counted once.

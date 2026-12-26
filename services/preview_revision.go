@@ -56,6 +56,15 @@ import (
 // DECISION A4-15 (old consoles): the revision is optional. A request
 // without one runs as today (today's console sends none); capabilities say
 // required: false. A malformed revision is 400 preview_revision_invalid.
+//
+// DECISION N4-7 (the new console; PR #114 review §2 "Previews"): a request
+// naming the new console (X-AuthSec-Client: iga-console/<v>) MUST carry the
+// revision on containment create (an AWS level: the levels that have a
+// preview) and on fix apply (a write-mode draft or failed fix: the fixes
+// that have one), else 400 preview_revision_required. It is required only
+// when this server can issue revisions (PreviewRevisionsAvailable).
+// Today's console sends no header and keeps A4-15 (§5.0). Capabilities add
+// required_for ["iga-console"].
 
 // PreviewRevisionTTL is how long a preview revision is valid.
 const PreviewRevisionTTL = 15 * time.Minute
@@ -64,7 +73,19 @@ const PreviewRevisionTTL = 15 * time.Minute
 const (
 	GovCodePreviewStale           = "preview_stale"
 	GovCodePreviewRevisionInvalid = "preview_revision_invalid"
+	// GovCodePreviewRevisionRequired: the new console applied without the
+	// revision of the preview it showed (DECISION N4-7).
+	GovCodePreviewRevisionRequired = "preview_revision_required"
 )
+
+// previewRevisionRequired is the 400 of DECISION N4-7: the new IGA console
+// (X-AuthSec-Client: iga-console/<v>) must send back the revision of the
+// preview the person saw; today's console (no header) may omit it (A4-15).
+func previewRevisionRequired(preview string) error {
+	return govErr(http.StatusBadRequest, GovCodePreviewRevisionRequired,
+		"preview_revision is required: preview the change, then apply it with the preview's revision.",
+		map[string]any{"parameter": "preview_revision", "preview": preview})
+}
 
 // Preview kinds.
 const (

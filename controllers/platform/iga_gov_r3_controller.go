@@ -17,6 +17,7 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/delegation"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -72,6 +73,8 @@ func RegisterIGAPolicyR3Routes(g gin.IRoutes, ctl *IGAGovPolicyController, requi
 	g.GET("/runtime/broker-roles", r3, require("governance", "read"), ctl.ListBrokerRoles)
 	g.POST("/runtime/broker-roles", r3, require("governance", "enforce"), ctl.BindBrokerRole)
 	g.POST("/runtime/broker-roles/:id/disable", r3, require("governance", "enforce"), ctl.DisableBrokerRole)
+	g.GET("/runtime/broker-roles/:id/sessions", r3, require("governance", "read"), ctl.BrokerRoleSessions)
+	g.POST("/runtime/broker-roles/:id/verify-trust", r3, require("governance", "enforce"), ctl.VerifyBrokerRoleTrust)
 }
 
 // R3Gate answers 422 policy_r3_unavailable while the R3 gate is not on.
@@ -408,15 +411,54 @@ func (ctl *IGAGovPolicyController) ListBrokerRoles(c *gin.Context) {
 func (ctl *IGAGovPolicyController) BindBrokerRole(c *gin.Context) {
 	ctl.govMutation(c, http.StatusCreated, func(ws, actor uuid.UUID) (any, *audited, error) {
 		var req services.BrokerRoleRequest
-		if err := bindBody(c, &req, "{connector_id, role_arn, max_session_seconds?}"); err != nil {
+		if err := bindBody(c, &req, "{connector_id, role_arn, max_session_seconds?, dedicated?, confirm_dedicated_conversion?}"); err != nil {
 			return nil, nil, err
 		}
+		// Decision Q3: converting a binding to dedicated is an
+		// administrator's interactive act, never an automation identity's.
+		req.Interactive = !middlewares.IsAutomationIdentity(c)
 		r, err := ctl.r3().BindBrokerRole(c.Request.Context(), ws, actor, req)
 		if err != nil {
 			return nil, nil, err
 		}
+		if r.Supersedes != nil {
+			return r, &audited{"broker_role_convert", "iga_gov_runtime_broker_role", r.ID.String(),
+				gin.H{"broker_role_id": r.Supersedes.String()},
+				gin.H{"role_arn": r.RoleARN, "max_session_seconds": r.MaxSessionSeconds, "binding_kind": r.BindingKind,
+					"trust_state": r.TrustState, "confirmed": true}}, nil
+		}
 		return r, &audited{"broker_role_bind", "iga_gov_runtime_broker_role", r.ID.String(), nil,
-			gin.H{"role_arn": r.RoleARN, "max_session_seconds": r.MaxSessionSeconds}}, nil
+			gin.H{"role_arn": r.RoleARN, "max_session_seconds": r.MaxSessionSeconds, "binding_kind": r.BindingKind}}, nil
+	})
+}
+
+// BrokerRoleSessions lists a binding's sessions (?live=true: those still
+// live); a suspension never revokes them (decision Q2).
+func (ctl *IGAGovPolicyController) BrokerRoleSessions(c *gin.Context) {
+	govCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := uuidParam(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := ctl.r3().BrokerRoleSessions(c.Request.Context(), ws, id, c.Query("live") == "true")
+		return out, nil, err
+	})
+}
+
+// VerifyBrokerRoleTrust re-reads a binding's trust now (decision Q2: an
+// exclusive read restores a suspended dedicated binding).
+func (ctl *IGAGovPolicyController) VerifyBrokerRoleTrust(c *gin.Context) {
+	ctl.govMutation(c, http.StatusOK, func(ws, actor uuid.UUID) (any, *audited, error) {
+		id, err := uuidParam(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		r, err := ctl.r3().VerifyBrokerRoleTrust(c.Request.Context(), ws, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		return r, &audited{"broker_role_verify_trust", "iga_gov_runtime_broker_role", id.String(), nil,
+			gin.H{"trust_state": r.TrustState, "suspended": r.SuspendedAt != nil}}, nil
 	})
 }
 

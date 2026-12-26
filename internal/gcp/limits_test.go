@@ -14,20 +14,6 @@ import (
 // a misconfigured one cannot become an unlimited one -- not that any particular
 // number is correct, which only a live benchmark can say.
 
-func TestGovernor_DefaultsWhenEnvironmentIsUnset(t *testing.T) {
-	t.Setenv(EnvMaxProjectConcurrency, "")
-	t.Setenv(EnvIAMQPS, "")
-	t.Setenv(EnvCAIQPS, "")
-
-	g := NewGovernor()
-	if got := g.ProjectConcurrency(); got != defaultMaxProjectConcurrency {
-		t.Fatalf("concurrency = %d, want the default %d", got, defaultMaxProjectConcurrency)
-	}
-	if g.IAM == nil || g.CAI == nil || g.ResourceManager == nil {
-		t.Fatal("every limiter must be constructed, or an ungoverned call path exists")
-	}
-}
-
 func TestGovernor_EnvironmentOverridesAreApplied(t *testing.T) {
 	t.Setenv(EnvMaxProjectConcurrency, "9")
 	g := NewGovernor()

@@ -12,6 +12,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -116,6 +117,10 @@ type CoverageConnector struct {
 	Sources         []CoverageSource `json:"sources"`
 	ExpectedRegions []string         `json:"expected_regions"`
 	Regions         []CoverageRegion `json:"regions"`
+	// ExcludedOwnEventBridgeInvocations: what the scheduled poll left out
+	// (only EventBridge's own AssumeRole of the connection's recorded invoke
+	// role, AS-370), with counts and times per region; null before 535.
+	ExcludedOwnEventBridgeInvocations *PollExclusionHealth `json:"excluded_own_eventbridge_invocations"`
 }
 
 // AWSSourceCoverage is the report's `aws` block.
@@ -182,9 +187,9 @@ func readAWSSources(tx *gorm.DB, ws uuid.UUID, limit int) ([]awsSourceConnector,
 		Attrs     json.RawMessage
 	}
 	if err := tx.Raw(`SELECT id, scope_id AS account_id, status, attrs FROM cloud_connector
-	                   WHERE workspace_id = ? AND provider = ? AND status <> ?
+	                   WHERE workspace_id = ? AND provider = ? AND `+readscope.ConnectorSQL(readscope.CurrentInventory, "")+`
 	                   ORDER BY scope_id, id LIMIT ?`,
-		ws, models.CloudProviderAWS, models.CloudConnectorRevoked, limit+1).Scan(&rows).Error; err != nil {
+		ws, models.CloudProviderAWS, limit+1).Scan(&rows).Error; err != nil {
 		return nil, false, err
 	}
 	truncated := len(rows) > limit
@@ -588,8 +593,14 @@ func SourceCoverageReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, now ti
 		for _, s := range skews {
 			by[s.ConnectorID] = append(by[s.ConnectorID], s)
 		}
+		excluded, err := readPollExclusions(tx, ws, ids)
+		if err != nil {
+			return err
+		}
 		for _, c := range conns {
-			out.AWS.Connectors = append(out.AWS.Connectors, buildCoverageConnector(c, by[c.ID], now))
+			cc := buildCoverageConnector(c, by[c.ID], now)
+			cc.ExcludedOwnEventBridgeInvocations = excluded[c.ID]
+			out.AWS.Connectors = append(out.AWS.Connectors, cc)
 		}
 		if rulesOK {
 			facts, err = ruleCoverageNeedsWith(tx, ws, conns, now)

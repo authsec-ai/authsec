@@ -56,11 +56,14 @@ func extractRPIDFromOrigin(origin string) string {
 	// Normalize to lowercase
 	host = strings.ToLower(host)
 
+	// The IGA console origin uses the app's RP ID (DECISION F4-4).
+	if rp := config.ConsoleRPIDFor(origin); rp != "" {
+		return rp
+	}
+
 	// For subdomains of authsec.dev or authsec.ai, use the base domain as RP ID
 	// e.g., tenant123.app.authsec.dev -> app.authsec.dev
-	basedomains := []string{"app.authsec.dev", "stage.authsec.dev", "dev.authsec.dev", "app.authsec.ai", "stage.authsec.ai", "dev.authsec.ai"}
-
-	for _, basedomain := range basedomains {
+	for _, basedomain := range config.HostedPasskeyDomains {
 		if host == basedomain || strings.HasSuffix(host, "."+basedomain) {
 			return basedomain
 		}
@@ -125,10 +128,9 @@ func determineWebAuthnStatus(db *gorm.DB, userID, requestOrigin string, methods 
 	}
 
 	// Check if this is a known base domain (authsec.dev/authsec.ai) or a custom domain
-	knownBaseDomains := []string{"app.authsec.dev", "stage.authsec.dev", "dev.authsec.dev",
-		"app.authsec.ai", "stage.authsec.ai", "dev.authsec.ai"}
-	isKnownDomain := false
-	for _, baseDomain := range knownBaseDomains {
+	// The console origin shares the app's RP ID, so the app's passkeys count.
+	isKnownDomain := config.ConsoleRPIDFor(requestOrigin) != ""
+	for _, baseDomain := range config.HostedPasskeyDomains {
 		if rpID == baseDomain {
 			isKnownDomain = true
 			break

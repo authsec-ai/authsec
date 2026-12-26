@@ -22,7 +22,7 @@ Thank you for your interest in contributing to AuthSec! This guide explains how 
 
 ## Architecture
 
-authsec is a **single-tenant** authentication service. Multi-tenant functionality is handled by the separate **mt-plugin** gRPC microservice. When `MT_PLUGIN_GRPC_ADDR` is set, authsec connects to mt-plugin and multi-tenant registration is enabled. Without it, only one admin is allowed (HTTP 409 on second registration).
+authsec serves many workspaces from one PostgreSQL database. Workspace rows are scoped by `workspace_id`; there are no per-workspace databases. Sign-up creates a workspace; a second sign-up with the same e-mail or workspace domain gets HTTP 409.
 
 ## Code Style
 
@@ -35,31 +35,30 @@ authsec is a **single-tenant** authentication service. Multi-tenant functionalit
 
 ## Testing
 
-All test files live in `tests/unit/` and `tests/integration/`. Production packages contain no test files.
+Tests live under `tests/` and in `_test.go` files beside the code they test.
+`make` lists the commands; they find or start a Postgres and make their own
+databases:
 
 ```bash
-# Unit tests — no DB required, fast
-go test -short ./tests/unit/
-
-# Unit tests with race detector
-go test -short -race ./tests/unit/
-
-# Integration tests — requires a running PostgreSQL instance
-RUN_INTEGRATION=1 go test ./tests/unit/ ./tests/integration/...
+make check        # build, vet, gofmt, race and the repository checks
+make test         # unit tests against a freshly migrated database
+make test-iga     # tests/integration, split across parallel databases
+make test-all     # everything the pipeline runs
 ```
 
-**In CI (GitHub Actions):**
-- Unit tests run automatically on every PR.
-- Integration tests run when the PR has the `run-integration` label — a Postgres container is spun up automatically.
+**Where tests run:** only in the Jenkins pipeline (root `Jenkinsfile`), on every
+push or merge to `authsec-staging`, before anything is pushed or deployed. A
+failure deploys nothing; production stays on the last good image. GitHub runs
+no checks. Add a test when it guards something real (tenant isolation, auth, a
+past bug); not for constants, wording or mocks.
 
 ## Pull Request Process
 
-1. Fork the repository and create a feature branch from `main`.
+1. Fork the repository and create a feature branch from `authsec-staging`.
 2. Make your changes in focused, well-described commits.
-3. Ensure all unit tests pass and `go vet` is clean.
-4. Open a PR against `main` with a clear description of the change.
-5. Add the `run-integration` label if your change touches DB logic, migrations, or auth flows.
-6. At least one maintainer approval is required before merging.
+3. Run the tests your change touches (above).
+4. Open a PR against `authsec-staging` with a clear description of the change. `authsec-staging` accepts changes only through pull requests; a merge deploys to production through Jenkins, which runs every suite first.
+5. At least one maintainer approval is required before merging.
 
 ## Reporting Issues
 

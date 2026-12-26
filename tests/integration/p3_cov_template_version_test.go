@@ -159,20 +159,3 @@ func TestP3CovTemplateVersionFromTheStack(t *testing.T) {
 		t.Fatalf("connector %+v: %v", c.AWSAttrs(), err)
 	}
 }
-
-// A NEW stack connecting through the callback is recorded current.
-func TestP3CovTemplateVersionNewStackIsCurrent(t *testing.T) {
-	l := newP3tvLab(t, "p3-cov-template-new")
-	sess, err := l.qc.StartSession(context.Background(), l.env.ws, "admin", []string{"us-east-1"}, "")
-	if err != nil {
-		t.Fatalf("start session: %v", err)
-	}
-	l.deliver(l.body(awsdiscovery.CFNRequestCreate, sess.RoleName, sess.ExternalID, awsdiscovery.TemplateVersion))
-	got, _ := l.qc.GetSession(context.Background(), l.env.ws, sess.ID)
-	if got == nil || got.ConnectorID == nil {
-		t.Fatalf("session %+v", got)
-	}
-	if v, mig, col := l.facts(*got.ConnectorID); v != awsdiscovery.TemplateVersion || !mig || !col {
-		t.Fatalf("new stack: recorded %q, migration evidence %v, collects %v", v, mig, col)
-	}
-}

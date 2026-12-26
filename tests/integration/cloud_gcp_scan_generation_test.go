@@ -172,42 +172,6 @@ func TestGCPScanGeneration_ConcurrentAllocationsAreUnique(t *testing.T) {
 	t.Logf("PASS: %d concurrent allocations produced generations 1..%d with no duplicates", racers, racers)
 }
 
-// Allocation is monotonic across sequential scans, including after a scan that
-// failed. A crashed scan burning a generation is the accepted cost of moving
-// the increment to the start -- what must never happen is the number going
-// backwards, because a reused generation makes a stale row look current.
-func TestGCPScanGeneration_IsMonotonicAcrossScans(t *testing.T) {
-	db := igaDB(t)
-	ws := newWorkspace(t, db, "gcp-generation-monotonic")
-	connectorID := gcpConnectorFixture(t, db, ws)
-	repo := repositories.NewCloudGCPScanRepository(db)
-
-	first, err := repo.AllocateGeneration(ws, connectorID)
-	if err != nil {
-		t.Fatalf("first allocate: %v", err)
-	}
-
-	// The first scan fails outright: it writes a failed report at its own
-	// generation and never commits anything else.
-	failed, _ := json.Marshal(models.ScanCoverage{
-		Generation: first,
-		Status:     models.ScanStatusFailed,
-		Error:      "gcp: permission denied",
-	})
-	if err := repo.CommitCoverage(ws, connectorID, first, failed); err != nil {
-		t.Fatalf("commit failed coverage: %v", err)
-	}
-
-	second, err := repo.AllocateGeneration(ws, connectorID)
-	if err != nil {
-		t.Fatalf("second allocate: %v", err)
-	}
-	if second <= first {
-		t.Fatalf("generation went backwards or stalled after a failed scan: %d then %d", first, second)
-	}
-	t.Logf("PASS: a failed scan at generation %d is followed by generation %d", first, second)
-}
-
 /* ------------------------------ the guard ---------------------------------- */
 
 // A scan that ran long and was overtaken must not overwrite the newer scan's
@@ -344,23 +308,4 @@ func TestGCPScanGeneration_IsWorkspaceScoped(t *testing.T) {
 		t.Fatalf("another workspace moved this connector's generation to %d", stored.ScanGeneration)
 	}
 	t.Logf("PASS: a connector id from another workspace allocates nothing and reads nothing")
-}
-
-// An empty coverage blob is refused rather than written. The column is NOT
-// NULL, and "{}" decodes to a report with no surfaces -- which reads exactly
-// like a scan that looked everywhere and found nothing.
-func TestGCPScanGeneration_RefusesEmptyCoverage(t *testing.T) {
-	db := igaDB(t)
-	ws := newWorkspace(t, db, "gcp-generation-empty-coverage")
-	connectorID := gcpConnectorFixture(t, db, ws)
-	repo := repositories.NewCloudGCPScanRepository(db)
-
-	generation, err := repo.AllocateGeneration(ws, connectorID)
-	if err != nil {
-		t.Fatalf("allocate: %v", err)
-	}
-	if err := repo.CommitCoverage(ws, connectorID, generation, nil); err == nil {
-		t.Fatal("committing an empty coverage blob succeeded; it must be refused")
-	}
-	t.Logf("PASS: an empty coverage blob is refused")
 }

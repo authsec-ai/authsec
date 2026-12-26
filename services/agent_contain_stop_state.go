@@ -1,6 +1,7 @@
 package services
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +41,9 @@ const (
 	StopEffectFailed    = "failed"
 	StopEffectReleasing = "releasing"
 	StopEffectReleased  = "released"
+	// StopEffectEnded: AuthSec can no longer act on the stop (its
+	// integration was removed); what is in AWS was not changed by the end.
+	StopEffectEnded = "ended"
 )
 
 // StopApprovalNone: no release was requested.
@@ -50,6 +54,11 @@ type StopState struct {
 	Effect   StopEffect   `json:"effect"`
 	Proof    StopProof    `json:"proof"`
 	Approval StopApproval `json:"approval"`
+	// Summary says the effect and the proof apart in plain words (AS-405),
+	// e.g. "Applied and confirmed in AWS. No refusal observable for this
+	// scope. Not proven by activity." It never calls an unproven stop
+	// proven.
+	Summary string `json:"summary"`
 }
 
 // StopEffect is the provider effect.
@@ -57,6 +66,11 @@ type StopEffect struct {
 	Status string     `json:"status"`
 	Reason *string    `json:"reason"`
 	At     *time.Time `json:"at"`
+	// ConfirmedInAWS: every step was applied and read back, and the latest
+	// read-back found nothing changed (AS-405). It is the effect only,
+	// never proof by activity.
+	ConfirmedInAWS bool       `json:"confirmed_in_aws"`
+	ConfirmedAt    *time.Time `json:"confirmed_at"`
 }
 
 // StopProof is the proof by the operation's rule.
@@ -71,6 +85,17 @@ type StopProof struct {
 	WindowEndsAt *time.Time `json:"window_ends_at"`
 	Basis        *string    `json:"basis"`
 	At           *time.Time `json:"at"`
+	// ProofState is the row's proof_state (requested, applied, proven,
+	// unproven, cannot_verify, kept); Status above is the scope result.
+	ProofState string `json:"proof_state"`
+	// ReasonCode says why an unproven stop is not proven, when known:
+	// scope_activity_not_observable (cannot_verify: no action of the
+	// scope can be observed as a refusal, AS-405).
+	ReasonCode *string `json:"reason_code"`
+	// Observability is verification.scope_observability when the scope
+	// was judged not observable: the actions, what would make it
+	// verifiable and the explanation (nil otherwise).
+	Observability *agentcontain.ScopeObservability `json:"observability"`
 }
 
 // StopApproval is the release's approval.
@@ -99,17 +124,57 @@ func stopEffectOf(r AgentContainment) StopEffect {
 		e.Status = StopEffectReleasing
 	case agentcontain.StateReleased:
 		e.Status, e.At = StopEffectReleased, utcPtr(r.ReleasedAt)
+	case agentcontain.StateEnded:
+		e.Status = StopEffectEnded
 	default: // previewed, requested
 		e.Status = StopEffectRequested
 	}
+	if r.State == agentcontain.StateContained {
+		// Every step was applied and read back (Engine.Apply); the periodic
+		// read-back keeps verification.drift empty while nothing changed.
+		v := stopVerificationOf(r)
+		if len(v.Drift) == 0 {
+			e.ConfirmedInAWS, e.ConfirmedAt = true, utcPtr(r.ContainedAt)
+			if v.ReadBackAt != nil {
+				e.ConfirmedAt = utcPtr(v.ReadBackAt)
+			}
+		}
+	}
 	return e
+}
+
+// stopVerification is the part of agent_containment.verification the stop
+// state reads.
+type stopVerification struct {
+	ReadBackAt   *time.Time        `json:"read_back_at"`
+	Drift        []json.RawMessage `json:"drift"`
+	Unverifiable *struct {
+		Final      bool   `json:"final"`
+		ReasonCode string `json:"reason_code"`
+	} `json:"unverifiable"`
+	Observability *agentcontain.ScopeObservability `json:"scope_observability"`
+}
+
+func stopVerificationOf(r AgentContainment) stopVerification {
+	var v stopVerification
+	_ = json.Unmarshal(r.Verification, &v)
+	return v
 }
 
 // stopProofOf is the proof part (pure): the scope block's result and rule
 // for §7.1's operations, the level's proof state otherwise.
 func stopProofOf(r AgentContainment, scope *StopScopeView) StopProof {
 	p := StopProof{EvidenceIDs: append([]string{}, r.ProofEvidenceIDs...), WindowEndsAt: utcPtr(r.ProofWindowEndsAt),
-		Basis: setupStr(r.ProofBasis), At: utcPtr(r.VerifiedAt)}
+		Basis: setupStr(r.ProofBasis), At: utcPtr(r.VerifiedAt), ProofState: r.ProofState}
+	if r.ProofState != agentcontain.ProofProven && r.VerifiedAt == nil {
+		v := stopVerificationOf(r)
+		if v.Unverifiable != nil && v.Unverifiable.ReasonCode != "" {
+			p.ReasonCode = setupStr(v.Unverifiable.ReasonCode)
+			if v.Unverifiable.ReasonCode == agentcontain.ReasonScopeNotObservable && v.Observability != nil && !v.Observability.Observable {
+				p.Observability = v.Observability
+			}
+		}
+	}
 	if scope != nil {
 		p.Scoped, p.Status = true, scope.Result
 		p.Operation, p.Rule = setupStr(scope.Operation), setupStr(scope.VerifiedWhen)
@@ -147,7 +212,52 @@ func stopApprovalOf(rr *AgentContainmentReleaseRequest) StopApproval {
 
 // stopStateOf builds the three parts.
 func stopStateOf(r AgentContainment, scope *StopScopeView, newest *AgentContainmentReleaseRequest) *StopState {
-	return &StopState{Effect: stopEffectOf(r), Proof: stopProofOf(r, scope), Approval: stopApprovalOf(newest)}
+	st := &StopState{Effect: stopEffectOf(r), Proof: stopProofOf(r, scope), Approval: stopApprovalOf(newest)}
+	st.Summary = stopSummaryOf(r, st.Effect, st.Proof)
+	return st
+}
+
+// Plain words of the stop summary (AS-405): the effect and the proof are
+// said apart, and an unproven stop is never called proven.
+const (
+	StopTextConfirmed     = "Applied and confirmed in AWS."
+	StopTextNotObservable = "No refusal observable for this scope."
+	StopTextNotProven     = "Not proven by activity."
+	StopTextProven        = "Proven by activity: AWS refused a call in the stop's scope naming its policy."
+	StopTextWaiting       = "Not proven by activity yet: waiting for a refusal in the stop's scope."
+	StopTextFailed        = "A call in the stop's scope succeeded after it: not effective."
+)
+
+// stopSummaryOf is StopState.Summary (pure).
+func stopSummaryOf(r AgentContainment, e StopEffect, p StopProof) string {
+	var parts []string
+	switch {
+	case e.ConfirmedInAWS:
+		parts = append(parts, StopTextConfirmed)
+	case e.Status == StopEffectApplied:
+		parts = append(parts, "Applied; the latest read-back found it changed in AWS.")
+	case e.Status == StopEffectPartial:
+		parts = append(parts, "Partly applied in AWS.")
+	default:
+		return ""
+	}
+	switch {
+	case r.Effective != nil && !*r.Effective:
+		parts = append(parts, StopTextFailed)
+	case r.ProofState == agentcontain.ProofProven:
+		parts = append(parts, StopTextProven)
+	case p.ReasonCode != nil && *p.ReasonCode == agentcontain.ReasonScopeNotObservable:
+		parts = append(parts, StopTextNotObservable, StopTextNotProven)
+	case r.ProofState == agentcontain.ProofApplied:
+		parts = append(parts, StopTextWaiting)
+	default:
+		parts = append(parts, StopTextNotProven)
+	}
+	out := parts[0]
+	for _, x := range parts[1:] {
+		out += " " + x
+	}
+	return out
 }
 
 // newestReleaseRequests reads each containment's newest release request.

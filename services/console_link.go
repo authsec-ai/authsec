@@ -1,7 +1,6 @@
 package services
 
 import (
-	"net/url"
 	"os"
 	"strings"
 
@@ -21,17 +20,28 @@ import (
 // so the console can tell a link to another workspace (it asks the person to
 // switch) from a record that is gone (404).
 //
-// DECISION A4-8 (origin): the origin is IGA_UI_ORIGIN, the IGA console's own
-// address, when it is set to an absolute http(s) URL (a path on it is kept,
-// a trailing slash dropped). Unset (or not a URL), the origin is BASE_URL as
-// before (config.AppConfig.BaseURL, default https://app.authsec.dev), so a
-// deployment that has not set the new variable keeps today's links, now with
-// ws=. Neither set: no link ("" -- a dead link reads as a broken product).
+// DECISION A4-8 (origin), as amended by F4 (SecOps review fix F4,
+// config/console_address.go): the origin is the IGA console's address,
+// IGA_UI_ORIGIN -- the ONE console-address setting, validated and normalised
+// by config.Console (an origin: no path, query or fragment; https in
+// production). Unset or invalid, the origin is BASE_URL as before, so a
+// deployment that has not set it keeps today's links (now with ws=).
+// DECISION F4-9: BASE_URL's compiled default (config.DefaultBaseURL,
+// app.authsec.dev) is never a link origin: with neither variable set there is
+// no link ("" -- a dead link reads as a broken product).
+// DECISION F4-10 (console-relative paths): builders name today's app routes
+// ("/iga/policy"). On the console's own address the "/iga" prefix is
+// dropped ("/policy"): the console serves the IGA pages at its root. On the
+// BASE_URL fallback (today's app console) the path is kept as it is. One
+// rule here, so the origin can switch without dead links.
 // A link whose workspace is not known (uuid.Nil: the Slack install callback
 // after a failed install) carries no ws.
 
 // IGAUIOriginEnv names the IGA console's origin.
-const IGAUIOriginEnv = "IGA_UI_ORIGIN"
+const IGAUIOriginEnv = config.IGAUIOriginEnv
+
+// LegacyConsolePrefix is the IGA pages' prefix in today's app console.
+const LegacyConsolePrefix = "/iga"
 
 // ConsoleWorkspaceParam is the query parameter naming the workspace.
 const ConsoleWorkspaceParam = "ws"
@@ -39,17 +49,14 @@ const ConsoleWorkspaceParam = "ws"
 // ConsoleOrigin returns the origin console links use and where it came from
 // ("IGA_UI_ORIGIN", "BASE_URL" or "" when none is configured).
 func ConsoleOrigin() (string, string) {
-	if o := strings.TrimRight(strings.TrimSpace(os.Getenv(IGAUIOriginEnv)), "/"); o != "" {
-		if u, err := url.Parse(o); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
-			u.RawQuery == "" && u.Fragment == "" {
-			return o, IGAUIOriginEnv
-		}
+	if ca, ok := config.Console(); ok {
+		return ca.Origin, IGAUIOriginEnv
 	}
 	if config.AppConfig == nil {
 		return "", ""
 	}
 	base := strings.TrimRight(strings.TrimSpace(config.AppConfig.BaseURL), "/")
-	if base == "" {
+	if base == "" || (base == config.DefaultBaseURL && strings.TrimSpace(os.Getenv("BASE_URL")) == "") {
 		return "", ""
 	}
 	if !strings.HasPrefix(strings.ToLower(base), "http") {
@@ -58,14 +65,37 @@ func ConsoleOrigin() (string, string) {
 	return base, "BASE_URL"
 }
 
-// ConsoleLink is the absolute console URL of path (which may carry a query)
-// in workspace ws: origin + path + ws=<ws>. "" when no origin is configured.
+// ConsolePath maps an app route to the route on the console the links point
+// at (DECISION F4-10): the legacy prefix is dropped on IGA_UI_ORIGIN
+// (/iga/policy becomes /policy), the path is unchanged on BASE_URL.
+func ConsolePath(source, path string) string {
+	if source != IGAUIOriginEnv {
+		return path
+	}
+	if path == LegacyConsolePrefix {
+		return "/"
+	}
+	for _, sep := range []string{"/", "?", "#"} {
+		if strings.HasPrefix(path, LegacyConsolePrefix+sep) {
+			rest := strings.TrimPrefix(path, LegacyConsolePrefix)
+			if sep != "/" {
+				rest = "/" + rest
+			}
+			return rest
+		}
+	}
+	return path
+}
+
+// ConsoleLink is the absolute console URL of path (an app route, which may
+// carry a query) in workspace ws: origin + console path + ws=<ws>. "" when no
+// origin is configured.
 func ConsoleLink(ws uuid.UUID, path string) string {
-	origin, _ := ConsoleOrigin()
+	origin, src := ConsoleOrigin()
 	if origin == "" {
 		return ""
 	}
-	return origin + withWorkspaceParam(ws, path)
+	return origin + withWorkspaceParam(ws, ConsolePath(src, path))
 }
 
 // withWorkspaceParam adds ws=<ws> to path's query (before any fragment);

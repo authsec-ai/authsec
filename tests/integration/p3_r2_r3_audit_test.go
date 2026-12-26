@@ -143,6 +143,7 @@ func TestP3R2R3RoutesAudited(t *testing.T) {
 	call(author, http.MethodPost, "/runtime/routing-proofs/"+digs(resp, "data", "id")+"/revoke", reason)
 	resp = call(author, http.MethodPost, "/runtime/broker-roles", map[string]any{"connector_id": l.conn.ID.String(),
 		"role_arn": "arn:aws:iam::" + testAccount + ":role/AuditedBroker"})
+	call(author, http.MethodPost, "/runtime/broker-roles/"+digs(resp, "data", "id")+"/verify-trust", nil)
 	call(author, http.MethodPost, "/runtime/broker-roles/"+digs(resp, "data", "id")+"/disable", reason)
 }
 

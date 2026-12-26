@@ -8,7 +8,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-11-27'
+    TemplateVersion: '2026-12-21'
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
@@ -17,6 +17,8 @@ Metadata:
           - AuthSecPrincipalArn
           - ExternalId
           - CallbackTopicArn
+          - RequestId
+          - RootStackId
       - Label:
           default: Optional
         Parameters:
@@ -64,6 +66,31 @@ Parameters:
     AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$'
     ConstraintDescription: must be empty or the SNS topic ARN AuthSec provided.
 
+  # Set by the AuthSec integration stack (template 2026-12-18): the AuthSec
+  # onboarding request this stack belongs to, and the integration stack's own
+  # id. With both, AuthSec answers the registration with its decisions about
+  # CloudTrail and GuardDuty (the TrailAction, GuardDutyAction, CreateTrail and
+  # EnableGuardDutyDetector outputs), which the integration stack hands to
+  # its monitoring part. Empty (the default): a stand-alone stack, whose
+  # outputs read 'none' / 'false'.
+  RequestId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by AuthSec when this stack is part of the AuthSec integration
+      stack. Leave empty when deploying this template by hand.
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be empty or the request id AuthSec provided.
+
+  RootStackId:
+    Type: String
+    Default: ''
+    Description: >-
+      Filled in by the AuthSec integration stack (its own stack id). Leave
+      empty when deploying this template by hand.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudformation:[a-z0-9-]+:\d{12}:stack/[A-Za-z][A-Za-z0-9-]*/[0-9a-f-]+$'
+    ConstraintDescription: must be empty or a CloudFormation stack id.
+
   RoleName:
     Type: String
     Default: AuthSecCloudDiscovery
@@ -98,6 +125,12 @@ Parameters:
 Conditions:
 
   HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]
+  # Only a request-bound registration (the integration stack) is answered
+  # with the monitoring decisions. A Quick Create session's registration is
+  # answered without them, so its outputs must not read them.
+  IsRequestBound: !And
+    - !Condition HasCallback
+    - !Not [!Equals [!Ref RequestId, '']]
   HasDnsQueryLogGroups: !Not [!Equals [!Join ['', !Ref DnsQueryLogGroupArns], '']]
 
 Resources:
@@ -453,6 +486,59 @@ Resources:
                 Action:
                   - tag:GetResources
                 Resource: '*'
+              # Event stream setup (template 2026-12-01, SPEC-authsec-iga-backend
+              # §5.4 item 5): whether the event stream's stack exists in each
+              # region and its status. Stack names, status and parameters
+              # only. SecurityAudit grants it too (DescribeStack*).
+              - Sid: StackStatusRead
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                Resource: '*'
+              # Monitoring readiness (template 2026-12-17, AWS unified
+              # onboarding P1): whether live delivery can work, read rather
+              # than assumed. Which trails log management events in each
+              # region (status and event selectors; an organization trail's
+              # organization), whether GuardDuty has a detector (its status,
+              # features and administrator account), the event stream's own
+              # EventBridge rule, its target, API destination and connection
+              # states, the rule's invocation and failure counts and its
+              # dead-letter queue depth, and the event stream stacks'
+              # resources (which trail, bucket and roles they made). Settings
+              # and counters only: no log content, no finding, no secret
+              # value (the connection's secret stays EventBridge's), and
+              # nothing is changed. SecurityAudit grants most of these; they
+              # are named so the grant does not depend on it.
+              - Sid: MonitoringReadiness
+                Effect: Allow
+                Action:
+                  - cloudtrail:GetEventSelectors
+                  - cloudtrail:ListTrails
+                  - cloudtrail:GetTrail
+                  - guardduty:ListDetectors
+                  - guardduty:GetDetector
+                  - guardduty:GetAdministratorAccount
+                  - organizations:DescribeOrganization
+                  - events:DescribeRule
+                  - events:ListTargetsByRule
+                  - events:DescribeApiDestination
+                  - events:DescribeConnection
+                  - cloudwatch:GetMetricData
+                  - cloudformation:ListStackResources
+                  - cloudformation:DescribeStackResources
+                Resource: '*'
+              # SSM parameter inventory (template 2026-12-21, AS-335): each
+              # parameter's name, type, tier, data type and last change,
+              # one paginated listing per selected region. METADATA ONLY:
+              # every value read (GetParameter, GetParameters,
+              # GetParametersByPath, GetParameterHistory) stays denied
+              # below (NeverReadSecretValues). SecurityAudit may grant it
+              # too; it is named so the inventory does not depend on it.
+              - Sid: SsmParameterInventory
+                Effect: Allow
+                Action:
+                  - ssm:DescribeParameters
+                Resource: '*'
 
         # ------------------------------------------------------------------
         # Explicit denies. SecurityAudit does not grant any of these, so this
@@ -520,20 +606,26 @@ Resources:
   # the connection is proven, not merely announced. A FAILED answer rolls the
   # stack back, which deletes the role again.
   #
+  # In the integration stack (RequestId set) AuthSec also reads, with this
+  # role, whether a trail logs management events and whether GuardDuty has a
+  # detector here, and answers with its decisions as the registration's data
+  # (template 2026-12-18): see the outputs below.
+  #
   # ServiceTimeout is 10 minutes rather than CloudFormation's default hour, so
   # a callback that never arrives fails the stack while the customer is still
   # looking at it.
   AuthSecRegistration:
     Type: Custom::AuthSecRegistration
     Condition: HasCallback
-    DependsOn: AuthSecDiscoveryRole
     Properties:
       ServiceToken: !Ref CallbackTopicArn
       ServiceTimeout: 600
       RoleArn: !GetAtt AuthSecDiscoveryRole.Arn
       ExternalId: !Ref ExternalId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-11-27'
+      RequestId: !Ref RequestId
+      RootStackId: !Ref RootStackId
+      TemplateVersion: '2026-12-21'
 
 Outputs:
 
@@ -552,4 +644,30 @@ Outputs:
     Description: >-
       Report this to AuthSec support if a scan says a permission is missing. It
       identifies which set of read permissions this stack granted.
-    Value: '2026-11-27'
+    Value: '2026-12-21'
+
+  # AuthSec's decisions, from the registration's answer (template
+  # 2026-12-18). The integration stack passes CreateTrail and
+  # EnableGuardDutyDetector to its monitoring part; CloudFormation
+  # Conditions cannot read an attribute, so they arrive as ready 'true' /
+  # 'false' parameters. A stand-alone stack reads the defaults.
+  TrailAction:
+    Description: >-
+      create (AuthSec found no trail and you consented to one), reuse (a
+      logging trail covers the selected regions) or none.
+    Value: !If [IsRequestBound, !GetAtt AuthSecRegistration.TrailAction, 'none']
+
+  GuardDutyAction:
+    Description: >-
+      enable (no detector here and you consented to one), reuse (an enabled
+      detector exists), org_managed (your organization's GuardDuty
+      administrator manages it) or none.
+    Value: !If [IsRequestBound, !GetAtt AuthSecRegistration.GuardDutyAction, 'none']
+
+  CreateTrail:
+    Description: "'true' exactly when TrailAction is create."
+    Value: !If [IsRequestBound, !GetAtt AuthSecRegistration.CreateTrail, 'false']
+
+  EnableGuardDutyDetector:
+    Description: "'true' exactly when GuardDutyAction is enable."
+    Value: !If [IsRequestBound, !GetAtt AuthSecRegistration.EnableGuardDutyDetector, 'false']

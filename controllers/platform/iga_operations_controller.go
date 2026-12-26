@@ -3,10 +3,12 @@ package platform
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,8 +41,19 @@ import (
 //	          "created_at", "started_at", "completed_at", "expires_at"},
 //	 "meta": {}}
 //
-// 404 not_found for a key this workspace and actor do not hold (another
-// workspace's, another person's, expired or never used).
+// 404 not_found for a key this workspace does not hold (another
+// workspace's, expired or never used); 403 operation_not_yours for a key
+// another person of the workspace holds (DECISION N4-2).
+//
+// Reservations (N4, services/iga_operations_reserve.go, DECISIONS N4-1..N4-6):
+//
+//	POST /api/iga/v1/operations {key?, method, path, body?, deadline_seconds?}
+//	  201 {"data": <operation, state "reserved", deadline_at>} -- reserved
+//	  200 the same reservation (same key and request) as it is now
+//	  409 idempotency_conflict (the key stands for another request)
+//	  403 operation_not_yours (another person's key) · 429 operation_reservations_exhausted
+//	GET /api/iga/v1/operations?mine=1[&limit=1..100][&cursor=]
+//	  {"data": [<operation without result>], "meta": {"next_cursor"}}
 
 const (
 	// IdempotencyKeyHeader is the request header of write recovery.
@@ -266,6 +279,98 @@ func MountIGAOperationRoutes(r gin.IRouter, db func() *gorm.DB, auth gin.Handler
 	g.Use(GraphEnvelope(auth))
 	ctl := &IGAOperationsController{}
 	g.GET("/operations/:key", ctl.GetOperation)
+	g.GET("/operations", ctl.ListOperations)
+	g.POST("/operations", ctl.ReserveOperation)
+}
+
+// operationsReady answers 503 when write recovery cannot serve; returns the
+// store and the caller otherwise.
+func operationsReady(c *gin.Context) (*services.IGAOperations, string, bool) {
+	actor := operationActor(c)
+	store := operationsStore()
+	if store == nil || actor == "" {
+		policyErr(c, http.StatusServiceUnavailable, services.OpCodeUnavailable, "Write recovery is not available.", nil)
+		return nil, "", false
+	}
+	if ok, reason := store.Status(); !ok {
+		policyErr(c, http.StatusServiceUnavailable, services.OpCodeUnavailable, "Write recovery is not available on this server.",
+			gin.H{"reason": reason})
+		return nil, "", false
+	}
+	return store, actor, true
+}
+
+// operationNotYours is the 403 of DECISION N4-2.
+func operationNotYours(c *gin.Context, key string) {
+	govErrorOut(c, services.OperationNotYoursError(key))
+}
+
+// ReserveOperation handles POST /operations (DECISION N4-1). Like the read,
+// it needs only a session of the workspace: a reservation acts on nothing,
+// and the write it is for still passes its own tier and permission.
+func (ctl *IGAOperationsController) ReserveOperation(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	store, actor, ok := operationsReady(c)
+	if !ok {
+		return
+	}
+	var req services.OperationReserveRequest
+	dec := json.NewDecoder(io.LimitReader(c.Request.Body, services.OperationMaxRequest+64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		policyErr(c, http.StatusBadRequest, "invalid_body",
+			"The body must be {key?, method, path, body?, deadline_seconds?}.", gin.H{"reason": err.Error()})
+		return
+	}
+	v, created, err := store.Reserve(c.Request.Context(), ws, actor, req)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	c.JSON(status, gin.H{"data": v, "meta": gin.H{}})
+}
+
+// ListOperations handles GET /operations?mine=1 (DECISION N4-6).
+func (ctl *IGAOperationsController) ListOperations(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	if m := c.Query("mine"); m != "1" && m != "true" {
+		policyErr(c, http.StatusBadRequest, "invalid_parameter", "mine=1 is required: only your own operations are listed.",
+			gin.H{"parameter": "mine"})
+		return
+	}
+	store, actor, ok := operationsReady(c)
+	if !ok {
+		return
+	}
+	limit := 0
+	if l := c.Query("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 {
+			policyErr(c, http.StatusBadRequest, "invalid_parameter", "limit must be between 1 and 100.", gin.H{"parameter": "limit"})
+			return
+		}
+		limit = n
+	}
+	page, err := store.List(c.Request.Context(), ws, actor, limit, c.Query("cursor"))
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	var next any
+	if page.NextCursor != "" {
+		next = page.NextCursor
+	}
+	c.JSON(http.StatusOK, gin.H{"data": page.Items, "meta": gin.H{"next_cursor": next}})
 }
 
 // GetOperation handles GET /operations/:key: the caller's own operation. It
@@ -295,6 +400,10 @@ func (ctl *IGAOperationsController) GetOperation(c *gin.Context) {
 	v, err := store.Get(c.Request.Context(), ws, actor, key)
 	if errors.Is(err, services.ErrOperationNotFound) {
 		policyNotFound(c)
+		return
+	}
+	if errors.Is(err, services.ErrOperationNotYours) {
+		operationNotYours(c, key)
 		return
 	}
 	if err != nil {

@@ -179,6 +179,10 @@ type WorkloadSnapshot struct {
 	// read once per scan (trackedKnown) before any region writes.
 	trackedFrom  *time.Time
 	trackedKnown bool
+	// pollOwn: the connector's recorded event stream invoke roles, read once
+	// per scan (pollOwnKnown) for the poll exclusion (AS-370).
+	pollOwn      ownInvokeRoles
+	pollOwnKnown bool
 	// DNSTrafficFindings counts the ai_network_traffic findings opened or
 	// refreshed from Route 53 Resolver query logs (§11), across regions.
 	DNSTrafficFindings int
@@ -712,7 +716,7 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 	// the observations, and there is no Bedrock pass and no evidence write.
 	store := trailEvidenceStore{db: s.db, fence: s.fence}
 	evidenceOK := s.db != nil
-	var marks map[string]time.Time
+	var marks map[string]trailCursor
 	if evidenceOK {
 		var cerr error
 		if marks, cerr = store.Cursors(ctx, workspaceID, snapshot.ConnectorID, region); cerr != nil {
@@ -720,28 +724,32 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 			evidenceOK = false
 		}
 	}
-	generalSince := marks[awsdiscovery.TrailStreamGeneral]
+	// The operator's history choice: nothing before attrs.history_from (the
+	// monitoring start less the days chosen) is read or handed on.
+	floor := connectorTrailHistoryFloor(ctx, s.db, workspaceID, snapshot.ConnectorID)
+	// Each stream continues from its mark and its backlog (AS-400): what an
+	// earlier read could not reach is read now, after the new window.
+	generalReq := marks[awsdiscovery.TrailStreamGeneral].Request(awsdiscovery.TrailStreamGeneral, floor)
 	if !evidenceOK {
-		generalSince = time.Now().Add(-awsdiscovery.TrailLegacyWindow)
+		// No cursor to keep a backlog in: the legacy 48 hours, as before.
+		generalReq = awsdiscovery.TrailWindowRequest{Stream: awsdiscovery.TrailStreamGeneral,
+			Since: time.Now().Add(-awsdiscovery.TrailLegacyWindow), Floor: floor}
 	}
 
 	reads := map[string]awsdiscovery.TrailWindowRead{}
 	readErrs := map[string]error{}
-	general, err := trail.ReadWindow(ctx, awsdiscovery.TrailWindowRequest{
-		Stream: awsdiscovery.TrailStreamGeneral, Since: generalSince})
+	general, err := trail.ReadWindow(ctx, generalReq)
 	reads[awsdiscovery.TrailStreamGeneral], readErrs[awsdiscovery.TrailStreamGeneral] = general, err
 	var bedrock awsdiscovery.TrailWindowRead
 	if evidenceOK {
 		var berr error
-		bedrock, berr = trail.ReadWindow(ctx, awsdiscovery.TrailWindowRequest{
-			Stream: awsdiscovery.TrailStreamBedrock, Since: marks[awsdiscovery.TrailStreamBedrock]})
+		bedrock, berr = trail.ReadWindow(ctx, marks[awsdiscovery.TrailStreamBedrock].Request(awsdiscovery.TrailStreamBedrock, floor))
 		reads[awsdiscovery.TrailStreamBedrock], readErrs[awsdiscovery.TrailStreamBedrock] = bedrock, berr
 		switch {
 		case berr != nil && !bedrock.Settled:
 			warn("bedrock pass failed: %v", berr)
-		case bedrock.Partial:
-			warn("bedrock pass partial: read back to %s of a window from %s",
-				bedrock.CoveredFrom.Format(time.RFC3339), bedrock.WindowFrom.Format(time.RFC3339))
+		case bedrock.Behind():
+			warn("bedrock pass %v", berr)
 		}
 	}
 
@@ -797,10 +805,11 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 
 	if evidenceOK {
 		// The reads overlap the previous ones by awsdiscovery.TrailLateLookback:
-		// events already counted are skipped by their id.
-		from := general.WindowFrom
-		if !bedrock.WindowFrom.IsZero() && (from.IsZero() || bedrock.WindowFrom.Before(from)) {
-			from = bedrock.WindowFrom
+		// events already counted are skipped by their id. A backlog read
+		// counts from further back (CountFrom).
+		from := general.CountFrom()
+		if bf := bedrock.CountFrom(); !bf.IsZero() && (from.IsZero() || bf.Before(from)) {
+			from = bf
 		}
 		seen, serr := store.SeenEvents(ctx, workspaceID, snapshot.ConnectorID, from)
 		if serr != nil {
@@ -837,7 +846,29 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 
 	normalised := make([]agentruntime.Event, 0, len(records))
 	for _, rec := range records {
+		if !floor.IsZero() && rec.Event.EventTime.Before(floor) {
+			continue // before the history the operator chose to import
+		}
 		normalised = append(normalised, rec.Event)
+	}
+	// AS-370: EventBridge's own AssumeRole of THIS connector's recorded
+	// invoke role (exact ARN; ownEventBridgeInvocation) is left out here,
+	// before any sink: not stored, not evaluated, counted in
+	// agent_poll_exclusion. The stream drops it at the source. Nothing
+	// recorded, or a failed read: nothing is left out.
+	sourceRef := HeartbeatRef(snapshot.ConnectorID) + "/region/" + region
+	if s.db != nil && !out.pollOwnKnown {
+		own, oerr := loadOwnInvokeRoles(ctx, s.db, workspaceID, snapshot.ConnectorID)
+		if oerr != nil {
+			log.Printf("aws workload scan: poll exclusion: reading recorded invoke roles: %v; nothing is left out", oerr)
+		}
+		out.pollOwn, out.pollOwnKnown = own, true
+	}
+	if s.db != nil {
+		// What this read took from its backlog was never read before, so a
+		// left-out event there is new however old it is (AS-400).
+		normalised = excludeOwnPollInvocations(ctx, s.db, workspaceID, snapshot.ConnectorID, sourceRef, out.pollOwn,
+			normalised, pollBacklogFresh(general), time.Now().UTC())
 	}
 	// A sink that panics must not take the scan down with it (the dispatch is
 	// bonus evidence, never a reason to fail one).
@@ -848,25 +879,33 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 			}
 		}()
 		dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryCloudTrailPoll,
-			Ref: HeartbeatRef(snapshot.ConnectorID) + "/region/" + region})
+			Ref: sourceRef})
 		if derr := agentruntime.Dispatch(dctx, workspaceID, snapshot.ConnectorID, normalised); derr != nil {
 			warn("agent-runtime dispatch: %v", derr)
 		}
 	}()
 }
 
-// legacyTrailCoverage is the cloudtrail-events surface as it has always read:
-// the general pass over the last 48 hours. Reached when the read covered all
-// of them (a cap hit further back than that leaves them whole); partial when
-// the cap stopped it inside them; the failure's own state otherwise. Count is
-// the events of those 48 hours. R1b reads the surface as exactly that window
-// (services/iga_gov_r1b_evidence.go).
+// legacyTrailCoverage is the cloudtrail-events surface: the general pass.
+// Reached once it is caught up; partial while a backlog remains (AS-400),
+// with the error saying how far behind it is and backlog_from/backlog_to
+// naming the unread part, so R1b and the canary gates, which read the surface
+// as [scan - 48 h, scan] (services/iga_gov_r1b_evidence.go,
+// iga_gov_deploy_verify.go), still claim those 48 hours when the backlog is
+// older (trailSurfaceCapHit); the failure's own state otherwise. Count is the
+// events this read returned from the last 48 hours.
 func legacyTrailCoverage(read awsdiscovery.TrailWindowRead, err error) models.SurfaceCoverage {
 	count := read.LegacyCount()
-	if err != nil && read.CapHit && read.LegacyReached() {
-		err = nil
+	if !read.Settled {
+		return surfaceResult(count, err)
 	}
-	return surfaceResult(count, err)
+	if !read.Behind() {
+		return surfaceResult(count, nil)
+	}
+	cov := surfaceResult(count, err)
+	from, to := read.RemainingFrom.UTC(), read.RemainingTo.UTC()
+	cov.BacklogFrom, cov.BacklogTo = &from, &to
+	return cov
 }
 
 // trailAttribution resolves the events' attribution keys against the

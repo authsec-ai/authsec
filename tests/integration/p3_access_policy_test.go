@@ -678,3 +678,296 @@ func TestAccessPolicyResumeAfterKeptPolicy(t *testing.T) {
 		t.Fatalf("resumed policy: %v (first was %s)", att, first)
 	}
 }
+
+// A policy names who made it for as long as it is kept: by email when the
+// account's stored name is blank (sign-up once stored a single space), after
+// they have left, and when they are the workspace's creator without a
+// membership row. A person of another workspace is never named.
+func TestAccessPolicyNamesItsAuthor(t *testing.T) {
+	l := newAPLab(t)
+	role := l.role("ApNamedRole")
+	end := time.Now().Add(time.Hour)
+	v, err := l.svc.Create(context.Background(), l.ws, l.user, services.AccessPolicyRequest{Name: "named", Reason: "x",
+		AccessIntent: igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: l.bucket.String()},
+			Roles: []igagov.AccessRole{{IdentityAccountID: role.String()}}, Access: []string{"read"}, EndsAt: &end}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := func(when string, author uuid.UUID, want string) {
+		t.Helper()
+		p3exec(t, l.db, `UPDATE iga_gov_policy SET created_by = ? WHERE workspace_id = ? AND id = ?`, author, l.ws, v.ID)
+		got, err := l.svc.Get(context.Background(), l.ws, v.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.CreatedBy.ID != author || got.CreatedBy.Name != want {
+			t.Errorf("%s: created_by %+v, want %q", when, got.CreatedBy, want)
+		}
+	}
+	other := p3NewGov(t, l.db, "ap-other-names")
+	names("a person of another workspace", other.author, "")
+
+	blank, blankRole := uuid.New(), uuid.New()
+	p3exec(t, l.db, `INSERT INTO users (id, email, name, workspace_id) VALUES (?, ?, ' ', ?)`, blank, blank.String()+"@p3own.test", l.ws)
+	p3exec(t, l.db, `INSERT INTO roles (id, name, workspace_id) VALUES (?, ?, ?)`, blankRole, "ap-"+blankRole.String()[:8], l.ws)
+	p3exec(t, l.db, `INSERT INTO workspace_memberships (id, workspace_id, user_id, role_id, status) VALUES (?, ?, ?, ?, 'active')`,
+		uuid.New(), l.ws, blank, blankRole)
+	t.Cleanup(func() {
+		l.db.Exec(`DELETE FROM workspace_memberships WHERE user_id = ?`, blank)
+		l.db.Exec(`DELETE FROM roles WHERE id = ?`, blankRole)
+		l.db.Exec(`DELETE FROM users WHERE id = ?`, blank)
+	})
+	names("an active member whose stored name is a space", blank, blank.String()+"@p3own.test")
+
+	left := uuid.New()
+	p3exec(t, l.db, `INSERT INTO users (id, email, name, workspace_id) VALUES (?, ?, 'Lena Left', ?)`, left, left.String()+"@p3own.test", l.ws)
+	t.Cleanup(func() { l.db.Exec(`DELETE FROM users WHERE id = ?`, left) })
+	names("no membership and not the creator", left, "")
+	p3exec(t, l.db, `UPDATE workspaces SET owner_user_id = ? WHERE id = ?`, left, l.ws)
+	names("the workspace's creator without a membership", left, "Lena Left")
+	p3exec(t, l.db, `UPDATE workspaces SET owner_user_id = ? WHERE id = ?`, l.ws, l.ws)
+	memberRole := uuid.New()
+	p3exec(t, l.db, `INSERT INTO roles (id, name, workspace_id) VALUES (?, ?, ?)`, memberRole, "ap-"+memberRole.String()[:8], l.ws)
+	p3exec(t, l.db, `INSERT INTO workspace_memberships (id, workspace_id, user_id, role_id, status) VALUES (?, ?, ?, ?, 'removed')`,
+		uuid.New(), l.ws, left, memberRole)
+	t.Cleanup(func() {
+		l.db.Exec(`DELETE FROM workspace_memberships WHERE user_id = ?`, left)
+		l.db.Exec(`DELETE FROM roles WHERE id = ?`, memberRole)
+	})
+	names("someone who has left", left, "Lena Left")
+}
+
+// block creates a block of read on the lab's bucket for a new role.
+func (l *apLab) block(name string, start *time.Time) (*services.AccessPolicyView, models.IGAGovTempGrant) {
+	l.t.Helper()
+	role := l.role(name)
+	end := time.Now().Add(2 * time.Hour)
+	v, err := l.svc.Create(context.Background(), l.ws, l.user, services.AccessPolicyRequest{Name: name, Reason: "t",
+		AccessIntent: igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: l.bucket.String()},
+			Roles: []igagov.AccessRole{{IdentityAccountID: role.String()}}, Access: []string{"read"}, StartsAt: start, EndsAt: &end}})
+	if err != nil {
+		l.t.Fatalf("create %s: %v", name, err)
+	}
+	return v, l.rowOf(v.ID)
+}
+
+func (l *apLab) rowOf(policy uuid.UUID) models.IGAGovTempGrant {
+	l.t.Helper()
+	var rows []models.IGAGovTempGrant
+	l.db.Where("workspace_id = ? AND policy_id = ?", l.ws, policy).Find(&rows)
+	if len(rows) != 1 {
+		l.t.Fatalf("rows of %s: %d", policy, len(rows))
+	}
+	return rows[0]
+}
+
+// view is the policy and its one deployment, as the API answers them.
+func (l *apLab) view(policy uuid.UUID) (*services.AccessPolicyView, services.AccessDeploymentView) {
+	l.t.Helper()
+	v, err := l.svc.Get(context.Background(), l.ws, policy)
+	if err != nil || len(v.Deployments) != 1 {
+		l.t.Fatalf("view of %s: %+v %v", policy, v, err)
+	}
+	return v, v.Deployments[0]
+}
+
+// An apply that failed and can't be undone yet reads failed, not in force. It
+// keeps why it failed, with the latest removal error only, however often the
+// removal is retried; once the removal is done, only why it failed is left.
+func TestAccessPolicyFailedApplyKeepsItsCause(t *testing.T) {
+	l := newAPLab(t)
+	r2 := services.NewGovR2(l.db)
+	v, row := l.block("ApUndoRole", nil)
+	l.fake.Fail["iam:AttachRolePolicy"] = enforcetest.APIError("AccessDenied", "attach refused")
+	deny := func(msg string) { l.fake.Fail["iam:DeletePolicy"] = enforcetest.APIError("AccessDenied", msg) }
+	const cause = "binding_partial: AttachRolePolicy was denied: api error AccessDenied: attach refused"
+
+	for i, msg := range []string{"first refusal", "second refusal", "third refusal"} {
+		deny(msg)
+		l.runRow(r2, row.ID)
+		got, d := l.view(v.ID)
+		if got.Status != services.AccessStatusFailed || !strings.Contains(got.StatusReason, cause) {
+			t.Fatalf("%s: status %s %q, want failed with its cause", msg, got.Status, got.StatusReason)
+		}
+		if d.State != models.R2StateExpiring || d.EndReason != "failed" || d.StateReason != "" || d.Left != "" ||
+			!strings.HasPrefix(d.Error, cause+"; ") || !strings.HasSuffix(d.Error, msg) {
+			t.Fatalf("%s: deployment %+v", msg, d)
+		}
+		if i > 0 && strings.Contains(d.Error, "first refusal") {
+			t.Fatalf("%s: the reason grows with each retry: %q", msg, d.Error)
+		}
+	}
+
+	// The removal's own write goes unanswered: still failed, cause first.
+	delete(l.fake.Fail, "iam:DeletePolicy")
+	l.fake.AfterApply["iam:DeletePolicy"] = func(context.Context) error { return errors.New("connection reset") }
+	l.runRow(r2, row.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusFailed || d.State != models.R2StateOutcomeUnknown ||
+		!strings.HasPrefix(d.Error, cause) || !strings.Contains(d.Error, "no answer") || strings.Contains(d.Error, "third refusal") {
+		t.Fatalf("an unanswered removal: %s, %+v", got.Status, d)
+	}
+	delete(l.fake.AfterApply, "iam:DeletePolicy")
+	p3exec(t, l.db, `UPDATE iga_gov_temp_grant SET settle_after = now() - interval '1 second' WHERE id = ?`, row.ID)
+	l.runRow(r2, row.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusFailed || d.State != models.R2StateFailed ||
+		d.Error != cause || d.Left != "" {
+		t.Fatalf("removed: %s, %+v", got.Status, d)
+	}
+
+	// Ended while its removal is unanswered: it still says why it failed.
+	v, row = l.block("ApUndoEndedRole", nil)
+	l.fake.AfterApply["iam:DeletePolicy"] = func(context.Context) error { return errors.New("connection reset") }
+	l.runRow(r2, row.ID)
+	if _, err := l.svc.End(context.Background(), l.ws, l.user, v.ID, services.AccessReasonRequest{Reason: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnding || d.EndReason != "failed" || !strings.HasPrefix(d.Error, cause) {
+		t.Fatalf("ended while being undone: %s, %+v", got.Status, d)
+	}
+}
+
+// A finished deployment says what its removal left behind, and nothing it
+// went through before; one still being removed says why it isn't done.
+func TestAccessPolicySaysWhatIsLeft(t *testing.T) {
+	l := newAPLab(t)
+	ctx := context.Background()
+	r2 := services.NewGovR2(l.db)
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := l.svc.End(ctx, l.ws, l.user, id, services.AccessReasonRequest{Reason: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attach := func(name string) (*services.AccessPolicyView, models.IGAGovTempGrant) {
+		t.Helper()
+		v, row := l.block(name, nil)
+		l.run(v.ID)
+		return v, row
+	}
+	l.role("ApOtherHolder")
+
+	// Attached elsewhere, and still so at the end.
+	v, row := attach("ApLeftElsewhere")
+	l.fake.AttachPermissions("ApOtherHolder", row.PolicyARN)
+	l.runRow(r2, row.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusActive || d.Drift != services.R2ReasonAttachedElsewhere || d.Left != "" || d.Error != "" {
+		t.Fatalf("in force and attached elsewhere: %s %+v", got.Status, d)
+	}
+	end(v.ID)
+	l.run(v.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnded || d.Left != "attached_elsewhere" {
+		t.Fatalf("ended while attached elsewhere: %s %+v", got.Status, d)
+	}
+
+	// Attached elsewhere for a while, no longer at the end: nothing is left.
+	v, row = attach("ApLeftNothing")
+	l.fake.AttachPermissions("ApOtherHolder", row.PolicyARN)
+	l.runRow(r2, row.ID)
+	l.fake.Detach("ApOtherHolder", row.PolicyARN)
+	end(v.ID)
+	// Waiting: why, in words, and not as a problem.
+	l.fake.Fail["iam:DetachRolePolicy"] = enforcetest.APIError("AccessDenied", "detach refused")
+	l.runRow(r2, row.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnding || d.Error != "" || d.Left != "" ||
+		!strings.Contains(d.StateReason, "DetachRolePolicy was denied") {
+		t.Fatalf("a removal AWS refuses: %s %+v", got.Status, d)
+	}
+	delete(l.fake.Fail, "iam:DetachRolePolicy")
+	l.run(v.ID)
+	nothingLeft := func(when string) {
+		t.Helper()
+		if got, d := l.view(v.ID); got.Status != services.AccessStatusEnded || d.Drift != "" || d.Left != "" || d.StateReason != "" {
+			t.Fatalf("%s: %s %+v", when, got.Status, d)
+		}
+	}
+	nothingLeft("ended with nothing left")
+	// A row that ended before this kept the code; its own record says deleted.
+	p3exec(t, l.db, `UPDATE iga_gov_temp_grant SET drift = 'artifact_attached_elsewhere' WHERE id = ?`, row.ID)
+	nothingLeft("an older row whose policy was deleted")
+	p3exec(t, l.db, `UPDATE iga_gov_temp_grant SET ops = '[{"op":"DeletePolicy","outcome":"resolved_by_read","read":{"policy_present":false}}]' WHERE id = ?`, row.ID)
+	nothingLeft("an older row whose delete was confirmed by a read")
+
+	// Its document was changed outside AuthSec: detached, not deleted.
+	v, row = attach("ApLeftInCloud")
+	l.fake.SetDefaultDocument(row.PolicyARN, `{"Version":"2012-10-17","Statement":[]}`)
+	end(v.ID)
+	l.run(v.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnded || d.Left != "left_in_cloud" {
+		t.Fatalf("ended with its document changed: %s %+v", got.Status, d)
+	}
+
+	// It lost AuthSec's tags: not detached, so it says so, whether End or the
+	// 10-minute check came first.
+	untag := func(arn string) { l.fake.Policies[arn].Tags = map[string]string{} }
+	v, row = attach("ApUntaggedEnded")
+	untag(row.PolicyARN)
+	end(v.ID)
+	l.run(v.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnded || d.Left != "still_attached" || len(l.attachedAuthSec("ApUntaggedEnded")) != 1 {
+		t.Fatalf("ended without its tags: %s %+v", got.Status, d)
+	}
+	// Its history doesn't say it was removed either.
+	if r, f := l.countEvents(v.ID, services.GovEventAccessRemoved), l.countEvents(v.ID, services.GovEventAccessFailed); r != 0 || f != 1 {
+		t.Fatalf("history of a policy left attached: %d removed, %d failed", r, f)
+	}
+	v, row = attach("ApUntaggedChecked")
+	untag(row.PolicyARN)
+	l.runRow(r2, row.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusFailed || d.State != models.R2StateFailed || d.Left != "still_attached" ||
+		!strings.HasPrefix(d.Error, services.R2ReasonDocumentChanged) {
+		t.Fatalf("checked without its tags: %s %+v", got.Status, d)
+	}
+	// Someone detached it too: nothing of it applies to the role.
+	v, row = attach("ApUntaggedDetached")
+	untag(row.PolicyARN)
+	l.fake.Detach("ApUntaggedDetached", row.PolicyARN)
+	end(v.ID)
+	l.run(v.ID)
+	if got, d := l.view(v.ID); got.Status != services.AccessStatusEnded || d.Left != "" {
+		t.Fatalf("ended without its tags, already detached: %s %+v", got.Status, d)
+	}
+}
+
+// A policy paused days before it was ended says when it was ended; one whose
+// removal finished after End says when that finished.
+func TestAccessPolicyEndedAt(t *testing.T) {
+	l := newAPLab(t)
+	ctx := context.Background()
+	v, row := l.block("ApEndedLater", nil)
+	l.run(v.ID)
+	if _, err := l.svc.Pause(ctx, l.ws, l.user, v.ID, services.AccessReasonRequest{Reason: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	l.run(v.ID)
+	p3exec(t, l.db, `UPDATE iga_gov_temp_grant SET ended_at = now() - interval '3 days' WHERE id = ?`, row.ID)
+	got, err := l.svc.End(ctx, l.ws, l.user, v.ID, services.AccessReasonRequest{Reason: "done"})
+	if err != nil || got.Status != services.AccessStatusEnded || got.EndedAt == nil || time.Since(*got.EndedAt) > time.Hour {
+		t.Fatalf("ended after a pause: %+v %v", got, err)
+	}
+
+	v, row = l.block("ApEndedAtRemoval", nil)
+	l.run(v.ID)
+	if _, err := l.svc.End(ctx, l.ws, l.user, v.ID, services.AccessReasonRequest{Reason: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	l.run(v.ID)
+	row = l.rowOf(v.ID)
+	if got, _ := l.view(v.ID); got.EndedAt == nil || !got.EndedAt.Equal(*row.EndedAt) {
+		t.Fatalf("ended_at %v, want when the removal finished, %v", got.EndedAt, row.EndedAt)
+	}
+}
+
+// An AWS policy that starts later is put in place at once, so until it is, it
+// reads applying; scheduled means it is in AWS and waits for its start.
+func TestAccessPolicyScheduledOnceInPlace(t *testing.T) {
+	l := newAPLab(t)
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	v, _ := l.block("ApLaterRole", &start)
+	if v.Status != services.AccessStatusApplying {
+		t.Fatalf("before its job ran: %s, want applying", v.Status)
+	}
+	l.run(v.ID)
+	if got, _ := l.view(v.ID); got.Status != services.AccessStatusScheduled || len(l.attachedAuthSec("ApLaterRole")) != 1 {
+		t.Fatalf("in AWS before its start: %s %v", got.Status, l.attachedAuthSec("ApLaterRole"))
+	}
+}

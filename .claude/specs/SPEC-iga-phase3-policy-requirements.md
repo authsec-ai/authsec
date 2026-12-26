@@ -1,15 +1,18 @@
 # Phase 3 — policy creation and enforcement requirements
 
-Updated: 13 October 2026.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** backends for R1a, R1b, R2 with access policies, and R3; details in [SPEC-iga-phase3-policy.md](SPEC-iga-phase3-policy.md).
+> - **Not built as written:** ownership is off (decision 2026-10-13, `cmd/main.go:292`), so the §7.2 owner gate passes without a review. R1k is not built; policy reports Kubernetes `not_supported`.
+> - **Not demonstrated:** no §10 acceptance scenario has a recorded run in this repository.
 
 **Outcome:** remove unnecessary standing access while preserving application
 behavior. AuthSec owns the policy lifecycle; each provider enforces its own
 native controls. This brief defines what Phase 3 must do for customers. The
-implementation design is [SPEC-iga-phase3-policy.md](SPEC-iga-phase3-policy.md)
-(draft for review). The disposition of the existing agent-policy code is
+implementation design is [SPEC-iga-phase3-policy.md](SPEC-iga-phase3-policy.md).
+The disposition of the existing agent-policy code is
 [PLAN-existing-policy-code-disposition.md](PLAN-existing-policy-code-disposition.md).
-All acceptance gates remain to be executed; numeric targets are planning
-estimates unless explicitly sourced.
+Numeric targets are planning estimates unless explicitly sourced.
 
 ## 1. Architectural decision
 
@@ -108,7 +111,7 @@ S = supported, B = prerequisite-blocked (named), D = deferred (named release),
 
 | Capability | AWS IAM roles | Kubernetes RBAC (ServiceAccounts) | Kubernetes network containment | Runtime tool controls (AgentCore) |
 |---|---|---|---|---|
-| Discovery and declared relationships | S (published graph) | S, unrevisioned, from an unauthenticated ingress today → B for any policy use until K-1 | Not a policy capability | D R3 |
+| Discovery and declared relationships | S (published graph) | S, unrevisioned, from an ingress that checks ingest tokens (`enforce` by default only in production) → B for any policy use until K-1 | Not a policy capability | D R3 |
 | Activity evidence | S at service level (Access Advisor, identity-policy scope only); R1b adds CloudTrail history | **None collected.** No usage history exists; "unused" findings are impossible until audit-log evidence is designed (D, later than R1k) | — | D R3 |
 | Recommendation generation | S R1a: unused services; broad grants; shared roles; ownership | D R1k: broad grants, shared ServiceAccounts, alternate bindings, ownership — **not** unused-permission removal | D | D R3 |
 | Static impact preview | S R1a | D R1k | D | D R3 |
@@ -140,7 +143,7 @@ it is containment, not least privilege, and is not part of R1a or R1k.
 
 | ID | Prerequisite | Why |
 |---|---|---|
-| K-1 | **Authenticated, ordered evidence.** Every discovery ingress call is authenticated by a workspace-bound, revocable collector credential; the workspace and cluster come from the credential, not the body; a snapshot carries the cluster UID and a collector sequence, and an older or replayed snapshot is rejected rather than projected as the newest generation | Today the RBAC snapshot route accepts a body-asserted workspace that is only checked for existence, and a replayed old snapshot ends newer grants. Evidence that anyone can forge cannot authorize a change |
+| K-1 | **Authenticated, ordered evidence.** Every discovery ingress call is authenticated by a workspace-bound, revocable collector credential; the workspace and cluster come from the credential, not the body; a snapshot carries the cluster UID and a collector sequence, and an older or replayed snapshot is rejected rather than projected as the newest generation | The RBAC snapshot route reads the workspace from the body and checks it against an ingest token, enforced by default only when `ENVIRONMENT=production` (`services/discovery_ingest_auth.go:46-60`); an older or replayed snapshot is refused (`409 sweep_stale`, `services/k8s_rbac_service.go:160-165`). Evidence that anyone can forge cannot authorize a change |
 | K-2 | **Server-side object identity.** A detail-by-identity read for ServiceAccounts, Roles and bindings, independent of list caps | Kubernetes lists cap at 500 with no cursor; a policy target cannot be found by scanning a page |
 | K-3 | **Separate actuation authority.** A cluster credential distinct from the collector's, with only the RBAC verbs the supported mutations need, and an explicit decision on `bind` / `escalate` | Discovery credentials never authorize writes |
 

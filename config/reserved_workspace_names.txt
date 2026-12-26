@@ -1,0 +1,140 @@
+# Workspace names (the label a workspace gets under TENANT_DOMAIN_SUFFIX,
+# e.g. "acme" in acme.app.authsec.ai) that no workspace may take, because the
+# platform uses or may use them as its own addresses (SecOps review fix F4).
+# One label per line, lowercase ASCII; "#" starts a comment. The running list
+# is this file + RESERVED_WORKSPACE_NAMES (comma separated) + the IGA console
+# host's first label (IGA_UI_ORIGIN). Matching ignores case and folds
+# look-alikes (punycode, full-width and Cyrillic/Greek letters, 0/o, 1/l/i).
+#
+# Adding a name here never renames an existing workspace: a workspace that
+# already has it keeps working and is reported at startup (AS-211).
+
+# product and consoles
+app
+apps
+api
+apis
+www
+admin
+administrator
+iga
+console
+dashboard
+portal
+platform
+authsec
+manage
+management
+
+# sign-in and identity
+auth
+oauth
+oauth2
+oidc
+sso
+saml
+login
+logout
+signin
+signup
+register
+account
+accounts
+identity
+idp
+mfa
+webauthn
+passkey
+passkeys
+session
+sessions
+token
+tokens
+verify
+callback
+
+# infrastructure
+static
+assets
+cdn
+media
+img
+images
+files
+download
+downloads
+upload
+uploads
+ws
+wss
+grpc
+gateway
+ingest
+webhook
+webhooks
+hooks
+events
+metrics
+health
+status
+monitor
+monitoring
+internal
+system
+root
+localhost
+hydra
+vault
+spire
+proxy
+edge
+origin
+mail
+email
+smtp
+imap
+pop
+pop3
+mx
+ns
+ns1
+ns2
+dns
+ftp
+sftp
+vpn
+autodiscover
+autoconfig
+
+# public pages
+docs
+doc
+help
+support
+security
+trust
+legal
+privacy
+terms
+blog
+news
+about
+billing
+pricing
+status-page
+community
+developer
+developers
+partners
+careers
+
+# environments
+dev
+staging
+stage
+prod
+production
+sandbox
+preview
+qa
+uat

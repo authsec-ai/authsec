@@ -123,14 +123,18 @@ type AWSAgentView struct {
 	// Kind is the runtime kind (bedrock_agent, bedrock_agentcore_runtime,
 	// lambda_function, ecs_task_definition, ec2_instance), or the identity
 	// kind (iam_role, iam_user) when nothing collected runs as it.
-	Kind        string    `json:"kind"`
-	Label       string    `json:"label"`
-	Name        string    `json:"name"`
-	NativeID    string    `json:"native_id"`
-	Status      string    `json:"status"`
-	ConnectorID uuid.UUID `json:"connector_id"`
-	Account     string    `json:"account"`
-	Region      string    `json:"region"`
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	// LabelAssessment is why the identity's AI label is what it is
+	// (confidence, reasons, the analyst's override); nil when the row has no
+	// AI evidence.
+	LabelAssessment *AILabelAssessment `json:"label_assessment,omitempty"`
+	Name            string             `json:"name"`
+	NativeID        string             `json:"native_id"`
+	Status          string             `json:"status"`
+	ConnectorID     uuid.UUID          `json:"connector_id"`
+	Account         string             `json:"account"`
+	Region          string             `json:"region"`
 
 	ExecutionRole *AWSAgentIdentityRef `json:"execution_role"`
 	Keys          []AWSAgentKey        `json:"keys"`
@@ -539,6 +543,7 @@ type awsInventory struct {
 	dests      map[uuid.UUID][]awsInvDest  // by cloud workload id
 	alerts     []awsInvAlert
 	caseOf     map[uuid.UUID][]uuid.UUID // alert id -> open case ids
+	callCases  map[uuid.UUID][]uuid.UUID // identity id -> open cases a person opened on its calls
 	wlCount    map[uuid.UUID]int         // collected workloads per identity
 }
 
@@ -571,7 +576,8 @@ func loadAWSInventory(tx *gorm.DB, ws uuid.UUID, now time.Time) (*awsInventory, 
 	inv := &awsInventory{identities: map[uuid.UUID]*awsInvIdentity{}, keys: map[uuid.UUID][]AWSAgentKey{},
 		lastUsed: map[uuid.UUID]time.Time{}, agentOf: map[uuid.UUID]uuid.UUID{}, agentState: map[uuid.UUID]string{},
 		sugg: map[uuid.UUID]*arSuggestion{}, dests: map[uuid.UUID][]awsInvDest{}, caseOf: map[uuid.UUID][]uuid.UUID{},
-		wlCount: map[uuid.UUID]int{}}
+		callCases: map[uuid.UUID][]uuid.UUID{},
+		wlCount:   map[uuid.UUID]int{}}
 	st, err := loadAgentRuntimeState(tx, ws, nil, nil)
 	if err != nil {
 		return nil, err
@@ -813,7 +819,7 @@ func (inv *awsInventory) loadAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) 
 		return err
 	}
 	if err := tx.Raw(`SELECT id, identity_id, workload_ids FROM agent_alert
-	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved'`, ws, ids).Scan(&inv.alerts).Error; err != nil {
+	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved' AND NOT historical`, ws, ids).Scan(&inv.alerts).Error; err != nil {
 		return fmt.Errorf("read alerts: %w", err)
 	}
 	alertIDs := make([]uuid.UUID, 0, len(inv.alerts))
@@ -821,11 +827,23 @@ func (inv *awsInventory) loadAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) 
 		_ = json.Unmarshal(inv.alerts[i].WorkloadIDs, &inv.alerts[i].workloads)
 		alertIDs = append(alertIDs, inv.alerts[i].ID)
 	}
-	if len(alertIDs) == 0 {
-		return nil
-	}
 	if ok, err := regclassExists(tx, "agent_case_alert"); err != nil || !ok {
 		return err
+	}
+	var called []struct {
+		IdentityID uuid.UUID
+		CaseID     uuid.UUID
+	}
+	if err := tx.Raw(`SELECT DISTINCT ci.id AS identity_id, p.case_id FROM `+agentCasePinCallerSQL+`
+	                    JOIN agent_case c ON c.workspace_id = p.workspace_id AND c.id = p.case_id AND c.state = 'open'
+	                   WHERE p.workspace_id = ? AND ci.id IN ?`, ws, ids).Scan(&called).Error; err != nil {
+		return fmt.Errorf("read cases opened from calls: %w", err)
+	}
+	for _, l := range called {
+		inv.callCases[l.IdentityID] = append(inv.callCases[l.IdentityID], l.CaseID)
+	}
+	if len(alertIDs) == 0 {
+		return nil
 	}
 	var links []struct {
 		AlertID uuid.UUID
@@ -976,6 +994,8 @@ func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, regio
 func (inv *awsInventory) identityRow(ai *AIWorkload) *AWSAgentView {
 	v := inv.newRow(ai.Identity.Kind, ai.Identity.Name, ai.Identity.ARN, ai.Identity.ConnectorID, "")
 	v.ID, v.IDKind, v.Label = ai.Identity.ID, AWSAgentIDIdentity, ai.Label
+	assessment := ai.Assessment
+	v.LabelAssessment = &assessment
 	id := ai.Identity.ID
 	v.identityID = &id
 	v.SharedRole = ai.SharedRole
@@ -1022,6 +1042,8 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 		v.Label = agentruntime.LabelAgent
 	case ai != nil:
 		v.Label = ai.Label
+		assessment := ai.Assessment
+		v.LabelAssessment = &assessment
 	case v.Suggestion != nil && v.Suggestion.State == SuggestionPending:
 		v.Label = agentruntime.LabelSuggestedAgent
 	default:
@@ -1230,6 +1252,9 @@ func (inv *awsInventory) withAlerts(v *AWSAgentView, identity uuid.UUID, cw *uui
 		for _, c := range inv.caseOf[a.ID] {
 			v.cases[c] = true
 		}
+	}
+	for _, c := range inv.callCases[identity] {
+		v.cases[c] = true
 	}
 	v.OpenAlerts, v.OpenCases = len(v.alerts), len(v.cases)
 }

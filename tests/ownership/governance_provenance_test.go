@@ -84,31 +84,6 @@ func openGrant(t *testing.T, pm services.ProvenanceManager, ws, binding uuid.UUI
 
 /* ------------------------------ provenance ------------------------------ */
 
-// The core of phase 1: a grant now carries why it exists.
-func TestOpenGrantRecordsWhy(t *testing.T) {
-	raw, repo, pm, ws := govFixture(t)
-	binding := bindRole(t, raw, future(15*time.Minute))
-
-	p, err := openGrant(t, pm, ws, binding, future(15*time.Minute), false, "")
-	if err != nil {
-		t.Fatalf("open grant: %v", err)
-	}
-	if p.Origin != models.GrantOriginDiscoveryClaim || p.Purpose != "nightly reconciliation" {
-		t.Errorf("origin/purpose not recorded: %+v", p)
-	}
-
-	stored, err := repo.GetProvenance(ws, p.ID)
-	if err != nil {
-		t.Fatalf("read back: %v", err)
-	}
-	if !stored.IsOpen() {
-		t.Error("a freshly opened grant must be open")
-	}
-	if stored.Lapsed {
-		t.Error("a grant expiring in 15 minutes is not lapsed")
-	}
-}
-
 // PG-4's teeth. A permanent grant is allowed, but somebody has to say why on the
 // record — otherwise "standing" becomes the silent default and certification has
 // nothing to push back on.

@@ -1,10 +1,18 @@
 # SPEC: Phase 3 R1a — an independent policy product, from discovery to verified AWS change
 
-**Status:** implementation target; retirement decision updated 13 October 2026.
-The pre-Phase-3 policy stack is removed, with no compatibility or customer
-migration gates. Execution evidence below is dated and is not proof of the current build. This is the **R1a implementation spec**. R1b, R1k (Kubernetes), R2 and
-R3 are recorded as direction in §12; each needs its own implementation spec
-before any of its build tasks start.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the R1a backend under `/api/iga/v1/policy` (`controllers/platform/iga_gov_policy_controller.go:78-189`, migrations `047`–`059`, `157`–`158`). It answers 503 `policy_unavailable`, with the reason in `/capabilities`, until its schemas verify (`services/iga_gov_gate.go`).
+> - **Built without their own specs:** R1b action evidence (`060`), R2 temporary grants and session revocations (`061`), R3 runtime controls (`062`). Access policies run on R2 and have [their own spec](SPEC-access-policies.md).
+> - **Partial:** ownership is off (decision 2026-10-13, `cmd/main.go:292`), so owner reviews, owner notices and `missing_owner` findings do not run; §2.9, §7.4 and the owner gates describe an unused mode. Kubernetes reads `not_supported`.
+> - **Open:** the right-sizing backend has no console screens (§15).
+> - **Not demonstrated:** no §14.1 lab-gate run is recorded; the §6.3 rehearsals are dated 7 October 2026.
+
+Retirement decision, 13 October 2026: the pre-Phase-3 policy stack is removed,
+with no compatibility or customer migration gates. This is the **R1a
+implementation spec**. R1b, R1k (Kubernetes), R2 and R3 are recorded as
+direction in §12; each needs its own implementation spec before any of its
+build tasks start.
 
 **Requirements:** [SPEC-iga-phase3-policy-requirements.md](SPEC-iga-phase3-policy-requirements.md).
 Requirement IDs (P-, C-, L-, E-, R-, K-) refer to it. Conflicts are listed in
@@ -15,7 +23,7 @@ Requirement IDs (P-, C-, L-, E-, R-, K-) refer to it. Conflicts are listed in
 
 **Builds on:** [SPEC-iga-phase2-graph.md](SPEC-iga-phase2-graph.md) (graph,
 publication, pipeline barrier, read model),
-[SPEC-console-revamp.md](SPEC-console-revamp.md) (Connections, Discovery,
+the console revamp plan (not in this repository; Connections, Discovery,
 Policy, Logs), [SPEC-aws-quick-create-onboarding.md](SPEC-aws-quick-create-onboarding.md)
 (the Quick Create callback reused for the enforcement stack).
 
@@ -4528,7 +4536,8 @@ when the action is used; the server decides what is eligible, and no screen
 builds a target from a loaded row, a capped list or a truncated graph. Where
 the resolve answer says a policy already controls the role, the action reads
 **Edit <policy name>** and opens that policy; it never offers a create button
-that can only refuse. Nothing below renders while `IGA_POLICY` is off.
+that can only refuse. Nothing below renders while the policy gate is not on
+(`policy.state` in `/capabilities`).
 
 **Boundary chip.** `Boundary · <state>`, text and colour, with the meaning on
 hover. The state is the role control's newest current **apply or split**
@@ -4846,9 +4855,9 @@ depends on their keys.
 
 | ID | Today | Required |
 |---|---|---|
-| K-1 | `POST /authsec/discovery/rbac-snapshot` and siblings have no auth middleware (`routes.go:1449-1479`); the workspace is taken from the body and only checked to exist (`discovery_controller.go:221-231`). Cached origin `62a2376` adds ingest tokens behind `IGA_DISCOVERY_INGEST_AUTH`, default `warn`, and binds the cluster UID. Sweep generation is `MAX+1` on arrival, so a replayed older snapshot becomes newest | Ingest auth in `enforce` for every cluster used by policy; workspace and cluster taken from the credential; a per-cluster collector sequence (or snapshot timestamp signed into the token's session) stored with the sweep, and any snapshot not newer than the last accepted one rejected with `409` instead of projected; credential revocation that stops ingestion immediately and marks the cluster's evidence `untrusted` |
-| K-2 | `/authsec/discovery/k8s/*` lists are capped at 500 with no cursor (`internal/k8sread/read.go:329-331,379-381`); there is no detail-by-identity read; the UI finds objects within the first 500 rows (`K8sObjectPage.tsx:93-132`) | Reads by `(cluster_uid, namespace, kind, name)` and by object UID for ServiceAccounts, Roles, ClusterRoles and both binding kinds; `targets/resolve` accepts these keys |
-| K-3 | No cluster write credential exists for policy; `iga-agent` has a separately enabled actuation mode for legacy quarantine | A distinct actuation identity per cluster, opt-in, with only the verbs below; never the collector's credential |
+| K-1 | `POST /authsec/discovery/rbac-snapshot` and siblings check an ingest token (`043`–`046`) per `IGA_DISCOVERY_INGEST_AUTH`, `enforce` by default only when `ENVIRONMENT=production` (`services/discovery_ingest_auth.go:46-60`); the workspace is still read from the body and checked against the token. A snapshot from another cluster UID is refused (`409 cluster_uid_mismatch`), and one not newer than the last accepted sweep is refused (`409 sweep_stale`) (`services/k8s_rbac_service.go:109-165`) | Ingest auth in `enforce` for every cluster used by policy; workspace and cluster taken from the credential; a per-cluster collector sequence (or snapshot timestamp signed into the token's session) stored with the sweep, and any snapshot not newer than the last accepted one rejected with `409` instead of projected; credential revocation that stops ingestion immediately and marks the cluster's evidence `untrusted` |
+| K-2 | `/authsec/discovery/k8s/*` lists are capped at 500 with no cursor (`internal/k8sread/read.go:502,535`); there is no detail-by-identity read; the UI finds objects within the first 500 rows (`K8sObjectPage.tsx:93-132`) | Reads by `(cluster_uid, namespace, kind, name)` and by object UID for ServiceAccounts, Roles, ClusterRoles and both binding kinds; `targets/resolve` accepts these keys |
+| K-3 | R1a has no cluster write path. Kubernetes access policies (`146`, block only) remove ServiceAccounts from bindings through the agent's separately enabled actuation mode, authenticated by the per-connector actuation token (`services/iga_gov_access_k8s.go:1-16`, `routes/routes.go:2040-2059`) | A distinct actuation identity per cluster, opt-in, with only the verbs below; never the collector's credential |
 
 The producer is also unproven: `iga-agent/internal/rbacscan` exists only on
 cached `origin/main`, off by default (`ACCESS_GRAPH_ENABLED=false`), and sends
@@ -5319,6 +5328,7 @@ by a recorded run, never by code review.
 
 | Question | Default if not decided by Stage A | Owner |
 |---|---|---|
+| The R1a right-sizing backend (findings, proposals, plans, rollout, deployments under `/api/iga/v1/policy`) has no console screens; the older console uses only its settings, delivery targets and event log. Remove it, or build its console | Open; the backend stays as built and no console work starts until decided | Product |
 | Origin divergence: cached `origin/authsec-staging` is 19 commits ahead (including `043`); the local branch was not updated for this review | T3.01 re-checks numbering and §6.3 is re-run on the merged chain | Backend |
 | Production-schema rehearsal of `047`–`056` | Stage A exit; not done | Backend + operator |
 | Slack app distribution | One AuthSec app; signing secret in env `AUTHSEC_SLACK_SIGNING_SECRET`, client id/secret in Vault | Product + platform |

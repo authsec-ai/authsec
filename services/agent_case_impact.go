@@ -79,7 +79,7 @@ type AgentCaseImpactControls struct {
 }
 
 // AgentCaseImpactActivity is what the case's credentials did after its last
-// alert.
+// alert or pinned call.
 type AgentCaseImpactActivity struct {
 	Available bool `json:"available"`
 	// Reason: why the part is unavailable, or why it is empty by
@@ -138,12 +138,19 @@ func readAgentCaseActivity(tx *gorm.DB, ws, id uuid.UUID) (AgentCaseImpactActivi
 			since = a.LastSeen
 		}
 	}
+	for _, c := range sc.calls {
+		if c.EventTime.After(since) {
+			since = c.EventTime
+		}
+	}
 	if !since.IsZero() {
 		t := since.UTC()
 		out.Since = &t
 	}
-	if sc.Reason != nil {
-		out.Reason = *sc.Reason
+	// Activity selects by credential only (never the cited calls), so it
+	// keeps the credential reason (DECISION C5-6a).
+	if sc.credReason != nil {
+		out.Reason = *sc.credReason
 		return out, nil
 	}
 	cred, args := agentCaseCredentialWhere(sc)
