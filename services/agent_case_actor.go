@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
 
 // setActorKind says who the identity was (agentruntime.ActorKindOf). An alert
@@ -71,6 +72,10 @@ func setAgentAlertActorKinds(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert) erro
 		return err
 	}
 	for _, a := range rows {
+		if a.Detection == string(detect.USAGE03) {
+			a.ActorKind = agentruntime.ActorWorkload
+			continue
+		}
 		i := AgentCaseIdentity{IdentityID: a.IdentityID, SubjectName: a.SubjectName, SubjectLabel: a.SubjectLabel,
 			PrincipalType: a.PrincipalType, PrincipalARN: a.PrincipalARN, resourceAccount: accounts[a.ConnectorID]}
 		i.setActorKind(ws)

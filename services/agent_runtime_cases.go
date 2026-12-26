@@ -1225,7 +1225,7 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		if err := setAgentCaseActivity(tx, ws, rows, known); err != nil {
 			return err
 		}
-		if _, err := setAgentCaseTitles(tx, ws, rows); err != nil {
+		if _, err := setAgentCaseTitles(tx, ws, rows, true); err != nil {
 			return err
 		}
 		if err := setAgentCaseCitedCalls(tx, ws, rows); err != nil {

@@ -94,6 +94,10 @@ type AgentCaseIdentity struct {
 	// account's alike. AccountID is that other account, when it was one.
 	ActorKind string `json:"actor_kind"`
 	AccountID string `json:"account_id,omitempty"`
+	// WorkloadID is the inventory's compute it was, when its traffic and not a
+	// call is the evidence (actor_kind "workload") and it was only one: then
+	// IdentityID names no identity.
+	WorkloadID *uuid.UUID `json:"workload_id,omitempty"`
 	// Lifecycle is where AuthSec's inventory has the identity NOW, read when
 	// the case is read and never stored on it (a case is never changed by
 	// it): the published graph's node lifecycle (active, retired,
@@ -233,8 +237,15 @@ func agentCaseAttributionOf(alerts []AgentCaseAlert) AgentCaseAttribution {
 		if a.IdentityID != uuid.Nil {
 			k := agentCaseIdentityKey(a.IdentityID, a.PrincipalARN)
 			if _, ok := idents[k]; !ok {
-				idents[k] = AgentCaseIdentity{IdentityID: a.IdentityID, PrincipalType: a.PrincipalType, PrincipalARN: a.PrincipalARN,
+				i := AgentCaseIdentity{IdentityID: a.IdentityID, PrincipalType: a.PrincipalType, PrincipalARN: a.PrincipalARN,
 					SubjectName: a.SubjectName, SubjectLabel: a.SubjectLabel}
+				if u := usageSubjectOf(a.Detection, a.WorkloadIDs, nil); u != nil {
+					i.ActorKind = agentruntime.ActorWorkload
+					if len(u.workloads) == 1 {
+						i.WorkloadID = &u.workloads[0]
+					}
+				}
+				idents[k] = i
 			}
 		}
 	}

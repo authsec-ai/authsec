@@ -87,7 +87,7 @@ func (r *DisplayTitleReport) readAlerts(tx *gorm.DB, limit int) error {
 		}
 		more := len(rows) > size
 		rows = rows[:min(len(rows), size)]
-		if err := setAgentAlertDisplayTitles(tx, r.WorkspaceID, agentAlertPtrs(rows)); err != nil {
+		if err := setAgentAlertDisplayTitles(tx, r.WorkspaceID, agentAlertPtrs(rows), true); err != nil {
 			return err
 		}
 		for _, a := range rows {
@@ -115,7 +115,7 @@ func (r *DisplayTitleReport) readCases(tx *gorm.DB, limit int) error {
 		}
 		more := len(rows) > size
 		rows = rows[:min(len(rows), size)]
-		if _, err := setAgentCaseTitles(tx, r.WorkspaceID, rows); err != nil {
+		if _, err := setAgentCaseTitles(tx, r.WorkspaceID, rows, true); err != nil {
 			return err
 		}
 		for _, c := range rows {
