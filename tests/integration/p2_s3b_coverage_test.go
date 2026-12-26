@@ -438,8 +438,10 @@ func TestP2S3bResourcePolicyFailuresAreCounted(t *testing.T) {
 		t.Fatalf("resource_policies with a throttled read = %+v, want partial (D-93) naming the throttle", cov)
 	}
 
-	// Clean: reached, every resource counted.
-	out = scan(map[string]error{"s3b-nopolicy": noPolicy})
+	// Clean: reached, every resource counted. A bucket a statement names that
+	// doesn't exist has no policy, which is an answer and not a gap.
+	out = scan(map[string]error{"s3b-nopolicy": noPolicy,
+		"s3b-locked": &smithy.GenericAPIError{Code: "NoSuchBucket", Message: "The specified bucket does not exist"}})
 	if cov := out.Surfaces[models.SurfaceResourcePolicies]; cov.State != models.CloudCoverageReached || cov.Count != 3 ||
 		cov.API != "" || cov.ErrorCode != "" {
 		t.Fatalf("resource_policies with every read clean = %+v, want reached, count 3, no failed call", cov)

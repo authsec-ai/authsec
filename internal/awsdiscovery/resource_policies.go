@@ -111,7 +111,9 @@ func resourcePolicyFrom(call, doc string, readErr error) (ResourcePolicy, error)
 
 // isNoSuchPolicy reports whether AWS refused the read because there is no
 // policy to return, as opposed to a real denial. Both services use a
-// distinct "not found" error for this rather than an empty success.
+// distinct "not found" error for this rather than an empty success. A bucket
+// that doesn't exist has no policy either: a statement may name one that was
+// deleted or never made, and that is not a policy AuthSec failed to read.
 //
 // S3 does not model NoSuchBucketPolicy as a generated exception type the way
 // KMS models NotFoundException, so it is matched on error code, same fallback
@@ -123,7 +125,7 @@ func isNoSuchPolicy(err error) bool {
 	}
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.ErrorCode() == "NoSuchBucketPolicy"
+		return apiErr.ErrorCode() == "NoSuchBucketPolicy" || apiErr.ErrorCode() == "NoSuchBucket"
 	}
 	return false
 }
