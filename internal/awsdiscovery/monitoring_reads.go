@@ -91,7 +91,8 @@ func faultOf(call string, err error) *ReadFault {
 
 /* --------------------------------- facts --------------------------------- */
 
-// SelectorFacts is what a trail's event selectors log of management events.
+// SelectorFacts is what a trail's event selectors log: management events, and
+// which data events (Data; data_selectors.go).
 type SelectorFacts struct {
 	ManagementRead  bool `json:"management_read"`
 	ManagementWrite bool `json:"management_write"`
@@ -100,6 +101,8 @@ type SelectorFacts struct {
 	// are the only sources logged.
 	ExcludedSources []string `json:"excluded_sources"`
 	OnlySources     []string `json:"only_sources,omitempty"`
+	// Data are the data events the selectors record; empty: none.
+	Data []DataSelection `json:"data,omitempty"`
 }
 
 // TrailFact is one trail that applies to a region (its own, a multi-region
@@ -465,11 +468,11 @@ func arnLastSegment(arn string) string {
 
 /* ------------------------------- selectors -------------------------------- */
 
-// SelectorsFrom decides what a trail's selectors log of management events.
+// SelectorsFrom decides what a trail's selectors log.
 // No selector at all is CloudTrail's default (management events, read and
 // write).
 func SelectorsFrom(basic []cttypes.EventSelector, advanced []cttypes.AdvancedEventSelector) SelectorFacts {
-	out := SelectorFacts{ExcludedSources: []string{}}
+	out := SelectorFacts{ExcludedSources: []string{}, Data: dataSelections(basic, advanced)}
 	if len(basic) == 0 && len(advanced) == 0 {
 		out.ManagementRead, out.ManagementWrite = true, true
 		return out

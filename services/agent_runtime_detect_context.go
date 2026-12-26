@@ -342,7 +342,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	}
 	x.OwnSetupWrite = env.ownSetupWrite
 	if len(env.managed) > 0 {
-		x.OwnProvisioning = env.ownProvisioning
+		x.OwnProvisioning, x.OwnSetupRefusal = env.ownProvisioning, env.setupRefusal
 	}
 	x.ConnectorAccount, x.Indicators, x.Chain = env.connectorAccount, env.indicators, env.chain
 	if len(env.profileRoles) > 0 {
@@ -359,122 +359,160 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	return x
 }
 
+// loadOwnProvenance is what a call is matched against as AuthSec's own, per
+// AWS connector of ws (only those in connectors; nil: every one), in a fixed
+// number of statements. The uuid.Nil entry holds what is the workspace's and
+// no connector's: AuthSec's own roles and principal.
+func loadOwnProvenance(tx *gorm.DB, ws uuid.UUID, connectors []uuid.UUID) (map[uuid.UUID]*agentDetectEnv, error) {
+	base := agentDetectEnv{ownRoles: map[string]bool{}, actuatorRoles: map[string]bool{}}
+	base.principalARN, base.principalAccount, base.principalID = authsecAWSPrincipal()
+	if err := loadOwnRoles(tx, ws, &base); err != nil {
+		return nil, err
+	}
+	out := map[uuid.UUID]*agentDetectEnv{uuid.Nil: &base}
+	var conns []struct {
+		ID        uuid.UUID
+		ScopeID   string
+		Attrs     json.RawMessage
+		Status    string
+		RevokedAt *time.Time
+	}
+	q, args := `SELECT id, scope_id, attrs, status, revoked_at FROM cloud_connector WHERE workspace_id = ? AND provider = 'aws'`, []any{ws}
+	if connectors != nil {
+		q, args = q+` AND id IN ?`, append(args, connectors)
+	}
+	if err := tx.Raw(q, args...).Scan(&conns).Error; err != nil {
+		return nil, err
+	}
+	for _, c := range conns {
+		env := base
+		env.connectorAccount, env.connectorID = c.ScopeID, c.ID
+		// Tracking shadow (S12): an integration removed in AuthSec expects
+		// its stacks to be deleted.
+		env.connectorRemoved, env.connectorRevokedAt = c.Status == models.CloudConnectorRevoked, c.RevokedAt
+		cc := models.CloudConnector{Attrs: c.Attrs}
+		attrs := cc.AWSAttrs()
+		for _, m := range attrs.ReusedMonitoring {
+			if m.TrailARN != "" {
+				env.reusedTrails = append(env.reusedTrails, m.TrailARN)
+			}
+		}
+		env.discoveryRole, env.discoverySession = attrs.RoleARN, scanSessionName(c.ID)
+		// Only a connector onboarded since monitoring_since exists has one.
+		// An older connector has long finished its first read, so nothing it
+		// delivers now is history.
+		if attrs.MonitoringSince != nil {
+			env.monitoringSince = attrs.MonitoringSince.UTC()
+		}
+		out[c.ID] = &env
+	}
+	managed, err := loadAWSManagedResources(tx, ws, connectors...)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range managed {
+		if env := out[m.ConnectorID]; env != nil && m.ConnectorID != uuid.Nil {
+			env.managed = append(env.managed, m)
+		}
+	}
+	// AS-385: the roles each connector's bindings record (they exist from
+	// connect, before the first scan), whatever their state: a late
+	// CloudTrail record of an assumption made before a revoke is still
+	// AuthSec's own.
+	var roles []struct {
+		ConnectorID uuid.UUID
+		RoleARN     string
+	}
+	if err := tx.Raw(`SELECT connector_id, role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND role_arn <> ''
+	                  UNION SELECT connector_id, selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND selftest_role_arn <> ''
+	                  UNION SELECT connector_id, role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND provider = 'aws' AND role_arn <> ''`,
+		ws, ws, ws).Scan(&roles).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range roles {
+		env, arn := out[r.ConnectorID], strings.ToLower(strings.TrimSpace(r.RoleARN))
+		if env == nil || r.ConnectorID == uuid.Nil || arn == "" {
+			continue
+		}
+		if env.connectorActuators == nil {
+			env.connectorActuators = map[string]bool{}
+		}
+		env.connectorActuators[arn] = true
+	}
+	return out, nil
+}
+
+// loadOwnRoles reads AuthSec's own roles in ws into env, by what is stable
+// about them:
+//   - the discovery role of every AWS connector, and every discovery role it
+//     used before (attrs.role_arn_history: a reconnect onto a new role leaves
+//     the old one's activity in CloudTrail);
+//   - the enforcement and self-test roles, the remediation role: the roles
+//     AuthSec writes with (stops, access policies, fixes), whose writes are
+//     recorded with intent in AuthSec and proven by CloudTrail;
+//   - every role whose trust policy lets AuthSec's own principal, and no one
+//     else, assume it (the inventory's trust edges). A role another principal
+//     may also assume is not AuthSec's alone, and its activity is still
+//     evaluated.
+//
+// Roles a batch shows AuthSec's principal assuming are added per batch
+// (learnOwnAssumes).
+func loadOwnRoles(tx *gorm.DB, ws uuid.UUID, env *agentDetectEnv) error {
+	var arns []string
+	if err := tx.Raw(`SELECT attrs->>'role_arn' FROM cloud_connector WHERE workspace_id = ? AND provider = 'aws'
+	                    AND COALESCE(attrs->>'role_arn', '') <> ''
+	                  UNION SELECT jsonb_array_elements_text(attrs->'role_arn_history') FROM cloud_connector
+	                   WHERE workspace_id = ? AND provider = 'aws' AND jsonb_typeof(attrs->'role_arn_history') = 'array'`,
+		ws, ws).Scan(&arns).Error; err != nil {
+		return err
+	}
+	var actuators []string
+	if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND role_arn <> ''
+	                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND selftest_role_arn <> ''
+	                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND role_arn <> ''`,
+		ws, ws, ws).Scan(&actuators).Error; err != nil {
+		return err
+	}
+	for _, a := range actuators {
+		a = strings.ToLower(strings.TrimSpace(a))
+		env.ownRoles[a], env.actuatorRoles[a] = true, true
+	}
+	if env.principalARN != "" {
+		var trusted []string
+		if err := tx.Raw(`SELECT ci.native_id FROM cloud_identity ci
+		                   WHERE ci.workspace_id = ? AND ci.kind = ?
+		                     AND EXISTS (SELECT 1 FROM cloud_assume_edge e
+		                                  WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
+		                                    AND lower(e.subject) = lower(?))
+		                     AND NOT EXISTS (SELECT 1 FROM cloud_assume_edge e
+		                                      WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
+		                                        AND lower(e.subject) <> lower(?) AND e.subject_kind <> ?)`,
+			ws, models.CloudIdentityIAMRole, env.principalARN, env.principalARN, models.AssumeSubjectCloudService).
+			Scan(&trusted).Error; err != nil {
+			return err
+		}
+		arns = append(arns, trusted...)
+	}
+	for _, a := range arns {
+		env.ownRoles[strings.ToLower(strings.TrimSpace(a))] = true
+	}
+	return nil
+}
+
 // loadAgentDetectEnv reads the connected account, AuthSec's own roles and
 // the indicator list for ws.
 func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, now time.Time) (*agentDetectEnv, error) {
-	env := &agentDetectEnv{ownRoles: map[string]bool{}, actuatorRoles: map[string]bool{}, ownAccounts: map[string]bool{}}
-	env.principalARN, env.principalAccount, env.principalID = authsecAWSPrincipal()
+	var env *agentDetectEnv
 	var feed []agentIndicatorRow
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
-		if connectorID != uuid.Nil {
-			var conns []struct {
-				ScopeID   string
-				Attrs     json.RawMessage
-				Status    string
-				RevokedAt *time.Time
-			}
-			if err := tx.Raw(`SELECT scope_id, attrs, status, revoked_at FROM cloud_connector WHERE workspace_id = ? AND id = ? AND provider = 'aws'`,
-				ws, connectorID).Scan(&conns).Error; err != nil {
-				return err
-			}
-			if len(conns) == 1 {
-				env.connectorAccount = conns[0].ScopeID
-				// Tracking shadow (S12): an integration removed in AuthSec
-				// expects its stacks to be deleted.
-				env.connectorID = connectorID
-				env.connectorRemoved, env.connectorRevokedAt = conns[0].Status == models.CloudConnectorRevoked, conns[0].RevokedAt
-				reused := models.CloudConnector{Attrs: conns[0].Attrs}
-				for _, m := range reused.AWSAttrs().ReusedMonitoring {
-					if m.TrailARN != "" {
-						env.reusedTrails = append(env.reusedTrails, m.TrailARN)
-					}
-				}
-				// Only a connector onboarded since monitoring_since exists
-				// has one. An older connector has long finished its first
-				// read, so nothing it delivers now is history.
-				cc := models.CloudConnector{Attrs: conns[0].Attrs}
-				env.discoveryRole, env.discoverySession = cc.AWSAttrs().RoleARN, scanSessionName(connectorID)
-				if ms := cc.AWSAttrs().MonitoringSince; ms != nil {
-					env.monitoringSince = ms.UTC()
-				}
-			}
-			var err error
-			if env.managed, err = loadAWSManagedResources(tx, ws, connectorID); err != nil {
-				return err
-			}
-			// AS-385: the roles THIS connector's bindings record (they exist
-			// from connect, before the first scan), whatever their state: a
-			// late CloudTrail record of an assumption made before a revoke
-			// is still AuthSec's own.
-			var mine []string
-			if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND role_arn <> ''
-			                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND connector_id = ? AND selftest_role_arn <> ''
-			                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND connector_id = ? AND provider = 'aws' AND role_arn <> ''`,
-				ws, connectorID, ws, connectorID, ws, connectorID).Scan(&mine).Error; err != nil {
-				return err
-			}
-			for _, a := range mine {
-				if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
-					if env.connectorActuators == nil {
-						env.connectorActuators = map[string]bool{}
-					}
-					env.connectorActuators[a] = true
-				}
-			}
-		}
-		// AuthSec's own roles, by what is stable about them:
-		//   - the discovery role of every AWS connector, and every discovery
-		//     role it used before (attrs.role_arn_history: a reconnect onto a
-		//     new role leaves the old one's activity in CloudTrail);
-		//   - the enforcement and self-test roles, the remediation role;
-		//   - every role whose trust policy lets AuthSec's own principal, and
-		//     no one else, assume it (the inventory's trust edges). A role
-		//     another principal may also assume is not AuthSec's alone, and its
-		//     activity is still evaluated.
-		// Roles the batch shows AuthSec's principal assuming are added per
-		// batch (learnOwnAssumes).
-		var arns []string
-		if err := tx.Raw(`SELECT attrs->>'role_arn' FROM cloud_connector WHERE workspace_id = ? AND provider = 'aws'
-		                    AND COALESCE(attrs->>'role_arn', '') <> ''
-		                  UNION SELECT jsonb_array_elements_text(attrs->'role_arn_history') FROM cloud_connector
-		                   WHERE workspace_id = ? AND provider = 'aws' AND jsonb_typeof(attrs->'role_arn_history') = 'array'
-`,
-			ws, ws).Scan(&arns).Error; err != nil {
+		envs, err := loadOwnProvenance(tx, ws, []uuid.UUID{connectorID})
+		if err != nil {
 			return err
 		}
-		// The roles AuthSec writes with (stops, access policies, fixes):
-		// their writes are AuthSec's own work, recorded with intent in
-		// AuthSec and proven by CloudTrail.
-		var actuators []string
-		if err := tx.Raw(`SELECT role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND role_arn <> ''
-		                  UNION SELECT selftest_role_arn FROM cloud_enforcement_binding WHERE workspace_id = ? AND selftest_role_arn <> ''
-		                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND role_arn <> ''`,
-			ws, ws, ws).Scan(&actuators).Error; err != nil {
-			return err
+		if env = envs[connectorID]; env == nil {
+			env = envs[uuid.Nil]
 		}
-		for _, a := range actuators {
-			a = strings.ToLower(strings.TrimSpace(a))
-			env.ownRoles[a], env.actuatorRoles[a] = true, true
-		}
-		if env.principalARN != "" {
-			var trusted []string
-			if err := tx.Raw(`SELECT ci.native_id FROM cloud_identity ci
-			                   WHERE ci.workspace_id = ? AND ci.kind = ?
-			                     AND EXISTS (SELECT 1 FROM cloud_assume_edge e
-			                                  WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
-			                                    AND lower(e.subject) = lower(?))
-			                     AND NOT EXISTS (SELECT 1 FROM cloud_assume_edge e
-			                                      WHERE e.workspace_id = ci.workspace_id AND e.identity_id = ci.id
-			                                        AND lower(e.subject) <> lower(?) AND e.subject_kind <> ?)`,
-				ws, models.CloudIdentityIAMRole, env.principalARN, env.principalARN, models.AssumeSubjectCloudService).
-				Scan(&trusted).Error; err != nil {
-				return err
-			}
-			arns = append(arns, trusted...)
-		}
-		for _, a := range arns {
-			env.ownRoles[strings.ToLower(strings.TrimSpace(a))] = true
-		}
+		env.ownAccounts = map[string]bool{}
 		// L2: every connected AWS account of the workspace is its own for
 		// R-XACCOUNT.
 		var accts []string
@@ -485,7 +523,6 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 		for _, a := range accts {
 			env.ownAccounts[strings.TrimSpace(a)] = true
 		}
-		var err error
 		if env.automations, err = loadAgentAutomations(tx, ws); err != nil {
 			return err
 		}

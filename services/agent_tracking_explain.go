@@ -68,7 +68,7 @@ type TrackingExplainQuery struct {
 // TrackingExplainStatement is one statement of the explanation.
 type TrackingExplainStatement struct {
 	// Question: initiator, session, before, target, denial, severity,
-	// missing_for_high, after, coverage, alerts.
+	// earlier_call, missing_for_high, after, coverage, alerts.
 	Question string `json:"question"`
 	Status   string `json:"status"` // observed, inferred, unavailable
 	// Basis is a stable code for what the statement rests on (or, when
@@ -95,10 +95,14 @@ type TrackingExplainEvent struct {
 
 // TrackingExplanation is the answer of the explain route.
 type TrackingExplanation struct {
-	Mode          string                     `json:"mode"` // explain
-	ReadOnly      bool                       `json:"read_only"`
-	PolicyVersion string                     `json:"policy_version"`
-	Event         TrackingItem               `json:"event"`
+	Mode          string       `json:"mode"` // explain
+	ReadOnly      bool         `json:"read_only"`
+	PolicyVersion string       `json:"policy_version"`
+	Event         TrackingItem `json:"event"`
+	// SuggestedTitle is the title proposed for an incident opened on the call
+	// (agentCaseCallTitle).
+	SuggestedTitle string `json:"suggested_title"`
+
 	WindowMinutes int                        `json:"window_minutes"`
 	From          time.Time                  `json:"from"`
 	To            time.Time                  `json:"to"`
@@ -311,6 +315,19 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 			}
 		}
 
+		target := ""
+		if in.item.Target.Ref != nil {
+			target = *in.item.Target.Ref
+		}
+		if out.SuggestedTitle, err = proposeCallTitle(tx, ws, r.AgentEvidenceEvent, target); err != nil {
+			return err
+		}
+		if in.persisted != nil && r.Outcome == "denied" && target != "" {
+			if in.earlier, err = trackingEarlierDenials(tx, ws, r.AgentEvidenceEvent, target); err != nil {
+				return err
+			}
+		}
+
 		// The acting identity, as inventoried.
 		var ids []trackingExplainIdentity
 		var natives []string
@@ -468,6 +485,7 @@ type trackingExplainInput struct {
 	item                TrackingItem
 	decisions           []TrackingDecision
 	persisted           *trackingDecisionRow
+	earlier             []trackingEarlierDenial
 	identity            *trackingExplainIdentity
 	sessionKnown        bool
 	neighbours          []AgentEvidenceEvent
@@ -479,4 +497,56 @@ type trackingExplainInput struct {
 	cases               []uuid.UUID
 	coverage            TrackingCoverage
 	window              time.Duration
+}
+
+// trackingEarlierDenial is an earlier denial of the same operation on the same
+// target for the same caller, with the decision stored for it (nil: none).
+type trackingEarlierDenial struct {
+	event   AgentEvidenceEvent
+	decided *trackingDecisionRow
+}
+
+// Earlier denials compared with this one: the latest few in the evidence's
+// first month back.
+const (
+	trackingEarlierWindow = 30 * 24 * time.Hour
+	trackingEarlierMax    = 20
+)
+
+// trackingEarlierDenials reads them, newest first.
+func trackingEarlierDenials(tx *gorm.DB, ws uuid.UUID, r AgentEvidenceEvent, target string) ([]trackingEarlierDenial, error) {
+	caller, value := "session_issuer", r.SessionIssuer
+	if value == "" {
+		caller, value = "principal", r.Principal
+	}
+	if value == "" {
+		return nil, nil
+	}
+	var rows []AgentEvidenceEvent
+	if err := tx.Raw(`SELECT `+agentEvidenceColumns+` FROM agent_evidence_event
+	                   WHERE workspace_id = ? AND provider = ? AND `+caller+` = ? AND event_source = ? AND event_name = ?
+	                     AND outcome = 'denied' AND body->>'target' = ? AND event_time < ? AND event_time >= ?
+	                     AND `+notPurgedConnectorSQL("agent_evidence_event", "connector_id")+`
+	                   ORDER BY event_time DESC, id DESC LIMIT ?`,
+		ws, r.Provider, value, r.EventSource, r.EventName, target, r.EventTime, r.EventTime.Add(-trackingEarlierWindow), trackingEarlierMax).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(rows))
+	for _, e := range rows {
+		ids = append(ids, e.EventID)
+	}
+	decided, err := trackingPersisted(tx, ws, r.Provider, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]trackingEarlierDenial, 0, len(rows))
+	for _, e := range rows {
+		x := trackingEarlierDenial{event: e}
+		if d, ok := decided[e.EventID]; ok {
+			x.decided = &d
+		}
+		out = append(out, x)
+	}
+	return out, nil
 }

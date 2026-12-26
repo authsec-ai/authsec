@@ -1011,6 +1011,9 @@ func (s *GovAccess) deployTx(tx *gorm.DB, ws, actor, policyID uuid.UUID, v *mode
 func (s *GovAccess) event(tx *gorm.DB, ws uuid.UUID, name string, actor uuid.UUID, policyID uuid.UUID, versionID *uuid.UUID, payload map[string]any) error {
 	kind, id := userActor(actor)
 	pid := policyID
+	if err := nameAccessPolicyTx(tx, ws, &pid, payload); err != nil {
+		return err
+	}
 	return appendGovEvent(tx, ws, name, kind, id, govEventRefs{PolicyID: &pid, VersionID: versionID}, payload)
 }
 

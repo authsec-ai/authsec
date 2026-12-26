@@ -93,7 +93,7 @@ type EvidenceRecord struct {
 // recordFacts is the allowlist of fact keys a record keeps.
 var recordFacts = map[string]bool{
 	FactModelID: true, FactSecretID: true, FactParameter: true, FactRoleARN: true, FactRoleName: true,
-	FactUserName: true, FactPolicyARN: true, FactTrailName: true, FactKeyID: true, FactFunction: true,
+	FactUserName: true, FactPolicyARN: true, FactPolicyName: true, FactTrailName: true, FactKeyID: true, FactFunction: true,
 	FactBucket: true, FactWithDecryption: true, FactSecretContext: true,
 	FactQueryClass: true, FactLimit: true, FactLogGroup: true, FactObjectKey: true, FactUserPoolID: true,
 	FactClientID: true, FactIdentityPoolID: true, FactCognitoIdentityID: true, FactCognitoLogins: true,
@@ -106,7 +106,7 @@ var recordFacts = map[string]bool{
 
 // freeTextFacts are facts the caller chose: redacted as free text.
 var freeTextFacts = map[string]bool{FactObjectKey: true, FactLogGroup: true, FactRoleSessionName: true,
-	FactImpersonatedUser: true, FactParameter: true, FactSecretID: true}
+	FactImpersonatedUser: true, FactParameter: true, FactSecretID: true, FactPolicyName: true}
 
 const (
 	recordString = 512

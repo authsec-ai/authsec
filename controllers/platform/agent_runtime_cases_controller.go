@@ -197,12 +197,16 @@ func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 
 // ListCases handles GET /cases. q finds a case by number, title, an alert's
 // title or a call its alerts cite; meta.searched says so when q was applied.
+// activity_class keeps one class or several, separated by commas. On a first
+// page and on a filtered one, meta.total counts the cases found and
+// meta.activity_counts each class among the cases the other filters match.
 func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity"), Q: strings.TrimSpace(c.Query("q"))}
+	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity"), Q: strings.TrimSpace(c.Query("q")),
+		Activity: c.Query("activity_class")}
 	switch v := c.Query("assignee"); v {
 	case "":
 	case "none":
@@ -232,16 +236,19 @@ func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 		}
 		limit = n
 	}
-	rows, next, err := ctl.svc().List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
+	page, err := ctl.svc().Page(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	meta := gin.H{"next_cursor": next}
+	meta := gin.H{"next_cursor": page.Next}
+	if page.Total != nil {
+		meta["total"], meta["activity_counts"] = *page.Total, page.Activity
+	}
 	if f.Q != "" {
 		meta["searched"] = []string{"number", "title", "alert_titles", "cited_calls"}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": meta})
+	c.JSON(http.StatusOK, gin.H{"data": page.Rows, "meta": meta})
 }
 
 // GetCase handles GET /cases/:id.

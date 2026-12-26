@@ -371,6 +371,7 @@ func main() {
 	services.InstallAgentRuntimeActivity(config.DB) // agent runtime P4: the "agent_activity" sink and activity retention
 	go services.RunAgentRuntimeAlertWorker(context.Background(), config.DB)
 	go services.RunTrackingDecisionRetention(context.Background(), config.DB) // shadow tracking decisions (475): kept as long as their evidence
+	go services.RunTrackingDecisionRecovery(context.Background(), config.DB)  // the ones a crash or a failed write left out (556)
 	// SecOps C4: AWS's published IP ranges for R-OFF-AWS-ROLE-CREDS, loaded
 	// daily (AUTHSEC_DISABLE_AWS_RANGES_REFRESH=true turns it off).
 	go services.RunAWSRangesWorker(context.Background())

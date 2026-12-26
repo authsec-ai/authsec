@@ -955,6 +955,11 @@ func (h r2Handler) removalReason(latest string) string {
 
 // event appends a system event of the row.
 func (h r2Handler) event(tx *gorm.DB, ws uuid.UUID, name string, payload map[string]any) error {
+	if h.kind.Name == r2AccessKind.Name {
+		if err := nameAccessPolicyTx(tx, ws, h.refs.PolicyID, payload); err != nil {
+			return err
+		}
+	}
 	return appendGovEvent(tx, ws, name, models.GovActorSystem, "policy-worker", h.refs, payload)
 }
 

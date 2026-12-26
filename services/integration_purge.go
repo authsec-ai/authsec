@@ -678,6 +678,13 @@ func purgeIntegrationTx(tx *gorm.DB, ws, id uuid.UUID, account string, graph boo
 	}
 	run := func(steps []purgeStep) error {
 		for _, st := range steps {
+			if purgeMayLack[st.table] {
+				if ok, err := repositories.HasRelation(tx, st.table); err != nil {
+					return fmt.Errorf("purge %s: %w", st.table, err)
+				} else if !ok {
+					continue
+				}
+			}
 			res := tx.Exec(st.sql, s.p)
 			if res.Error != nil {
 				return fmt.Errorf("purge %s: %w", st.table, res.Error)
@@ -738,6 +745,10 @@ type purgeStep struct {
 	sql   string
 }
 
+// purgeMayLack are tables a database may still be without: there is then
+// nothing to delete, and the rest of the purge must still run.
+var purgeMayLack = map[string]bool{"agent_tracking_work": true} // 556
+
 // secopsPurgeSteps delete the agent-runtime records of the integration,
 // children before parents. Asks, containments, fixes and leaked keys before
 // cases and alerts; evidence pins before the evidence.
@@ -789,6 +800,7 @@ var secopsPurgeSteps = []purgeStep{
 	// Runtime evidence, activity and their cursors.
 	{"agent_evidence_event", `DELETE FROM agent_evidence_event WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_tracking_decision", `DELETE FROM agent_tracking_decision WHERE workspace_id = @ws AND connector_id = @conn`},
+	{"agent_tracking_work", `DELETE FROM agent_tracking_work WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_activity_event", `DELETE FROM agent_activity_event WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_activity_cursor", `DELETE FROM agent_activity_cursor WHERE workspace_id = @ws AND connector_id = @conn`},
 	{"agent_dns_lookup", `DELETE FROM agent_dns_lookup WHERE workspace_id = @ws AND connector_id = @conn`},

@@ -191,6 +191,9 @@ type TrackingItem struct {
 		// can differ from the item's. A caller in another account has no Ref:
 		// this is what AWS says of it ("anonymous" when it wasn't signed in).
 		AccountID string `json:"account_id,omitempty"`
+		// ActorKind is who that was, normalized (agentruntime.ActorKindOf):
+		// Kind alone cannot tell an anonymous caller from another account's.
+		ActorKind string `json:"actor_kind"`
 	} `json:"principal"`
 	Target TrackingTarget `json:"target"`
 	// Facts are the names the request carried, redacted as the evidence
@@ -208,6 +211,9 @@ type TrackingItem struct {
 	Observed      []TrackingObservedAlert `json:"observed_alerts"`
 	ObservedState string                  `json:"observed_state"` // read, unavailable
 	Candidate     TrackingCandidate       `json:"candidate"`
+	// Decision says whether the candidate is a stored decision and, if not,
+	// why there is none: a read-time candidate alone looks like one.
+	Decision TrackingDecisionState `json:"decision_state"`
 	// LiveDecision is what the live pipeline decided when the persisted
 	// candidate was recorded (detections, severities, suppressed or quiet,
 	// alert ids); absent for a read-time candidate.
@@ -230,6 +236,15 @@ type TrackingItem struct {
 type TrackingFilter struct {
 	AgentEvidenceFilter
 	Queue bool
+	// Undecided: only events that should have a decision and have none.
+	Undecided bool
+	// Resource: only calls whose record names this S3 bucket or object, by ARN
+	// (trackingResourceSQL).
+	Resource string
+	// Alert: only the calls this alert's rule matched: those it cites, and
+	// those a stored decision links to it, which are more once the alert has
+	// reached its citation limit.
+	Alert *uuid.UUID
 	// WouldHaveAlerted: only historical events whose persisted decision
 	// would have alerted (queue, urgent or immediate) had they been live
 	// (Q2). Never notified.
@@ -348,6 +363,34 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		}
 		q += hist
 	}
+	g := trackingGatesOf(s.db) // TENANT-EXEMPT: catalog-only schema checks
+	if f.Undecided {
+		if err := requireTrackingDecisions(s.db); err != nil { // TENANT-EXEMPT: catalog-only schema check
+			return nil, "", err
+		}
+		q += ` AND id IN (SELECT e.id FROM agent_evidence_event e WHERE e.workspace_id = ? AND ` + trackingUndecidedSQL + `)`
+		args = append(args, ws)
+	}
+	if f.Resource != "" {
+		if agentruntime.RedactFree(f.Resource) != f.Resource {
+			return nil, "", GovBadParam("resource", "This object's name is stored redacted, so its calls can't be picked out. Use the bucket's ARN.")
+		}
+		on, vals, ok := trackingResourceSQL(f.Resource)
+		if !ok {
+			return nil, "", GovBadParam("resource", "resource must be the ARN of an S3 bucket or object.")
+		}
+		q += ` AND ` + on
+		args = append(args, vals...)
+	}
+	if f.Alert != nil {
+		// TENANT-EXEMPT: the alert schema check reads the Postgres catalog only.
+		if err := RequireAgentAlerts(s.db); err != nil {
+			return nil, "", err
+		}
+		on, vals := trackingAlertSQL(ws, *f.Alert, g.decisions)
+		q += ` AND ` + on
+		args = append(args, vals...)
+	}
 	q, args = f.where(q, args)
 	if f.From != nil {
 		q += ` AND event_time >= ?`
@@ -374,8 +417,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	persisted := map[string]trackingDecisionRow{}
 	var named map[uuid.UUID]agentruntime.EvidenceRecord
 	var self *selfTrafficIndex
-	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
-	decisions, _ := agentTrackingDecisionGate.status(s.db)
+	var states map[uuid.UUID]TrackingDecisionState
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 			return err
@@ -423,13 +465,14 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 				observed[o.EventID] = append(observed[o.EventID], o)
 			}
 		}
-		if decisions && len(ids) > 0 {
+		if g.decisions && len(ids) > 0 {
 			var err error
 			if persisted, err = trackingPersisted(tx, ws, agentruntime.ProviderAWS, ids); err != nil {
 				return err
 			}
 		}
-		return nil
+		states, err = trackingStatesOf(tx, ws, trackingRowIDs(rows), g, time.Now().UTC())
+		return err
 	})
 	if err != nil {
 		return nil, "", err
@@ -447,6 +490,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		if d, ok := persisted[r.EventID]; ok && r.Provider == d.Provider {
 			it.applyPersisted(d)
 		}
+		it.setDecisionState(states[r.ID])
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
 			continue
 		}
@@ -473,6 +517,14 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		}
 	}
 	return out, next, nil
+}
+
+func trackingRowIDs(rows []trackingRow) []uuid.UUID {
+	ids := make([]uuid.UUID, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].ID
+	}
+	return ids
 }
 
 // recordTarget reads the target fields of a stored record body.
@@ -526,6 +578,7 @@ func trackingItemOfRecord(r trackingRow, rec agentruntime.EvidenceRecord, classe
 	it.Principal.Kind, it.Principal.Ref = r.PrincipalKind, r.Principal
 	it.Principal.SessionIssuer, it.Principal.SessionName = r.SessionIssuer, r.SessionName
 	it.Principal.InvokedBy, it.Principal.AccountID = rec.InvokedBy, rec.PrincipalAccountID
+	it.Principal.ActorKind = agentruntime.ActorKindOf(r.PrincipalKind, rec.PrincipalAccountID, rec.InvokedBy, r.AccountID)
 	it.Facts, it.Resources = rec.Facts, rec.Resources
 
 	// Target.

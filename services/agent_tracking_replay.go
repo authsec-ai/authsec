@@ -227,7 +227,9 @@ type TrackingReplay struct {
 
 // trackingGates are the schema states a tracking read needs.
 type trackingGates struct {
-	paths, alerts, broker, decisions bool
+	paths, alerts, broker, decisions, work bool
+	began                                  *time.Time // when decisions could first be stored
+	beganErr                               error      // it could not be read: a state read then fails
 }
 
 func trackingGatesOf(db *gorm.DB) trackingGates {
@@ -240,6 +242,10 @@ func trackingGatesOf(db *gorm.DB) trackingGates {
 	g.broker, _ = trackingBrokerGate.status(db)
 	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
 	g.decisions, _ = trackingDecisionGate.status(db)
+	// TENANT-EXEMPT: the 556 schema check reads the Postgres catalog only.
+	g.work, _ = agentTrackingWorkGate.status(db)
+	// TENANT-EXEMPT: platform state only (the schema version's record).
+	g.began, g.beganErr = trackingDecisionsBegan(db)
 	return g
 }
 
@@ -293,8 +299,13 @@ func trackingReadItems(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, g tracking
 	if err := applyTrackingLinks(tx, ws, items, links, g.broker); err != nil {
 		return nil, nil, err
 	}
+	states, err := trackingStatesOf(tx, ws, trackingRowIDs(rows), g, time.Now().UTC())
+	if err != nil {
+		return nil, nil, err
+	}
 	for i := range items {
 		items[i].applyReadTimeLink()
+		items[i].setDecisionState(states[items[i].EventRef])
 	}
 	decisions := map[string][]TrackingDecision{}
 	if g.decisions && len(ids) > 0 {

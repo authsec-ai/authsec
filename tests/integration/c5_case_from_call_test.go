@@ -91,7 +91,7 @@ func TestC5CaseFromCall(t *testing.T) {
 		t.Fatalf("create: %d %v", code, body)
 	}
 	id := digs(body, "data", "id")
-	if digs(body, "data", "title") != "DescribeVpcs by c5-app" || digs(body, "data", "severity") != "low" || digs(body, "data", "opened_by") != a.g.author.String() {
+	if digs(body, "data", "title") != "c5-app called ec2:DescribeVpcs" || digs(body, "data", "severity") != "low" || digs(body, "data", "opened_by") != a.g.author.String() {
 		t.Fatalf("the case is the person's, titled by the call: %v", body)
 	}
 	dup := refuse("the same call twice", tokA, map[string]any{"event_ref": ref}, http.StatusConflict, "call_in_open_case")

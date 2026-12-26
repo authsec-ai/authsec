@@ -42,7 +42,8 @@ import (
        cross-account its account AND unique id; records written before the id
        was kept stay independent, AS-422);
      - authsec_stack_provisioning: CloudFormation (invokedBy) acting on a
-       recorded role or trail.
+       recorded role or trail, or AWS refusing the recorded setup role a read
+       the stack makes (setupRefusal, as detection proves it).
    Everything else is independent. An event that only LOOKS like AuthSec's
    (an "AuthSec" name with no exact recorded ARN) is counted independent and
    listed under lookalikes.
@@ -183,13 +184,21 @@ type selfTrafficRow struct {
 	SourceIP      sql.NullString
 	ErrorCode     sql.NullString
 	ReadOnly      sql.NullString
+	Outcome       string
 }
 
-// event is what assumedByAuthSec reads of the row.
+// event is what assumedByAuthSec and setupRefusal read of the row.
 func (r *selfTrafficRow) event() agentruntime.Event {
-	return agentruntime.Event{EventSource: r.EventSource, EventName: r.EventName, ErrorCode: r.ErrorCode.String,
+	e := agentruntime.Event{EventTime: r.EventTime, EventType: r.EventType.String, EventSource: r.EventSource, EventName: r.EventName,
+		ErrorCode: r.ErrorCode.String, AuthorizationDenied: r.Outcome == "denied", AccountID: r.AccountID, Region: r.Region,
 		PrincipalType: r.PrincipalType.String, PrincipalARN: r.PrincipalARN.String, PrincipalAccountID: r.PrincipalAcct.String,
-		PrincipalID: r.PrincipalID.String, RequestFacts: map[string]string{agentruntime.FactRoleARN: r.RoleARN.String}}
+		PrincipalID: r.PrincipalID.String, SessionIssuerARN: r.SessionIssuer, InvokedBy: r.InvokedBy.String,
+		RequestFacts: map[string]string{agentruntime.FactRoleARN: r.RoleARN.String, agentruntime.FactRoleName: r.RoleName.String}}
+	if r.ReadOnly.Valid {
+		read := r.ReadOnly.String == "true"
+		e.ReadOnly = &read
+	}
+	return e
 }
 
 // selfTrafficRowOf is the stored event ev as classify reads it.
@@ -201,7 +210,7 @@ func selfTrafficRowOf(ev AgentEvidenceEvent, rec agentruntime.EvidenceRecord) *s
 		RoleName: str(rec.Facts[agentruntime.FactRoleName]), SecretID: str(rec.Facts[agentruntime.FactSecretID]),
 		TrailName: str(rec.Facts[agentruntime.FactTrailName]), PassedRole: str(rec.Facts[agentruntime.FactPassedRole]),
 		PrincipalType: str(rec.PrincipalType), PrincipalARN: str(rec.PrincipalARN), PrincipalAcct: str(rec.PrincipalAccountID), PrincipalID: str(rec.PrincipalID),
-		ErrorCode: str(ev.ErrorCode)}
+		ErrorCode: str(ev.ErrorCode), EventType: str(rec.EventType), Outcome: ev.Outcome, ConnectorID: ev.ConnectorID}
 }
 
 type selfTrafficIndex struct {
@@ -213,6 +222,12 @@ type selfTrafficIndex struct {
 	discovery   map[string]bool     // lower ARN
 	actuators   map[string]bool     // lower ARN
 	principal   agentDetectEnv      // AuthSec's own AWS principal only
+	setup       map[uuid.UUID]*agentDetectEnv
+}
+
+// setupRefused reports whether r is detection's setupRefusal for its connector.
+func (idx *selfTrafficIndex) setupRefused(r *selfTrafficRow) bool {
+	return r.ConnectorID != nil && idx.setup[*r.ConnectorID].setupRefusal(r.event())
 }
 
 // loadSelfTrafficIndex reads what ws's own traffic is matched against: the
@@ -275,6 +290,10 @@ func loadSelfTrafficIndex(tx *gorm.DB, ws uuid.UUID) (*selfTrafficIndex, []awsMa
 	                  UNION SELECT role_arn FROM cloud_remediation_binding WHERE workspace_id = ? AND role_arn <> ''`, ws, ws, ws); err != nil {
 		return nil, nil, false, err
 	}
+	var err error
+	if idx.setup, err = loadOwnProvenance(tx, ws, nil); err != nil {
+		return nil, nil, false, err
+	}
 	return idx, managed, hasManaged, nil
 }
 
@@ -334,7 +353,7 @@ func SelfTrafficReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, from, to 
 		                      body->'facts'->>'trail_name' AS trail_name, body->'facts'->>'passed_role_arn' AS passed_role,
 		                      connector_id, body->>'event_type' AS event_type, body->>'principal_type' AS principal_type,
 		                      body->>'principal_arn' AS principal_arn, body->>'principal_account_id' AS principal_acct, body->>'principal_id' AS principal_id,
-		                      body->>'source_ip' AS source_ip, NULLIF(error_code, '') AS error_code, body->>'read_only' AS read_only
+		                      body->>'source_ip' AS source_ip, NULLIF(error_code, '') AS error_code, body->>'read_only' AS read_only, outcome
 		                 FROM agent_evidence_event
 		                WHERE workspace_id = ? AND provider = 'aws' AND event_time >= ? AND event_time < ?
 		                ORDER BY event_time, id LIMIT ?`, ws, from.UTC(), to.UTC(), selfTrafficMaxRows+1).Scan(&rows).Error
@@ -627,6 +646,9 @@ func (idx *selfTrafficIndex) classify(r *selfTrafficRow) (cat, version, lookalik
 		}
 	}
 	if invoked == "cloudformation.amazonaws.com" {
+		if idx.setupRefused(r) {
+			return SelfTrafficProvisioning, idx.roles[r.AccountID+"|"+arnName(r.SessionIssuer)], ""
+		}
 		if v, ok := idx.roles[r.AccountID+"|"+strings.TrimSpace(r.RoleName.String)]; ok && r.RoleName.String != "" {
 			return SelfTrafficProvisioning, v, ""
 		}

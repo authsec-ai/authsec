@@ -214,8 +214,11 @@ func archiveStops(tx *gorm.DB, ws, id uuid.UUID, why string, now time.Time, out 
 		return nil, err
 	}
 	for _, cid := range ended {
-		if err := appendGovEvent(tx, ws, GovEventContainmentEnded, models.GovActorSystem, "integration_removal", govEventRefs{},
-			map[string]any{"containment_id": cid, "connector_id": id, "reason": IntegrationRemovedReason}); err != nil {
+		payload, err := nameStopTx(tx, ws, cid, map[string]any{"containment_id": cid, "connector_id": id, "reason": IntegrationRemovedReason})
+		if err != nil {
+			return nil, err
+		}
+		if err := appendGovEvent(tx, ws, GovEventContainmentEnded, models.GovActorSystem, "integration_removal", govEventRefs{}, payload); err != nil {
 			return nil, err
 		}
 	}

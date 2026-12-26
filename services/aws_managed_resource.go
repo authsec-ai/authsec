@@ -281,9 +281,9 @@ func managedRowsOf(connectorID uuid.UUID, account string, st awsdiscovery.EventS
 	return out
 }
 
-// loadAWSManagedResources reads connectorID's recorded resources (nil when
-// migration 451 is absent).
-func loadAWSManagedResources(tx *gorm.DB, ws, connectorID uuid.UUID) ([]awsManagedResource, error) {
+// loadAWSManagedResources reads the connectors' recorded resources, every
+// connector's of ws when none is named (nil when migration 451 is absent).
+func loadAWSManagedResources(tx *gorm.DB, ws uuid.UUID, connectors ...uuid.UUID) ([]awsManagedResource, error) {
 	var ready bool
 	if err := tx.Raw(`SELECT to_regclass('public.aws_managed_resource') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
 		return nil, err
@@ -296,10 +296,15 @@ func loadAWSManagedResources(tx *gorm.DB, ws, connectorID uuid.UUID) ([]awsManag
 	} else if has {
 		deleted = "stack_deleted_at"
 	}
-	err := tx.Raw(`SELECT connector_id, account_id, region, kind, physical_arn, stack_id, logical_id, stack_created_at,
-	                      stack_updated_at, `+deleted+` AS stack_deleted_at, source, template_version, expected
-	                 FROM aws_managed_resource WHERE workspace_id = ? AND connector_id = ? ORDER BY physical_arn`,
-		ws, connectorID).Scan(&rows).Error
+	q := `SELECT connector_id, account_id, region, kind, physical_arn, stack_id, logical_id, stack_created_at,
+	             stack_updated_at, ` + deleted + ` AS stack_deleted_at, source, template_version, expected
+	        FROM aws_managed_resource WHERE workspace_id = ?`
+	args := []any{ws}
+	if len(connectors) > 0 {
+		q += ` AND connector_id IN ?`
+		args = append(args, connectors)
+	}
+	err := tx.Raw(q+` ORDER BY physical_arn`, args...).Scan(&rows).Error
 	return rows, err
 }
 

@@ -2,6 +2,7 @@ package integration
 
 import (
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -62,6 +63,15 @@ func TestAccessPolicyRoutesAudited(t *testing.T) {
 		call(http.MethodPost, "/access-policies/"+id+"/"+step, map[string]any{"reason": "walker " + step})
 		audited(http.MethodPost, "/access-policies/"+id+"/"+step)
 		l.run(pid)
+	}
+
+	// Every event of the policy names it, from its creation to its end.
+	var events, unnamed []string
+	l.db.Raw(`SELECT DISTINCT event FROM iga_gov_event WHERE workspace_id = ? AND policy_id = ? AND event LIKE 'access_policy.%'`, l.ws, pid).Scan(&events)
+	l.db.Raw(`SELECT DISTINCT event FROM iga_gov_event WHERE workspace_id = ? AND policy_id = ? AND event LIKE 'access_policy.%'
+		AND payload->>'name' IS DISTINCT FROM 'audited policy'`, l.ws, pid).Scan(&unnamed)
+	if !slices.Contains(events, "access_policy.created") || !slices.Contains(events, "access_policy.ended") || len(unnamed) != 0 {
+		t.Fatalf("events %v, of which without the policy's name: %v", events, unnamed)
 	}
 
 	call(http.MethodDelete, "/access-policies/"+id, nil)

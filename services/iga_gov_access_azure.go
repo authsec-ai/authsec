@@ -1203,6 +1203,9 @@ func (h azureHandler) event(tx *gorm.DB, name string, payload map[string]any) er
 	pid, vid := h.row.PolicyID, h.row.VersionID
 	payload["deployment_id"] = h.row.ID
 	payload["principal_id"] = h.row.PrincipalID
+	if err := nameAccessPolicyTx(tx, h.row.WorkspaceID, &pid, payload); err != nil {
+		return err
+	}
 	return appendGovEvent(tx, h.row.WorkspaceID, name, models.GovActorSystem, "policy-worker", govEventRefs{PolicyID: &pid, VersionID: &vid}, payload)
 }
 

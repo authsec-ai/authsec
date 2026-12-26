@@ -374,13 +374,17 @@ func looksLikeAuthSecStream(vs ...string) bool {
 }
 
 // provenanceMiss reports whether an event of the batch would raise D1, D3 or
-// D4 on something named like AuthSec's event-stream setup that no recorded
-// provenance covers: the trigger of one provenance refresh.
+// D4 on something named like AuthSec's event-stream setup, or count towards D5
+// as its setup role's refused read, that no recorded provenance covers: the
+// trigger of one provenance refresh.
 func (env *agentDetectEnv) provenanceMiss(events []agentruntime.Event) bool {
 	if env == nil || env.connectorAccount == "" {
 		return false
 	}
 	for _, e := range events {
+		if e.AccountID == env.connectorAccount && env.setupRoleUnrecorded(e) {
+			return true
+		}
 		if e.AccountID != env.connectorAccount || e.ErrorCode != "" || e.AuthorizationDenied {
 			continue
 		}

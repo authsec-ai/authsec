@@ -19688,3 +19688,68 @@ COMMENT ON COLUMN public.agent_alert.grouped_by IS
     'Why runs share this alert: workload_pattern (a recognised workload''s repeated runs of the same detection on the same target, AS-390), or empty (one credential''s alert, C5-1).';
 COMMENT ON COLUMN public.agent_alert.grouped_runs IS
     'Credentials (runs) a workload_pattern alert gathers; 0 when not grouped.';
+
+-- 556: agent_tracking_work -- what a tracking decision still needs.
+
+CREATE TABLE IF NOT EXISTS public.agent_tracking_work (
+    workspace_id    uuid        NOT NULL,
+    provider        text        NOT NULL,
+    event_id        text        NOT NULL,
+    connector_id    uuid,
+    identity_id     uuid,
+    event_time      timestamptz NOT NULL,
+    policy_version  text        NOT NULL,
+    capture         jsonb       NOT NULL,
+    state           text        NOT NULL DEFAULT 'pending',
+    attempts        integer     NOT NULL DEFAULT 0,
+    last_error      text        NOT NULL DEFAULT '',
+    captured_at     timestamptz NOT NULL DEFAULT now(),
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT agent_tracking_work_pkey PRIMARY KEY (workspace_id, provider, event_id),
+    CONSTRAINT agent_tracking_work_workspace_fkey FOREIGN KEY (workspace_id)
+        REFERENCES public.workspaces(id) ON DELETE CASCADE,
+    CONSTRAINT agent_tracking_work_provider_chk CHECK (provider IN ('aws', 'azure', 'k8s', 'gateway')),
+    CONSTRAINT agent_tracking_work_event_chk CHECK (length(event_id) BETWEEN 1 AND 256),
+    CONSTRAINT agent_tracking_work_policy_chk CHECK (length(policy_version) BETWEEN 1 AND 64),
+    CONSTRAINT agent_tracking_work_state_chk CHECK (state IN ('pending', 'failed')),
+    CONSTRAINT agent_tracking_work_attempts_chk CHECK (attempts >= 0),
+    CONSTRAINT agent_tracking_work_error_chk CHECK (length(last_error) <= 64),
+    CONSTRAINT agent_tracking_work_capture_chk CHECK (jsonb_typeof(capture) = 'object' AND pg_column_size(capture) <= 32768)
+);
+-- The recovery worker: what is due.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_work_due
+    ON public.agent_tracking_work (workspace_id, next_attempt_at);
+-- The purge of a removed integration.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_work_connector
+    ON public.agent_tracking_work (workspace_id, connector_id);
+-- An identity's page counts the runs its decisions prove.
+CREATE INDEX IF NOT EXISTS idx_agent_tracking_decision_identity
+    ON public.agent_tracking_decision (workspace_id, identity_id, event_time DESC);
+
+COMMENT ON TABLE public.agent_tracking_work IS
+    'Events whose shadow tracking decision is not written yet: written with the alert, removed with the decision. Read by nothing live.';
+
+DO $$
+BEGIN
+    IF to_regprocedure('public.tenancy_enable_rls(regclass)') IS NOT NULL THEN
+        PERFORM public.tenancy_enable_rls('public.agent_tracking_work');
+    END IF;
+END $$;
+
+-- 557: agent_capability_state.evidence -- how a capability's state is known.
+
+ALTER TABLE public.agent_capability_state
+    ADD COLUMN IF NOT EXISTS evidence text NOT NULL DEFAULT '';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'agent_capability_state_evidence_chk'
+                      AND conrelid = 'public.agent_capability_state'::regclass) THEN
+        ALTER TABLE public.agent_capability_state ADD CONSTRAINT agent_capability_state_evidence_chk
+            CHECK (evidence IN ('', 'current', 'partial', 'stale', 'unreadable', 'off', 'unsupported', 'unknown'));
+    END IF;
+END $$;
+
+COMMENT ON COLUMN public.agent_capability_state.evidence IS
+    'How the state is known: current, partial, stale, unreadable, off, unsupported or unknown; empty for a row written before the column.';

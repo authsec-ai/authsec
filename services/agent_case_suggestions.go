@@ -54,12 +54,15 @@ const (
 // AgentCaseSuggestion is one agent_case_suggestion row, with the alert and
 // where it is now.
 type AgentCaseSuggestion struct {
-	ID              uuid.UUID      `json:"id" gorm:"column:id"`
-	CaseID          uuid.UUID      `json:"case_id" gorm:"column:case_id"`
-	CaseNumber      int            `json:"case_number" gorm:"column:case_number"`
-	AlertID         uuid.UUID      `json:"alert_id" gorm:"column:alert_id"`
-	AlertDetection  string         `json:"alert_detection" gorm:"column:alert_detection"`
-	AlertTitle      string         `json:"alert_title" gorm:"column:alert_title"`
+	ID             uuid.UUID `json:"id" gorm:"column:id"`
+	CaseID         uuid.UUID `json:"case_id" gorm:"column:case_id"`
+	CaseNumber     int       `json:"case_number" gorm:"column:case_number"`
+	AlertID        uuid.UUID `json:"alert_id" gorm:"column:alert_id"`
+	AlertDetection string    `json:"alert_detection" gorm:"column:alert_detection"`
+	AlertTitle     string    `json:"alert_title" gorm:"column:alert_title"`
+	// AlertDisplayTitle is the alert's display title (agent_display_title.go).
+	AlertDisplayTitle string `json:"alert_display_title,omitempty" gorm:"-"`
+
 	AlertCaseID     *uuid.UUID     `json:"alert_case_id" gorm:"column:alert_case_id"`
 	AlertCaseNumber *int           `json:"alert_case_number" gorm:"column:alert_case_number"`
 	Strength        string         `json:"strength" gorm:"column:strength"`
@@ -184,8 +187,10 @@ func (s *AgentCaseService) Suggestions(ctx context.Context, ws, id uuid.UUID, st
 			return err
 		}
 		var err error
-		out, err = readAgentCaseSuggestions(tx, ws, id, state)
-		return err
+		if out, err = readAgentCaseSuggestions(tx, ws, id, state); err != nil {
+			return err
+		}
+		return setSuggestedAlertTitles(tx, ws, out)
 	})
 	return out, err
 }

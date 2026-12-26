@@ -661,10 +661,13 @@ func agentTitleLastRefused(e agentruntime.Event, background bool) string {
 	return agentTitleRefusedOn(e, res, background)
 }
 
+// agentTitleBackground is how a title says a refused read was the console's own.
+const agentTitleBackground = ", a read the AWS console makes by itself while a person browses"
+
 func agentTitleRefusedOn(e agentruntime.Event, res string, background bool) string {
 	s := agentTitleQuote(agentTitleAPI(e)) + agentTitleOn(res)
 	if background {
-		s += ", a read the AWS console makes by itself while a person browses"
+		s += agentTitleBackground
 	}
 	return s
 }

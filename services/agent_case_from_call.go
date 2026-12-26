@@ -2,6 +2,7 @@ package services
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -9,6 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"gorm.io/gorm"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 )
 
 // A case a person opens from a recorded call no alert cites (POST /cases with
@@ -24,6 +27,8 @@ type agentCasePinnedCall struct {
 	SessionCreatedAt string     `gorm:"column:session_created_at"`
 	PrincipalType    string     `gorm:"column:principal_type"`
 	PrincipalARN     string     `gorm:"column:principal_arn"`
+	PrincipalAccount string     `gorm:"column:principal_account"`
+	PrincipalID      string     `gorm:"column:principal_id"`
 	IdentityID       *uuid.UUID `gorm:"column:identity_id"`
 	IdentityName     string     `gorm:"column:identity_name"`
 	IdentityARN      string     `gorm:"column:identity_arn"`
@@ -47,6 +52,8 @@ func readAgentCasePinnedCalls(tx *gorm.DB, ws, id uuid.UUID) ([]agentCasePinnedC
 	err := tx.Raw(`SELECT e.*, p.pinned_at, COALESCE(e.body->>'session_created_at', '') AS session_created_at,
 	                      COALESCE(e.body->>'principal_type', '') AS principal_type,
 	                      COALESCE(e.body->>'principal_arn', '') AS principal_arn,
+	                      COALESCE(e.body->>'principal_account_id', '') AS principal_account,
+	                      COALESCE(e.body->>'principal_id', '') AS principal_id,
 	                      i.id AS identity_id, COALESCE(i.name, '') AS identity_name, COALESCE(i.native_id, '') AS identity_arn
 	                 FROM `+agentCasePinSQL+`
 	                 LEFT JOIN LATERAL (SELECT ci.id, ci.name, ci.native_id FROM cloud_identity ci
@@ -84,7 +91,15 @@ func (c agentCasePinnedCall) caller(ws uuid.UUID) (AgentCaseIdentity, bool) {
 		}
 	}
 	if name == "" {
-		return AgentCaseIdentity{}, false
+		// Not signed in, or named only by its account: the subject its alerts
+		// would have (unresolvedPrincipalKey), so both are one identity.
+		key, called, ok := unresolvedPrincipalKey(agentruntime.Event{PrincipalType: c.PrincipalType, PrincipalAccountID: c.PrincipalAccount,
+			PrincipalID: c.PrincipalID, AccountID: c.AccountID, AccessKeyID: c.AccessKeyID})
+		if !ok {
+			return AgentCaseIdentity{}, false
+		}
+		return AgentCaseIdentity{IdentityID: unresolvedSubject(ws, uuid.Nil, key, called).IdentityID, PrincipalType: c.PrincipalType,
+			SubjectName: called, SubjectLabel: AgentAlertLabelUnresolved}, true
 	}
 	sub := unresolvedSubject(ws, uuid.Nil, "arn:"+name, name)
 	return AgentCaseIdentity{IdentityID: sub.IdentityID, PrincipalType: c.PrincipalType, PrincipalARN: name, SubjectName: name,
@@ -160,30 +175,34 @@ func (in AgentCaseCreate) validateFromCall() error {
 // callForNewCase reads the call a new case starts from. It must be the
 // workspace's (else 404), cited by no alert, and pinned to no open case:
 // either way it already has an incident, which the 409 names.
-func callForNewCase(tx *gorm.DB, ws, ref uuid.UUID, g trackingGates) (*AgentEvidenceEvent, error) {
+// target is the resource the call named, "" when it isn't known.
+func callForNewCase(tx *gorm.DB, ws, ref uuid.UUID, g trackingGates) (ev *AgentEvidenceEvent, target string, err error) {
 	var evs []AgentEvidenceEvent
 	if err := tx.Raw(`SELECT `+agentEvidenceColumns+` FROM agent_evidence_event WHERE workspace_id = ? AND id = ?`, ws, ref).
 		Scan(&evs).Error; err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(evs) == 0 {
-		return nil, GovNotFound()
+		return nil, "", GovNotFound()
 	}
 	items, _, err := trackingReadItems(tx, ws, []trackingRow{{AgentEvidenceEvent: evs[0]}}, g)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(items) == 1 && len(items[0].Observed) > 0 {
-		return nil, callHasAlert(tx, ws, items[0].Observed)
+		return nil, "", callHasAlert(tx, ws, items[0].Observed)
 	}
 	held, err := agentCasesHoldingCall(tx, ws, evs[0].Source, evs[0].EventID, AgentCaseOpen)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(held) > 0 {
-		return nil, errCallInOpenCase(held[0])
+		return nil, "", errCallInOpenCase(held[0])
 	}
-	return &evs[0], nil
+	if len(items) == 1 && items[0].Target.Ref != nil {
+		target = *items[0].Target.Ref
+	}
+	return &evs[0], target, nil
 }
 
 // agentCaseRef names a case.
@@ -298,31 +317,149 @@ func callHasAlert(tx *gorm.DB, ws uuid.UUID, cited []TrackingObservedAlert) erro
 	return govErr(http.StatusConflict, "call_has_alert", "An alert already cites this call.", detail)
 }
 
-// agentCaseCallTitle is the title of a case opened from a call without one.
-func agentCaseCallTitle(ev *AgentEvidenceEvent) string {
-	who := ev.SessionIssuer
-	if who == "" {
-		who = ev.Principal
+/* ---------------------------- the proposed title -------------------------- */
+
+// proposeCallTitle is the title proposed for a case opened on the call ev,
+// whose target is the ARN target ("" when it isn't known): "app-role
+// attempted to read ledger". A record that can't be read is named by its
+// operation alone.
+func proposeCallTitle(tx *gorm.DB, ws uuid.UUID, ev AgentEvidenceEvent, target string) (string, error) {
+	e, ok := agentEventFromRecord(ev.Body)
+	if !ok {
+		return ev.EventName, nil
 	}
-	if i := strings.LastIndex(who, "/"); i >= 0 {
-		who = who[i+1:]
+	name, err := shortCallTarget(tx, ws, target)
+	if err != nil {
+		return "", err
 	}
-	if who == "" {
-		return ev.EventName
+	return agentCaseCallTitle(e, name), nil
+}
+
+// agentCaseCallTitle says who made one call, what it was and how AWS answered:
+// "<who> read <target>" only for a call that succeeded, "<who> attempted to
+// read <target>" for one AWS refused, "<who> tried to read <target>; the call
+// failed" for any other error. target is the parameter or secret it named; one
+// that isn't known is "a parameter" or "a secret".
+func agentCaseCallTitle(e agentruntime.Event, target string) string {
+	act, object := agentTitleActionOf(agentTitleUnnamedSecrets(e))
+	if target != "" {
+		object = target
 	}
-	return ev.EventName + " by " + who
+	if e.IsModelCall() {
+		object = "a Bedrock model"
+		if id := displayModelID(e); id != "" {
+			object = "model " + id
+		}
+	}
+	if act.generic {
+		act.past, act.inf = "called "+agentTitleAPI(e), "call "+agentTitleAPI(e)
+		if strings.HasPrefix(object, "the account's ") {
+			object = "" // only the operation's name again
+		}
+		object = strings.TrimSpace(agentTitleOn(object))
+	}
+	did, end := act.past, ""
+	switch agentruntime.EventOutcome(e) {
+	case "denied":
+		did = "attempted to " + act.inf
+	case "error":
+		did, end = "tried to "+act.inf, "; the call failed"
+	}
+	return truncateRunes(strings.TrimSpace(strings.ReplaceAll(callTitleActor(e)+" "+did+" "+object, "`", ""))+end, agentCaseMaxTitle)
+}
+
+// callTitleActor is who made a call, by the shortest name that is still theirs:
+// the role or user as named in IAM, or the person of a single sign-on session.
+func callTitleActor(e agentruntime.Event) string {
+	role, user := agentTitleRoleName(e), agentTitleUserName(e)
+	switch {
+	case strings.HasPrefix(role, "AWSReservedSSO_") && e.SessionName != "":
+		return e.SessionName
+	case role != "" || user != "":
+		return firstNonEmpty(role, user)
+	}
+	a := agentTitleTypeActor(e, agentruntime.Subject{}, "", "")
+	if a.kind == agentActorPrincipal && a.name == "" {
+		return firstNonEmpty(e.InvokedBy, "An unknown caller")
+	}
+	return strings.TrimSpace(a.kind + " " + a.name)
+}
+
+// callTargetName is the full name of the parameter or secret arn names, ""
+// for anything else.
+func callTargetName(arn string) string {
+	if name, ok := agentruntime.SecretNameOfARN(arn); ok {
+		return name
+	}
+	_, name, ok := strings.Cut(arn, ":parameter/")
+	if !ok || !strings.Contains(arn, ":ssm:") {
+		return ""
+	}
+	if strings.Contains(name, "/") {
+		return "/" + name // a hierarchy's name starts with "/", which its ARN has once
+	}
+	return name
+}
+
+// callTargetsRead bounds the inventory names compared for one short name.
+const callTargetsRead = 500
+
+// shortCallTarget is the last part of the name of the parameter or secret arn
+// names ("ledger" for "/acme/ledger") when the inventory holds arn and no
+// other parameter or secret whose name ends the same; else its full name, so a
+// title never points at two things.
+func shortCallTarget(tx *gorm.DB, ws uuid.UUID, arn string) (string, error) {
+	full := callTargetName(arn)
+	leaf := full[strings.LastIndexByte(full, '/')+1:]
+	if leaf == "" || leaf == full {
+		return full, nil
+	}
+	var refs []string
+	if err := tx.Raw(`SELECT r.native_id FROM cloud_resource r
+	                   WHERE r.workspace_id = ? AND r.kind IN ('ssm_parameter', 'secretsmanager_secret') AND strpos(r.native_id, ?) > 0
+	                     AND `+notRemovedConnectorSQL("r", "connector_id")+` ORDER BY r.id LIMIT ?`, ws, leaf, callTargetsRead).Scan(&refs).Error; err != nil {
+		return "", err
+	}
+	if len(refs) == callTargetsRead || !slices.Contains(refs, arn) {
+		return full, nil
+	}
+	for _, r := range refs {
+		if n := callTargetName(r); n != full && n[strings.LastIndexByte(n, '/')+1:] == leaf {
+			return full, nil
+		}
+	}
+	return leaf, nil
+}
+
+// agentCaseCallTitles are the titles AuthSec proposes for the call e: with its
+// target's full name, and with the short one.
+func agentCaseCallTitles(e agentruntime.Event) []string {
+	full := callTargetName(e.Target)
+	return []string{agentCaseCallTitle(e, full), agentCaseCallTitle(e, full[strings.LastIndexByte(full, '/')+1:])}
+}
+
+// agentCaseCallTitlesBefore are the titles earlier releases proposed for the
+// call e: "GetParameter by payments-api", and the console's with the service.
+func agentCaseCallTitlesBefore(e agentruntime.Event) []string {
+	who := firstNonEmpty(e.SessionIssuerARN, e.PrincipalARN)
+	if who = who[strings.LastIndexByte(who, '/')+1:]; who == "" {
+		return []string{e.EventName, agentTitleAPI(e)}
+	}
+	return []string{e.EventName + " by " + who, agentTitleAPI(e) + " by " + who}
 }
 
 // openFromCall opens a case on the call in.EventRef names, pins the call to it
 // and writes the opening note, in the caller's transaction.
 func (s *AgentCaseService) openFromCall(tx *gorm.DB, ws, actor uuid.UUID, in AgentCaseCreate, g trackingGates, now time.Time) (uuid.UUID, error) {
-	ev, err := callForNewCase(tx, ws, *in.EventRef, g)
+	ev, target, err := callForNewCase(tx, ws, *in.EventRef, g)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	title := in.Title
 	if strings.TrimSpace(title) == "" {
-		title = agentCaseCallTitle(ev)
+		if title, err = proposeCallTitle(tx, ws, *ev, target); err != nil {
+			return uuid.Nil, err
+		}
 	}
 	act := agentCaseUserActor(actor)
 	id, _, err := openAgentCase(tx, ws, title, in.Severity, in.ExerciseID, act, now, map[string]any{"event_ref": ev.ID})

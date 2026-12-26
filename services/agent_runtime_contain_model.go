@@ -119,6 +119,14 @@ type AgentContainmentStep struct {
 	// Retry: when the step is tried next, and whether at all (N4-8,
 	// step_retry.go; reads only, null for a finished step).
 	Retry *StepRetry `json:"retry" gorm:"-"`
+	// Times (reads only, agent_runtime_contain_times.go): when the first
+	// write of each direction was about to be sent, what restored_at stands
+	// for, and the provider's own record of the change.
+	ApplyStartedAt   *time.Time         `json:"apply_started_at" gorm:"-"`
+	RestoreStartedAt *time.Time         `json:"restore_started_at" gorm:"-"`
+	RestoredAtBasis  *string            `json:"restored_at_basis" gorm:"-"`
+	ApplyEvent       *StopProviderEvent `json:"apply_event" gorm:"-"`
+	RestoreEvent     *StopProviderEvent `json:"restore_event" gorm:"-"`
 }
 
 // TableName pins agent_containment_step.

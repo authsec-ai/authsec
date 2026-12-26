@@ -621,6 +621,7 @@ func (r *k8sContainRunner) Restore(ctx context.Context, st *agentcontain.Step) e
 		case models.InstructionPending, models.InstructionLeased:
 			return agentcontain.ErrWaiting
 		case models.InstructionApplied:
+			st.ConfirmedAt = restores[n-1].AppliedAt
 			return nil
 		case models.InstructionFailed:
 			return &agentcontain.StepError{Code: "k8s_agent_failed", Message: "the cluster agent could not put the subject back: " + restores[n-1].Error}
