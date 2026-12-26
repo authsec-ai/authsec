@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsarn "github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -19,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // Resource-based policies: the half of "can this identity really do this"
@@ -135,7 +137,11 @@ func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName stri
 	if r.s3 == nil || bucketName == "" {
 		return ResourcePolicy{}, nil
 	}
-	out, err := r.s3.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucketName)})
+	in := &s3.GetBucketPolicyInput{Bucket: aws.String(bucketName)}
+	out, err := r.s3.GetBucketPolicy(ctx, in)
+	if region := bucketRegionOf(err); region != "" {
+		out, err = r.s3.GetBucketPolicy(ctx, in, func(o *s3.Options) { o.Region = region })
+	}
 	var doc string
 	if out != nil {
 		doc = aws.ToString(out.Policy)
@@ -143,14 +149,36 @@ func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName stri
 	return resourcePolicyFrom("s3:GetBucketPolicy", doc, err)
 }
 
-// KeyPolicy reads one KMS key's policy. keyID accepts either a bare key id or
-// a full key ARN, both of which GetKeyPolicy accepts directly.
+// bucketRegionOf is the region S3 names when it refuses a request because the
+// bucket lives in another one: a bucket's ARN carries no region, and S3
+// answers for a bucket only there. Any other error names none.
+func bucketRegionOf(err error) string {
+	var apiErr smithy.APIError
+	var resp *smithyhttp.ResponseError
+	if !errors.As(err, &apiErr) || !errors.As(err, &resp) || resp.Response == nil {
+		return ""
+	}
+	switch apiErr.ErrorCode() {
+	case "PermanentRedirect", "AuthorizationHeaderMalformed":
+		return resp.Response.Header.Get("x-amz-bucket-region")
+	}
+	return ""
+}
+
+// KeyPolicy reads one KMS key's policy, in the region its ARN names: KMS
+// answers "not found" for a key of another region, which would read as a key
+// without a policy. keyID accepts either a bare key id or a full key ARN,
+// both of which GetKeyPolicy accepts directly.
 func (r *ResourcePolicyReader) KeyPolicy(ctx context.Context, keyID string) (ResourcePolicy, error) {
 	if r.kms == nil || keyID == "" {
 		return ResourcePolicy{}, nil
 	}
 	out, err := r.kms.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{
 		KeyId: aws.String(keyID), PolicyName: aws.String("default"),
+	}, func(o *kms.Options) {
+		if a, perr := awsarn.Parse(keyID); perr == nil && a.Region != "" {
+			o.Region = a.Region
+		}
 	})
 	var doc string
 	if out != nil {
