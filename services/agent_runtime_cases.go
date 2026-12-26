@@ -342,9 +342,9 @@ type AgentCase struct {
 	// and on GET /cases/:id. ActivityBasis is what that rests on.
 	ActivityClass string                  `json:"activity_class,omitempty" gorm:"-"`
 	ActivityBasis *AgentCaseActivityBasis `json:"activity_basis,omitempty" gorm:"-"`
-	// RecurrenceKey is equal on listed cases that are one detection, one
-	// identity, one class, severity and state; absent when a case has more
-	// than one detection or identity.
+	// RecurrenceKey is equal on listed cases of one identity and the same
+	// detections, with one class, severity and state; absent when a case has
+	// more than one identity.
 	RecurrenceKey string `json:"recurrence_key,omitempty" gorm:"-"`
 }
 

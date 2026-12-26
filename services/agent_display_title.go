@@ -346,7 +346,10 @@ func displaySecretNames(e agentruntime.Event) []string {
 	return out
 }
 
+// displaySecrets names them in one order, whichever was read first: incidents
+// that read the same secrets read alike.
 func displaySecrets(names []string) string {
+	names = slices.Sorted(slices.Values(names))
 	switch len(names) {
 	case 0:
 		return ""
