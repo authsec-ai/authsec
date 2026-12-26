@@ -123,6 +123,9 @@ type AgentContainmentView struct {
 	// Retry is the containment's job: when it runs next and whether it will
 	// (detail only; N4-8, step_retry.go).
 	Retry *StepRetry `json:"retry,omitempty"`
+	// Times are when each part of the stop and its release happened (detail
+	// only; agent_runtime_contain_times.go).
+	Times *StopTimes `json:"times,omitempty"`
 }
 
 // containView is a row as the API returns it, with its scope and its
@@ -780,6 +783,10 @@ func (s *AgentContain) Get(ctx context.Context, ws, id uuid.UUID) (*AgentContain
 			return err
 		}
 		decorateContainRetry(out, job)
+		if err := loadContainProviderEvents(tx, ws, out); err != nil {
+			return err
+		}
+		decorateContainTimes(out)
 		return nil
 	})
 	return out, err

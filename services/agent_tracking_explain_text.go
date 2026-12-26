@@ -142,10 +142,116 @@ func trackingWindowStatement(in trackingExplainInput, question string, evs []Tra
 	st.Facts["succeeded"], st.Facts["refused"] = ok, denied
 	st.Statement = fmt.Sprintf("%s by %s in the %d minutes %s (%d succeeded, %d denied by AWS). Nearest: %s.",
 		trackingCount(len(evs), "call", "calls"), scope, mins, dir, ok, denied, strings.Join(parts, "; "))
+	st.Statement += trackingSameOperation(in, evs)
 	if in.coverage.State != "complete" {
 		st.Statement += " Not every region was read for that time, so calls may be missing."
 	}
 	return st
+}
+
+// trackingSameOperation keeps a denied call apart from the ones like it that
+// succeeded: whether any was on the very target this one was denied. "" when
+// that isn't known, or none succeeded.
+func trackingSameOperation(in trackingExplainInput, evs []TrackingExplainEvent) string {
+	if in.row.Outcome != "denied" || in.item.Target.Ref == nil {
+		return ""
+	}
+	same, others := 0, 0
+	for _, e := range evs {
+		switch {
+		case e.Outcome != "success" || e.Action != in.item.Action:
+		case e.Target == nil:
+			return ""
+		case *e.Target == *in.item.Target.Ref:
+			same++
+		default:
+			others++
+		}
+	}
+	switch name := in.row.EventName; {
+	case same > 0:
+		return fmt.Sprintf(" %s on this call's own target succeeded.", trackingCount(same, name+" call", name+" calls"))
+	case others > 0:
+		return fmt.Sprintf(" No %s call that succeeded was on this call's target.", name)
+	}
+	return ""
+}
+
+// trackingSensitivityThen is the target's sensitivity as the stored decision
+// read it when the call was judged, else as the inventory establishes it for
+// the call's time: a later classification never rewrites what was known.
+func trackingSensitivityThen(in trackingExplainInput) TrackingSensitivity {
+	if in.persisted != nil {
+		var c trackingContext
+		if json.Unmarshal(in.persisted.Context, &c) == nil && c.Sensitivity.Basis != "" {
+			return c.Sensitivity
+		}
+	}
+	return in.item.Sensitivity
+}
+
+// trackingEarlierStatement says why the latest earlier denial like this one was
+// judged differently, from what was stored for it. ok is false when none was,
+// or there is none.
+func trackingEarlierStatement(in trackingExplainInput) (TrackingExplainStatement, bool) {
+	if in.persisted == nil || len(in.earlier) == 0 {
+		return TrackingExplainStatement{}, false
+	}
+	sev := func(d *trackingDecisionRow) string {
+		if d.Severity == nil {
+			return ""
+		}
+		return *d.Severity
+	}
+	st := TrackingExplainStatement{Question: "earlier_call"}
+	stored := false
+	for _, x := range in.earlier {
+		if x.decided == nil {
+			continue
+		}
+		stored = true
+		d := x.decided
+		if d.Disposition == in.persisted.Disposition && sev(d) == sev(in.persisted) {
+			continue
+		}
+		var c trackingContext
+		_ = json.Unmarshal(d.Context, &c)
+		var why []string
+		for _, r := range d.Reasons {
+			switch w := trackingReasonWords[r]; {
+			case r == "denied": // both were
+			case r == "sensitivity_not_verified":
+				why = append(why, "the target wasn't verified as sensitive at that time"+because(trackingSensitivityUnknownWords[c.Sensitivity.UnknownReason]))
+			case w != "":
+				why = append(why, w)
+			}
+		}
+		st.Status, st.Basis = TrackingObservedFact, "earlier_decision_differs"
+		st.Statement = fmt.Sprintf("AWS also denied this caller the same call on the same target on %s. Shadow rules then recommended: %s",
+			trackingWhen(x.event.EventTime), firstNonEmpty(trackingAssessmentWords[d.Disposition], "unknown"))
+		if s := sev(d); s != "" {
+			st.Statement += ", at " + s + " severity"
+		}
+		if len(why) == 0 {
+			st.Statement += ". Why it was judged differently isn't recorded."
+		} else {
+			st.Statement += ". Why: " + strings.Join(why, "; ") + "."
+		}
+		st.Facts = map[string]any{"event_ref": x.event.ID, "event_time": x.event.EventTime.UTC(), "disposition": d.Disposition, "severity": d.Severity,
+			"reasons": []string(d.Reasons), "policy_version": d.PolicyVersion, "decided_at": d.DecidedAt.UTC(),
+			"sensitivity_unknown_reason": c.Sensitivity.UnknownReason}
+		st.EvidenceRefs = []string{trackingRef("evidence", x.event.ID), trackingRef("decision", d.ID)}
+		return st, true
+	}
+	if stored {
+		return st, false // judged the same
+	}
+	x := in.earlier[0]
+	st.Status, st.Basis = TrackingUnavailable, "earlier_decision_not_stored"
+	st.Statement = fmt.Sprintf("AWS also denied this caller the same call on the same target on %s. How that call was judged isn't recorded.",
+		trackingWhen(x.event.EventTime))
+	st.EvidenceRefs = []string{trackingRef("evidence", x.event.ID)}
+	return st, true
 }
 
 // trackingExplainStatements builds every statement. Pure.
@@ -323,7 +429,7 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			Statement:    "A denied call to a sensitive target goes to review at medium severity. AWS denied it, so it read no data.",
 			EvidenceRefs: []string{evRef}})
 	}
-	sens := it.Sensitivity
+	sens := trackingSensitivityThen(in)
 	sensRefs := []string{}
 	if in.resourceID != nil {
 		sensRefs = append(sensRefs, trackingRef("cloud_resource", *in.resourceID))
@@ -338,10 +444,10 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 		}
 		at := ""
 		if sens.ObservedAt != nil {
-			at = " AuthSec recorded that on " + trackingWhen(*sens.ObservedAt) + ", before the call."
+			at = " AuthSec has known that since " + trackingWhen(*sens.ObservedAt) + ", before the call."
 		}
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "sensitivity_" + sens.Basis,
-			Statement: strings.TrimSpace("The target was classified as "+what+" "+trackingSensitivitySourceWords[sens.Basis]) + "." + at,
+			Statement: strings.TrimSpace("At the time of the call, the target was classified as "+what+" "+trackingSensitivitySourceWords[sens.Basis]) + "." + at,
 			Facts:     sensFacts, EvidenceRefs: sensRefs})
 	case sens.ValidAtEvent == "true" && trackingSensitivityWords[sens.Value] != "":
 		add(TrackingExplainStatement{Question: "severity", Status: TrackingObservedFact, Basis: "sensitivity_" + sens.Basis,
@@ -352,6 +458,10 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			Statement: "Whether the target was sensitive at the time isn't known" + because(trackingSensitivityUnknownWords[sens.UnknownReason]) + "." +
 				trackingSensitivityGuess(sens),
 			Facts: sensFacts, EvidenceRefs: sensRefs})
+	}
+
+	if s, ok := trackingEarlierStatement(in); ok {
+		add(s)
 	}
 
 	/* ---------------------------- missing for high --------------------------- */

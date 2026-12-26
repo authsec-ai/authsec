@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,12 +31,19 @@ import (
 // EvalContext is what the caller knows about the subject and the workspace.
 type EvalContext struct {
 	// DiscoveryAssume matches only the platform caller opening this connector's
-	// discovery role. It applies to R-XACCOUNT alone, before baseline learning.
+	// discovery role. It applies to R-XACCOUNT, R-RHYTHM and D7
+	// (ownRoleOpened), before baseline learning.
 	DiscoveryAssume func(agentruntime.Event) bool
 	// ConnectorRoleAssume matches only the platform caller opening one of the
 	// roles this connector's bindings record (enforcement, self-test,
-	// remediation) by exact ARN (AS-385). It applies to R-XACCOUNT alone.
+	// remediation) by exact ARN (AS-385). It applies where DiscoveryAssume does.
 	ConnectorRoleAssume func(agentruntime.Event) bool
+	// OwnSetupRefusal matches only AWS refusing AuthSec's own setup role, as
+	// recorded from this connector's stack, a read CloudFormation makes while
+	// it creates or updates that stack and the role's policy does not allow.
+	// It applies to D5 alone: a burst of nothing else is a gap in the setup
+	// role's permissions (integration health), not behaviour.
+	OwnSetupRefusal func(agentruntime.Event) bool
 	// OwnSetupWrite matches only CloudFormation building one of this
 	// connector's own AuthSec roles from AuthSec's template (the account
 	// owner deploying the Quick Create, enforcement or remediation stack). It
@@ -92,6 +100,17 @@ func (x EvalContext) ownProvisioning(e agentruntime.Event) bool {
 	return x.OwnProvisioning != nil && x.OwnProvisioning(e)
 }
 
+// ownRoleOpened reports whether x says e is the platform caller opening one
+// of the roles this connector records as AuthSec's.
+func (x EvalContext) ownRoleOpened(e agentruntime.Event) bool {
+	return e.EventName == "AssumeRole" && e.EventSource == "sts.amazonaws.com" &&
+		((x.DiscoveryAssume != nil && x.DiscoveryAssume(e)) || (x.ConnectorRoleAssume != nil && x.ConnectorRoleAssume(e)))
+}
+
+// ownEntry is the item (Entry.K) of a call in Window.Calls that ownRoleOpened
+// matched: a rhythm of nothing but these is AuthSec's schedule.
+const ownEntry = "own"
+
 // Window is one key's, session's or identity's rule state (persisted as
 // JSON in agent_detect_state). Times are unix seconds (Rhythm: millis).
 type Window struct {
@@ -102,7 +121,10 @@ type Window struct {
 	Objects []Entry `json:"ob,omitempty"` // R-WRITE-DELETE: K = "p:" / "d:" (or "x:" once paired) + hashed object
 	Calls   []Entry `json:"yc,omitempty"` // R-RHYTHM: every call of the key or session
 	Denials []Entry `json:"dn,omitempty"` // D5: the identity's refusals (cited only)
-	ModelEv string  `json:"mi,omitempty"` // R-MODEL-THEN-ACT: the event id of the call at ModelAt
+	// OwnDenied: of a minute's denials, how many OwnSetupRefusal matched
+	// (unix minute -> count). D5 stays quiet only for a window of nothing else.
+	OwnDenied map[int64]int `json:"od,omitempty"`
+	ModelEv   string        `json:"mi,omitempty"` // R-MODEL-THEN-ACT: the event id of the call at ModelAt
 
 	// Before N1 (read once, then moved into the lists above by upgrade).
 	Denied  map[string]int64 `json:"d,omitempty"` // service -> last refusal (R-REFUSED-SWEEP)
@@ -168,6 +190,11 @@ func (w *Window) Prune(now time.Time, keep time.Duration) {
 			if t < cut {
 				delete(m, k)
 			}
+		}
+	}
+	for m := range w.OwnDenied {
+		if m*60 < cut {
+			delete(w.OwnDenied, m)
 		}
 	}
 	if w.ListAt < cut {
@@ -883,13 +910,9 @@ func (r *ruleRun) secretSweep() {
 		n, th.Minutes, api(e)))
 }
 
-// IsAnonymous reports whether e was made by an unauthenticated caller (an
-// anonymous S3 request: userIdentity type AWSAccount with accountId
-// "anonymous", or type Anonymous).
-func IsAnonymous(e agentruntime.Event) bool {
-	return e.PrincipalType == "Anonymous" ||
-		(e.PrincipalType == "AWSAccount" && strings.EqualFold(e.PrincipalAccountID, "anonymous"))
-}
+// IsAnonymous reports whether e was made by an unauthenticated caller
+// (agentruntime.ActorKindOf: the one reading of it).
+func IsAnonymous(e agentruntime.Event) bool { return e.ActorKind() == agentruntime.ActorAnonymous }
 
 var anonS3Reads = map[string]bool{"GetObject": true, "HeadObject": true, "ListObjects": true, "ListObjectsV2": true,
 	"ListBucket": true, "GetObjectAcl": true, "GetBucketAcl": true, "ListObjectVersions": true}
@@ -974,6 +997,8 @@ func (r *ruleRun) writeDelete() {
 // session. Retry and backoff do not: exponential backoff's pauses grow, so
 // they leave the 20-60 s band or the 10 s spread within a cycle or two. A
 // late call completes the cycles it belongs to. It cites the cycles' calls.
+// Cycles made only of the platform caller opening this connector's own roles
+// are AuthSec's schedule and raise nothing; one other call among them does.
 func (r *ruleRun) rhythm() {
 	e := r.e
 	if !r.self {
@@ -984,11 +1009,15 @@ func (r *ruleRun) rhythm() {
 		w.Rhythm = &Rhythm{}
 	}
 	y := w.Rhythm
-	en := entryOf(e, r.at, "")
+	item := ""
+	if r.x.ownRoleOpened(e) {
+		item = ownEntry
+	}
+	en := entryOf(e, r.at, item)
 	w.Calls = insertEntry(w.Calls, en)
 	defer func() { w.Calls = capEntries(w.Calls, maxRhythmCalls) }()
 	run, pauses := rhythmRun(w.Calls, en.T, r.cfg.threshold(RRhythm).N)
-	if run == nil {
+	if run == nil || !slices.ContainsFunc(run, func(c Entry) bool { return c.K != ownEntry }) {
 		return
 	}
 	if y.FiredAt != 0 && abs64(en.T-y.FiredAt) <= 24*3600*1000 {
@@ -1193,8 +1222,7 @@ func callerAccount(e agentruntime.Event) string {
 // has no learning period. A call that shares a resource with another account
 // raises it every time.
 func (r *ruleRun) xAccount() {
-	if r.e.EventName == "AssumeRole" && r.e.EventSource == "sts.amazonaws.com" &&
-		((r.x.DiscoveryAssume != nil && r.x.DiscoveryAssume(r.e)) || (r.x.ConnectorRoleAssume != nil && r.x.ConnectorRoleAssume(r.e))) {
+	if r.x.ownRoleOpened(r.e) {
 		return
 	}
 	e := r.e

@@ -188,16 +188,24 @@ var AgentAlertLabels = map[string]bool{
 
 // AgentAlert is one agent_alert row.
 type AgentAlert struct {
-	ID             uuid.UUID       `json:"id" gorm:"column:id"`
-	WorkspaceID    uuid.UUID       `json:"workspace_id" gorm:"column:workspace_id"`
-	ConnectorID    uuid.UUID       `json:"connector_id" gorm:"column:connector_id"`
-	IdentityID     uuid.UUID       `json:"identity_id" gorm:"column:identity_id"`
-	WorkloadIDs    json.RawMessage `json:"workload_ids" gorm:"column:workload_ids"`
-	SubjectLabel   string          `json:"subject_label" gorm:"column:subject_label"`
-	SubjectName    string          `json:"subject_name" gorm:"column:subject_name"`
-	Detection      string          `json:"detection" gorm:"column:detection"`
-	Severity       string          `json:"severity" gorm:"column:severity"`
-	Title          string          `json:"title" gorm:"column:title"`
+	ID           uuid.UUID       `json:"id" gorm:"column:id"`
+	WorkspaceID  uuid.UUID       `json:"workspace_id" gorm:"column:workspace_id"`
+	ConnectorID  uuid.UUID       `json:"connector_id" gorm:"column:connector_id"`
+	IdentityID   uuid.UUID       `json:"identity_id" gorm:"column:identity_id"`
+	WorkloadIDs  json.RawMessage `json:"workload_ids" gorm:"column:workload_ids"`
+	SubjectLabel string          `json:"subject_label" gorm:"column:subject_label"`
+	SubjectName  string          `json:"subject_name" gorm:"column:subject_name"`
+	Detection    string          `json:"detection" gorm:"column:detection"`
+	Severity     string          `json:"severity" gorm:"column:severity"`
+	Title        string          `json:"title" gorm:"column:title"`
+	// DisplayTitle and TitleSource: agent_display_title.go. Set by the reads the
+	// console uses, never by a delivery.
+	DisplayTitle string `json:"display_title,omitempty" gorm:"-"`
+	TitleSource  string `json:"title_source,omitempty" gorm:"-"`
+	// ActorKind is who that was, where principal_type cannot say
+	// (agentruntime.ActorKindOf). Set by the same reads.
+	ActorKind string `json:"actor_kind,omitempty" gorm:"-"`
+
 	DedupeKey      string          `json:"dedupe_key" gorm:"column:dedupe_key"`
 	FirstSeen      time.Time       `json:"first_seen" gorm:"column:first_seen"`
 	LastSeen       time.Time       `json:"last_seen" gorm:"column:last_seen"`
@@ -656,6 +664,9 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 			if subj.IdentityID == uuid.Nil {
 				key, name, ok := unresolvedPrincipalKey(g.events[0])
 				if !ok {
+					// Nobody to alert about, but received all the same:
+					// tracked with the events that have no principal.
+					orphans = append(orphans, g.events...)
 					continue
 				}
 				subj = unresolvedSubject(workspaceID, connectorID, key, name)
@@ -767,7 +778,12 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 	cfg := st.DetectConfig()
 	// Shadow tracking decisions (agent_tracking_decisions.go): captured in
 	// memory here, written after this transaction commits, never read back.
+	// What a late decision needs is captured in the transaction (migration
+	// 556); the stream state it reads is loaded once, before it.
+	// TENANT-EXEMPT: not a statement here: loadTrackingStreamState reads in its own workspace transaction.
+	loadTrackingStreamState(ctx, s.db, ws, env)
 	trk := newTrackingBatch(subj)
+	trk.recoverable = trackingRecoverable(s.db) // TENANT-EXEMPT: catalog-only schema checks
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		// One writer per identity at a time: the stream and the poller can
 		// deliver its events concurrently, and both the baseline and the
@@ -899,6 +915,9 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 				backfill[bk] = id
 			}
 		}
+		// Last: with the alerts, never against them (a savepoint).
+		prepareTracking(ws, env, trk)
+		enqueueTrackingWork(tx, ws, subj.ConnectorID, trk, now)
 		return nil
 	})
 	if err == nil {
@@ -1629,7 +1648,13 @@ func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlert
 	args = append(args, limit+1)
 	var rows []AgentAlert
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(q, args...).Scan(&rows).Error
+		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		if err := setAgentAlertActorKinds(tx, ws, agentAlertPtrs(rows)); err != nil {
+			return err
+		}
+		return setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows))
 	}); err != nil {
 		return nil, "", err
 	}
@@ -1652,6 +1677,9 @@ type AgentAlertCase struct {
 	Title    string    `json:"title" gorm:"column:title"`
 	Severity string    `json:"severity" gorm:"column:severity"`
 	State    string    `json:"state" gorm:"column:state"`
+	// As AgentCase's.
+	DisplayTitle string `json:"display_title,omitempty" gorm:"-"`
+	TitleSource  string `json:"title_source,omitempty" gorm:"-"`
 }
 
 // AgentAlertListItem is one row of GET /alerts. Case is null when the alert is
@@ -1677,13 +1705,27 @@ func (s *AgentAlertService) ListWithCases(ctx context.Context, ws uuid.UUID, f A
 		return out, next, nil
 	}
 	var found []struct {
-		AlertID uuid.UUID `gorm:"column:alert_id"`
+		AlertID  uuid.UUID `gorm:"column:alert_id"`
+		OpenedBy string    `gorm:"column:opened_by"`
 		AgentAlertCase
 	}
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT ca.alert_id, c.id, c.number, c.title, c.severity, c.state
+		if err := tx.Raw(`SELECT ca.alert_id, c.id, c.number, c.title, c.severity, c.state, c.opened_by
 			FROM agent_case_alert ca JOIN agent_case c ON c.workspace_id = ca.workspace_id AND c.id = ca.case_id
-			WHERE ca.workspace_id = ? AND ca.alert_id IN ?`, ws, ids).Scan(&found).Error
+			WHERE ca.workspace_id = ? AND ca.alert_id IN ?`, ws, ids).Scan(&found).Error; err != nil {
+			return err
+		}
+		cases := make([]AgentCase, len(found))
+		for i, c := range found {
+			cases[i] = AgentCase{ID: c.ID, Title: c.Title, OpenedBy: c.OpenedBy}
+		}
+		if _, err := setAgentCaseTitles(tx, ws, cases); err != nil {
+			return err
+		}
+		for i, c := range cases {
+			found[i].DisplayTitle, found[i].TitleSource = c.DisplayTitle, c.TitleSource
+		}
+		return nil
 	}); err != nil {
 		return nil, "", err
 	}
@@ -1712,6 +1754,12 @@ func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAl
 		}
 		if len(rows) == 0 {
 			return errAgentAlertNotFound()
+		}
+		if err := setAgentAlertActorKinds(tx, ws, agentAlertPtrs(rows)); err != nil {
+			return err
+		}
+		if err := setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows)); err != nil {
+			return err
 		}
 		v := &AgentAlertView{AgentAlert: rows[0], DetectionName: detect.Name(detect.ID(rows[0].Detection))}
 		if err := tx.Raw(`SELECT id, alert_id, channel, endpoint_id, attempt, status, next_attempt_at, last_error, sent_at, created_at

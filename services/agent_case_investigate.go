@@ -89,6 +89,11 @@ type AgentCaseIdentity struct {
 	PrincipalARN  string    `json:"principal_arn"`
 	SubjectName   string    `json:"subject_name"`
 	SubjectLabel  string    `json:"subject_label"`
+	// ActorKind is who that was, normalized (agentruntime.ActorKindOf):
+	// PrincipalType is "AWSAccount" for an anonymous caller and for another
+	// account's alike. AccountID is that other account, when it was one.
+	ActorKind string `json:"actor_kind"`
+	AccountID string `json:"account_id,omitempty"`
 	// Lifecycle is where AuthSec's inventory has the identity NOW, read when
 	// the case is read and never stored on it (a case is never changed by
 	// it): the published graph's node lifecycle (active, retired,
@@ -102,6 +107,8 @@ type AgentCaseIdentity struct {
 	Lifecycle     string     `json:"lifecycle,omitempty"`
 	RetiredReason string     `json:"retired_reason,omitempty"`
 	RetiredAt     *time.Time `json:"retired_at,omitempty"`
+	// resourceAccount is the AWS account its calls were made in.
+	resourceAccount string
 }
 
 // AgentCaseSubjectUnknown is an identity's lifecycle when AuthSec holds no
@@ -224,7 +231,7 @@ func agentCaseAttributionOf(alerts []AgentCaseAlert) AgentCaseAttribution {
 		ips = append(ips, a.SourceIPs...)
 		uas = append(uas, a.UserAgent)
 		if a.IdentityID != uuid.Nil {
-			k := a.IdentityID.String() + "|" + a.PrincipalARN
+			k := agentCaseIdentityKey(a.IdentityID, a.PrincipalARN)
 			if _, ok := idents[k]; !ok {
 				idents[k] = AgentCaseIdentity{IdentityID: a.IdentityID, PrincipalType: a.PrincipalType, PrincipalARN: a.PrincipalARN,
 					SubjectName: a.SubjectName, SubjectLabel: a.SubjectLabel}
@@ -257,6 +264,9 @@ func agentCaseAttributionOf(alerts []AgentCaseAlert) AgentCaseAttribution {
 // that issued a new credential is not followed as the new one's.
 func readAgentCaseAttribution(tx *gorm.DB, ws uuid.UUID, alerts []AgentCaseAlert, calls []agentCasePinnedCall) (AgentCaseAttribution, error) {
 	att := agentCaseAttributionOf(alerts).withCalls(ws, calls)
+	if err := att.setActorKinds(tx, ws, alerts); err != nil {
+		return att, err
+	}
 	var events, principals, conns []string
 	for _, a := range alerts {
 		if a.PrincipalARN == "" || a.ConnectorID == uuid.Nil {
@@ -569,16 +579,18 @@ func agentCaseCredentialWhere(sc *AgentCaseTimelineScope) (string, []any) {
 	return `(` + strings.Join(or, " OR ") + `)`, args
 }
 
-// agentCaseCitations maps each event id to the case's alerts citing it (the
-// alerts' current evidence and the case's pins, which outlive trimming).
+// agentCaseCitations maps each API call's event id to the case's alerts citing
+// it (the alerts' current evidence and the case's pins, which outlive
+// trimming). What they cite besides calls is AgentCaseView.EvidenceRecords.
 func agentCaseCitations(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAlert) (map[string][]AgentCaseAlert, error) {
 	byAlert := map[uuid.UUID]AgentCaseAlert{}
 	for _, a := range alerts {
 		byAlert[a.ID] = a
 	}
 	cites := map[string]map[uuid.UUID]bool{}
-	add := func(ev string, alert uuid.UUID) {
-		if _, ok := byAlert[alert]; !ok || ev == "" {
+	add := func(r AgentAlertEventRef, alert uuid.UUID) {
+		ev := strings.TrimSpace(r.EventID)
+		if _, ok := byAlert[alert]; !ok || ev == "" || r.kind() != AgentCaseEvidenceSourceCloudTrail {
 			return
 		}
 		if cites[ev] == nil {
@@ -590,20 +602,17 @@ func agentCaseCitations(tx *gorm.DB, ws, caseID uuid.UUID, alerts []AgentCaseAle
 		var refs []AgentAlertEventRef
 		if len(a.Evidence) > 0 && json.Unmarshal(a.Evidence, &refs) == nil {
 			for _, r := range refs {
-				add(strings.TrimSpace(r.EventID), a.ID)
+				add(r, a.ID)
 			}
 		}
 	}
-	var pins []struct {
-		EventID string
-		AlertID uuid.UUID
-	}
-	if err := tx.Raw(`SELECT event_id, alert_id FROM agent_case_evidence
+	var pins []AgentCaseEvidence
+	if err := tx.Raw(`SELECT event_id, alert_id, alert_event_ref FROM agent_case_evidence
 	                   WHERE workspace_id = ? AND case_id = ? AND alert_id IS NOT NULL`, ws, caseID).Scan(&pins).Error; err != nil {
 		return nil, err
 	}
 	for _, p := range pins {
-		add(p.EventID, p.AlertID)
+		add(p.ref(), *p.AlertID)
 	}
 	out := map[string][]AgentCaseAlert{}
 	for ev, set := range cites {

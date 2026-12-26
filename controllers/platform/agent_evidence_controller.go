@@ -98,6 +98,8 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/tracking/events/:event_ref/explain", read, ctl.requireSchema, ctl.ExplainTracking)
 	// Tracking shadow: AuthSec's own traffic in the stored evidence (AS-310).
 	ar.GET("/tracking/self-traffic", middlewares.Require("discovery", "read"), ctl.requireSchema, ctl.GetSelfTraffic)
+	// Stored evidence against stored decisions: a dry run, nothing is applied.
+	ar.GET("/tracking/gaps", read, ctl.requireSchema, ctl.GetTrackingGaps)
 	// Training export (tracking_features/1, AS-331): NDJSON, no raw ids.
 	ar.GET("/tracking/export", discoveryAdmin, ctl.requireSchema, ctl.ExportTracking)
 	// The export's keyed references of provider event ids (Q10, AS-347).
@@ -200,7 +202,10 @@ func (ctl *AgentEvidenceController) ListEvidence(c *gin.Context) {
 // evidence list with target, sensitivity at the event's time, the alerts
 // citing each event and a shadow candidate decision. queue=true lists only
 // queued candidates; exclude_self=true leaves out AuthSec's routine calls,
-// except those an alert cites, and meta says it did. Read only.
+// except those an alert cites, and meta says it did; undecided=true lists
+// only events that should have a stored decision and have none; resource=<ARN>
+// lists only calls whose record names that S3 bucket or object; alert=<id>
+// lists only the calls that alert's rule matched. Read only.
 func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -228,7 +233,18 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	if tf.ExcludeSelf, ok = boolQuery(c, "exclude_self"); !ok {
 		return
 	}
-	tf.View = c.Query("view")
+	if tf.Undecided, ok = boolQuery(c, "undecided"); !ok {
+		return
+	}
+	tf.View, tf.Resource = c.Query("view"), c.Query("resource")
+	if v := c.Query("alert"); v != "" {
+		id, err := uuid.Parse(v)
+		if err != nil {
+			govErrorOut(c, services.GovBadParam("alert", "alert must be an alert's id."))
+			return
+		}
+		tf.Alert = &id
+	}
 	rows, next, err := services.NewAgentEvidenceService(ctl.db()).Tracking(c.Request.Context(), ws, tf, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
@@ -236,7 +252,7 @@ func (ctl *AgentEvidenceController) ListTracking(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next,
 		"policy_version": services.TrackingPolicyVersion, "mode": "shadow", "windows": services.TrackingWindows(),
-		"exclude_self": tf.ExcludeSelf}})
+		"exclude_self": tf.ExcludeSelf, "resource": tf.Resource, "alert": tf.Alert}})
 }
 
 // ExportTracking handles GET /agent-runtime/tracking/export?from=&to= (UTC,
@@ -353,6 +369,44 @@ func (ctl *AgentEvidenceController) ExplainTracking(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+// GetTrackingGaps handles GET /agent-runtime/tracking/gaps?from=&to= (RFC
+// 3339, by receipt; default the last 30 days, at most 90): stored events
+// against stored decisions, by integration and state, and what a repair would
+// do with each. A dry run: it writes nothing, and nothing applies it.
+func (ctl *AgentEvidenceController) GetTrackingGaps(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	from, ok := optionalTime(c, "from")
+	if !ok {
+		return
+	}
+	to, ok := optionalTime(c, "to")
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+	end := now
+	if to != nil {
+		end = to.UTC()
+	}
+	start := end.Add(-30 * 24 * time.Hour)
+	if from != nil {
+		start = from.UTC()
+	}
+	if !end.After(start) || end.Sub(start) > services.TrackingGapsMaxRange {
+		govErrorOut(c, services.GovBadParam("from", "from must be before to, at most 90 days apart."))
+		return
+	}
+	rep, err := services.NewAgentEvidenceService(ctl.db()).TrackingGaps(c.Request.Context(), ws, start, end, now)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rep, "meta": gin.H{"mode": "dry_run", "read_only": true}})
 }
 
 // boolQuery reads an optional true/false query parameter; false when it

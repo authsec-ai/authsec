@@ -951,6 +951,8 @@ type AWSConnectorAttrs struct {
 	// as chargeable and never deleted by AuthSec. A trail AuthSec did not
 	// create is never recorded here.
 	EventStreamTrails []AWSEventStreamTrail `json:"event_stream_trails,omitempty"`
+	// TrailReading is the last read of the trails' data event selection.
+	TrailReading *AWSTrailReading `json:"trail_reading,omitempty"`
 	// ComponentStacks are Complete setup's trail-only and detector-only
 	// stacks of this connector (AWS unified onboarding P3, DECISION U-1),
 	// recorded from AuthSec's stack reads (never from a name or a tag) and

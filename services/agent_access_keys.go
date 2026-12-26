@@ -222,6 +222,8 @@ type AccessKeyAlert struct {
 	Severity       string    `json:"severity" gorm:"column:severity"`
 	State          string    `json:"state" gorm:"column:state"`
 	Title          string    `json:"title" gorm:"column:title"`
+	DisplayTitle   string    `json:"display_title,omitempty" gorm:"-"` // agent_display_title.go
+	TitleSource    string    `json:"title_source,omitempty" gorm:"-"`
 	EvidenceResult string    `json:"evidence_result" gorm:"column:evidence_result"`
 	FirstSeen      time.Time `json:"first_seen" gorm:"column:first_seen"`
 	LastSeen       time.Time `json:"last_seen" gorm:"column:last_seen"`
@@ -278,6 +280,9 @@ func GetAccessKey(ctx context.Context, db *gorm.DB, ws uuid.UUID, key string, da
 		if err := tx.Raw(`SELECT id, detection, severity, state, title, evidence_result, first_seen, last_seen FROM agent_alert
 		                   WHERE workspace_id = ? AND access_key_ids @> ARRAY[?]::text[] ORDER BY last_seen DESC LIMIT 100`, ws, key).
 			Scan(&d.Alerts).Error; err != nil {
+			return err
+		}
+		if err := setAccessKeyAlertTitles(tx, ws, d.Alerts); err != nil {
 			return err
 		}
 		if err := tx.Raw(`SELECT `+guardDutyColumnsOf(tx)+` FROM agent_guardduty_finding WHERE workspace_id = ? AND access_key_id = ?

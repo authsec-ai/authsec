@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 )
 
@@ -447,18 +448,22 @@ type AgentEvidenceFilter struct {
 	Principal string
 	Source    string
 	From, To  *time.Time
-	// Outcome (success, denied, error), EventSource (e.g.
+	// Outcome (success, denied, error, or throttled: the errors that are a
+	// quota's answer), EventSource (e.g.
 	// ssm.amazonaws.com) and EventName (e.g. GetParameter) narrow the list
 	// (tracking/1: a refused call is found whether or not a rule fired).
 	Outcome, EventSource, EventName string
 }
 
+// outcomeThrottled is a filter only: an event records "error" and its code.
+const outcomeThrottled = "throttled"
+
 // validate checks the tracking filters.
 func (f AgentEvidenceFilter) validate() error {
 	switch f.Outcome {
-	case "", "success", "denied", "error":
+	case "", "success", "denied", "error", outcomeThrottled:
 	default:
-		return GovBadParam("outcome", "outcome must be one of success, denied, error.")
+		return GovBadParam("outcome", "outcome must be one of success, denied, error, throttled.")
 	}
 	if len(f.EventSource) > 256 {
 		return GovBadParam("event_source", "event_source is too long.")
@@ -471,7 +476,12 @@ func (f AgentEvidenceFilter) validate() error {
 
 // where appends f's tracking filters to q.
 func (f AgentEvidenceFilter) where(q string, args []any) (string, []any) {
-	if f.Outcome != "" {
+	switch f.Outcome {
+	case "":
+	case outcomeThrottled:
+		q += ` AND outcome = 'error' AND error_code IN ?`
+		args = append(args, awsdiscovery.ThrottleCodes())
+	default:
 		q += ` AND outcome = ?`
 		args = append(args, f.Outcome)
 	}

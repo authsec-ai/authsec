@@ -347,6 +347,7 @@ func (p *LiveMonitoringProbe) Read(ctx context.Context, ws, connectorID uuid.UUI
 		close(busy)
 		out := e.snap
 		p.mu.Unlock()
+		recordTrailReading(ctx, p.db, ws, connectorID, in, snap)
 		if snap != nil && snap.Fault == nil && p.db != nil {
 			if err := recordEventStreamTrails(ctx, p.db, ws, connectorID, in.Stacks, snap, p.now()); err != nil {
 				log.Printf("[event-stream] record trails connector=%s: %v", connectorID, err)

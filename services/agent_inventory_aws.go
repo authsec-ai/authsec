@@ -164,6 +164,9 @@ type AWSAgentView struct {
 
 	// Config is the full configuration: the detail route only.
 	Config *AWSAgentConfig `json:"config,omitempty"`
+	// Attribution is who made the calls and who may have been behind them: the
+	// detail route only.
+	Attribution *AWSAgentAttribution `json:"attribution,omitempty"`
 
 	// unexported: what the rows are built and merged from.
 	identityID *uuid.UUID
@@ -172,6 +175,11 @@ type AWSAgentView struct {
 	graphIDs   []uuid.UUID
 	cwIDs      []uuid.UUID
 	rank       int
+	// observedBy and findingsBy are Models.Observed and OpenFindings per
+	// identity: both belong to the identity, so rows of one agent that run as
+	// the same role carry the same ones, and a merge must not add them twice.
+	observedBy map[uuid.UUID]map[string]int
+	findingsBy map[uuid.UUID]int
 }
 
 // AWSAgentIdentityRef is the identity an agent runs as.
@@ -295,16 +303,21 @@ type AWSAgentConfig struct {
 
 // AWSAgentUsage is the model-call evidence of the identity an agent runs as.
 type AWSAgentUsage struct {
-	Calls         int            `json:"calls"`
-	Errors        int            `json:"errors"`
-	Denied        int            `json:"denied"`
-	Tokens        int64          `json:"tokens"`
-	Endpoints     map[string]int `json:"endpoints"`
-	OtherServices map[string]int `json:"other_services"`
-	FirstCallAt   *time.Time     `json:"first_call_at"`
-	LastCallAt    *time.Time     `json:"last_call_at"`
-	Coverage      AICoverage     `json:"coverage"`
-	Live          AILiveEvidence `json:"live"`
+	// Calls are the successful ones and Errors every failed one AWS did not
+	// refuse for authorization (throttles included), as they always were.
+	// AWSAgentOutcomes says the same as separate facts.
+	Calls  int `json:"calls"`
+	Errors int `json:"errors"`
+	AWSAgentOutcomes
+	// Window is the same evidence over the last AgentRuntimeWindowDays days.
+	Window        *AWSAgentUsageWindow `json:"window"`
+	Tokens        int64                `json:"tokens"`
+	Endpoints     map[string]int       `json:"endpoints"`
+	OtherServices map[string]int       `json:"other_services"`
+	FirstCallAt   *time.Time           `json:"first_call_at"`
+	LastCallAt    *time.Time           `json:"last_call_at"`
+	Coverage      AICoverage           `json:"coverage"`
+	Live          AILiveEvidence       `json:"live"`
 }
 
 // AWSAgentFilter is the AWS view's parameters.
@@ -410,7 +423,7 @@ func (s *AgentIdentityService) GetAWSAgent(ctx context.Context, ws, id uuid.UUID
 		return nil, err
 	}
 	if v := findAWSAgent(all, id); v != nil {
-		return v, nil
+		return v, s.withAttribution(ctx, ws, v)
 	}
 	return nil, GovNotFound()
 }
@@ -442,7 +455,7 @@ func (s *AgentIdentityService) awsAgentForAgent(ctx context.Context, ws, id uuid
 	}
 	for _, v := range all {
 		if v.AgentID != nil && *v.AgentID == id {
-			return v, nil
+			return v, s.withAttribution(ctx, ws, v)
 		}
 	}
 	return nil, nil
@@ -954,9 +967,6 @@ func (v *AWSAgentView) absorb(o *AWSAgentView) {
 	for _, m := range o.Models.Configured {
 		v.Models.Configured = arAppendUnique(v.Models.Configured, m)
 	}
-	for m, n := range o.Models.Observed {
-		v.Models.Observed[m] += n
-	}
 	for _, p := range o.Models.ProvidersContacted {
 		v.Models.ProvidersContacted = arAppendUnique(v.Models.ProvidersContacted, p)
 	}
@@ -970,11 +980,44 @@ func (v *AWSAgentView) absorb(o *AWSAgentView) {
 		v.LastActivityAt = o.LastActivityAt
 	}
 	v.HasActivity = v.LastActivityAt != nil
-	v.OpenFindings += o.OpenFindings
+	v.absorbIdentities(o)
 	v.Collection.Errors = append(v.Collection.Errors, o.Collection.Errors...)
 	v.Collection.ToolsIncomplete = v.Collection.ToolsIncomplete || o.Collection.ToolsIncomplete
 	v.Collection.KnowledgeBasesIncomplete = v.Collection.KnowledgeBasesIncomplete || o.Collection.KnowledgeBasesIncomplete
 	v.Collection.DetailIncomplete = v.Collection.DetailIncomplete || o.Collection.DetailIncomplete
+}
+
+// absorbIdentities adds what o's identities did, each identity once.
+func (v *AWSAgentView) absorbIdentities(o *AWSAgentView) {
+	add := func(observed map[string]int, findings int) {
+		for m, n := range observed {
+			v.Models.Observed[m] += n
+		}
+		v.OpenFindings += findings
+	}
+	if len(o.observedBy) == 0 {
+		add(o.Models.Observed, o.OpenFindings)
+		return
+	}
+	for id, observed := range o.observedBy {
+		if _, counted := v.observedBy[id]; counted {
+			continue
+		}
+		add(observed, o.findingsBy[id])
+		if v.observedBy == nil {
+			v.observedBy, v.findingsBy = map[uuid.UUID]map[string]int{}, map[uuid.UUID]int{}
+		}
+		v.observedBy[id], v.findingsBy[id] = observed, o.findingsBy[id]
+	}
+}
+
+// keepByIdentity records what the row counts as its identity's.
+func (v *AWSAgentView) keepByIdentity() {
+	if v.identityID == nil {
+		return
+	}
+	v.observedBy = map[uuid.UUID]map[string]int{*v.identityID: mergeModelCallCounts(map[string]int{}, v.Models.Observed)}
+	v.findingsBy = map[uuid.UUID]int{*v.identityID: v.OpenFindings}
 }
 
 func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, region string) *AWSAgentView {
@@ -1008,6 +1051,7 @@ func (inv *awsInventory) identityRow(ai *AIWorkload) *AWSAgentView {
 	inv.withAlerts(v, id, nil)
 	v.Config = &AWSAgentConfig{ConfigHints: ai.ConfigHints, NetworkTraffic: ai.NetworkTraffic}
 	inv.finishConfig(v, ai)
+	v.keepByIdentity()
 	return v
 }
 
@@ -1140,6 +1184,7 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 		inv.withAlerts(v, *w.IdentityID, &w.ID)
 	}
 	inv.finishConfig(v, ai)
+	v.keepByIdentity()
 	return v
 }
 
@@ -1292,11 +1337,7 @@ func (inv *awsInventory) finishConfig(v *AWSAgentView, ai *AIWorkload) {
 	if ai == nil || ai.usageR == nil || v.Config == nil {
 		return
 	}
-	u := ai.usageR.usage
-	v.Config.Usage = &AWSAgentUsage{Calls: u.Calls, Errors: u.Errors, Denied: u.Denied, Tokens: u.Tokens,
-		Endpoints: arNonNil(u.Endpoints), OtherServices: arNonNil(u.OtherServices), FirstCallAt: u.FirstCallAt,
-		LastCallAt: u.LastCallAt, Coverage: AICoverage{From: u.CoveredFrom, To: u.CoveredTo, Partial: u.Partial},
-		Live: AILiveEvidence{Calls: u.LiveCalls, Denied: u.LiveDenied, LastCallAt: u.LiveLastCallAt, Models: arNonNil(u.LiveModels)}}
+	v.Config.Usage = awsAgentUsage(ai.usageR, inv.st.clock())
 }
 
 func actionGroupTool(g models.AWSAgentActionGroup) AWSAgentTool {

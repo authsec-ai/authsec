@@ -209,6 +209,9 @@ type AWSIntegrationHealth struct {
 	Diagnostics HealthDiagnostics          `json:"diagnostics"`
 	Request     *HealthRequest             `json:"request"`
 	LastTest    *ConnectionTestView        `json:"last_test"`
+	// SetupRefusals: what AWS refused AuthSec's setup role during the
+	// stack's last operation. It changes no component: they say what works.
+	SetupRefusals *SetupRefusals `json:"setup_refusals,omitempty"`
 }
 
 // healthFacts is everything the decision reads (filled from the database
@@ -285,6 +288,9 @@ func (s *AgentRuntimeIngestService) Health(ctx context.Context, ws, connectorID 
 	f.deploy = WithDeployOffers(BuildEventStreamDeployWith(connectorID, launch, "", EventStreamDeployChoices{}), f.readiness, f.stacks)
 	f.attempt = s.LastIngestAttempt(connectorID.String())
 	h := decideHealth(f)
+	if h.SetupRefusals, err = setupRefusals(ctx, s.db, ws, connectorID); err != nil {
+		return nil, err
+	}
 	// TENANT-EXEMPT: the 455 schema check reads the Postgres catalog only.
 	if ok, _ := ConnectionTestStatus(s.db); ok {
 		rows, err := s.recentConnTests(ctx, ws, connectorID, 1)

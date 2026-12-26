@@ -623,6 +623,9 @@ func (h k8sHandler) event(tx *gorm.DB, name string, payload map[string]any) erro
 	payload["deployment_id"] = h.row.ID
 	payload["binding"] = k8sBindingRef(h.row)
 	payload["subject"] = k8sSubjectName(h.row)
+	if err := nameAccessPolicyTx(tx, h.row.WorkspaceID, &pid, payload); err != nil {
+		return err
+	}
 	return appendGovEvent(tx, h.row.WorkspaceID, name, models.GovActorSystem, "policy-worker", govEventRefs{PolicyID: &pid, VersionID: &vid}, payload)
 }
 

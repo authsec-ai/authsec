@@ -557,18 +557,30 @@ func (b *Baseline) hourlyMean(cur int64, minHours int) (mean float64, ok bool) {
 
 // denialCrossing finds a window of minutes that holds minute cur and now
 // holds n denials, while no window holding cur held n before this one (one
-// denial was just added at cur). end is that window's last minute.
-func (b *Baseline) denialCrossing(cur int64, minutes, n int) (end int64, count int, ok bool) {
+// denial was just added at cur). end is that window's last minute. A window
+// whose every denial is in own (AuthSec's setup role, OwnSetupRefusal) does
+// not count; one other denial in it makes it count whole. isOwn: the denial
+// just added is one of own.
+func (b *Baseline) denialCrossing(cur int64, minutes, n int, own map[int64]int, isOwn bool) (end int64, count int, ok bool) {
 	w := int64(minutes)
 	c := b.deniedInWindow(cur, minutes)
+	other := c
+	for m := cur - w + 1; m <= cur; m++ {
+		other -= own[m]
+	}
+	added := 1
+	if isOwn {
+		added = 0
+	}
 	for last := cur; last <= cur+w-1; last++ {
 		if last > cur {
 			c += b.denied[last] - b.denied[last-w]
+			other += (b.denied[last] - own[last]) - (b.denied[last-w] - own[last-w])
 		}
-		if c-1 >= n {
+		if c-1 >= n && other-added > 0 {
 			return 0, 0, false
 		}
-		if c >= n && !ok {
+		if c >= n && other > 0 && !ok {
 			end, count, ok = last, c, true
 		}
 	}
@@ -744,8 +756,10 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 				}
 			}
 		}
-		// D7: sts:AssumeRole into a role this identity never assumed.
-		if e.EventSource == "sts.amazonaws.com" && e.EventName == "AssumeRole" {
+		// D7: sts:AssumeRole into a role this identity never assumed. AuthSec
+		// opening its own role raises nothing and teaches nothing, so a call
+		// that does not match it is still the first of its kind.
+		if !x.ownRoleOpened(e) && e.EventSource == "sts.amazonaws.com" && e.EventName == "AssumeRole" {
 			if role := strings.TrimSpace(e.RequestFacts[agentruntime.FactRoleARN]); role != "" {
 				if b.learn(KindRole, role, at) && !learning {
 					add(D7, SeverityMedium, "assumed "+role)
@@ -765,7 +779,14 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		// that holds this denial, so a late, earlier denial completes it.
 		w := b.window(IdentityWindow)
 		w.Denials = insertEntry(w.Denials, entryOf(e, at, ""))
-		if end, n, ok := b.denialCrossing(cur, minutes, cfg.DenialBurst); ok {
+		own := x.OwnSetupRefusal != nil && x.OwnSetupRefusal(e)
+		if own {
+			if w.OwnDenied == nil {
+				w.OwnDenied = map[int64]int{}
+			}
+			w.OwnDenied[cur]++
+		}
+		if end, n, ok := b.denialCrossing(cur, minutes, cfg.DenialBurst, w.OwnDenied, own); ok {
 			r.cite(D5, span(w.Denials, (end-int64(minutes)+1)*60_000, (end+1)*60_000-1)...)
 			add(D5, SeverityMedium, fmt.Sprintf("%d authorization denials within %d minutes (including %s)", n, minutes, api(e)))
 		}

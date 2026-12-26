@@ -269,6 +269,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 		// Shadow tracking decision (agent_tracking_decisions.go): set only
 		// when this update is stored, written after the commit.
 		var trk *trackingBatch
+		recoverable := trackingRecoverable(db) // TENANT-EXEMPT: catalog-only schema checks
 		err = tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 			trk = nil
 			if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, "agent_alert:"+ws.String()+":"+subj.IdentityID.String()).Error; err != nil {
@@ -315,6 +316,7 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			}
 			rowID := rowIDs[0]
 			trk = trackingGuardDuty(subj, e, f, rowID, settings)
+			trk.recoverable = recoverable
 			if err := touchSourceHeartbeat(tx, ws, agentruntime.Delivery{Kind: agentruntime.DeliveryOther,
 				Ref: GuardDutyHeartbeatRef(connectorID)}, conn, &f.UpdatedAt, now); err != nil {
 				return err
@@ -323,6 +325,8 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			// stored and labelled TEST, never an alert, so never a case, a
 			// Slack or SIEM delivery, a containment or a remediation.
 			if f.Sample || f.Archived || !settings.DetectConfig().Enabled(detect.RGuardDuty) {
+				prepareTracking(ws, nil, trk)
+				enqueueTrackingWork(tx, ws, connectorID, trk, now)
 				return nil
 			}
 			fd := detect.Finding{Detection: detect.RGuardDuty, Severity: f.SeverityLabel(), Detail: guardDutyDetail(f)}
@@ -354,7 +358,12 @@ func ProcessGuardDutyFindings(ctx context.Context, db *gorm.DB, ws, connectorID 
 			}
 			trk.suppressed(e.EventID, detect.RGuardDuty, hit.sup)
 			trk.alerted(e.EventID, detect.RGuardDuty, alertID)
-			return tx.Exec(`UPDATE agent_guardduty_finding SET alert_id = ? WHERE workspace_id = ? AND id = ?`, alertID, ws, rowID).Error
+			if err := tx.Exec(`UPDATE agent_guardduty_finding SET alert_id = ? WHERE workspace_id = ? AND id = ?`, alertID, ws, rowID).Error; err != nil {
+				return err
+			}
+			prepareTracking(ws, nil, trk)
+			enqueueTrackingWork(tx, ws, connectorID, trk, now)
+			return nil
 		})
 		if err != nil && first == nil {
 			first = fmt.Errorf("guardduty finding %s: %w", f.ID, err)

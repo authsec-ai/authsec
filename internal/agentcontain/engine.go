@@ -140,6 +140,9 @@ type Step struct {
 	RestoreAfter *time.Time
 	AppliedAt    *time.Time
 	RestoredAt   *time.Time
+	// ConfirmedAt is set by a runner that knows when the change was made
+	// (the cluster agent's report); nil: it was made before the call returned.
+	ConfirmedAt *time.Time
 	// Principal is the entity a policy step attaches to when it is not the
 	// run's subject (an assumer of a chain stop). Set by the plan; Before
 	// records it in PolicyBefore, which is where later runs read it.

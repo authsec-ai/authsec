@@ -495,6 +495,47 @@ func TestC7StopsFromAlertAndCaseWithExplicitScope(t *testing.T) {
 	}
 }
 
+// An anonymous caller has no identity: its alert offers nothing to stop and
+// refuses every scope, and where a role is cited beside it, a stop never falls
+// on that role unless the request names it.
+func TestC7StopNeverStartsFromAnAnonymousCaller(t *testing.T) {
+	w := c7Setup(t, "c7-anon")
+	l, a, ctx := w.l, w.a, context.Background()
+	anonymous := c7Alert(t, w, uuid.New(), "unresolved", "", nil)
+	p3exec(t, l.db, `UPDATE agent_alert SET principal_arn = '', session_key = '' WHERE workspace_id = ? AND id = ?`, a.g.ws, anonymous)
+
+	opts, err := l.svc.StopScopesFor(ctx, a.g.ws, "alert", anonymous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.Options) != 0 || len(opts.Unknown) != 1 || opts.Unknown[0].PrincipalARN != "" {
+		t.Fatalf("an anonymous caller: options %+v, unresolved %+v", opts.Options, opts.Unknown)
+	}
+	for _, scope := range []string{"key", "sessions_before", "identity"} {
+		_, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "alert", anonymous, services.StopFromRequest{Scope: scope, Reason: "x"})
+		if govCode(err) != services.GovCodeStopSubjectUnknown {
+			t.Errorf("%s from an anonymous caller: %v", scope, err)
+		}
+	}
+
+	caseID := w2Case(t, l, a.g.ws)
+	for _, alert := range []uuid.UUID{anonymous, c7Alert(t, w, a.identity, "agent", "", nil)} {
+		p3exec(t, l.db, `INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, added_by) VALUES (?, ?, ?, 'system')`, a.g.ws, caseID, alert)
+	}
+	if _, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "case", caseID, services.StopFromRequest{Scope: "sessions_before", Reason: "x"}); govCode(err) != services.GovCodeStopIdentityChoose {
+		t.Fatalf("a case that also cites a role, no identity named: %v", err)
+	}
+	var stops int64
+	l.db.Table("agent_containment").Where("workspace_id = ?", a.g.ws).Count(&stops)
+	if stops != 0 {
+		t.Fatalf("%d stops were started", stops)
+	}
+	v, err := l.svc.StopFrom(ctx, a.g.ws, a.g.author, "case", caseID, services.StopFromRequest{Scope: "sessions_before", IdentityID: a.identity.String(), Reason: "x"})
+	if err != nil || v.IdentityID != a.identity {
+		t.Fatalf("the role, named: %+v %v", v, err)
+	}
+}
+
 // AS-414: each scope says which permission the reader lacks, exactly as
 // starting that stop would refuse them.
 func TestC7StopScopesSayWhichPermissionIsMissing(t *testing.T) {

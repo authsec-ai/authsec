@@ -92,6 +92,7 @@ type modelCallDayBucket struct {
 	// The human signals among the day's model calls (ModelCallUsage).
 	Interactive int `json:"interactive,omitempty"`
 	OffAWS      int `json:"off_aws,omitempty"`
+	errorSplit
 }
 
 // modelCallHumanSignals reports whether a model call was signed with a
@@ -110,40 +111,6 @@ func modelCallHumanSignals(ev agentruntime.Event) (interactive, offAWS bool) {
 
 func modelCallDayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
-// windowedUsage is the document's evidence over the last
-// AgentRuntimeWindowDays days up to now: the day buckets summed, the
-// cumulative fields (tokens, first/last call, coverage, session names) kept.
-// A document with no day buckets (written before they existed) has no
-// windowed evidence. Pure.
-func (d modelCallDoc) windowedUsage(now time.Time) agentruntime.ModelCallUsage {
-	u := d.ModelCallUsage
-	u.Calls, u.Errors, u.Denied = 0, 0, 0
-	u.Interactive, u.OffAWS = 0, 0
-	u.Models, u.OtherServices = nil, nil
-	cutoff := modelCallDayKey(now.UTC().AddDate(0, 0, -(AgentRuntimeWindowDays - 1)))
-	days := d.Days
-	if len(days) == 0 {
-		days = d.legacyDays(now)
-	}
-	for day, b := range days {
-		if day < cutoff || b == nil {
-			continue
-		}
-		u.Calls += b.Calls
-		u.Errors += b.Errors
-		u.Denied += b.Denied
-		u.Interactive += b.Interactive
-		u.OffAWS += b.OffAWS
-		for k, n := range b.Models {
-			u.Models = addModelCallCount(u.Models, k, n)
-		}
-		for k, n := range b.OtherServices {
-			u.OtherServices = addModelCallCount(u.OtherServices, k, n)
-		}
-	}
-	return u
-}
-
 // legacyDays are the buckets of a document written before day buckets existed
 // (its counts are cumulative with no dates). It never overstates the window:
 //   - first call inside the window: every cumulative count is inside it, kept
@@ -160,9 +127,8 @@ func (d modelCallDoc) legacyDays(now time.Time) map[string]*modelCallDayBucket {
 	}
 	cutoff := modelCallDayKey(now.UTC().AddDate(0, 0, -(AgentRuntimeWindowDays - 1)))
 	if d.FirstCallAt != nil && modelCallDayKey(*d.FirstCallAt) >= cutoff {
-		return map[string]*modelCallDayBucket{modelCallDayKey(*d.FirstCallAt): {
-			Calls: d.Calls, Errors: d.Errors, Denied: d.Denied,
-			Models: mergeModelCallCounts(nil, d.Models), OtherServices: mergeModelCallCounts(nil, d.OtherServices)}}
+		all := d.totals()
+		return map[string]*modelCallDayBucket{modelCallDayKey(*d.FirstCallAt): &all}
 	}
 	if d.LastCallAt != nil && modelCallDayKey(*d.LastCallAt) >= cutoff {
 		b := &modelCallDayBucket{}
@@ -217,6 +183,8 @@ type modelCallDelta struct {
 	// ModelActivity: a model-call record (call, error or denial) was counted.
 	// Only such a delta creates a row.
 	ModelActivity bool
+	// errorSplit divides Usage.Errors.
+	errorSplit
 	// Days is the same evidence per UTC day (modelCallDayKey).
 	Days map[string]*modelCallDayBucket
 	// LastSuccessAt is the newest SUCCESSFUL model call (a refused or failed
@@ -275,6 +243,8 @@ type modelCallDoc struct {
 	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
 	// Days are the per-UTC-day buckets (at most maxModelCallDays).
 	Days map[string]*modelCallDayBucket `json:"days,omitempty"`
+	// errorSplit divides Errors.
+	errorSplit
 }
 
 func isModelCallSource(src string) bool {
@@ -434,6 +404,9 @@ func aggregateModelCalls(
 				u.Denied++
 				day.Denied++
 			default:
+				throttled := awsdiscovery.IsThrottleCode(ev.ErrorCode)
+				d.errorSplit = d.errorSplit.count(u.Errors, throttled)
+				day.errorSplit = day.errorSplit.count(day.Errors, throttled)
 				u.Errors++
 				day.Errors++
 			}
@@ -531,15 +504,24 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 	u := &doc.ModelCallUsage
 	if d != nil {
 		du := d.Usage
+		days := doc.Days
+		if len(days) == 0 {
+			// Evidence written before day buckets existed keeps what the window
+			// can still claim of it (legacyDays). Read before this delta is
+			// added below: the delta brings its own days, and converting the
+			// raised totals would count it twice.
+			days = doc.legacyDays(time.Now())
+		}
+		doc.errorSplit = doc.errorSplit.plus(u.Errors, d.errorSplit, du.Errors)
 		u.Calls += du.Calls
 		u.Errors += du.Errors
 		u.Denied += du.Denied
 		u.Interactive += du.Interactive
 		u.OffAWS += du.OffAWS
 		u.Tokens += du.Tokens
-		u.Models = mergeModelCallCounts(u.Models, du.Models)
-		u.Endpoints = mergeModelCallCounts(u.Endpoints, du.Endpoints)
-		u.OtherServices = mergeModelCallCounts(u.OtherServices, du.OtherServices)
+		u.Models = mergeModelCallCounts(mergeModelCallCounts(nil, u.Models), du.Models)
+		u.Endpoints = mergeModelCallCounts(mergeModelCallCounts(nil, u.Endpoints), du.Endpoints)
+		u.OtherServices = mergeModelCallCounts(mergeModelCallCounts(nil, u.OtherServices), du.OtherServices)
 		for _, name := range du.SessionNames {
 			u.SessionNames = addModelCallSession(u.SessionNames, name)
 		}
@@ -553,33 +535,7 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 			doc.LastSuccessAt = laterCall(doc.LastSuccessAt, *d.LastSuccessAt)
 		}
 		if len(d.Days) > 0 {
-			if len(doc.Days) == 0 {
-				// Evidence written before day buckets existed keeps what the
-				// window can still claim of it (legacyDays).
-				doc.Days = doc.legacyDays(time.Now())
-			}
-			days := make(map[string]*modelCallDayBucket, len(doc.Days)+len(d.Days))
-			for k, b := range doc.Days {
-				c := *b
-				c.Models = mergeModelCallCounts(nil, b.Models)
-				c.OtherServices = mergeModelCallCounts(nil, b.OtherServices)
-				days[k] = &c
-			}
-			for k, b := range d.Days {
-				c := days[k]
-				if c == nil {
-					c = &modelCallDayBucket{}
-					days[k] = c
-				}
-				c.Calls += b.Calls
-				c.Errors += b.Errors
-				c.Denied += b.Denied
-				c.Interactive += b.Interactive
-				c.OffAWS += b.OffAWS
-				c.Models = mergeModelCallCounts(c.Models, b.Models)
-				c.OtherServices = mergeModelCallCounts(c.OtherServices, b.OtherServices)
-			}
-			doc.Days = days
+			doc.Days = addModelCallDays(days, d.Days)
 		}
 	}
 	if cov != nil && region != "" {
@@ -608,6 +564,23 @@ func mergeModelCallDoc(prev modelCallDoc, d *modelCallDelta, region string, cov 
 	}
 	doc.recomputeCoverage()
 	return doc
+}
+
+// addModelCallDays adds b's day buckets to a's, into new buckets.
+func addModelCallDays(a, b map[string]*modelCallDayBucket) map[string]*modelCallDayBucket {
+	out := make(map[string]*modelCallDayBucket, len(a)+len(b))
+	for _, days := range []map[string]*modelCallDayBucket{a, b} {
+		for k, d := range days {
+			if d == nil {
+				continue
+			}
+			if out[k] == nil {
+				out[k] = &modelCallDayBucket{}
+			}
+			out[k].add(d)
+		}
+	}
+	return out
 }
 
 // pruneRegions drops the coverage of regions the connector no longer reads: a

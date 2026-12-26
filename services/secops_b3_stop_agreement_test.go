@@ -80,3 +80,31 @@ func TestAS405StopSummaryKeepsEffectAndProofApart(t *testing.T) {
 		t.Fatalf("waiting: %q", st.Summary)
 	}
 }
+
+// A release never reads as proof: the summary says that the stop was released
+// and, apart from it, whether it was shown to work.
+func TestReleasedStopSaysItsEffectivenessApart(t *testing.T) {
+	at := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	yes, no := true, false
+	for _, c := range []struct {
+		level     string
+		proof     string
+		effective *bool
+		want      string
+	}{
+		{agentcontain.LevelIdentity, agentcontain.ProofUnproven, nil, "Released. Effectiveness unproven."},
+		{agentcontain.LevelIdentity, agentcontain.ProofKept, nil, "Released. Effectiveness unproven."},
+		{agentcontain.LevelSessionsBefore, agentcontain.ProofCannotVerify, nil,
+			"Released. Effectiveness unproven. Calls from sessions issued after the cutoff neither prove nor disprove it."},
+		{agentcontain.LevelIdentity, agentcontain.ProofProven, &yes, "Released. Effectiveness proven while it was in place."},
+		{agentcontain.LevelIdentity, agentcontain.ProofUnproven, &no,
+			"Released. Not effective: a call in its scope succeeded while it was in place."},
+	} {
+		r := AgentContainment{Level: c.level, State: agentcontain.StateReleased, ReleasedAt: &at, ProofState: c.proof, Effective: c.effective,
+			Verification: []byte(`{}`), IdentityARN: "arn:aws:iam::111111111111:role/x", CreatedAt: at}
+		st := stopStateOf(r, stopScopeOf(r), nil)
+		if st.Effect.Status != StopEffectReleased || st.Summary != c.want {
+			t.Errorf("%s %s: %s %q, want %q", c.level, c.proof, st.Effect.Status, st.Summary, c.want)
+		}
+	}
+}

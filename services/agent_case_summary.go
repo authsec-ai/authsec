@@ -332,7 +332,7 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 			kinds[f.automations[*a.AutomationID]] = true
 		}
 	}
-	if own {
+	if own, stack = own && v.ownRoleSettled(), stack && v.ownRoleSettled(); own {
 		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessAuthSecOwn, Text: joinUnique(ownNames) +
 			" is AuthSec's own role (discovery, enforcement or remediation): it acts on this workspace's instructions, and AuthSec records what it does in its own audit log."})
 	}

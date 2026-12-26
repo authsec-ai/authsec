@@ -421,7 +421,7 @@ func (s *AgentContain) RequestRelease(ctx context.Context, ws, actor, id uuid.UU
 			return err
 		}
 		kind, aid := userActor(actor)
-		pl := map[string]any{"containment_id": id, "release_request_id": rr.ID, "case_id": caseID, "reason": reason}
+		pl := nameStop(map[string]any{"containment_id": id, "release_request_id": rr.ID, "case_id": caseID, "reason": reason}, row)
 		// The page that answers it (release=<request id>, F4); omitted
 		// without a console origin.
 		if link := ReleaseApprovalConsoleLink(ws, id, rr.ID); link != "" {
@@ -471,9 +471,9 @@ func (s *AgentContain) applyReleaseTx(tx *gorm.DB, ws, actor uuid.UUID, row *Age
 		if res.RowsAffected == 0 {
 			return govErr(http.StatusNotFound, GovCodeHoldNotFound, "This incident no longer holds the containment.", map[string]any{"case_id": *rr.CaseID})
 		}
-		if err := appendGovEvent(tx, ws, GovEventContainmentHoldReleased, kind, aid, govEventRefs{}, map[string]any{
+		if err := appendGovEvent(tx, ws, GovEventContainmentHoldReleased, kind, aid, govEventRefs{}, nameStop(map[string]any{
 			"containment_id": row.ID, "case_id": *rr.CaseID, "release_request_id": rr.ID, "requested_by": rr.RequestedBy,
-			"break_glass": rr.BreakGlass}); err != nil {
+			"break_glass": rr.BreakGlass}, row)); err != nil {
 			return err
 		}
 	}
@@ -511,8 +511,8 @@ func startReleaseTx(tx *gorm.DB, ws, actor uuid.UUID, row *AgentContainment, rea
 	if actor == uuid.Nil {
 		kind, aid = models.GovActorSystem, "policy-worker"
 	}
-	if err := appendGovEvent(tx, ws, GovEventContainmentReleaseReq, kind, aid, govEventRefs{}, map[string]any{
-		"containment_id": row.ID, "from": row.State, "reason": reason}); err != nil {
+	if err := appendGovEvent(tx, ws, GovEventContainmentReleaseReq, kind, aid, govEventRefs{}, nameStop(map[string]any{
+		"containment_id": row.ID, "from": row.State, "reason": reason}, row)); err != nil {
 		return err
 	}
 	return enqueueContainTx(tx, ws, row.ID, now)
@@ -575,8 +575,8 @@ func (s *AgentContain) ApproveRelease(ctx context.Context, ws, actor, id, rid uu
 		}
 		rr.State, rr.DecidedBy, rr.DecidedAt, rr.DecisionReason = ReleaseRequestApproved, &actor, &now, strings.TrimSpace(req.Reason)
 		kind, aid := userActor(actor)
-		if err := appendGovEvent(tx, ws, GovEventContainmentReleaseApproved, kind, aid, govEventRefs{}, map[string]any{
-			"containment_id": id, "release_request_id": rid, "case_id": rr.CaseID, "requested_by": rr.RequestedBy}); err != nil {
+		if err := appendGovEvent(tx, ws, GovEventContainmentReleaseApproved, kind, aid, govEventRefs{}, nameStop(map[string]any{
+			"containment_id": id, "release_request_id": rid, "case_id": rr.CaseID, "requested_by": rr.RequestedBy}, row)); err != nil {
 			return err
 		}
 		if err := s.applyReleaseTx(tx, ws, actor, row, rr, now); err != nil {
@@ -628,8 +628,12 @@ func (s *AgentContain) RejectRelease(ctx context.Context, ws, actor, id, rid uui
 		rr.State, rr.DecidedBy, rr.DecidedAt, rr.DecisionReason = state, &actor, &now, strings.TrimSpace(req.Reason)
 		kind, aid := userActor(actor)
 		out = rr
-		return appendGovEvent(tx, ws, GovEventContainmentReleaseRejected, kind, aid, govEventRefs{}, map[string]any{
-			"containment_id": id, "release_request_id": rid, "state": state})
+		row, err := loadContainment(tx, ws, id, false)
+		if err != nil {
+			return err
+		}
+		return appendGovEvent(tx, ws, GovEventContainmentReleaseRejected, kind, aid, govEventRefs{}, nameStop(map[string]any{
+			"containment_id": id, "release_request_id": rid, "state": state}, row))
 	})
 	return out, err
 }
@@ -686,8 +690,8 @@ func (s *AgentContain) ReviewRelease(ctx context.Context, ws, actor, id, rid uui
 		rr.ReviewedBy, rr.ReviewedAt, rr.ReviewNote = &actor, &now, note
 		kind, aid := userActor(actor)
 		out = rr
-		return appendGovEvent(tx, ws, GovEventContainmentReleaseReviewed, kind, aid, govEventRefs{}, map[string]any{
-			"containment_id": id, "release_request_id": rid, "note": note})
+		return appendGovEvent(tx, ws, GovEventContainmentReleaseReviewed, kind, aid, govEventRefs{}, nameStop(map[string]any{
+			"containment_id": id, "release_request_id": rid, "note": note}, row))
 	})
 	return out, err
 }

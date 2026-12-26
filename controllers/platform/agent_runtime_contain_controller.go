@@ -166,8 +166,7 @@ func (ctl *IGAGovPolicyController) StopFrom(kind string) gin.HandlerFunc {
 				return nil, nil, err
 			}
 			return out, &audited{"agent_containment_request", "agent_containment", out.ID.String(), nil,
-				gin.H{"from_kind": kind, "from_id": id, "scope": req.Scope, "identity_id": out.IdentityID, "level": out.Level,
-					"target": out.Target, "reason": out.Reason}}, nil
+				stopAudit(out.AgentContainment, gin.H{"from_kind": kind, "from_id": id, "scope": req.Scope, "reason": out.Reason})}, nil
 		})
 	}
 }
@@ -333,8 +332,16 @@ func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
 		return
 	}
 	auditAdminMutation(c, ws.String(), "agent_containment_release", "agent_containment", id.String(), http.StatusOK, nil,
-		gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass})
+		stopAudit(out.Containment.AgentContainment, gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied,
+			"break_glass": out.Request.BreakGlass}))
 	answerPending(c, http.StatusOK, ReleaseCompatBody(out), out)
+}
+
+// stopAudit adds what the stop acts on to an audit record's values, so the
+// record that ends a stop names the same identity as the one that made it.
+func stopAudit(v services.AgentContainment, values gin.H) gin.H {
+	values["identity_id"], values["identity_arn"], values["level"], values["target"] = v.IdentityID, v.IdentityARN, v.Level, v.Target
+	return values
 }
 
 // ReleaseCompatBody is the answer of POST /containments/:id/release (see
@@ -359,7 +366,8 @@ func (ctl *IGAGovPolicyController) AddContainmentHold(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_hold", "agent_containment", id.String(), nil, gin.H{"case_id": req.CaseID}}, nil
+		return out, &audited{"agent_containment_hold", "agent_containment", id.String(), nil,
+			stopAudit(out.AgentContainment, gin.H{"case_id": req.CaseID})}, nil
 	})
 }
 
@@ -382,8 +390,9 @@ func (ctl *IGAGovPolicyController) ReleaseContainmentHold(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_hold_release", "agent_containment", id.String(), nil, gin.H{"case_id": caseID,
-			"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass}}, nil
+		return out, &audited{"agent_containment_hold_release", "agent_containment", id.String(), nil,
+			stopAudit(out.Containment.AgentContainment, gin.H{"case_id": caseID, "reason": req.Reason, "release_request_id": out.Request.ID,
+				"applied": out.Applied, "break_glass": out.Request.BreakGlass})}, nil
 	})
 }
 
@@ -402,11 +411,17 @@ func (ctl *IGAGovPolicyController) releaseDecision(c *gin.Context, action string
 		if err := bindBody(c, &req, "{reason}"); err != nil {
 			return nil, nil, err
 		}
+		// Read first: the decision answers its request, and its record names the stop.
+		v, err := ctl.contain().Get(c.Request.Context(), ws, id)
+		if err != nil {
+			return nil, nil, err
+		}
 		out, err := do(ws, actor, id, rid, req)
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{action, "agent_containment", id.String(), nil, gin.H{"release_request_id": rid, "reason": req.Reason}}, nil
+		return out, &audited{action, "agent_containment", id.String(), nil,
+			stopAudit(v.AgentContainment, gin.H{"release_request_id": rid, "reason": req.Reason})}, nil
 	})
 }
 
@@ -464,8 +479,8 @@ func (ctl *IGAGovPolicyController) NarrowContainment(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_narrow", "agent_containment", out.ID.String(), nil, gin.H{"narrowed_from": id,
-			"level": out.Level, "target": out.Target, "reason": req.Reason}}, nil
+		return out, &audited{"agent_containment_narrow", "agent_containment", out.ID.String(), nil,
+			stopAudit(out.AgentContainment, gin.H{"narrowed_from": id, "reason": req.Reason})}, nil
 	})
 }
 

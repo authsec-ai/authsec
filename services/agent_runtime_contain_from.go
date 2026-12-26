@@ -372,8 +372,13 @@ func (s *AgentContain) StopFrom(ctx context.Context, ws, actor uuid.UUID, kind s
 				map[string]any{"identity_ids": ids})
 		}
 		identity = pid
-	} else if len(ids) == 1 {
+	} else if len(ids) == 1 && len(src.unknown) == 0 {
 		identity = ids[0]
+	} else if len(ids) == 1 {
+		// Another caller cited here has no identity in the inventory (an
+		// anonymous one never has): the stop must not fall on the one that has.
+		return nil, govUnprocessable(GovCodeStopIdentityChoose, "This "+kind+" also cites a caller with no identity to stop: name the identity to stop (identity_id).",
+			map[string]any{"identity_ids": ids, "unresolved": src.unknown})
 	} else {
 		return nil, govUnprocessable(GovCodeStopIdentityChoose, "This "+kind+" cites several identities: name one (identity_id).",
 			map[string]any{"identity_ids": ids})

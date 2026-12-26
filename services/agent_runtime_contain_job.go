@@ -142,6 +142,7 @@ func (j *containJob) event(tx *gorm.DB, ws uuid.UUID, name string, payload map[s
 		payload = map[string]any{}
 	}
 	payload["containment_id"] = j.row.ID
+	nameStop(payload, j.row)
 	return appendGovEvent(tx, ws, name, models.GovActorSystem, "policy-worker", govEventRefs{}, payload)
 }
 
@@ -769,7 +770,9 @@ func (j *containJob) check(ctx context.Context) error {
 		}
 		return j.reapply(ctx, eng, drifted, drift, now)
 	}
-	raw, _ := json.Marshal(map[string]any{"drift": []any{}, "read_back_at": now})
+	// When the last read-back answered. The key's proof below keeps the run's
+	// start as its bound: it claims nothing about calls after that.
+	raw, _ := json.Marshal(map[string]any{"drift": []any{}, "read_back_at": j.now()})
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
 		if err := tx.Model(&AgentContainment{}).Where("workspace_id = ? AND id = ?", j.ws, j.row.ID).
 			Updates(map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}).Error; err != nil {
@@ -870,7 +873,7 @@ func (j *containJob) reapply(ctx context.Context, eng agentcontain.StepRunner, d
 	if paused {
 		note = "AuthSec does not re-apply it now: " + pauseWhy + "."
 	}
-	raw, _ := json.Marshal(map[string]any{"drift": drift, "read_back_at": now})
+	raw, _ := json.Marshal(map[string]any{"drift": drift, "read_back_at": j.now()})
 	err := j.run.InTx(ctx, func(tx *gorm.DB) error {
 		set := map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)), "updated_at": now}
 		if paused {
@@ -937,7 +940,9 @@ func (j *containJob) reapply(ctx context.Context, eng agentcontain.StepRunner, d
 	if still == nil {
 		still = []map[string]any{}
 	}
-	raw, _ = json.Marshal(map[string]any{"drift": still, "reapply_refused": refused, "read_back_at": now})
+	// Read after the writes returned: each was read back by its Apply.
+	reappliedAt := j.now()
+	raw, _ = json.Marshal(map[string]any{"drift": still, "reapply_refused": refused, "read_back_at": reappliedAt})
 	err = j.run.InTx(ctx, func(tx *gorm.DB) error {
 		if err := j.liveUpdateTx(tx, map[string]any{"verification": gorm.Expr("verification || ?::jsonb", string(raw)),
 			"state_reason": "", "updated_at": now}); err != nil {
@@ -964,7 +969,7 @@ func (j *containJob) reapply(ctx context.Context, eng agentcontain.StepRunner, d
 				return err
 			}
 		}
-		return j.event(tx, j.ws, GovEventContainmentReapplied, map[string]any{"steps": done, "reapplied_at": now,
+		return j.event(tx, j.ws, GovEventContainmentReapplied, map[string]any{"steps": done, "reapplied_at": reappliedAt,
 			"reapplied_in_window": hist.Recent + 1, "window_seconds": int(containReapplyWindow.Seconds())})
 	})
 	if err != nil {
@@ -1194,7 +1199,10 @@ func containJSON(v any) string {
 /* --------------------------------- release --------------------------------- */
 
 // restoreDue restores every step that is due (newest first) and reports
-// whether any restore failed for good.
+// whether any restore failed for good. now only decides what is due: a step's
+// restored_at is read after its restore returned, so it is never earlier than
+// the provider's answer, and when the first attempt began is kept beside it
+// (agent_runtime_contain_times.go).
 func (j *containJob) restoreDue(ctx context.Context, eng agentcontain.StepRunner, steps []AgentContainmentStep, now time.Time) (bool, error) {
 	failed := false
 	for i := len(steps) - 1; i >= 0; i-- {
@@ -1210,8 +1218,23 @@ func (j *containJob) restoreDue(ctx context.Context, eng agentcontain.StepRunner
 		if !cleanup && s.RestoreAfter != nil && now.Before(*s.RestoreAfter) {
 			continue
 		}
+		// Written before the provider is called: a retry, or a run after a
+		// crash, keeps the first start.
+		mark := containRestoreTimes{}
+		if in := s.intentTimes(); in.Restore != nil {
+			mark = *in.Restore
+		}
+		begin := map[string]any{}
 		if s.State != agentcontain.StepRestoring && !cleanup {
-			if err := j.stepUpdate(ctx, s.ID, map[string]any{"state": agentcontain.StepRestoring}, nil); err != nil {
+			begin["state"] = agentcontain.StepRestoring
+		}
+		if mark.StartedAt == nil {
+			at := j.now()
+			mark.StartedAt = &at
+			begin["intent"] = restoreMark(mark)
+		}
+		if len(begin) > 0 {
+			if err := j.stepUpdate(ctx, s.ID, begin, nil); err != nil {
 				return failed, err
 			}
 		}
@@ -1247,8 +1270,14 @@ func (j *containJob) restoreDue(ctx context.Context, eng agentcontain.StepRunner
 				// Keep why the step failed; the policy it may have left is gone.
 				note = truncateReason(s.Error + " (AuthSec policy cleaned up on release)")
 			}
-			set := map[string]any{"state": agentcontain.StepRestored, "restored_at": now, "error": note}
-			pl := map[string]any{"kind": s.Kind, "target": s.Target, "before": json.RawMessage(jsonOrEmpty(s.Before)), "note": note}
+			restoredAt := j.now()
+			if st.ConfirmedAt != nil {
+				restoredAt = st.ConfirmedAt.UTC() // the cluster agent's own time
+			}
+			mark.Basis = restoreBasis(s, cleanup)
+			set := map[string]any{"state": agentcontain.StepRestored, "restored_at": restoredAt, "error": note, "intent": restoreMark(mark)}
+			pl := map[string]any{"kind": s.Kind, "target": s.Target, "before": json.RawMessage(jsonOrEmpty(s.Before)), "note": note,
+				"started_at": mark.StartedAt, "restored_at": restoredAt, "restored_at_basis": mark.Basis}
 			if s.Kind == agentcontain.StepAccessKey && !cleanup {
 				// Never reactivated (DECISION P3-4a): the step records the
 				// key as left and that a new key must be issued.

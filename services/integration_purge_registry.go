@@ -79,6 +79,7 @@ var IntegrationPurgeRules = map[string]string{
 	"agent_label_override":              "delete",
 	"agent_evidence_event":              "delete",
 	"agent_tracking_decision":           "delete: shadow tracking decisions of its events (475)",
+	"agent_tracking_work":               "delete: its events still waiting for a decision (556)",
 	"agent_activity_event":              "delete (migration 425)",
 	"agent_activity_cursor":             "delete",
 	"agent_dns_lookup":                  "delete",

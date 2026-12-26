@@ -139,9 +139,14 @@ services/agent_case_correlation.go
 services/agent_runtime_case_log.go
 services/agent_case_close.go
 services/agent_case_from_call.go
+services/agent_case_iam_changes.go
+services/agent_display_title.go
+services/agent_display_title_report.go
 services/agent_case_auto_close.go
 services/agent_case_impact.go
 services/agent_case_search.go
+services/agent_case_activity.go
+services/aws_setup_refusals.go
 services/agent_case_held_stops.go
 controllers/platform/agent_runtime_ingest_controller.go
 services/agent_runtime_ingest.go
@@ -173,6 +178,8 @@ services/agent_case_tracking.go
 services/agent_tracking_noise.go
 services/agent_tracking_self_traffic.go
 services/agent_coverage.go
+services/agent_coverage_evidence.go
+services/aws_trail_reading.go
 services/agent_ingest_collectors.go
 services/agent_trail_backfill.go
 services/iga_history_changes.go
@@ -187,6 +194,8 @@ services/audit_governance_operators.go
 services/agent_identity.go
 services/agent_instances.go
 services/agent_inventory_aws.go
+services/agent_usage_view.go
+services/agent_usage_day_report.go
 services/agent_hygiene.go
 services/directory.go
 services/resource_classification.go
@@ -301,3 +310,12 @@ services/agent_tracking_features.go
 services/agent_tracking_privilege.go
 services/agent_tracking_secret_names.go
 services/agent_poll_exclusion.go
+# Durable decisions, typed evidence and stop times (migration 556): every
+# statement in tenancy.InWorkspace / InWorkspaceRead, or on the caller's
+# workspace transaction.
+services/agent_tracking_resource.go
+services/agent_tracking_state.go
+services/agent_tracking_work.go
+services/agent_case_actor.go
+services/agent_case_evidence_source.go
+services/agent_runtime_contain_times.go

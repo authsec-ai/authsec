@@ -87,9 +87,11 @@ func capsByID(rs []CapabilityResult) map[string]CapabilityResult {
 }
 
 func TestComputeScopeCapabilities(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	last := now.Add(-time.Minute)
 	aws := coverageScope{Scope: "111111111111", Kind: "account", Provider: models.CloudProviderAWS,
-		StreamActive: true, PolledTrail: true, EnforcementState: "verified", BrokerRoles: 2}
-	got := capsByID(computeScopeCapabilities(aws, coverageWorkspace{Gateways: 1, Slack: true}))
+		Stream: awsStreamFacts{Active: true, LastReceived: &last, PolledTo: &last}, EnforcementState: "verified", BrokerRoles: 2}
+	got := capsByID(computeScopeCapabilities(aws, coverageWorkspace{Gateways: 1, Slack: true}, now))
 	if len(got) != 13 {
 		t.Fatalf("want C1..C13, got %d", len(got))
 	}
@@ -101,24 +103,24 @@ func TestComputeScopeCapabilities(t *testing.T) {
 			t.Errorf("%s: %s (%s), want %s", c, got[c].State, got[c].Detail, s)
 		}
 	}
-	for _, c := range []string{"C4", "C9", "C11"} {
+	for _, c := range []string{"C4", "C9"} {
 		if !strings.Contains(got[c].Detail, capNotImplemented) {
 			t.Errorf("%s must say not implemented: %q", c, got[c].Detail)
 		}
 	}
-	aws.StreamSilent = true
-	if c1 := capsByID(computeScopeCapabilities(aws, coverageWorkspace{}))["C1"]; c1.State != CapabilityPartial || c1.Fallback == "" {
+	aws.Stream.Silent = true
+	if c1 := capsByID(computeScopeCapabilities(aws, coverageWorkspace{}, now))["C1"]; c1.State != CapabilityPartial || c1.Fallback == "" {
 		t.Errorf("silent stream: %+v", c1)
 	}
-	aws.StreamActive, aws.PolledTrail = false, false
-	if c1 := capsByID(computeScopeCapabilities(aws, coverageWorkspace{}))["C1"]; c1.State != CapabilityOff {
+	aws.Stream = awsStreamFacts{}
+	if c1 := capsByID(computeScopeCapabilities(aws, coverageWorkspace{}, now))["C1"]; c1.State != CapabilityOff {
 		t.Errorf("nothing read: %+v", c1)
 	}
-	k8s := capsByID(computeScopeCapabilities(coverageScope{Provider: models.ProviderK8s, Kind: "cluster"}, coverageWorkspace{}))
+	k8s := capsByID(computeScopeCapabilities(coverageScope{Provider: models.ProviderK8s, Kind: "cluster"}, coverageWorkspace{}, now))
 	if k8s["C1"].State != CapabilityOff {
 		t.Errorf("cluster without audit: %+v", k8s["C1"])
 	}
-	k8s = capsByID(computeScopeCapabilities(coverageScope{Provider: models.ProviderK8s, AuditSeen: true}, coverageWorkspace{}))
+	k8s = capsByID(computeScopeCapabilities(coverageScope{Provider: models.ProviderK8s, AuditSeen: true}, coverageWorkspace{}, now))
 	if k8s["C1"].State != CapabilityOn {
 		t.Errorf("cluster with audit: %+v", k8s["C1"])
 	}

@@ -183,3 +183,22 @@ func TestC4EvidenceRowIsTheRedactedRecord(t *testing.T) {
 		t.Errorf("typed columns %+v", r)
 	}
 }
+
+// "AWSAccount" is an anonymous caller, another account's principal or one of
+// the account's own that AWS names no further: told apart by the account.
+func TestActorKindOfAnUnresolvedAccountCaller(t *testing.T) {
+	ws := uuid.New()
+	const own, other = "111111111111", "222222222222"
+	for name, c := range map[string]struct{ key, subject, resource, want, account string }{
+		"another account":        {"account:" + other + ":AIDA1", "principal AIDA1 of account " + other, own, agentruntime.ActorOtherAccount, other},
+		"the account itself":     {"account:" + own + ":AIDA1", "principal AIDA1 of account " + own, own, agentruntime.ActorThisAccount, ""},
+		"not signed in":          {"anonymous:" + own, "anonymous caller (account " + own + ")", own, agentruntime.ActorAnonymous, ""},
+		"a name that isn't true": {"account:" + other + ":AIDA1", "anonymous caller (account " + own + ")", own, agentruntime.ActorUnknown, ""},
+	} {
+		i := AgentCaseIdentity{IdentityID: unresolvedSubject(ws, uuid.Nil, c.key, "").IdentityID, SubjectName: c.subject,
+			SubjectLabel: AgentAlertLabelUnresolved, PrincipalType: "AWSAccount", resourceAccount: c.resource}
+		if i.setActorKind(ws); i.ActorKind != c.want || i.AccountID != c.account {
+			t.Errorf("%s: %s %q, want %s %q", name, i.ActorKind, i.AccountID, c.want, c.account)
+		}
+	}
+}

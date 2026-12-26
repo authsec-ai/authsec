@@ -33,7 +33,9 @@ import (
 // transaction. A failure (or a panic, in this code or in a hook) is logged
 // "[tracking]" and counted (agent_tracking_decisions_total{result="failed"});
 // it never fails, delays or rolls back alerting, and nothing live reads the
-// table.
+// table. What the decision needs is captured WITH the alert (migration 556),
+// so a decision that was not written is written later from the same inputs
+// (agent_tracking_work.go).
 //
 // One decision per event: the alert sink decides only the events it has not
 // seen (agent_alert_event_seen), and the row is keyed (workspace, provider,
@@ -139,6 +141,13 @@ type trackingEventIn struct {
 	// when none were computed (a GuardDuty finding); awsBucket its bucket.
 	awsEvent  awsevent.Vector
 	awsBucket string
+	// prep: the provenance hooks' answers and the privilege change, from
+	// memory (prepareTracking) or from the capture. capturedAt: when the
+	// inputs were captured (agent_tracking_work), nil when they were not.
+	// recovery: set when the decision is written from that capture.
+	prep       *trackingPrep
+	capturedAt *time.Time
+	recovery   *TrackingRecovery
 }
 
 // trackingBatch is one identity's events of one alert transaction.
@@ -146,6 +155,9 @@ type trackingBatch struct {
 	subj   agentruntime.Subject
 	events []*trackingEventIn
 	byID   map[string]*trackingEventIn
+	// recoverable: the schema can hold the inputs of a late decision
+	// (allowRecovery). False captures nothing.
+	recoverable bool
 }
 
 func newTrackingBatch(subj agentruntime.Subject) *trackingBatch {
@@ -311,6 +323,9 @@ type trackingContext struct {
 	// tracking/3 (Q7, shadow comparison only): the live own-provisioning
 	// quiet decision against the exact-template check.
 	OwnSetupCheck *TrackingOwnSetupCheck `json:"own_setup_check,omitempty"`
+	// Recovery: this decision was written late, from captured inputs
+	// (agent_tracking_work.go). Provenance, not interpretation.
+	Recovery *TrackingRecovery `json:"recovery,omitempty"`
 }
 
 type trackingEx struct {
@@ -333,7 +348,7 @@ func trackingDecide(in *trackingEventIn, f trackingFacts) trackingDecisionRow {
 	ctx := trackingContext{Target: f.target, Sensitivity: f.sensitivity,
 		Scope:  TrackingScope{Value: "unknown", Basis: "no_scope_declaration"},
 		Action: actionOf(e.EventSource, e.EventName), Outcome: outcome, LinkStrength: "unknown",
-		Scoring: f.scoring, Windows: TrackingWindowsVersion, RecordClass: f.recordClass}
+		Scoring: f.scoring, Windows: TrackingWindowsVersion, RecordClass: f.recordClass, Recovery: in.recovery}
 	if ctx.Scoring.Engine == "" {
 		ctx.Scoring = TrackingScoring{Engine: TrackingEngine, MLStatus: TrackingMLNotConfigured}
 	}
@@ -652,62 +667,43 @@ func trackingErrClass(err error) string {
 	return "error"
 }
 
-// writeTrackingDecisions writes batch's decisions in its own workspace
-// transaction. Shadow: it never returns an error and never panics.
+// writeTrackingDecisions writes batch's decisions after its alert transaction
+// committed. Shadow: it never returns an error and never panics. What it could
+// not write waits in agent_tracking_work for RunTrackingDecisionRecovery.
 func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, env *agentDetectEnv, batch *trackingBatch, now time.Time) {
 	if db == nil || batch == nil || len(batch.events) == 0 || ws == uuid.Nil {
 		return
 	}
+	// Memory only, and already done when the inputs were captured.
+	prepareTracking(ws, env, batch)
+	if err := decideTracking(ctx, db, ws, connectorID, batch, now); err != nil {
+		noteTrackingWorkError(ctx, db, ws, batch, trackingErrClass(err), now)
+	}
+}
+
+// decideTracking decides batch's prepared events and writes the decisions,
+// removing their agent_tracking_work rows, in one workspace transaction. The
+// alert sink and the recovery worker both decide through it. A failure or a
+// panic is logged, counted and returned; nothing is then written.
+func decideTracking(ctx context.Context, db *gorm.DB, ws, connectorID uuid.UUID, batch *trackingBatch, now time.Time) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			log.Printf("[tracking] decisions not written: workspace=%s events=%d: panic recovered", ws, len(batch.events))
 			monitoring.RecordTrackingDecisions("failed", len(batch.events))
+			err = errors.New("panic")
 		}
 	}()
 	// TENANT-EXEMPT: the 475 schema check reads the Postgres catalog only.
 	if ok, reason := agentTrackingDecisionGate.status(db); !ok {
 		agentTrackingDecisionGate.logWait("tracking decisions", reason)
-		return
-	}
-	// The hooks (B) read only the batch's detection context, outside any
-	// transaction; a panic there is the hook's, contained here.
-	type hooked struct {
-		explained               []detect.ID
-		explainedReason         string
-		integrity, integrityWhy string
-	}
-	hooks := make([]hooked, len(batch.events))
-	owns := make([]*TrackingOwnSetupCheck, len(batch.events))
-	// Q9: whether AuthSec's own disconnection had revoked the event stream
-	// (read once per env, in its own read; a failure leaves it unknown).
-	loadTrackingStreamState(ctx, db, ws, env)
-	for i, in := range batch.events {
-		if in.sample {
-			continue
-		}
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					log.Printf("[tracking] hook panic recovered: workspace=%s", ws)
-				}
-			}()
-			if TrackingExplains != nil && len(in.findings) > 0 {
-				hooks[i].explained, hooks[i].explainedReason = TrackingExplains(env, in.e, in.findings)
-			}
-			if TrackingIntegrity != nil {
-				hooks[i].integrity, hooks[i].integrityWhy = TrackingIntegrity(env, in.e)
-			}
-			if in.guardDuty == nil {
-				owns[i] = trackingOwnSetupCheckOf(env, in.e)
-			}
-		}()
+		return nil
 	}
 	// TENANT-EXEMPT: the R3 broker schema check reads the Postgres catalog only.
 	broker, _ := trackingBrokerGate.status(db)
 	// TENANT-EXEMPT: the 525 schema check reads the Postgres catalog only.
 	withFeatures, _ := agentTrackingFeaturesGate.status(db)
 	written, unchanged := 0, 0
-	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+	err = tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
 		written, unchanged = 0, 0
 		ids := make([]string, 0, len(batch.events))
 		for _, in := range batch.events {
@@ -832,18 +828,25 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 		// version made default later in the same batch reads its class.
 		created := map[string]string{}
 		for i, in := range batch.events {
+			prep := in.prep
+			if prep == nil {
+				prep = &trackingPrep{}
+			}
 			f := trackingFacts{target: targets[i], unresolved: batch.subj.Label == AgentAlertLabelUnresolved,
-				label: storedSubjectLabel(batch.subj.Label), explained: hooks[i].explained,
-				explainedReason: hooks[i].explainedReason, integrity: hooks[i].integrity,
-				integrityReason: hooks[i].integrityWhy, scoring: trackingScoringOf(in.awsEvent, in.awsBucket),
-				recordClass: evidenceRecordClass(in.e), ownSetup: owns[i]}
+				label: storedSubjectLabel(batch.subj.Label), explained: prep.explained,
+				explainedReason: prep.explainedReason, integrity: prep.integrity,
+				integrityReason: prep.integrityWhy, scoring: trackingScoringOf(in.awsEvent, in.awsBucket),
+				recordClass: evidenceRecordClass(in.e), ownSetup: prep.own}
 			f.sensitivity = trackingSensitivityOf(f.target.Ref, in.e.EventTime.UTC(), classes)
 			r, hasEv := evidence[in.e.EventID]
 			if hasEv && r.RecordClass != "" {
 				f.recordClass = r.RecordClass
 			}
 			if !in.sample && in.guardDuty == nil {
-				if p := trackingPrivilegeOf(in.e); p != nil {
+				if prep.privilege != nil {
+					// A copy: the transaction may run again.
+					own := *prep.privilege
+					p := &own
 					if err := trackingPrivilegeEnrich(tx, ws, in.e, p, in.historical); err != nil {
 						return err
 					}
@@ -982,15 +985,16 @@ func writeTrackingDecisions(ctx context.Context, db *gorm.DB, ws, connectorID uu
 			written += int(res.RowsAffected)
 			unchanged += len(chunk) - int(res.RowsAffected)
 		}
-		return nil
+		return finishTrackingWork(tx, ws, batch)
 	})
 	if err != nil {
 		log.Printf("[tracking] decisions not written: workspace=%s events=%d: %s", ws, len(batch.events), trackingErrClass(err))
 		monitoring.RecordTrackingDecisions("failed", len(batch.events))
-		return
+		return err
 	}
 	monitoring.RecordTrackingDecisions("written", written)
 	monitoring.RecordTrackingDecisions("unchanged", unchanged)
+	return nil
 }
 
 // trackingOrphans decides the batch's events with no principal (an AWS
@@ -1009,6 +1013,22 @@ func (s *AgentAlertSink) trackingOrphans(ctx context.Context, ws, connectorID uu
 	for _, e := range orphans {
 		b.add(e, nil, nil, false, false)
 		b.trackingOrphanAWSEvent(e, env, cfg, now)
+	}
+	// Nothing was raised for them, so their inputs are captured on their own,
+	// even when the delivery's deadline has just passed.
+	prepareTracking(ws, env, b)
+	b.recoverable = trackingRecoverable(s.db) // TENANT-EXEMPT: catalog-only schema checks
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := tenancy.InWorkspace(cctx, s.db, ws, func(tx *gorm.DB) error {
+		enqueueTrackingWork(tx, ws, connectorID, b, now)
+		return nil
+	}); err != nil {
+		log.Printf("[tracking] decision inputs not captured: workspace=%s events=%d: %s", ws, len(b.events), trackingErrClass(err))
+		monitoring.RecordTrackingDecisions("capture_failed", len(b.events))
+		for _, in := range b.events {
+			in.capturedAt = nil
+		}
 	}
 	// TENANT-EXEMPT: not a statement here: the decisions are written in their own workspace transaction.
 	writeTrackingDecisions(ctx, s.db, ws, connectorID, nil, b, s.now().UTC())

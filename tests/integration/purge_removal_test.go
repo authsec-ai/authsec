@@ -196,6 +196,8 @@ func prAssertClosed(t *testing.T, db *gorm.DB, g *p3Gov, s prSeed, label string)
 		{"open case", `SELECT count(*) FROM agent_case WHERE workspace_id = ? AND id = ? AND state = 'open'`, []any{g.ws, s.caseID}, 0},
 		{"open asks", `SELECT count(*) FROM agent_ask WHERE workspace_id = ? AND state IN ('open', 'pending_step_up')`, []any{g.ws}, 0},
 		{"live stops", `SELECT count(*) FROM agent_containment WHERE workspace_id = ? AND connector_id = ? AND state <> 'ended'`, []any{g.ws, g.conn}, 0},
+		{"stops whose end doesn't name the identity", `SELECT count(*) FROM iga_gov_event WHERE workspace_id = ? AND event = 'containment.ended'
+			AND coalesce(payload->>'identity_arn', '') = ''`, []any{g.ws}, 0},
 		{"pending release", `SELECT count(*) FROM agent_containment_release_request WHERE workspace_id = ? AND state = 'pending'`, []any{g.ws}, 0},
 		{"fix not cancelled", `SELECT count(*) FROM agent_remediation WHERE workspace_id = ? AND id = ? AND state <> 'cancelled'`, []any{g.ws, s.fix}, 0},
 		{"pending change", `SELECT count(*) FROM pending_change WHERE workspace_id = ? AND id = ? AND state IN ('pending', 'approved')`, []any{g.ws, s.pending}, 0},

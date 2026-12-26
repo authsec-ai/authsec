@@ -226,10 +226,35 @@ const (
 	StopTextProven        = "Proven by activity: AWS refused a call in the stop's scope naming its policy."
 	StopTextWaiting       = "Not proven by activity yet: waiting for a refusal in the stop's scope."
 	StopTextFailed        = "A call in the stop's scope succeeded after it: not effective."
+
+	// A release says nothing about whether the stop worked: each is its own
+	// sentence.
+	StopTextReleased          = "Released."
+	StopTextReleasedProven    = "Effectiveness proven while it was in place."
+	StopTextReleasedUnproven  = "Effectiveness unproven."
+	StopTextReleasedFailed    = "Not effective: a call in its scope succeeded while it was in place."
+	StopTextNewerSessionsMoot = "Calls from sessions issued after the cutoff neither prove nor disprove it."
 )
+
+// releasedSummaryOf is the summary of a released stop: that it was released,
+// then whether it was shown to work (effective, never the release).
+func releasedSummaryOf(r AgentContainment) string {
+	switch {
+	case r.Effective == nil && r.Level == agentcontain.LevelSessionsBefore:
+		return StopTextReleased + " " + StopTextReleasedUnproven + " " + StopTextNewerSessionsMoot
+	case r.Effective == nil:
+		return StopTextReleased + " " + StopTextReleasedUnproven
+	case *r.Effective:
+		return StopTextReleased + " " + StopTextReleasedProven
+	}
+	return StopTextReleased + " " + StopTextReleasedFailed
+}
 
 // stopSummaryOf is StopState.Summary (pure).
 func stopSummaryOf(r AgentContainment, e StopEffect, p StopProof) string {
+	if e.Status == StopEffectReleased {
+		return releasedSummaryOf(r)
+	}
 	var parts []string
 	switch {
 	case e.ConfirmedInAWS:

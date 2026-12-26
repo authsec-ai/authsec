@@ -640,7 +640,8 @@ func trackingInterpOf(context []byte) string {
 // (pinned by a case, or within retention) stays; one written without an
 // evidence row (a GuardDuty finding, an event the evidence sink did not
 // store) is kept for its record class's retention from when it was decided.
-// Cases, notes and audit history keep their own retention.
+// Cases, notes and audit history keep their own retention. An event still
+// waiting for its decision (agent_tracking_work) goes with its evidence too.
 func PurgeTrackingDecisions(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (int64, error) {
 	var total int64
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
@@ -671,9 +672,17 @@ func PurgeTrackingDecisions(ctx context.Context, db *gorm.DB, ws uuid.UUID, now 
 			}
 			total += res.RowsAffected
 			if res.RowsAffected < agentEvidencePurgeBatch {
-				return nil
+				break
 			}
 		}
+		var waiting bool
+		if err := tx.Raw(`SELECT to_regclass('public.agent_tracking_work') IS NOT NULL`).Scan(&waiting).Error; err != nil || !waiting {
+			return err
+		}
+		return tx.Exec(`DELETE FROM agent_tracking_work w WHERE w.workspace_id = ? AND w.captured_at < ?
+		                   AND NOT EXISTS (SELECT 1 FROM agent_evidence_event ev WHERE ev.workspace_id = w.workspace_id
+		                                      AND ev.provider = w.provider AND ev.event_id = w.event_id)`,
+			ws, cut(EvidenceClassDefault)).Error
 	})
 	return total, err
 }
