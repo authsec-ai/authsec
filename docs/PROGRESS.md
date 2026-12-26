@@ -4,6 +4,23 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-26 — AS-423, AS-425, AS-426: a policy names who made it and says what is happening to it
+
+Branch `fix/policy-record-names` from `authsec-staging` `9eab0c43`. No migration.
+
+- An access policy and its versions name their author by email when the account has no name, and after the author has left (`PeopleNamed`, display only; it never says who may act). Sign-up stored a single space for an account without a name; it now trims it.
+- Audit records of a policy change carry the policy's name, a deleted one's too.
+- A deployment says why it waits or is retried (`state_reason`, sent only when there is a reason) and what its removal left behind (`left`, always sent, empty for nothing).
+- An AWS policy whose tags no longer mark it as AuthSec's is not detached. Its row says `still_attached`, and its history says the removal failed, not that it was removed.
+- Editing a Kubernetes block no longer puts the ServiceAccount back in between: the old version hands what it took out to the new one.
+- Once its window has ended, a policy that failed on one role reads `ending` while it comes off the others.
+- A failed apply reads `failed` while AuthSec undoes it, unless its window has passed, and keeps why it failed however often the undo is retried. That is AWS only: on Azure a retry's error still replaces the cause.
+- `finish` in `services/iga_gov_r2_grants.go` is shared: a finished temporary grant or session revocation no longer keeps a drift code from its life either. The change stays in its history as an event.
+- Found by saving, confirming and ending a real policy from the console. AS-424 (open) is a separate gap: a workspace creator without a membership row.
+- Tests: `TestAccessPolicyNamesItsAuthor`, `TestAccessPolicyFailedApplyKeepsItsCause`, `TestAccessPolicySaysWhatIsLeft`, `TestAccessPolicyEndedAt`, `TestAccessPolicyScheduledOnceInPlace`, `TestAccessPolicyK8sSaysWhatHappened`, `TestAccessPolicyK8sEditKeepsItOut` (integration), `TestAccessEnded`, `TestAccessWindowEndsBeforeAFailureIsResolved` (unit).
+
+---
+
 ## 2026-12-25 — AS-422: activity without AuthSec's routine calls
 
 Branch `fix/activity-own-traffic` from `authsec-staging` `de7085c0`. No migration.

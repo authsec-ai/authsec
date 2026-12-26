@@ -201,7 +201,7 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 		PasswordHash    string
 	}{
 		WorkspaceID:     pendingReg.WorkspaceID,
-		Name:            fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName),
+		Name:            strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName)),
 		Email:           pendingReg.Email,
 		WorkspaceDomain: pendingReg.WorkspaceDomain,
 		Status:          "active",
@@ -225,7 +225,7 @@ func (uc *UserController) VerifyOTPAndCompleteRegistration(c *gin.Context) {
 			ClientID:        pendingReg.WorkspaceID,
 			WorkspaceID:     pendingReg.WorkspaceID,
 			Email:           pendingReg.Email,
-			Name:            fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName),
+			Name:            strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName)),
 			Username:        &username, // Use email as username
 			PasswordHash:    pendingReg.PasswordHash,
 			WorkspaceDomain: pendingReg.WorkspaceDomain,
