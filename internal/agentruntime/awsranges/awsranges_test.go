@@ -13,7 +13,7 @@ func TestRangesParseContainsAndState(t *testing.T) {
 	if st, _ := State(now); st != "unavailable" {
 		t.Errorf("no ranges: %s", st)
 	}
-	doc := []byte(`{"syncToken":"1","createDate":"2026-11-26-00-00-00","prefixes":[{"ip_prefix":"3.5.140.0/22"},{"ip_prefix":"bad"}],
+	doc := []byte(`{"syncToken":"1","createDate":"2026-11-26-00-00-00","prefixes":[{"ip_prefix":"3.5.140.0/22","region":"ap-northeast-2"},{"ip_prefix":"bad"}],
 	  "ipv6_prefixes":[{"ipv6_prefix":"2600:1f00::/24"}]}`)
 	s, err := Parse(doc, now)
 	if err != nil || s.Len() != 2 {
@@ -27,6 +27,11 @@ func TestRangesParseContainsAndState(t *testing.T) {
 		"203.0.113.5": false, "100.64.1.1": true} {
 		if inside, ok := InsideAWSOrPrivate(s, ip); !ok || inside != want {
 			t.Errorf("%s: inside %v ok %v", ip, inside, ok)
+		}
+	}
+	for ip, want := range map[string]string{"3.5.141.9": "ap-northeast-2", "203.0.113.5": "", "10.1.2.3": "", "ec2.amazonaws.com": ""} {
+		if got := s.RegionOf(ip); got != want {
+			t.Errorf("%s: region %q, want %q", ip, got, want)
 		}
 	}
 	if st, _ := State(now.Add(time.Hour)); st != "available" {

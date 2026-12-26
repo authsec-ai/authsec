@@ -285,6 +285,33 @@ func displayMany(predicate string) string {
 	return displayPlain(s)
 }
 
+// displayMoved says a model call seen from several new addresses by how many: e
+// is only the first. "" for one address, and when a region was new too.
+func displayMoved(a displayCaseAlert, refs []AgentAlertEventRef, e agentruntime.Event) string {
+	if a.Detection != string(detect.D8) || !e.IsModelCall() {
+		return ""
+	}
+	seen := map[string]bool{}
+	for _, r := range refs {
+		if r.Detail != "model call from new source IP "+r.IP {
+			return ""
+		}
+		seen[r.IP] = true
+	}
+	if len(seen) < 2 {
+		return ""
+	}
+	did := displayModelCall(e)
+	if a.OverCapCount > 0 {
+		did = "Bedrock called" // the day's further findings, whichever model
+	}
+	n := strconv.Itoa(len(seen))
+	if a.EventCount > len(refs) {
+		n += " or more"
+	}
+	return displayPlain(did + " from " + n + " new source IPs")
+}
+
 // displayGuardDuty is a GuardDuty finding by its own title, else its type.
 func displayGuardDuty(e agentruntime.Event, detail string) string {
 	if _, rest, ok := strings.Cut(detail, "): "); ok {
@@ -514,7 +541,7 @@ func displayAlert(a displayCaseAlert, records map[string]agentruntime.Event) dis
 			return displayTitle{stored, TitleSourceStored}
 		}
 	}
-	if s := displayFinding(f, e, strings.Contains(stored, agentTitleBackground)); s != "" {
+	if s := firstNonEmpty(displayMoved(a, refs, e), displayFinding(f, e, strings.Contains(stored, agentTitleBackground))); s != "" {
 		return displayTitle{s, TitleSourceGenerated}
 	}
 	return displayTitle{stored, TitleSourceStored}
@@ -572,7 +599,7 @@ func setAgentAlertDisplayTitles(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert, i
 		return err
 	}
 	for i, a := range rows {
-		t := displayAlert(displayCaseAlert{Detection: a.Detection, Title: a.Title, EventCount: a.EventCount, EvidenceResult: a.EvidenceResult,
+		t := displayAlert(displayCaseAlert{Detection: a.Detection, Title: a.Title, EventCount: a.EventCount, OverCapCount: a.OverCapCount, EvidenceResult: a.EvidenceResult,
 			Evidence: string(a.Evidence), usage: usage[i]}, records)
 		a.DisplayTitle, a.TitleSource = t.text, t.source
 		if usage[i] != nil && inventory {
@@ -594,6 +621,7 @@ type displayCaseAlert struct {
 	Evidence  string    `gorm:"column:evidence"`
 	// How many findings it counts, and whether any of them succeeded.
 	EventCount     int    `gorm:"column:event_count"`
+	OverCapCount   int    `gorm:"column:over_cap_count"`
 	EvidenceResult string `gorm:"column:evidence_result"`
 	WorkloadIDs    string `gorm:"column:workload_ids"`
 	// usage is what a USAGE-03 alert is about; nil for any other.
@@ -624,7 +652,7 @@ func readDisplaySet(tx *gorm.DB, ws uuid.UUID, cases []uuid.UUID, inventory bool
 	if len(cases) == 0 {
 		return d, nil
 	}
-	if err := tx.Raw(`SELECT ca.case_id, a.detection, a.severity, a.title, a.last_seen, a.event_count, a.evidence_result,
+	if err := tx.Raw(`SELECT ca.case_id, a.detection, a.severity, a.title, a.last_seen, a.event_count, a.over_cap_count, a.evidence_result,
 	                         a.evidence::text AS evidence, a.workload_ids::text AS workload_ids
 	                    FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	                   WHERE ca.workspace_id = ? AND ca.case_id IN ? ORDER BY a.first_seen, a.id`, ws, cases).Scan(&d.alerts).Error; err != nil {

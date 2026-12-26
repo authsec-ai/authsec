@@ -53,6 +53,8 @@ import (
 //     (at least one object fact). Behavioural rules (sweeps, chains, new
 //     places, off-AWS use of role credentials, rhythms) stay per credential:
 //     their point is often that one credential behaves differently.
+//     A model call whose only news is another AWS address has its own rule
+//     (AS-438, agent_alert_moved.go).
 //   - R-3: a session the AWS address ranges place outside AWS is not a run of
 //     the workload (a Lambda or ECS task calls from inside AWS); it stays per
 //     credential. Without the ranges loaded the address decides nothing.

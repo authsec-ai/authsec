@@ -55,6 +55,28 @@ func TestDisplayTitleOfAModelCall(t *testing.T) {
 	}
 }
 
+// An alert that covers several addresses says how many, never only the first.
+func TestDisplayTitleOfACallerThatMoved(t *testing.T) {
+	call := modelCall("", "us.amazon.nova-lite-v1:0")
+	refs := `[{"event_id":"` + call.EventID + `","ip":"203.0.113.1","detail":"model call from new source IP 203.0.113.1","result":"succeeded"},
+		{"event_id":"b","ip":"203.0.113.2","detail":"model call from new source IP 203.0.113.2","result":"succeeded"}`
+	const region = `,{"event_id":"c","ip":"203.0.113.3","detail":"model call from new source IP 203.0.113.3 and region eu-west-1","result":"succeeded"}`
+	for name, c := range map[string]struct {
+		a    displayCaseAlert
+		want string
+	}{
+		"all cited":            {displayCaseAlert{Evidence: refs + "]", EventCount: 2}, "Bedrock model us.amazon.nova-lite-v1:0 called from 2 new source IPs"},
+		"more than it cites":   {displayCaseAlert{Evidence: refs + "]", EventCount: 9}, "Bedrock model us.amazon.nova-lite-v1:0 called from 2 or more new source IPs"},
+		"whichever model":      {displayCaseAlert{Evidence: refs + "]", EventCount: 2, OverCapCount: 1}, "Bedrock called from 2 new source IPs"},
+		"a new region besides": {displayCaseAlert{Evidence: refs + region + "]", EventCount: 3}, "Bedrock model us.amazon.nova-lite-v1:0 called from a new source IP 203.0.113.1"},
+	} {
+		c.a.Detection = string(detect.D8)
+		if got := displayAlert(c.a, map[string]agentruntime.Event{call.EventID: call}); got.text != c.want {
+			t.Errorf("%s: %q, want %q", name, got.text, c.want)
+		}
+	}
+}
+
 // Incidents that read the same secrets read alike, whichever came first.
 func TestDisplayTitleOfSecretsHasOneOrder(t *testing.T) {
 	read := []string{"prod/stripe", "prod/db"}
