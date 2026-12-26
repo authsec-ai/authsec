@@ -15,7 +15,8 @@ const (
 	ActorRoleSession  = "role_session"
 	ActorFederated    = "federated_user"
 	ActorIdentityCtr  = "identity_center_user"
-	ActorUnknown      = "unknown" // the record does not say; never read as any of the above
+	ActorWorkload     = "workload" // compute seen by its network traffic: no call, so no principal
+	ActorUnknown      = "unknown"  // the record does not say; never read as any of the above
 )
 
 // ActorKindOf normalizes a caller from the record's own words: its type, its

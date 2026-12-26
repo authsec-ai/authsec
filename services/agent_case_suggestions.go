@@ -190,7 +190,7 @@ func (s *AgentCaseService) Suggestions(ctx context.Context, ws, id uuid.UUID, st
 		if out, err = readAgentCaseSuggestions(tx, ws, id, state); err != nil {
 			return err
 		}
-		return setSuggestedAlertTitles(tx, ws, out)
+		return setSuggestedAlertTitles(tx, ws, out, true)
 	})
 	return out, err
 }

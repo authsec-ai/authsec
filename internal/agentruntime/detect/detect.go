@@ -232,7 +232,7 @@ func Name(id ID) string {
 	case USAGE02:
 		return "Provider key used outside AuthSec's view"
 	case USAGE03:
-		return "Model provider reached around the gateway"
+		return "Model provider looked up or reached outside AuthSec's gateway"
 	}
 	return string(id)
 }

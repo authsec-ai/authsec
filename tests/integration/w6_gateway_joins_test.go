@@ -651,8 +651,8 @@ func TestW6UsageReconciliationLabelsAndAlerts(t *testing.T) {
 		t.Fatalf("alerts %+v", al)
 	}
 	var named int64
-	db.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND title = 'Model provider reached around the gateway: workload menu-writer to openai'`,
-		a.ws).Scan(&named)
+	db.Raw(`SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND title = ?`,
+		a.ws, "menu-writer looked up OpenAI's address, with no call through AuthSec's gateway").Scan(&named)
 	if named != 1 {
 		t.Fatalf("the bypass alert names its workload: %d", named)
 	}

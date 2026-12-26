@@ -137,6 +137,90 @@ func TestCaseReadsUsageRecordsByTheirOwnReader(t *testing.T) {
 		"usage_reconciliation/missing": 1, "usage_reconciliation/expired": 1})
 }
 
+// A model provider's address looked up with no gateway call is about a workload,
+// not an identity, and a lookup is not a connection. Alerts stored before that
+// named the workload by its id and said the provider was reached.
+func TestCaseNamesTheWorkloadBehindUsageRecords(t *testing.T) {
+	db := igaDB(t)
+	if ok, reason := services.AgentCasesStatus(db); !ok {
+		t.Skipf("case schema not present: %s", reason)
+	}
+	a, b := p3NewGov(t, db, "case-workload-a"), p3NewGov(t, db, "case-workload-b")
+	p3Audit(t, db, a.ws, b.ws)
+	ctx, workload := context.Background(), uuid.New()
+	held := func(g *p3Gov, name string) {
+		p3exec(t, db, `INSERT INTO cloud_workload (id, workspace_id, connector_id, runtime_kind, native_id, name, region)
+			VALUES (?, ?, ?, 'lambda_function', ?, ?, 'us-east-1')`, workload, g.ws, g.conn, "arn:aws:lambda:us-east-1:111111111111:function:"+name, name)
+	}
+	held(a, "menu-writer")
+	p3exec(t, db, `INSERT INTO agent_dns_lookup (workspace_id, connector_id, source, observed_at, src_ip, query_name, host_kind, provider,
+		queries, holder_workload_id) VALUES (?, ?, 'route53', ?, '10.0.0.5', 'api.openai.com', 'provider', 'openai', 2, ?)`,
+		a.ws, a.conn, time.Now().UTC().Add(-40*time.Minute).Truncate(time.Minute), workload)
+	if _, err := services.NewUsageReconcileService(db).ReconcileWorkspace(ctx, a.ws); err != nil {
+		t.Fatal(err)
+	}
+	v := caseCiting(t, db, a.ws, "USAGE-03")
+	old := "Model provider reached around the gateway: workload " + workload.String() + " to openai"
+	p3exec(t, db, `UPDATE agent_alert SET title = ?, subject_name = ? WHERE workspace_id = ?`, old, "workload "+workload.String()+" to openai", a.ws)
+	p3exec(t, db, `UPDATE agent_case SET title = ? WHERE workspace_id = ? AND id = ?`, old, a.ws, v.ID)
+
+	cases, alerts := services.NewAgentCaseService(db), services.NewAgentAlertService(db)
+	says := func(step, title, subject string) {
+		t.Helper()
+		v = caseCiting(t, db, a.ws, "USAGE-03")
+		rows, _, err := cases.List(ctx, a.ws, services.AgentCaseFilter{}, "", 50)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s: list %+v %v", step, rows, err)
+		}
+		al, err := alerts.Get(ctx, a.ws, v.Alerts[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for where, got := range map[string]string{"case": v.DisplayTitle, "list": rows[0].DisplayTitle, "its alert": v.Alerts[0].DisplayTitle,
+			"alert": al.DisplayTitle} {
+			if got != title {
+				t.Fatalf("%s: the %s is called %q, want %q", step, where, got, title)
+			}
+		}
+		if v.Title != old || al.Title != old {
+			t.Fatalf("%s: a stored title changed: %q %q", step, v.Title, al.Title)
+		}
+		who := v.Attribution.Identities
+		if len(who) != 1 || who[0].SubjectName != subject || who[0].ActorKind != agentruntime.ActorWorkload || who[0].WorkloadID == nil ||
+			*who[0].WorkloadID != workload || al.SubjectName != subject || al.ActorKind != agentruntime.ActorWorkload {
+			t.Fatalf("%s: who %+v, alert %q %q", step, who, al.SubjectName, al.ActorKind)
+		}
+	}
+	hash := func() string {
+		t.Helper()
+		out, err := cases.Export(ctx, a.ws, v.ID, a.author)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := string(out.Bundle); !strings.Contains(s, `"display_title":"A workload looked up OpenAI's address, with no call through AuthSec's gateway"`) {
+			t.Fatalf("export: %s", s)
+		}
+		return out.SHA256
+	}
+	says("named", "menu-writer looked up OpenAI's address, with no call through AuthSec's gateway", "menu-writer")
+	first := hash()
+
+	// It leaves the inventory; another workspace's workload is never read for it.
+	p3exec(t, db, `DELETE FROM cloud_workload WHERE workspace_id = ? AND id = ?`, a.ws, workload)
+	held(b, "someone-elses")
+	says("gone", "A workload no longer in the inventory looked up OpenAI's address, with no call through AuthSec's gateway",
+		"a workload no longer in the inventory")
+	if hash() != first {
+		t.Fatal("an export doesn't change with the inventory")
+	}
+
+	p3exec(t, db, `UPDATE model_usage_reconciliation SET flow_bytes = 900 WHERE workspace_id = ?`, a.ws)
+	says("traffic", "A workload no longer in the inventory sent traffic to OpenAI outside AuthSec's gateway", "a workload no longer in the inventory")
+	p3exec(t, db, `DELETE FROM model_usage_reconciliation WHERE workspace_id = ?`, a.ws)
+	says("record lost", "A workload no longer in the inventory looked up or reached OpenAI with no call through AuthSec's gateway",
+		"a workload no longer in the inventory")
+}
+
 // How often a rule fired, the references its alert keeps and the calls behind
 // them are different numbers; a GuardDuty finding is not a call.
 func TestCaseEvidenceTotalsStayApart(t *testing.T) {

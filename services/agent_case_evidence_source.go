@@ -294,6 +294,42 @@ func usageKeyOf(r AgentAlertEventRef) (provider, key string, ok bool) {
 	return "", "", false
 }
 
+// usageRowsOf is the usage record each of refs cites, by the reference's event
+// id; one that isn't held, or isn't of a usage record, has none.
+func usageRowsOf(tx *gorm.DB, ws uuid.UUID, refs []AgentAlertEventRef) (map[string]*UsageReconciliationRow, error) {
+	var providers, keys, minutes []string
+	cited := map[string][]string{} // event ids, by the id of the row they name
+	for _, r := range refs {
+		if p, k, ok := usageKeyOf(r); ok {
+			k = truncate(k, 200)
+			providers, keys, minutes = append(providers, p), append(keys, k), append(minutes, r.Time.UTC().Format(time.RFC3339))
+			row := usageEvidenceID(p, k, r.Time.UTC())
+			cited[row] = append(cited[row], r.EventID)
+		}
+	}
+	held := map[string]*UsageReconciliationRow{}
+	if len(providers) == 0 || !tx.Migrator().HasTable("model_usage_reconciliation") {
+		return held, nil
+	}
+	var rows []UsageReconciliationRow
+	if err := tx.Raw(`SELECT r.id, r.provider, r.key_ref, r.connection_id, r.minute, r.label, r.gateway_calls, r.provider_requests,
+	                         r.input_tokens, r.output_tokens, r.dns_lookups, r.flow_bytes, r.workload_ids::text AS workload_ids,
+	                         r.evidence::text AS evidence, r.alert_id
+	                    FROM model_usage_reconciliation r
+	                    JOIN (SELECT DISTINCT * FROM unnest(?::text[], ?::text[], ?::text[])) AS c(provider, key_ref, minute)
+	                      ON c.provider = r.provider AND c.key_ref = r.key_ref AND c.minute::timestamptz = r.minute
+	                   WHERE r.workspace_id = ?`,
+		pq.StringArray(providers), pq.StringArray(keys), pq.StringArray(minutes), ws).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		for _, id := range cited[usageEvidenceID(rows[i].Provider, rows[i].KeyRef, rows[i].Minute)] {
+			held[id] = &rows[i]
+		}
+	}
+	return held, nil
+}
+
 func (c *agentCaseReferences) readUsage(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
 	at := c.of(AgentCaseEvidenceSourceUsage)
 	if len(at) == 0 {
@@ -305,34 +341,18 @@ func (c *agentCaseReferences) readUsage(tx *gorm.DB, ws uuid.UUID, now time.Time
 		}
 		return nil
 	}
-	var providers, keys, minutes []string
+	refs := make([]AgentAlertEventRef, 0, len(at))
 	for _, i := range at {
-		if p, k, ok := usageKeyOf(c.refs[i]); ok {
-			providers, keys = append(providers, p), append(keys, truncate(k, 200))
-			minutes = append(minutes, c.records[i].Time.Format(time.RFC3339))
-		}
+		refs = append(refs, c.refs[i])
 	}
-	var rows []UsageReconciliationRow
-	if err := tx.Raw(`SELECT r.id, r.provider, r.key_ref, r.connection_id, r.minute, r.label, r.gateway_calls, r.provider_requests,
-	                         r.input_tokens, r.output_tokens, r.dns_lookups, r.flow_bytes, r.workload_ids::text AS workload_ids,
-	                         r.evidence::text AS evidence, r.alert_id
-	                    FROM model_usage_reconciliation r
-	                    JOIN unnest(?::text[], ?::text[], ?::text[]) AS c(provider, key_ref, minute)
-	                      ON c.provider = r.provider AND c.key_ref = r.key_ref AND c.minute::timestamptz = r.minute
-	                   WHERE r.workspace_id = ?`,
-		pq.StringArray(providers), pq.StringArray(keys), pq.StringArray(minutes), ws).Scan(&rows).Error; err != nil {
+	held, err := usageRowsOf(tx, ws, refs)
+	if err != nil {
 		return err
-	}
-	held := map[string]*UsageReconciliationRow{}
-	for i := range rows {
-		held[usageEvidenceID(rows[i].Provider, rows[i].KeyRef, rows[i].Minute)] = &rows[i]
 	}
 	for _, i := range at {
 		r := c.records[i]
-		p, k, ok := usageKeyOf(c.refs[i])
-		row := held[usageEvidenceID(p, truncate(k, 200), r.Time)]
-		switch {
-		case ok && row != nil:
+		switch row := held[c.refs[i].EventID]; {
+		case row != nil:
 			r.Usage, r.State = row, AgentCaseRecordHeld
 			if row.Label != r.CitedAs {
 				r.State = AgentCaseRecordUpdated

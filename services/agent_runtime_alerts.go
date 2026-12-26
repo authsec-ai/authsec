@@ -1654,7 +1654,7 @@ func (s *AgentAlertService) List(ctx context.Context, ws uuid.UUID, f AgentAlert
 		if err := setAgentAlertActorKinds(tx, ws, agentAlertPtrs(rows)); err != nil {
 			return err
 		}
-		return setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows))
+		return setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows), true)
 	}); err != nil {
 		return nil, "", err
 	}
@@ -1719,7 +1719,7 @@ func (s *AgentAlertService) ListWithCases(ctx context.Context, ws uuid.UUID, f A
 		for i, c := range found {
 			cases[i] = AgentCase{ID: c.ID, Title: c.Title, OpenedBy: c.OpenedBy}
 		}
-		if _, err := setAgentCaseTitles(tx, ws, cases); err != nil {
+		if _, err := setAgentCaseTitles(tx, ws, cases, true); err != nil {
 			return err
 		}
 		for i, c := range cases {
@@ -1758,7 +1758,7 @@ func (s *AgentAlertService) Get(ctx context.Context, ws, id uuid.UUID) (*AgentAl
 		if err := setAgentAlertActorKinds(tx, ws, agentAlertPtrs(rows)); err != nil {
 			return err
 		}
-		if err := setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows)); err != nil {
+		if err := setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(rows), true); err != nil {
 			return err
 		}
 		v := &AgentAlertView{AgentAlert: rows[0], DetectionName: detect.Name(detect.ID(rows[0].Detection))}

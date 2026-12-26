@@ -479,6 +479,9 @@ func agentAlertOwnRef(refs []AgentAlertEventRef) *AgentAlertEventRef {
 
 // displayAlert is alert a's display title from records (by event id).
 func displayAlert(a displayCaseAlert, records map[string]agentruntime.Event) displayTitle {
+	if a.usage != nil {
+		return displayTitle{a.usage.title(), TitleSourceGenerated}
+	}
 	stored, refs := a.Title, agentAlertRefs(json.RawMessage(a.Evidence))
 	own := agentAlertOwnRef(refs)
 	if own == nil {
@@ -540,10 +543,14 @@ func displayRecords(tx *gorm.DB, ws uuid.UUID, ids, own []string) (map[string]ag
 	return out, nil
 }
 
-// setAgentAlertDisplayTitles puts a display title on each of rows, in one read.
-func setAgentAlertDisplayTitles(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert) error {
+// setAgentAlertDisplayTitles puts a display title on each of rows, in one read
+// (and those of usage records, for the alerts that cite them). Without the
+// inventory, for an export, nothing it says comes from there.
+func setAgentAlertDisplayTitles(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert, inventory bool) error {
 	var all, own []string
-	for _, a := range rows {
+	usage := make([]*usageSubject, len(rows))
+	for i, a := range rows {
+		usage[i] = usageSubjectOf(a.Detection, a.WorkloadIDs, a.Evidence)
 		refs := agentAlertRefs(a.Evidence)
 		if r := agentAlertOwnRef(refs); r != nil {
 			all, own = append(all, r.EventID), append(own, r.EventID)
@@ -558,10 +565,16 @@ func setAgentAlertDisplayTitles(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert) e
 	if err != nil {
 		return err
 	}
-	for _, a := range rows {
+	if err := readUsageSubjects(tx, ws, usage, inventory); err != nil {
+		return err
+	}
+	for i, a := range rows {
 		t := displayAlert(displayCaseAlert{Detection: a.Detection, Title: a.Title, EventCount: a.EventCount, EvidenceResult: a.EvidenceResult,
-			Evidence: string(a.Evidence)}, records)
+			Evidence: string(a.Evidence), usage: usage[i]}, records)
 		a.DisplayTitle, a.TitleSource = t.text, t.source
+		if usage[i] != nil && inventory {
+			a.SubjectName = usage[i].who()
+		}
 	}
 	return nil
 }
@@ -579,6 +592,9 @@ type displayCaseAlert struct {
 	// How many findings it counts, and whether any of them succeeded.
 	EventCount     int    `gorm:"column:event_count"`
 	EvidenceResult string `gorm:"column:evidence_result"`
+	WorkloadIDs    string `gorm:"column:workload_ids"`
+	// usage is what a USAGE-03 alert is about; nil for any other.
+	usage *usageSubject
 }
 
 // displayPin is an event pinned to a case; Own marks a person's, the call they
@@ -598,14 +614,15 @@ type displaySet struct {
 	records map[string]agentruntime.Event      // by event id
 }
 
-// readDisplaySet reads it in four statements for a page of any size.
-func readDisplaySet(tx *gorm.DB, ws uuid.UUID, cases []uuid.UUID) (*displaySet, error) {
+// readDisplaySet reads it in four statements for a page of any size, and two
+// more when one of its alerts is about usage records (readUsageSubjects).
+func readDisplaySet(tx *gorm.DB, ws uuid.UUID, cases []uuid.UUID, inventory bool) (*displaySet, error) {
 	d := &displaySet{cited: map[uuid.UUID][]string{}}
 	if len(cases) == 0 {
 		return d, nil
 	}
 	if err := tx.Raw(`SELECT ca.case_id, a.detection, a.severity, a.title, a.last_seen, a.event_count, a.evidence_result,
-	                         a.evidence::text AS evidence
+	                         a.evidence::text AS evidence, a.workload_ids::text AS workload_ids
 	                    FROM agent_case_alert ca JOIN agent_alert a ON a.workspace_id = ca.workspace_id AND a.id = ca.alert_id
 	                   WHERE ca.workspace_id = ? AND ca.case_id IN ? ORDER BY a.first_seen, a.id`, ws, cases).Scan(&d.alerts).Error; err != nil {
 		return nil, err
@@ -621,11 +638,18 @@ func readDisplaySet(tx *gorm.DB, ws uuid.UUID, cases []uuid.UUID) (*displaySet, 
 			own = append(own, event)
 		}
 	}
-	for _, a := range d.alerts {
+	usage := make([]*usageSubject, len(d.alerts))
+	for n := range d.alerts {
+		a := &d.alerts[n]
+		a.usage = usageSubjectOf(a.Detection, json.RawMessage(a.WorkloadIDs), json.RawMessage(a.Evidence))
+		usage[n] = a.usage
 		refs := agentAlertRefs(json.RawMessage(a.Evidence))
 		for i := range refs {
 			cite(a.CaseID, refs[i].EventID, &refs[i] == agentAlertOwnRef(refs))
 		}
+	}
+	if err := readUsageSubjects(tx, ws, usage, inventory); err != nil {
+		return nil, err
 	}
 	for _, p := range d.pins {
 		cite(p.CaseID, p.EventID, p.Own)
@@ -767,12 +791,12 @@ func displayLaterChanges(tx *gorm.DB, ws uuid.UUID, alerts []displayCaseAlert, c
 }
 
 // setAgentCaseTitles sets rows' secrets_read and display titles, and returns
-// what they were written from.
-func setAgentCaseTitles(tx *gorm.DB, ws uuid.UUID, rows []AgentCase) (*displaySet, error) {
+// what they were written from. inventory is setAgentAlertDisplayTitles'.
+func setAgentCaseTitles(tx *gorm.DB, ws uuid.UUID, rows []AgentCase, inventory bool) (*displaySet, error) {
 	if err := setAgentCaseSecretsRead(tx, ws, rows); err != nil {
 		return nil, err
 	}
-	d, err := readDisplaySet(tx, ws, agentCaseIDs(rows))
+	d, err := readDisplaySet(tx, ws, agentCaseIDs(rows), inventory)
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +820,7 @@ func agentAlertPtrs(rows []AgentAlert) []*AgentAlert {
 // own (its records name them).
 func setAgentCaseViewTitles(tx *gorm.DB, ws uuid.UUID, v *AgentCaseView, forExport bool) error {
 	row := []AgentCase{v.AgentCase}
-	d, err := setAgentCaseTitles(tx, ws, row)
+	d, err := setAgentCaseTitles(tx, ws, row, !forExport)
 	if err != nil {
 		return err
 	}
@@ -809,19 +833,27 @@ func setAgentCaseViewTitles(tx *gorm.DB, ws uuid.UUID, v *AgentCaseView, forExpo
 	for i := range v.Alerts {
 		alerts = append(alerts, &v.Alerts[i].AgentAlert)
 	}
-	if err := setAgentAlertDisplayTitles(tx, ws, alerts); err != nil {
+	if err := setAgentAlertDisplayTitles(tx, ws, alerts, !forExport); err != nil {
 		return err
 	}
-	return setSuggestedAlertTitles(tx, ws, v.Suggestions)
+	for i := range v.Attribution.Identities {
+		id := &v.Attribution.Identities[i]
+		for _, a := range alerts { // the alert's name for a workload, read above
+			if id.ActorKind == agentruntime.ActorWorkload && a.IdentityID == id.IdentityID && a.Detection == string(detect.USAGE03) {
+				id.SubjectName = a.SubjectName
+			}
+		}
+	}
+	return setSuggestedAlertTitles(tx, ws, v.Suggestions, !forExport)
 }
 
 // setSuggestedAlertTitles puts the display title of its alert on each suggestion.
-func setSuggestedAlertTitles(tx *gorm.DB, ws uuid.UUID, rows []AgentCaseSuggestion) error {
+func setSuggestedAlertTitles(tx *gorm.DB, ws uuid.UUID, rows []AgentCaseSuggestion, inventory bool) error {
 	ids := make([]uuid.UUID, 0, len(rows))
 	for _, s := range rows {
 		ids = append(ids, s.AlertID)
 	}
-	titles, err := displayAlertTitles(tx, ws, ids)
+	titles, err := displayAlertTitles(tx, ws, ids, inventory)
 	if err != nil {
 		return err
 	}
@@ -837,7 +869,7 @@ func setAccessKeyAlertTitles(tx *gorm.DB, ws uuid.UUID, rows []AccessKeyAlert) e
 	for _, a := range rows {
 		ids = append(ids, a.ID)
 	}
-	titles, err := displayAlertTitles(tx, ws, ids)
+	titles, err := displayAlertTitles(tx, ws, ids, true)
 	if err != nil {
 		return err
 	}
@@ -849,16 +881,16 @@ func setAccessKeyAlertTitles(tx *gorm.DB, ws uuid.UUID, rows []AccessKeyAlert) e
 }
 
 // displayAlertTitles are the display titles of alerts known by id.
-func displayAlertTitles(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]displayTitle, error) {
+func displayAlertTitles(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, inventory bool) (map[uuid.UUID]displayTitle, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	var alerts []AgentAlert
-	if err := tx.Raw(`SELECT id, detection, title, event_count, evidence_result, evidence FROM agent_alert WHERE workspace_id = ? AND id IN ?`,
+	if err := tx.Raw(`SELECT id, detection, title, event_count, evidence_result, evidence, workload_ids FROM agent_alert WHERE workspace_id = ? AND id IN ?`,
 		ws, ids).Scan(&alerts).Error; err != nil {
 		return nil, err
 	}
-	if err := setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(alerts)); err != nil {
+	if err := setAgentAlertDisplayTitles(tx, ws, agentAlertPtrs(alerts), inventory); err != nil {
 		return nil, err
 	}
 	titles := make(map[uuid.UUID]displayTitle, len(alerts))
