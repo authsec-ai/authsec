@@ -396,6 +396,26 @@ func TestAccessPolicyRefusals(t *testing.T) {
 	if _, err := l.svc.Create(ctx, l.ws, l.user, req(in)); apCode(err) != services.GovCodeResourceNotFound {
 		t.Errorf("unknown resource: %v", err)
 	}
+	// AuthSec's own roles by either tag its stacks set, which AWS denies the
+	// enforcement role; the split roles it manages are not refused.
+	for _, c := range []struct {
+		attrs   string
+		refused bool
+	}{
+		{`{"path":"/","tags":{"ManagedBy":"AuthSec"}}`, true},
+		{`{"path":"/","tags":{"authsec:managed-by":"authsec"}}`, true},
+		{`{"path":"/authsec/split/","tags":{"authsec:managed-by":"authsec"}}`, false},
+		{`{"path":"/"}`, false},
+	} {
+		p3exec(t, l.db, `UPDATE iga_identity_accounts SET provider_attrs = ?::jsonb WHERE workspace_id = ? AND id = ?`, c.attrs, l.ws, a)
+		pv, err := l.svc.Preview(ctx, l.ws, base())
+		if err != nil {
+			t.Fatalf("role %s: %v", c.attrs, err)
+		}
+		if got := len(pv.Blockers) == 1 && pv.Blockers[0].Code == services.GovCodeRoleIneligible; got != c.refused || (!c.refused && len(pv.Blockers) != 0) {
+			t.Errorf("role %s: blockers %+v, want refused %v", c.attrs, pv.Blockers, c.refused)
+		}
+	}
 	// Ten managed policies attached (IAM's default limit): a warning, since
 	// the account's quota may have been raised.
 	fill := func(n int) {
