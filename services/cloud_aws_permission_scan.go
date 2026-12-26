@@ -1405,9 +1405,8 @@ func (s *AWSPermissionScanner) eksReaderFor(
 
 // resourcePolicyReaderFor mirrors eksReaderFor: an injected client wins, for
 // tests; otherwise real S3/KMS clients are built from the connector's own
-// assumed-role config. Not region-bound the way EKS is -- GetBucketPolicy and
-// GetKeyPolicy both resolve against the resource's own ARN regardless of
-// which region the client itself is signing for.
+// assumed-role config. One reader serves every region: it follows each bucket
+// and key to the region that holds it.
 func (s *AWSPermissionScanner) resourcePolicyReaderFor(
 	ctx context.Context, workspaceID, connectorID uuid.UUID,
 ) (*awsdiscovery.ResourcePolicyReader, error) {

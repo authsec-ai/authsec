@@ -1217,7 +1217,20 @@ func (inv *awsInventory) withIdentity(v *AWSAgentView, id *uuid.UUID, unresolved
 			last = k.LastUsedAt
 		}
 	}
-	v.bumpActivity(last)
+	v.identityUsed(last)
+}
+
+// identityUsed records a use of the row's own identity: activity, and the
+// role's last use when it is later than the scan's reading of it, which is
+// hours old between scans (AS-440). DNS and flow traffic is no use of a role.
+func (v *AWSAgentView) identityUsed(t *time.Time) {
+	v.bumpActivity(t)
+	r := v.ExecutionRole
+	if r == nil || t == nil || t.IsZero() || (r.LastUsedAt != nil && !t.After(*r.LastUsedAt)) {
+		return
+	}
+	tt := *t
+	r.LastUsedAt = &tt
 }
 
 func (v *AWSAgentView) bumpActivity(t *time.Time) {
@@ -1246,8 +1259,8 @@ func (inv *awsInventory) withUsage(v *AWSAgentView, ai *AIWorkload) {
 			v.Models.Observed[m] += n
 		}
 	}
-	v.bumpActivity(u.usage.LastCallAt)
-	v.bumpActivity(u.usage.LiveLastCallAt)
+	v.identityUsed(u.usage.LastCallAt)
+	v.identityUsed(u.usage.LiveLastCallAt)
 }
 
 // withDestinations adds the workload's DNS and flow destinations, newest
