@@ -359,6 +359,11 @@ type exposureFinding struct {
 	ResourceType, Ref, Name     string
 	Title, Why                  string
 	Evidence, Reaches, Fix      any
+	// First and Last are when its evidence says it was so: the reading of the
+	// source, or the recorded calls. The sweep re-evaluates stored evidence
+	// every few minutes, and its own time confirms nothing (AS-441). A zero
+	// Last takes the evaluation's time, a zero First takes Last.
+	First, Last time.Time
 	// Undetermined: the source could not say whether the exposure exists
 	// (N3-4: a bucket whose Block Public Access, policy status or ACL could
 	// not be read). It is never opened, and an exposure already recorded
@@ -530,6 +535,13 @@ func upsertExposure(tx *gorm.DB, ws uuid.UUID, f exposureFinding, now time.Time)
 		return
 	}
 	title, why := truncate(f.Title, 500), truncate(f.Why, 4000)
+	first, last := f.First.UTC(), f.Last.UTC()
+	if f.Last.IsZero() {
+		last = now
+	}
+	if f.First.IsZero() {
+		first = last
+	}
 	if len(prior) == 0 {
 		id = uuid.New()
 		err = tx.Exec(`INSERT INTO exposure (id, workspace_id, connector_id, kind, fingerprint, severity, account_id, region, resource_type,
@@ -537,19 +549,20 @@ func upsertExposure(tx *gorm.DB, ws uuid.UUID, f exposureFinding, now time.Time)
 		    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?, ?)`,
 			id, ws, f.ConnectorID, f.Kind, truncate(f.Fingerprint, 2048), f.Severity, truncate(f.Account, 64), truncate(f.Region, 32),
 			f.ResourceType, truncate(f.Ref, 2048), truncate(f.Name, 512), title, why, jsonOf(f.Evidence), jsonOf(f.Reaches), jsonOf(f.Fix),
-			now, now).Error
+			first, last).Error
 		return true, false, id, err
 	}
 	id = prior[0].ID
 	reopened = prior[0].Status == ExposureFixed || prior[0].Status == ExposureClosed
 	set := `connector_id = ?, severity = ?, account_id = ?, region = ?, resource_type = ?, resource_ref = ?, resource_name = ?,
-	    title = ?, why = ?, evidence = ?::jsonb, reaches = ?::jsonb, fix = ?::jsonb, last_seen_at = ?, updated_at = now()`
+	    title = ?, why = ?, evidence = ?::jsonb, reaches = ?::jsonb, fix = ?::jsonb,
+	    first_seen_at = LEAST(first_seen_at, ?), last_seen_at = ?, updated_at = now()`
 	if reopened {
 		set += `, status = 'open', fixed_at = NULL, status_reason = 'observed again'`
 	}
 	err = tx.Exec(`UPDATE exposure SET `+set+` WHERE workspace_id = ? AND id = ?`, f.ConnectorID, f.Severity, truncate(f.Account, 64),
 		truncate(f.Region, 32), f.ResourceType, truncate(f.Ref, 2048), truncate(f.Name, 512), title, why, jsonOf(f.Evidence),
-		jsonOf(f.Reaches), jsonOf(f.Fix), now, ws, id).Error
+		jsonOf(f.Reaches), jsonOf(f.Fix), first, last, ws, id).Error
 	return false, reopened, id, err
 }
 
@@ -709,6 +722,7 @@ type cognitoIdentityPoolRow struct {
 	AllowClassicFlow       bool
 	UnauthenticatedRoleARN string
 	RolesError             string
+	LastSeenAt             time.Time
 }
 
 type cognitoRoleRow struct {
@@ -723,7 +737,7 @@ type cognitoRoleRow struct {
 func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 	var pools []cognitoIdentityPoolRow
 	if err := tx.Raw(`SELECT id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated, allow_classic_flow,
-	        unauthenticated_role_arn, roles_error FROM cloud_cognito_identity_pool WHERE workspace_id = ? ORDER BY arn`, ws).Scan(&pools).Error; err != nil {
+	        unauthenticated_role_arn, roles_error, last_seen_at FROM cloud_cognito_identity_pool WHERE workspace_id = ? ORDER BY arn`, ws).Scan(&pools).Error; err != nil {
 		return nil, err
 	}
 	var roles []cognitoRoleRow
@@ -741,8 +755,9 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		EstimatedUsers *int
 		MfaConfig      string `gorm:"column:mfa_configuration"`
 		SelfSignUp     bool
+		LastSeenAt     time.Time
 	}
-	if err := tx.Raw(`SELECT arn, pool_id, name, region, account_id, connector_id, estimated_users, mfa_configuration, self_sign_up
+	if err := tx.Raw(`SELECT arn, pool_id, name, region, account_id, connector_id, estimated_users, mfa_configuration, self_sign_up, last_seen_at
 	    FROM cloud_cognito_user_pool WHERE workspace_id = ?`, ws).Scan(&userPools).Error; err != nil {
 		return nil, err
 	}
@@ -788,7 +803,7 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 			out = append(out, exposureFinding{Kind: ExposureCognitoUnauth, Fingerprint: p.ARN, Severity: SeverityUnauthRole(rc),
 				ConnectorID: &conn, Account: p.AccountID, Region: p.Region, ResourceType: "cognito_identity_pool", Ref: p.ARN, Name: p.Name,
 				Title: "Anyone on the internet can get AWS credentials from identity pool " + nonEmptyStr(p.Name, p.PoolID),
-				Why:   why,
+				Why:   why, Last: p.LastSeenAt,
 				Evidence: map[string]any{"identity_pool_id": p.PoolID, "allow_unauthenticated_identities": true, "allow_classic_flow": p.AllowClassicFlow,
 					"unauthenticated_roles": roleARNs, "audience": "anonymous_internet", "source": "cognito-identity:DescribeIdentityPool, GetIdentityPoolRoles"},
 				Reaches: rc,
@@ -827,7 +842,11 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 			}
 			up := userPools[i]
 			upConn := up.ConnectorID
-			out = append(out, exposureFinding{Kind: ExposureCognitoSelfSign, Fingerprint: up.ARN + "|" + p.ARN, Severity: SeveritySelfSignUp(rc),
+			read := up.LastSeenAt // both pools hold only as of the older reading
+			if p.LastSeenAt.Before(read) {
+				read = p.LastSeenAt
+			}
+			out = append(out, exposureFinding{Kind: ExposureCognitoSelfSign, Fingerprint: up.ARN + "|" + p.ARN, Severity: SeveritySelfSignUp(rc), Last: read,
 				ConnectorID: &upConn, Account: up.AccountID, Region: up.Region, ResourceType: "cognito_user_pool", Ref: up.ARN, Name: up.Name,
 				Title: "Anyone can sign up to user pool " + nonEmptyStr(up.Name, up.PoolID) + " and get AWS credentials from identity pool " + nonEmptyStr(p.Name, p.PoolID),
 				Why: fmt.Sprintf("User pool %s lets anyone sign themselves up (AllowAdminCreateUserOnly is off), and identity pool %s hands its signed-in "+
@@ -891,6 +910,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		Access              string
 		ReadErrors          string
 		CrownJewel          bool
+		LastSeenAt          time.Time
 	}
 	jewel := `false`
 	if remHasColumn(tx, "cloud_resource", "crown_jewel") {
@@ -899,7 +919,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 	if err := tx.Raw(`SELECT s.connector_id, s.account_id, s.region, s.bucket_name, s.bucket_arn, s.account_block::text AS account_block,
 	        s.bucket_block::text AS bucket_block, s.policy_public, s.acl_public_read, s.acl_public_write,
 	        s.public_policy_actions::text AS public_policy_actions, s.public_via::text AS public_via, s.access,
-	        s.read_errors::text AS read_errors, `+jewel+` AS crown_jewel
+	        s.read_errors::text AS read_errors, `+jewel+` AS crown_jewel, s.last_seen_at
 	    FROM cloud_s3_public_access s
 	   WHERE s.workspace_id = ? AND (s.effective_public OR s.policy_public IS NULL OR s.read_errors <> '[]'::jsonb
 	         OR (s.account_block->>'known') IS DISTINCT FROM 'true' OR (s.bucket_block->>'known') IS DISTINCT FROM 'true')
@@ -950,7 +970,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		if b.CrownJewel {
 			reach.CrownJewels = append(reach.CrownJewels, rr)
 		}
-		out = append(out, exposureFinding{Kind: ExposurePublicS3, Fingerprint: b.BucketARN, Severity: SeverityPublicBucket(b.Access, b.CrownJewel),
+		out = append(out, exposureFinding{Kind: ExposurePublicS3, Fingerprint: b.BucketARN, Severity: SeverityPublicBucket(b.Access, b.CrownJewel), Last: b.LastSeenAt,
 			ConnectorID: &conn, Account: b.AccountID, Region: b.Region, ResourceType: "s3_bucket", Ref: b.BucketARN, Name: b.BucketName,
 			Title: "Bucket " + b.BucketName + " is public",
 			Why: fmt.Sprintf("Block Public Access does not stop the bucket's public %s (neither the account nor the bucket setting covers it): anyone can %s it.",
@@ -989,6 +1009,7 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 		LastUsedAt  *time.Time
 		IdentityARN string
 		AccountID   string
+		LastSeenAt  time.Time
 		FindingID   *uuid.UUID
 	}
 	finding := `NULL::uuid`
@@ -1000,7 +1021,7 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 	// Old: created more than 90 days ago (N3-5; the W7 finding only when
 	// the create date is unknown). Unused: no recorded use for 90 days.
 	if err := tx.Raw(`SELECT * FROM (SELECT s.native_id, s.connector_id, s.created_at, s.last_used_at, i.native_id AS identity_arn,
-	        c.scope_id AS account_id, `+finding+` AS finding_id
+	        c.scope_id AS account_id, s.last_seen_at, `+finding+` AS finding_id
 	    FROM cloud_secret s
 	    JOIN cloud_identity i ON i.workspace_id = s.workspace_id AND i.id = s.identity_id
 	    JOIN cloud_connector c ON c.workspace_id = s.workspace_id AND c.id = s.connector_id
@@ -1063,7 +1084,7 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 			names = append(names, nonEmptyStr(j.Name, j.Ref))
 		}
 		user := k.IdentityARN[strings.LastIndex(k.IdentityARN, "/")+1:]
-		out = append(out, exposureFinding{Kind: ExposureOldAccessKey, Fingerprint: k.NativeID, Severity: SeverityOldKey(r), ConnectorID: &conn,
+		out = append(out, exposureFinding{Kind: ExposureOldAccessKey, Fingerprint: k.NativeID, Severity: SeverityOldKey(r), ConnectorID: &conn, Last: k.LastSeenAt,
 			Account: k.AccountID, ResourceType: "iam_access_key", Ref: k.NativeID, Name: user,
 			Title: "Old access key " + k.NativeID + " of " + user + " reaches crown jewels",
 			Why: fmt.Sprintf("Key %s of %s is %s, and %s reaches %d crown jewel(s) (%s): a leaked long-term key is the first thing an attacker uses.",
@@ -1131,7 +1152,7 @@ func evaluateLogSearches(tx *gorm.DB, ws uuid.UUID, src LogSecretSearchSource, n
 		if i := strings.Index(lg, ":log-group:"); i >= 0 {
 			name = strings.TrimSuffix(lg[i+len(":log-group:"):], ":*")
 		}
-		out = append(out, exposureFinding{Kind: ExposureLogSearched, Fingerprint: lg, Severity: sev, ConnectorID: a.o.ConnectorID,
+		out = append(out, exposureFinding{Kind: ExposureLogSearched, Fingerprint: lg, Severity: sev, ConnectorID: a.o.ConnectorID, First: a.o.FirstSeen, Last: a.o.LastSeen,
 			Account: a.o.AccountID, Region: a.o.Region, ResourceType: "log_group", Ref: lg, Name: name,
 			Title: "Log group " + name + " was searched for secrets",
 			Why: fmt.Sprintf("%s searched this log group for credential-like strings (%s, %s). This is observed attacker interest: AuthSec does not "+

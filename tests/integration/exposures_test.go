@@ -265,6 +265,14 @@ func TestExposuresScanEvaluateAcceptAndIsolation(t *testing.T) {
 	if unauth["severity"] != "critical" || signup["severity"] != "critical" {
 		t.Errorf("a role writing a crown jewel: unauth %v, signup %v", unauth["severity"], signup["severity"])
 	}
+	// AS-441: a sweep three hours on reads nothing from AWS, so each exposure
+	// was still last confirmed by the scan.
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, now.Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for kind, e := range expByKind(expList(t, api, "")) {
+		expSeen(t, kind, e, now, now)
+	}
 	reaches, _ := unauth["reaches"].(map[string]any)
 	if jw, _ := reaches["crown_jewels"].([]any); len(jw) != 1 || !strings.Contains(fmt.Sprint(jw), jewel) ||
 		reaches["statement"] != "configured path, not proven access" {
@@ -389,8 +397,11 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	// A fresh key on the same user is not an exposure.
 	arExec(t, db, `INSERT INTO cloud_secret (workspace_id, connector_id, identity_id, kind, native_id, created_at, last_used_at, status)
 		VALUES (?, ?, ?, 'access_key', 'AKIAEXPOSURENEW0001', now(), now(), 'active')`, w.ws, w.conn, w.userIdentity)
+	read, searched := time.Now().UTC().Add(-3*time.Hour), time.Now().UTC().Add(-26*time.Hour)
+	arExec(t, db, `UPDATE cloud_secret SET last_seen_at = ? WHERE workspace_id = ?`, read, w.ws)
 	// C4's alerts, through the source interface.
-	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws, lg: "arn:aws:logs:us-east-1:" + w.account + ":log-group:/app/prod:*"}))
+	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws, at: searched,
+		lg: "arn:aws:logs:us-east-1:" + w.account + ":log-group:/app/prod:*"}))
 
 	res, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC())
 	if err != nil {
@@ -419,6 +430,15 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	if strings.Contains(fmt.Sprint(lg), "AKIA-PATTERN") {
 		t.Error("a search pattern reached the exposure")
 	}
+	// AS-441: the key was last confirmed when it was read, the log group when
+	// it was last searched; a row an older release stamped is put right.
+	arExec(t, db, `UPDATE exposure SET first_seen_at = now(), last_seen_at = now() WHERE workspace_id = ? AND kind = ?`, w.ws, services.ExposureLogSearched)
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	byKind = expByKind(expList(t, api, ""))
+	expSeen(t, "old key", byKind[services.ExposureOldAccessKey], read, read)
+	expSeen(t, "log group", byKind[services.ExposureLogSearched], searched.Add(-time.Hour), searched)
 	// The source stops reporting: the exposure is fixed (no longer observed).
 	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws}))
 	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
@@ -429,9 +449,21 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	}
 }
 
+// expSeen checks an exposure's first and last sighting to the second.
+func expSeen(t *testing.T, what string, e map[string]any, first, last time.Time) {
+	t.Helper()
+	for field, want := range map[string]time.Time{"first_seen_at": first, "last_seen_at": last} {
+		raw, _ := e[field].(string)
+		if got, err := time.Parse(time.RFC3339Nano, raw); err != nil || got.Sub(want).Abs() > time.Second {
+			t.Errorf("%s %s = %q, want %s", what, field, raw, want.Format(time.RFC3339))
+		}
+	}
+}
+
 type expLogSource struct {
 	ws uuid.UUID
 	lg string
+	at time.Time // the last search
 }
 
 func (expLogSource) Name() string                      { return "test" }
@@ -440,10 +472,9 @@ func (s expLogSource) Observations(_ *gorm.DB, ws uuid.UUID, _ time.Time) ([]ser
 	if ws != s.ws || s.lg == "" {
 		return nil, nil
 	}
-	now := time.Now().UTC()
 	return []services.LogSecretSearchObservation{{AlertID: uuid.New(), LogGroupARN: s.lg, AccountID: "x", Region: "us-east-1",
 		Principal: "arn:aws:iam::x:user/intruder", Searches: 3, Outcome: "succeeded", QueryClasses: []string{"credential_like"},
-		FirstSeen: now.Add(-time.Hour), LastSeen: now}}, nil
+		FirstSeen: s.at.Add(-time.Hour), LastSeen: s.at}}, nil
 }
 
 // expFakeAccess is the remediation access over the exposure fake.
