@@ -938,7 +938,7 @@ func (aac *AdminAuthController) AdminCompleteRegistration(c *gin.Context) {
 			// No ID: CreateUserTx gives the admin a fresh id, independent of
 			// the workspace's (AS-083).
 			Email:           pendingReg.Email,
-			Name:            fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName),
+			Name:            strings.TrimSpace(fmt.Sprintf("%s %s", pendingReg.FirstName, pendingReg.LastName)),
 			PasswordHash:    pendingReg.PasswordHash,
 			ClientID:        pendingReg.WorkspaceID, // client_id column removed from pending_registrations; use workspace_id
 			WorkspaceID:     pendingReg.WorkspaceID,

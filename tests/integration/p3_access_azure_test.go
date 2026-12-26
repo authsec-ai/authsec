@@ -712,6 +712,17 @@ func TestAccessPolicyAzureInheritedAfterApply(t *testing.T) {
 	if got, _ = z.svc.Get(z.ctx, z.ws, v.ID); got.Status != services.AccessStatusActive {
 		t.Fatalf("after the broader assignment is gone: %s", got.Status)
 	}
+
+	// Paused while drifted: the drift isn't why the removal waits.
+	z.assign("/subscriptions/"+z.sub, "later-wide", azure.RoleStorageBlobDataReader, oid)
+	z.step(row.ID)
+	got, err = z.svc.Pause(z.ctx, z.ws, z.user, v.ID, services.AccessReasonRequest{Reason: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got.Deployments[0]; d.State != models.R2StateExpiring || d.StateReason != "" || d.Error != "" {
+		t.Fatalf("paused while drifted: %+v", d)
+	}
 }
 
 // With R2 unavailable (its schema not verified) the Azure schedule still takes

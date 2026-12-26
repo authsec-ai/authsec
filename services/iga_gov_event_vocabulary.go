@@ -259,7 +259,7 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAccessRemoved, GovCatTimeBoundAccess, GovObjPolicy, "An access policy was removed from a role (paused, ended or superseded)."},
 	{GovEventAccessDrifted, GovCatTimeBoundAccess, GovObjPolicy, "An access policy was changed, detached or deleted outside AuthSec."},
 	{GovEventAccessReapplied, GovCatTimeBoundAccess, GovObjPolicy, "AuthSec re-applied an access policy that was detached or deleted outside AuthSec."},
-	{GovEventAccessFailed, GovCatTimeBoundAccess, GovObjPolicy, "An access policy could not be applied to a role, or could not be re-applied."},
+	{GovEventAccessFailed, GovCatTimeBoundAccess, GovObjPolicy, "An access policy could not be applied to a role, re-applied, or taken away again."},
 	{GovEventAccessUnknown, GovCatTimeBoundAccess, GovObjPolicy, "An access policy's AWS write had no answer; it is held until settle_after."},
 	{GovEventGrantRequested, GovCatTimeBoundAccess, GovObjTempGrant, "A temporary grant was requested (actions, resources, expiry)."},
 	{GovEventGrantApproved, GovCatTimeBoundAccess, GovObjTempGrant, "A temporary grant was approved (governance:grant, not the requester)."},

@@ -34,7 +34,9 @@ type kapLab struct {
 	idle, foreign uuid.UUID
 }
 
-func newKapLab(t *testing.T) *kapLab {
+// newKapLab's booker holds secret-reader through booker-secrets, and, with
+// idle, through a RoleBinding of each name in more.
+func newKapLab(t *testing.T, more ...string) *kapLab {
 	t.Helper()
 	l := newAPLab(t)
 	if err := services.VerifyK8sAccessSchema(l.db); err != nil {
@@ -62,6 +64,11 @@ func newKapLab(t *testing.T) *kapLab {
 			{Kind: models.K8sKindRoleBinding, Name: "booker-secrets", Namespace: "agents", UID: "uid-1",
 				RoleRef: models.K8sRoleRef{Kind: models.K8sKindRole, Name: "secret-reader"}, Subjects: []models.K8sSubject{sa("booker")}},
 		}}
+	for _, name := range more {
+		b := snap.Bindings[0]
+		b.Name, b.UID, b.Subjects = name, "uid-"+name, []models.K8sSubject{sa("booker"), sa("idle")}
+		snap.Bindings = append(snap.Bindings, b)
+	}
 	if _, err := services.NewK8sRBACManager(l.db, p3GraphOn(t, l.db)()).Ingest(l.ws, snap); err != nil {
 		t.Fatalf("ingest: %v", err)
 	}
@@ -117,6 +124,53 @@ func (k *kapLab) rowOf(policy uuid.UUID) models.IGAGovK8sAccess {
 		k.t.Fatalf("rows of %s: %d", policy, len(rows))
 	}
 	return rows[0]
+}
+
+// rowOn is the policy's newest row on a binding.
+func (k *kapLab) rowOn(policy uuid.UUID, binding string) models.IGAGovK8sAccess {
+	k.t.Helper()
+	var row models.IGAGovK8sAccess
+	if err := k.db.Where("workspace_id = ? AND policy_id = ? AND binding_name = ?", k.ws, policy, binding).Order("created_at DESC").First(&row).Error; err != nil {
+		k.t.Fatalf("row on %s: %v", binding, err)
+	}
+	return row
+}
+
+// deployment is a row as the API answers it.
+func (k *kapLab) deployment(policy uuid.UUID, binding string) (string, services.AccessDeploymentView) {
+	k.t.Helper()
+	v, err := k.svc.Get(context.Background(), k.ws, policy)
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	for _, d := range v.Deployments { // newest first
+		if strings.HasSuffix(d.TargetRef, "/"+binding) {
+			return v.Status, d
+		}
+	}
+	k.t.Fatalf("no deployment on %s: %+v", binding, v.Deployments)
+	return "", services.AccessDeploymentView{}
+}
+
+// agentRefuses answers the row's open instruction as an agent that failed.
+func (k *kapLab) agentRefuses(row models.IGAGovK8sAccess, why string) {
+	k.t.Helper()
+	p3exec(k.t, k.db, `UPDATE provisioning_instructions SET status = 'failed', applied_at = now(), error = ? WHERE workspace_id = ? AND id = ?`, why, k.ws, *row.InstructionID)
+}
+
+func (l *apLab) countEvents(policy uuid.UUID, event string) int {
+	l.t.Helper()
+	evs, err := l.svc.Events(context.Background(), l.ws, policy)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	n := 0
+	for _, e := range evs {
+		if e.Event == event {
+			n++
+		}
+	}
+	return n
 }
 
 // agentApplies answers the row's open instruction as the agent does.
@@ -186,12 +240,20 @@ func TestAccessPolicyK8sLifecycle(t *testing.T) {
 	}
 
 	// A sweep well after the removal shows the subject back: removed again.
+	p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET last_readback_at = now() - interval '19 days' WHERE id = ?`, row.ID)
 	p3exec(t, k.db, `UPDATE iga_policy_assignment SET state = 'current', last_confirmed_at = now() + interval '1 hour'
 		WHERE workspace_id = ? AND policy_id = ?`, k.ws, k.role)
 	k.step(row.ID)
 	row = k.rowOf(v.ID)
 	if row.Drift != "subject_readded" {
 		t.Fatalf("drift: %+v", row)
+	}
+	// The agent hasn't picked that up for a while: it waits, nothing failed.
+	p3exec(t, k.db, `UPDATE provisioning_instructions SET created_at = now() - interval '1 hour' WHERE id = ?`, *row.InstructionID)
+	k.step(row.ID)
+	if status, d := k.deployment(v.ID, "booker-secrets"); status != services.AccessStatusDrift || d.Error != "" ||
+		!strings.Contains(d.StateReason, "waiting for the agent in cluster "+kapCluster) {
+		t.Fatalf("waiting to remove it again: %s %+v", status, d)
 	}
 	// The binding was re-created meanwhile: the re-removal names the new uid,
 	// which is what the end restores into.
@@ -200,6 +262,9 @@ func TestAccessPolicyK8sLifecycle(t *testing.T) {
 	k.step(row.ID)
 	if row = k.rowOf(v.ID); row.Drift != "" || row.State != models.R2StateActive || !strings.Contains(string(row.Removed), "uid-2") {
 		t.Fatalf("after re-removal: %+v", row)
+	}
+	if row.LastReadbackAt == nil || !row.LastReadbackAt.Equal(*row.VerifiedAt) {
+		t.Fatalf("re-removal confirmed at %v, last read back %v", row.VerifiedAt, row.LastReadbackAt)
 	}
 
 	// End: the subject is put back into the same binding.
@@ -219,9 +284,230 @@ func TestAccessPolicyK8sLifecycle(t *testing.T) {
 	if got, _ := k.svc.Get(ctx, k.ws, v.ID); got.Status != services.AccessStatusEnded {
 		t.Fatalf("ended: %s", got.Status)
 	}
+	// A person ended it: its history says removed, not that its window ended.
+	if r, e := k.countEvents(v.ID, services.GovEventAccessRemoved), k.countEvents(v.ID, services.GovEventAccessExpired); r != 1 || e != 0 {
+		t.Fatalf("history after End: %d removed, %d expired", r, e)
+	}
 	// Restored and ended: now it can be turned off.
 	if err := am.DisableActuation(k.ws, k.src); err != nil {
 		t.Fatalf("disable after the block ended: %v", err)
+	}
+}
+
+// A ServiceAccount with two bindings has a row for each: one that failed is
+// never hidden behind the other, and stops counting once a Resume no longer
+// covers its binding. A restore the agent refused says the ServiceAccount is
+// still blocked, until a later deployment takes it out of the same binding
+// again. A window that passed is the only end called expired, and what went
+// wrong while a row was in force is never why its removal waits.
+func TestAccessPolicyK8sSaysWhatHappened(t *testing.T) {
+	k := newKapLab(t, "booker-more")
+	ctx := context.Background()
+	v, err := k.svc.Create(ctx, k.ws, k.user, services.AccessPolicyRequest{AccessIntent: k.intent("block", []uuid.UUID{k.booker}, "all"),
+		Name: "two bindings", Reason: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const good, bad = "booker-secrets", "booker-more"
+	k.step(k.rowOn(v.ID, bad).ID)
+	k.step(k.rowOn(v.ID, good).ID)
+
+	// The agent hasn't picked the change up for a while: why it waits, not a problem.
+	p3exec(t, k.db, `UPDATE provisioning_instructions SET created_at = now() - interval '1 hour' WHERE workspace_id = ?`, k.ws)
+	k.step(k.rowOn(v.ID, good).ID)
+	if status, d := k.deployment(v.ID, good); status != services.AccessStatusApplying || d.Error != "" ||
+		!strings.Contains(d.StateReason, "waiting for the agent in cluster "+kapCluster) {
+		t.Fatalf("waiting for the agent: %s %+v", status, d)
+	}
+
+	k.agentRefuses(k.rowOn(v.ID, bad), "forbidden")
+	k.step(k.rowOn(v.ID, bad).ID)
+	k.agentApplies(k.rowOn(v.ID, good), models.InstructionRemoveBindingSubject, `{"binding_uid":"uid-1","removed":true}`)
+	k.step(k.rowOn(v.ID, good).ID)
+	if status, d := k.deployment(v.ID, bad); status != services.AccessStatusFailed || d.State != models.R2StateFailed ||
+		!strings.Contains(d.Error, "forbidden") || d.Left != "" {
+		t.Fatalf("one binding of two failed: %s %+v", status, d)
+	}
+	if _, d := k.deployment(v.ID, good); d.State != models.R2StateActive || d.Error != "" || d.StateReason != "" {
+		t.Fatalf("the other binding: %+v", d)
+	}
+
+	// Pause: the agent can't put the ServiceAccount back.
+	stale := func() {
+		t.Helper()
+		p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET state_reason = 'the cluster agent could not remove the subject again: forbidden' WHERE id = ?`,
+			k.rowOn(v.ID, good).ID)
+	}
+	stale()
+	if _, err := k.svc.Pause(ctx, k.ws, k.user, v.ID, services.AccessReasonRequest{Reason: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, d := k.deployment(v.ID, good); d.State != models.R2StateExpiring || d.StateReason != "" {
+		t.Fatalf("paused: %+v", d)
+	}
+	k.step(k.rowOn(v.ID, good).ID)
+	k.agentRefuses(k.rowOn(v.ID, good), "conflict")
+	k.step(k.rowOn(v.ID, good).ID)
+	if status, d := k.deployment(v.ID, good); status != services.AccessStatusPaused || d.State != models.R2StateFailed ||
+		d.EndReason != "restore_failed" || d.Left != "still_blocked" || !strings.Contains(d.Error, "could not put the subject back: conflict") {
+		t.Fatalf("a refused restore: %s %+v", status, d)
+	}
+	// A row from before the end reason says it in its reason only.
+	p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET end_reason = 'failed' WHERE id = ?`, k.rowOn(v.ID, good).ID)
+	if _, d := k.deployment(v.ID, good); d.Left != "still_blocked" {
+		t.Fatalf("an older refused restore: %+v", d)
+	}
+
+	// The failed binding is deleted, and the policy resumed on the other one.
+	p3exec(t, k.db, `UPDATE iga_policy_assignment SET state = 'ended', valid_to = now(), ended_reason = 'deleted'
+		WHERE workspace_id = ? AND policy_id = ? AND source_key LIKE ?`, k.ws, k.role, "%"+bad+"%")
+	p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET created_at = created_at - interval '3 hours' WHERE workspace_id = ?`, k.ws)
+	if _, err := k.svc.Resume(ctx, k.ws, k.user, v.ID, services.AccessReasonRequest{Reason: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	// refused is what the first deployment on the binding says it left.
+	refused := func() string {
+		t.Helper()
+		got, err := k.svc.Get(ctx, k.ws, v.ID)
+		if err != nil || len(got.Deployments) != 3 || !got.Deployments[1].CreatedAt.Equal(got.Deployments[2].CreatedAt) ||
+			!got.Deployments[0].CreatedAt.After(got.Deployments[1].CreatedAt) {
+			t.Fatalf("deployments: %+v %v", got, err)
+		}
+		for _, d := range got.Deployments[1:] {
+			if strings.HasSuffix(d.TargetRef, "/"+good) {
+				return d.Left
+			}
+		}
+		return "no deployment"
+	}
+	k.step(k.rowOn(v.ID, good).ID)
+	if left := refused(); left != "still_blocked" {
+		t.Fatalf("resumed, not taken out yet: %q", left)
+	}
+	k.agentApplies(k.rowOn(v.ID, good), models.InstructionRemoveBindingSubject, `{"binding_uid":"uid-1","removed":true}`)
+	k.step(k.rowOn(v.ID, good).ID)
+	if status, d := k.deployment(v.ID, good); status != services.AccessStatusActive || d.State != models.R2StateActive {
+		t.Fatalf("resumed on the binding that is left: %s %+v", status, d)
+	}
+	if left := refused(); left != "" {
+		t.Fatalf("taken out again, so it had been put back: %q", left)
+	}
+	// One that found it already gone doesn't say it had been put back, until it
+	// puts it back itself.
+	p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET removed = '{"binding_uid":"uid-1","removed":false}' WHERE id = ?`, k.rowOn(v.ID, good).ID)
+	if left := refused(); left != "still_blocked" {
+		t.Fatalf("already absent when resumed: %q", left)
+	}
+
+	// Its window passes: the one removal called expired.
+	row := k.rowOn(v.ID, good)
+	p3exec(t, k.db, `UPDATE iga_gov_k8s_access SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 minute' WHERE id = ?`, row.ID)
+	stale()
+	k.step(row.ID)
+	if _, d := k.deployment(v.ID, good); d.State != models.R2StateExpiring || d.StateReason != "" {
+		t.Fatalf("its window passed: %+v", d)
+	}
+	k.step(row.ID)
+	k.db.Where("id = ?", row.ID).Take(&row)
+	k.agentApplies(row, models.InstructionRestoreBindingSubject, `{"outcome":"restored"}`)
+	k.step(row.ID)
+	if left := refused(); left != "" {
+		t.Fatalf("put back at the end: %q", left)
+	}
+	if r, e := k.countEvents(v.ID, services.GovEventAccessRemoved), k.countEvents(v.ID, services.GovEventAccessExpired); r != 0 || e != 1 {
+		t.Fatalf("history after its window: %d removed, %d expired", r, e)
+	}
+}
+
+// An edit never gives the access back in between: the new version is in force
+// when the old one ends, and puts the ServiceAccount back at its own end. One
+// the edit drops is put back at once.
+func TestAccessPolicyK8sEditKeepsItOut(t *testing.T) {
+	const own, shared = "booker-secrets", "both"
+	k := newKapLab(t, shared)
+	ctx := context.Background()
+	rowsOf := func(policy uuid.UUID, version int) []models.IGAGovK8sAccess {
+		t.Helper()
+		var rows []models.IGAGovK8sAccess
+		if err := k.db.Where(`workspace_id = ? AND policy_id = ? AND version_id IN
+			(SELECT id FROM iga_gov_access_policy_version WHERE policy_id = ? AND version_no = ?)`, k.ws, policy, policy, version).
+			Find(&rows).Error; err != nil || len(rows) == 0 {
+			t.Fatalf("rows of version %d: %d %v", version, len(rows), err)
+		}
+		return rows
+	}
+	again := func(row models.IGAGovK8sAccess) models.IGAGovK8sAccess {
+		t.Helper()
+		k.step(row.ID)
+		if err := k.db.Where("id = ?", row.ID).Take(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	// apply puts a version in force, the agent answering result(row).
+	apply := func(policy uuid.UUID, version int, result func(models.IGAGovK8sAccess) string) {
+		t.Helper()
+		for _, row := range rowsOf(policy, version) {
+			row = again(row)
+			k.agentApplies(row, models.InstructionRemoveBindingSubject, result(row))
+			if row = again(row); row.State != models.R2StateActive {
+				t.Fatalf("taken out: %+v", row)
+			}
+		}
+	}
+
+	v, err := k.svc.Create(ctx, k.ws, k.user, services.AccessPolicyRequest{
+		AccessIntent: k.intent("block", []uuid.UUID{k.booker, k.idle}, "all"), Name: "edited", Reason: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(v.ID, 1, func(row models.IGAGovK8sAccess) string {
+		return `{"binding_uid":"uid-` + row.BindingName + `","removed":true}`
+	})
+	if _, err := k.svc.Edit(ctx, k.ws, k.user, v.ID, services.AccessPolicyRequest{AccessIntent: k.intent("block", []uuid.UUID{k.booker}, "all"),
+		Name: "edited", Reason: "booker only", BaseVersionNo: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// The agent finds booker already out, and may name the binding or not.
+	apply(v.ID, 2, func(row models.IGAGovK8sAccess) string {
+		if row.BindingName == own {
+			return `{"removed":false}`
+		}
+		return `{"binding_uid":"uid-both","removed":false}`
+	})
+
+	restored := func() (n int64) {
+		k.db.Model(&models.ProvisioningInstruction{}).Where("workspace_id = ? AND kind = ?", k.ws, models.InstructionRestoreBindingSubject).Count(&n)
+		return n
+	}
+	for _, row := range rowsOf(v.ID, 1) {
+		if row = again(row); row.IdentityAccountID == k.idle {
+			k.agentApplies(row, models.InstructionRestoreBindingSubject, `{"outcome":"restored"}`)
+			row = again(row)
+		}
+		if row.State != models.R2StateExpired || row.EndReason != "superseded" {
+			t.Fatalf("replaced by the edit: %+v", row)
+		}
+	}
+	if n := restored(); n != 1 {
+		t.Fatalf("the edit put %d back, want only the ServiceAccount it dropped", n)
+	}
+
+	// The end puts booker back into the bindings the first version took it from.
+	if _, err := k.svc.End(ctx, k.ws, k.user, v.ID, services.AccessReasonRequest{Reason: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rowsOf(v.ID, 2) {
+		row = again(row)
+		if p := k.agentApplies(row, models.InstructionRestoreBindingSubject, `{"outcome":"restored"}`); p["binding_uid"] != "uid-"+row.BindingName {
+			t.Fatalf("restore payload: %v", p)
+		}
+		if row = again(row); row.State != models.R2StateExpired || row.StateReason != "" {
+			t.Fatalf("put back at the end: %+v", row)
+		}
+	}
+	if n := restored(); n != 3 {
+		t.Fatalf("%d restores in all, want 3", n)
 	}
 }
 
