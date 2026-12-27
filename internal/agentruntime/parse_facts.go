@@ -214,6 +214,9 @@ func serviceFacts(e *Event, req, resp map[string]json.RawMessage) {
 			setFact(e, FactTargetAccount, AccountOfARN(r))
 		}
 		setFact(e, FactRoleSessionName, RedactFree(str("roleSessionName")))
+		if name == "AssumeRoleWithSAML" {
+			setFact(e, FactSAMLSubjectType, rawString(resp["subjectType"]))
+		}
 		setFact(e, FactIssuedKeyID, nestedString(resp, "credentials", "accessKeyId"))
 	case "iam.amazonaws.com":
 		if name == "CreateAccessKey" {

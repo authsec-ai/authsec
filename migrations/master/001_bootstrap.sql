@@ -19753,3 +19753,12 @@ END $$;
 
 COMMENT ON COLUMN public.agent_capability_state.evidence IS
     'How the state is known: current, partial, stale, unreadable, off, unsupported or unknown; empty for a row written before the column.';
+
+-- 558: agent_alert_baseline kind 'opened_by' -- who opened an administrator role
+-- by signing in through an identity provider.
+
+ALTER TABLE public.agent_alert_baseline DROP CONSTRAINT IF EXISTS agent_alert_baseline_kind_chk;
+ALTER TABLE public.agent_alert_baseline ADD CONSTRAINT agent_alert_baseline_kind_chk
+    CHECK (kind IN ('model', 'role', 'ip', 'region', 'hourly', 'denied', 'observed',
+                    'action', 'resource', 'dest', 'ip_any', 'net', 'ua', 'key_net', 'key_ua', 'key_observed',
+                    'xacct', 'passrole', 'opened_by'));

@@ -127,7 +127,14 @@ var (
 
 // TelemetryContract is the §5.2 table, one row per rule group.
 var TelemetryContract = []Telemetry{
-	{Rules: []ID{D1, D2, D4, D6, D7, D8}, Producer: producerTrail, DetailType: detailAPICall,
+	{Rules: []ID{D7}, Producer: producerTrail, DetailType: detailAPICall,
+		Selectors: "Management events, read-only included", Fields: []string{"event", "outcome", "principal", "request facts"},
+		Needs: []string{NeedTrail}, MissingState: CoverageUnavailable, Verification: "unverified",
+		Events: []EventNeed{
+			{What: "role assumption", Source: srcSTS, Names: []string{"AssumeRole"}},
+			{What: "sign-ins through an identity provider", Source: srcSTS,
+				Names: []string{"AssumeRoleWithSAML", "AssumeRoleWithWebIdentity"}, Degrade: true}}},
+	{Rules: []ID{D1, D2, D4, D6, D8}, Producer: producerTrail, DetailType: detailAPICall,
 		Selectors: "Management events (read and write)", Fields: []string{"event", "outcome", "principal", "key", "request facts"},
 		Needs: []string{NeedTrail}, MissingState: CoverageUnavailable, Verification: "unverified",
 		Events: append([]EventNeed{

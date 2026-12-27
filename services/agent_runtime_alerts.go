@@ -787,6 +787,11 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 	loadTrackingStreamState(ctx, s.db, ws, env)
 	trk := newTrackingBatch(subj)
 	trk.recoverable = trackingRecoverable(s.db) // TENANT-EXEMPT: catalog-only schema checks
+	// TENANT-EXEMPT: the 558 schema check reads the Postgres catalog only.
+	federatedOpeners, reason := federatedOpenersGate.status(s.db)
+	if !federatedOpeners {
+		federatedOpenersGate.logWait("alerts on administrator roles opened through an identity provider are", reason)
+	}
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		// One writer per identity at a time: the stream and the poller can
 		// deliver its events concurrently, and both the baseline and the
@@ -809,6 +814,12 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 		// AS-447: which roles its events open for the first time are administrators.
 		if b.Learning(cfg, now) {
 			if x.AdminRole, err = openedAdminRoles(tx, ws, env, b, fresh); err != nil {
+				return err
+			}
+		}
+		// AS-458: which of its sign-ins opened an administrator role for the first time.
+		if federatedOpeners {
+			if x.FederatedAdmin, err = federatedAdminOpenings(tx, ws, env, fresh); err != nil {
 				return err
 			}
 		}

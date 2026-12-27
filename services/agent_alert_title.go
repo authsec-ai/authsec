@@ -253,10 +253,10 @@ func agentTitleActorOf(in agentTitleInput) agentTitleActor {
 	case e.PrincipalType == "IAMUser" && f.MachineUser:
 		a = agentTitleActor{kind: agentActorMachine, name: user, ident: []string{"IAM user, no console password"}}
 	case unresolved && !f.Gone:
-		// Root and anonymous callers are never in an inventory: their kind
-		// says more than "unknown".
+		// Root, anonymous and web identity callers are never in an inventory:
+		// their kind says more than "unknown".
 		a = agentTitleTypeActor(e, subj, role, user)
-		if a.kind != agentActorRoot && a.kind != agentActorAnonymous {
+		if a.kind != agentActorRoot && a.kind != agentActorAnonymous && e.PrincipalType != "WebIdentityUser" {
 			a.kind = agentActorUnknown
 			a.ident = append(a.ident, "not in AuthSec's inventory")
 		}
@@ -304,7 +304,7 @@ func agentTitlePersonActor(e agentruntime.Event, role, user string) agentTitleAc
 	case role != "":
 		a.name, a.ident = firstNonEmpty(e.SessionName, role), []string{"session of role " + agentTitleQuote(role)}
 	case e.PrincipalType == "SAMLUser":
-		a.name, a.ident = e.UserName, []string{"SAML federated user"}
+		a.name, a.ident = agentruntime.RedactFree(federatedPerson(e)), []string{"SAML federated user"}
 	}
 	if e.FromConsole {
 		a.ident = append(a.ident, "signed in to the AWS console")
@@ -384,6 +384,8 @@ func agentTitleTypeActor(e agentruntime.Event, subj agentruntime.Subject, role, 
 		return a
 	case e.PrincipalType == "FederatedUser":
 		return agentTitleActor{kind: agentActorFederated, name: agentTitleShortName(e.PrincipalARN), ident: []string{"federation token"}}
+	case e.PrincipalType == "WebIdentityUser" && e.UserName != "":
+		return agentTitleActor{kind: agentActorFederated, name: agentruntime.RedactFree(e.UserName), ident: []string{"signed in with web identity"}}
 	case e.PrincipalType == "AWSAccount" && e.PrincipalID != "":
 		return agentTitleActor{kind: agentActorPrincipal, name: principalIDOf(e.PrincipalID),
 			ident: []string{"of account " + firstNonEmpty(e.PrincipalAccountID, "unknown")}}
@@ -538,7 +540,7 @@ func agentTitlePredicate(in agentTitleInput) string {
 	switch f.Detection {
 	case detect.D6, detect.D7:
 		switch {
-		case strings.HasSuffix(detail, detect.AdminRoleDetail):
+		case strings.HasSuffix(detail, detect.AdminRoleDetail), strings.HasSuffix(detail, detect.FederatedAdminDetail):
 			base += ", an administrator role"
 		case e.ErrorCode == "":
 			base += " for the first time"

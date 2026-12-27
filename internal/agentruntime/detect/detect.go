@@ -30,7 +30,9 @@
 // R-MODEL-THEN-ACT have none (R-KEY-NEW-PLACE keeps its per-key one: a key's
 // first call has no place to compare with). D7 is not silent for a role the
 // caller knows is an administrator (EvalContext.AdminRole, AS-447): the first
-// day is no reason to miss that one.
+// day is no reason to miss that one. A sign-in through an identity provider has
+// no identity to learn, so D7 reads it for administrator roles alone
+// (EvalContext.FederatedAdmin, AS-458).
 package detect
 
 import (
@@ -772,6 +774,9 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 					}
 				}
 			}
+		}
+		if x.FederatedAdmin != nil && x.FederatedAdmin(e) {
+			add(D7, SeverityMedium, "assumed "+strings.TrimSpace(e.RequestFacts[agentruntime.FactRoleARN])+FederatedAdminDetail)
 		}
 	}
 
