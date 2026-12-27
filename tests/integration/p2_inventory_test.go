@@ -44,6 +44,10 @@ func invWant(t *testing.T, what string, got, want any) {
 func TestP2InventoryEveryProvider(t *testing.T) {
 	l := newInvLab(t, nil)
 	h := l.home
+	// The function's role was read: the list names it, not "unknown".
+	p3exec(t, l.db, `UPDATE iga_workload SET execution_role_state = 'resolved' WHERE workspace_id = ? AND id = ?`, h.ws, h.ids["billing-fn"])
+	p3exec(t, l.db, `INSERT INTO iga_relationship (workspace_id, relationship_type, source_workload_id, target_identity_account_id, basis, state, source_key)
+		VALUES (?, 'executes_as', ?, ?, 'declared', 'current', 'billing-fn-role')`, h.ws, h.ids["billing-fn"], h.ids["billing-role"])
 
 	rows, body := l.list(invWorkloads)
 	invWant(t, "workload names", invNames(rows), []string{"billing-fn", "checkout", "Deploy_100%", "repo-agent", "stale-mixed"})
@@ -72,7 +76,8 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 		"first_seen_at": invBase.Format(time.RFC3339), "last_seen_at": invBase.Add(time.Hour).Format(time.RFC3339),
 		"attrs": map[string]any{"package_type": "Zip"},
 		// Nothing is published in this fixture, so no AWS row can claim it.
-		"as_of": nil,
+		"as_of":          nil,
+		"execution_role": map[string]any{"state": "resolved", "identity": refOf("identity", h.ids["billing-role"]), "name": "billing-role"},
 	})
 	k8s := invRow(t, rows, "checkout")
 	invWant(t, "k8s workload", k8s, map[string]any{

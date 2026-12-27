@@ -345,7 +345,7 @@ func (c *awsSourceConnector) trail(now time.Time) string {
 // trailNeed is NeedTrail's state from the connections (DECISION A2-2).
 func trailNeed(conns []awsSourceConnector, now time.Time) (string, string) {
 	if len(conns) == 0 {
-		return detect.CoverageUnavailable, "No AWS connection delivers CloudTrail: connect an account and turn on its event stream."
+		return detect.CoverageUnavailable, "No AWS account is sending CloudTrail events. Connect an account and turn on its event stream."
 	}
 	var unfed []string
 	for i := range conns {
@@ -357,15 +357,14 @@ func trailNeed(conns []awsSourceConnector, now time.Time) (string, string) {
 	case len(unfed) == 0:
 		return detect.CoverageAvailable, ""
 	case len(unfed) == len(conns):
-		return detect.CoverageUnavailable, "No CloudTrail source is receiving: no event stream is receiving (off, silent or never delivered) " +
-			"and no scan read CloudTrail in the last 8 days."
+		return detect.CoverageUnavailable, "No CloudTrail events are arriving: no event stream is delivering, and no scan has read CloudTrail in the last 8 days."
 	}
 	sort.Strings(unfed)
 	if len(unfed) > 10 {
 		unfed = append(unfed[:10], "...")
 	}
-	return detect.CoverageDegraded, "CloudTrail is not reaching AuthSec from account(s) " + strings.Join(unfed, ", ") +
-		": no event stream receiving and no scan read in the last 8 days."
+	return detect.CoverageDegraded, "No CloudTrail events are arriving from AWS account" + pluralS(len(unfed)) + " " + strings.Join(unfed, ", ") +
+		": the event stream isn't delivering, and no scan has read CloudTrail in the last 8 days."
 }
 
 // guardDutyNeed is NeedGuardDuty's state (DECISION A2-3).

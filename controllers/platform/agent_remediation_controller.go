@@ -164,7 +164,7 @@ func remediationAudit(v *services.RemediationView) map[string]any {
 	if v == nil {
 		return nil
 	}
-	return map[string]any{"id": v.ID, "kind": v.Kind, "target_ref": v.Target.Ref, "state": v.State, "mode": v.Mode, "mode_reason": v.ModeReason}
+	return map[string]any{"id": v.ID, "kind": v.Kind, "target_ref": v.Target.Ref, "target_name": v.TargetName, "state": v.State, "mode": v.Mode, "mode_reason": v.ModeReason}
 }
 
 // Get handles GET /remediations/:id.

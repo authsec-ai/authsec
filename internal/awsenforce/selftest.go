@@ -313,13 +313,13 @@ func RunSelfTest(ctx context.Context, a Assumer, in SelfTestInput) Report {
 	finish := func() Report {
 		for _, c := range Capabilities {
 			if _, ok := rep.Capabilities[c]; !ok {
-				set(c, untested(now().UTC(), "not run: the role could not be assumed"))
+				set(c, untested(now().UTC(), "Not tested: AuthSec couldn't assume the role."))
 			}
 		}
 		if in.TemplateV2 {
 			for _, c := range CapabilitiesV2 {
 				if _, ok := rep.Capabilities[c]; !ok {
-					set(c, untested(now().UTC(), "not run: the role could not be assumed"))
+					set(c, untested(now().UTC(), "Not tested: AuthSec couldn't assume the role."))
 				}
 			}
 		}
@@ -385,7 +385,7 @@ func RunSelfTest(ctx context.Context, a Assumer, in SelfTestInput) Report {
 		}
 		set(CapVersionManagement, classify(verr, now().UTC()))
 	} else {
-		set(CapVersionManagement, untested(now().UTC(), "not run: no test policy was created"))
+		set(CapVersionManagement, untested(now().UTC(), "Not tested: the test policy couldn't be created."))
 	}
 
 	// attach_boundary
@@ -395,7 +395,7 @@ func RunSelfTest(ctx context.Context, a Assumer, in SelfTestInput) Report {
 		set(CapAttachBoundary, classify(aerr, now().UTC()))
 		attached = aerr == nil
 	} else {
-		set(CapAttachBoundary, untested(now().UTC(), "not run: no test policy was created"))
+		set(CapAttachBoundary, untested(now().UTC(), "Not tested: the test policy couldn't be created."))
 	}
 
 	// refuses_foreign_boundary
@@ -421,7 +421,7 @@ func RunSelfTest(ctx context.Context, a Assumer, in SelfTestInput) Report {
 	if attached {
 		set(CapDetachBoundary, classify(iam.DeleteRolePermissionsBoundary(ctx, roleName), now().UTC()))
 	} else {
-		set(CapDetachBoundary, untested(now().UTC(), "not run: no AuthSec test boundary is attached"))
+		set(CapDetachBoundary, untested(now().UTC(), "Not tested: the test boundary isn't attached."))
 	}
 
 	// template v2: after detach_boundary and before delete_policy, so the
@@ -439,7 +439,7 @@ func RunSelfTest(ctx context.Context, a Assumer, in SelfTestInput) Report {
 			rep.LeakedPolicyARN = policyARN
 		}
 	} else {
-		set(CapDeletePolicy, untested(now().UTC(), "not run: no test policy was created"))
+		set(CapDeletePolicy, untested(now().UTC(), "Not tested: the test policy couldn't be created."))
 	}
 	return finish()
 }
@@ -503,7 +503,7 @@ func runV2Probes(ctx context.Context, c IAM, in SelfTestInput, roleName, runID, 
 		set(CapAttachAuthSecPolicy, classify(err, at()))
 		attached = err == nil
 	} else {
-		set(CapAttachAuthSecPolicy, untested(at(), "not run: no test policy was created"))
+		set(CapAttachAuthSecPolicy, untested(at(), "Not tested: the test policy couldn't be created."))
 	}
 
 	// refuses_foreign_attach: any non-/authsec/ policy must be refused.
@@ -529,14 +529,14 @@ func runV2Probes(ctx context.Context, c IAM, in SelfTestInput, roleName, runID, 
 	if attached {
 		set(CapDetachAuthSecPolicy, classify(v2.DetachRolePolicy(ctx, roleName, policyARN), at()))
 	} else {
-		set(CapDetachAuthSecPolicy, untested(at(), "not run: the AuthSec test policy is not attached"))
+		set(CapDetachAuthSecPolicy, untested(at(), "Not tested: the test policy isn't attached."))
 	}
 
 	// split_role_lifecycle (DECISION R2-15)
 	set(CapSplitRoleLifecycle, splitRoleProbe(ctx, v2, in, runID, at))
 
 	// update_function_role
-	set(CapUpdateFunctionRole, untested(at(), "not probed: the self-test has no Lambda function; the first direct split proves it"))
+	set(CapUpdateFunctionRole, untested(at(), "Not tested yet: this check has no Lambda function to change. The first split of a function's role will prove it."))
 
 	// workload_containment (EnableWorkloadContainment, contain.go)
 	set(CapWorkloadContainment, workloadContainmentProbe(ctx, c, in, runID, at))
@@ -562,7 +562,7 @@ func splitRoleProbe(ctx context.Context, v2 IAMv2, in SelfTestInput, runID strin
 	}); err != nil {
 		r := classify(err, at())
 		if r.Status == StatusDenied {
-			r.Message = "CreateRole under " + SelfTestSplitRolePath + " was refused: the stack does not enable Lambda splits (EnableLambdaSplit). " + r.Message
+			r.Message = "AWS refused to create the test role, so AuthSec can't split a Lambda function's role. To allow it, set EnableLambdaSplit to true in the enforcement stack. " + r.Message
 		}
 		return r
 	}

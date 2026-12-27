@@ -1192,7 +1192,7 @@ func (s *EnforcementBindingService) runAndRecord(
 			awsenforce.CapAssume: {Status: awsenforce.StatusError, ErrorCode: "ExternalIdUnreadable", Message: err.Error(), CheckedAt: at},
 		}}
 		for _, cp := range awsenforce.Capabilities[1:] {
-			rep.Capabilities[cp] = awsenforce.CapabilityResult{Status: awsenforce.StatusUntested, Message: "not run: the role could not be assumed", CheckedAt: at}
+			rep.Capabilities[cp] = awsenforce.CapabilityResult{Status: awsenforce.StatusUntested, Message: "Not tested: AuthSec couldn't assume the role.", CheckedAt: at}
 		}
 	} else if err := expectedSelfTestRole(b, b.SelftestRoleARN); err != nil {
 		// Never probe a role that is not this binding's self-test role.

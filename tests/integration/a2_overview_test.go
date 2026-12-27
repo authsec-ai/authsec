@@ -109,7 +109,7 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 	contractReq("cases", contractA2Part(
 		contractReq("open", contractInt), contractReq("by_severity", contractA2Counts),
 		contractReq("by_confidence", contractA2Counts), contractReq("matrix", contractMap(contractA2Counts)),
-		contractReq("truncated", contractBool),
+		contractReq("unassigned", contractInt), contractReq("truncated", contractBool),
 	)),
 	contractReq("stops", contractA2Part(
 		contractReq("inconclusive", contractInt), contractReq("by_proof_state", contractA2Counts),
@@ -346,7 +346,7 @@ func a2Seed(t *testing.T, db *gorm.DB, g *p3Gov, base int) []uuid.UUID {
 		VALUES (?, ?, ?, ?, 'agent', 'D5', 'high', 'refused calls', ?, now(), now())`, alert, g.ws, g.conn, identity, "a2:"+alert.String())
 	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by) VALUES (?, ?, ?, 'a2 high', 'high', 'system')`, high, g.ws, base+1)
 	p3exec(t, db, `INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, added_by, join_strength) VALUES (?, ?, ?, 'system', 'medium')`, g.ws, high, alert)
-	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by) VALUES (?, ?, ?, 'a2 low', 'low', 'system')`, low, g.ws, base+2)
+	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by, assignee_user_id) VALUES (?, ?, ?, 'a2 low', 'low', 'system', ?)`, low, g.ws, base+2, g.author)
 	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by, state, outcome, closed_at, closed_by)
 		VALUES (?, ?, ?, 'a2 closed', 'high', 'system', 'closed', 'benign', now(), ?)`, closed, g.ws, base+3, g.author)
 
@@ -426,7 +426,7 @@ func TestA2OverviewPartsAndIsolation(t *testing.T) {
 	contractCheck(t, "overview", body, contractA2Overview)
 	d := dig(body, "data").(map[string]any)
 	// Cases: two open; high has a medium join, low has none (strong).
-	if num(d, "cases", "open") != 2 || num(d, "cases", "by_severity", "high") != 1 || num(d, "cases", "by_severity", "low") != 1 ||
+	if num(d, "cases", "open") != 2 || num(d, "cases", "unassigned") != 1 || num(d, "cases", "by_severity", "high") != 1 || num(d, "cases", "by_severity", "low") != 1 ||
 		num(d, "cases", "by_confidence", "medium") != 1 || num(d, "cases", "by_confidence", "strong") != 1 ||
 		num(d, "cases", "matrix", "high", "medium") != 1 || dig(d, "cases", "truncated") != false {
 		t.Errorf("cases: %s", a2JSON(d["cases"]))
