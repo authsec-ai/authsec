@@ -129,7 +129,7 @@ func TestA2OverviewRulesPart(t *testing.T) {
 // Without a database every part fails closed with its reason and code, and
 // nothing is counted (DECISION A2-4).
 func TestA2OverviewFailsClosed(t *testing.T) {
-	view, down, err := Overview(t.Context(), nil, uuid.New(), time.Now())
+	view, down, err := Overview(t.Context(), nil, uuid.New(), uuid.Nil, time.Now())
 	if err != nil || !down {
 		t.Fatalf("down=%v err=%v", down, err)
 	}

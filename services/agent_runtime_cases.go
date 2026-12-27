@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1093,6 +1094,58 @@ type AgentCaseFilter struct {
 	Q string
 	// Activity: one class, or several separated by commas (activity_class).
 	Activity string
+	// Order: "" (newest opened first) or AgentCaseOrderPriority.
+	Order string
+}
+
+// AgentCaseOrderPriority is GET /cases?order=priority: open before closed,
+// then severity, then the newest last alert, then the id. It orders every
+// case the filter matches, so the first page holds the worst of them all.
+const AgentCaseOrderPriority = "priority"
+
+// agentCasePriorityKey is that order as one descending row value, over the
+// case select aliased x. A case with no alert recorded goes last in its class.
+const agentCasePriorityKey = `((CASE x.state WHEN 'open' THEN 10 ELSE 0 END)
+	    + (CASE x.severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END),
+	    COALESCE(x.last_activity_at, 'epoch'::timestamptz), x.id)`
+
+// agentCasePriorityRank is the key's first part for one case.
+func agentCasePriorityRank(c *AgentCase) int {
+	rank := agentCaseSeverityRank(c.Severity)
+	if c.State == AgentCaseOpen {
+		rank += 10
+	}
+	return rank
+}
+
+func encodeAgentCasePriorityCursor(c *AgentCase) string {
+	last := time.Unix(0, 0)
+	if c.LastActivityAt != nil {
+		last = *c.LastActivityAt
+	}
+	return encodeOpaqueCursor(strings.Join([]string{AgentCaseOrderPriority, strconv.Itoa(agentCasePriorityRank(c)),
+		last.UTC().Format(time.RFC3339Nano), c.ID.String()}, "|"))
+}
+
+func decodeAgentCasePriorityCursor(cursor string) (args []any, err error) {
+	raw, err := decodeOpaqueCursor(cursor)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(raw, "|")
+	if len(parts) != 4 || parts[0] != AgentCaseOrderPriority {
+		return nil, errors.New("malformed cursor")
+	}
+	rank, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	last, err := time.Parse(time.RFC3339Nano, parts[2])
+	if err != nil {
+		return nil, err
+	}
+	id, err := uuid.Parse(parts[3])
+	return []any{rank, last, id}, err
 }
 
 // AgentCasePage is one page of GET /cases. Total and Activity are set on the
@@ -1118,6 +1171,9 @@ func (f AgentCaseFilter) Validate() error {
 	if f.Severity != "" && agentCaseSeverityRank(f.Severity) == 0 {
 		return GovBadParam("severity", "severity must be high, medium or low.")
 	}
+	if f.Order != "" && f.Order != AgentCaseOrderPriority {
+		return GovBadParam("order", "order must be priority, or left out for the newest first.")
+	}
 	_, err := agentCaseActivityFilter(f.Activity)
 	return err
 }
@@ -1131,7 +1187,8 @@ func (s *AgentCaseService) List(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	return p.Rows, p.Next, nil
 }
 
-// Page is GET /cases: newest first (opened_at, id), limit 1..200.
+// Page is GET /cases: newest first (opened_at, id), or by priority
+// (f.Order), limit 1..200. A cursor belongs to the order it came from.
 func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFilter, cursor string, limit int) (*AgentCasePage, error) {
 	if err := f.Validate(); err != nil {
 		return nil, err
@@ -1178,13 +1235,9 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	qWhere, qArgs := agentCaseQueryWhere(ws, f.Q)
 	q += qWhere
 	args = append(args, qArgs...)
-	page, pageArgs := "", []any(nil)
-	if cursor != "" {
-		t, id, err := decodeAgentAlertCursor(cursor)
-		if err != nil {
-			return nil, GovBadParam("cursor", "The cursor is not valid.")
-		}
-		page, pageArgs = ` AND (c.opened_at, c.id) < (?, ?)`, []any{t, id}
+	pageSQL, pageArgs, err := agentCasePageSQL(f.Order, cursor)
+	if err != nil {
+		return nil, GovBadParam("cursor", "The cursor is not valid.")
 	}
 	out := &AgentCasePage{}
 	rows := []AgentCase{}
@@ -1213,14 +1266,17 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 			// These ids are the filters' answer: they aren't asked again.
 			q, args = ` WHERE c.workspace_id = ? AND c.id = ANY(?::uuid[])`, []any{ws, uuidStrings(ids)}
 		}
-		if err := tx.Raw(agentCaseSelect+q+page+` ORDER BY c.opened_at DESC, c.id DESC LIMIT ?`,
-			append(append(slices.Clone(args), pageArgs...), limit+1)...).Scan(&rows).Error; err != nil {
+		if err := tx.Raw(pageSQL(agentCaseSelect+q), append(append(slices.Clone(args), pageArgs...), limit+1)...).Scan(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) > limit {
 			rows = rows[:limit]
-			last := rows[limit-1]
-			out.Next = encodeAgentAlertCursor(last.OpenedAt, last.ID)
+			last := &rows[limit-1]
+			if f.Order == AgentCaseOrderPriority {
+				out.Next = encodeAgentCasePriorityCursor(last)
+			} else {
+				out.Next = encodeAgentAlertCursor(last.OpenedAt, last.ID)
+			}
 		}
 		if err := setAgentCaseActivity(tx, ws, rows, known); err != nil {
 			return err
@@ -1237,6 +1293,33 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	}
 	out.Rows = rows
 	return out, nil
+}
+
+// agentCasePageSQL wraps the filtered select of cases (its WHERE included) in
+// an order, one page from cursor ("" the first); the limit is its last
+// argument, after args.
+func agentCasePageSQL(order, cursor string) (wrap func(filtered string) string, args []any, err error) {
+	if order != AgentCaseOrderPriority {
+		page := ""
+		if cursor != "" {
+			t, id, err := decodeAgentAlertCursor(cursor)
+			if err != nil {
+				return nil, nil, err
+			}
+			page, args = ` AND (c.opened_at, c.id) < (?, ?)`, []any{t, id}
+		}
+		return func(filtered string) string { return filtered + page + ` ORDER BY c.opened_at DESC, c.id DESC LIMIT ?` }, args, nil
+	}
+	page := ""
+	if cursor != "" {
+		if args, err = decodeAgentCasePriorityCursor(cursor); err != nil {
+			return nil, nil, err
+		}
+		page = ` WHERE ` + agentCasePriorityKey + ` < (?, ?, ?)`
+	}
+	return func(filtered string) string {
+		return `SELECT x.* FROM (` + filtered + `) x` + page + ` ORDER BY ` + agentCasePriorityKey + ` DESC LIMIT ?`
+	}, args, nil
 }
 
 // Get is GET /cases/:id.

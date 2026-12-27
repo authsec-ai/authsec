@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -161,7 +162,8 @@ func overviewAvailable(fields map[string]any) map[string]any {
 // Overview reads ws's overview at now. An error is a database failure; a
 // part that cannot be read for want of schema is reported inside the view.
 // allDown reports that no part is available (the route answers 503).
-func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (OverviewView, bool, error) {
+// viewer is the person asking (uuid.Nil: not a person).
+func Overview(ctx context.Context, db *gorm.DB, ws, viewer uuid.UUID, now time.Time) (OverviewView, bool, error) {
 	now = now.UTC()
 	// TENANT-EXEMPT: the schema checks read the Postgres catalog only.
 	st := OverviewStatus(db)
@@ -185,7 +187,7 @@ func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (Ov
 		}{
 			{OverviewPartCases, func(tx *gorm.DB) (map[string]any, error) { return overviewCases(tx, ws) }},
 			{OverviewPartStops, func(tx *gorm.DB) (map[string]any, error) { return overviewStops(tx, ws) }},
-			{OverviewPartApprovals, func(tx *gorm.DB) (map[string]any, error) { return overviewApprovals(tx, ws, now) }},
+			{OverviewPartApprovals, func(tx *gorm.DB) (map[string]any, error) { return overviewApprovals(ctx, tx, ws, viewer, now) }},
 			{OverviewPartExposures, func(tx *gorm.DB) (map[string]any, error) { return overviewExposures(tx, ws, now) }},
 		}
 		for _, p := range parts {
@@ -331,35 +333,73 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 /* -------------------------------- approvals ------------------------------- */
 
 // overviewApprovals: A1's inbox counted per kind (containment_release
-// included) with the oldest request, and break-glass reviews overdue.
-func overviewApprovals(tx *gorm.DB, ws uuid.UUID, now time.Time) (map[string]any, error) {
-	byKind := zeroCounts(approvalKindOrder)
-	var total, overdue int64
-	var oldest *time.Time
-	for _, k := range approvalKindOrder {
-		spec := approvalKinds[k]
-		var r struct {
-			N      int64
-			Oldest *time.Time
-		}
-		// The inbox's own statement, counted: one per kind, bound to ws.
-		if err := tx.Raw(`SELECT count(*) AS n, min(requested_at) AS oldest FROM (`+spec.pending+`) x`, ws, now).Scan(&r).Error; err != nil {
-			return nil, err
-		}
-		byKind[k] = r.N
-		total += r.N
-		if r.Oldest != nil && (oldest == nil || r.Oldest.Before(*oldest)) {
-			t := r.Oldest.UTC()
-			oldest = &t
-		}
-		var n int64
-		if err := tx.Raw(`SELECT count(*) FROM (`+spec.breakGlass+`) x WHERE review_due_at < ?`, ws, now).Scan(&n).Error; err != nil {
-			return nil, err
-		}
-		overdue += n
+// included) with the oldest request, break-glass reviews overdue, and what of
+// it viewer can decide (null when the caller is not a person).
+func overviewApprovals(ctx context.Context, tx *gorm.DB, ws, viewer uuid.UUID, now time.Time) (map[string]any, error) {
+	// The inbox's own statements: one per kind, bound to ws.
+	pending, err := pendingApprovalRows(tx, ws, approvalKindOrder, now)
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{"pending": total, "by_kind": byKind, "oldest_requested_at": oldest, "overdue_reviews": overdue,
-		"route": approvalsBase + "/approvals"}, nil
+	reviews, err := breakGlassRows(tx, ws, approvalKindOrder)
+	if err != nil {
+		return nil, err
+	}
+	reviews = slices.DeleteFunc(reviews, func(r approvalRow) bool { return !r.ReviewDueAt.Before(now) })
+	byKind := zeroCounts(approvalKindOrder)
+	for _, r := range pending {
+		byKind[r.Kind]++
+	}
+	var oldest *time.Time
+	if len(pending) > 0 {
+		t := pending[0].RequestedAt.UTC()
+		oldest = &t
+	}
+	out := map[string]any{"pending": len(pending), "by_kind": byKind, "oldest_requested_at": oldest, "overdue_reviews": len(reviews),
+		"for_you": nil, "route": approvalsBase + "/approvals"}
+	if viewer == uuid.Nil {
+		return out, nil
+	}
+	toApprove, err := approvalDecisions(ctx, tx, ws, viewer, pending)
+	if err != nil {
+		return nil, err
+	}
+	toReview, err := approvalDecisions(ctx, tx, ws, viewer, reviews)
+	if err != nil {
+		return nil, err
+	}
+	out["for_you"] = overviewApprovalsForYou(toApprove, toReview)
+	return out, nil
+}
+
+// OverviewYourApprovals splits the inbox for one person: Decide and
+// ReviewsOverdue wait for them, Yours are their own requests, which wait for
+// someone else, and Others are requests they can't decide either.
+type OverviewYourApprovals struct {
+	Decide         int `json:"decide"`
+	ReviewsOverdue int `json:"reviews_overdue"`
+	Yours          int `json:"yours"`
+	Others         int `json:"others"`
+}
+
+func overviewApprovalsForYou(pending, reviews []*ApprovalDecision) OverviewYourApprovals {
+	var v OverviewYourApprovals
+	for _, d := range pending {
+		switch {
+		case d.CanApprove:
+			v.Decide++
+		case d.Yours:
+			v.Yours++
+		default:
+			v.Others++
+		}
+	}
+	for _, d := range reviews {
+		if d.CanApprove {
+			v.ReviewsOverdue++
+		}
+	}
+	return v
 }
 
 /* -------------------------------- exposures ------------------------------- */
