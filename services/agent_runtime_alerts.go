@@ -1153,7 +1153,7 @@ func agentAlertRecurrenceKey(h agentAlertHit) (key string, alike bool) {
 	if key := agentAlertSharedRunKey(h); key != "" {
 		return key, true
 	}
-	ua := strings.TrimSpace(agentruntime.RedactFree(h.e.UserAgent))
+	ua := agentAlertClient(h.e.UserAgent)
 	if !agentAlertRecurring[h.f.Detection] || ua == "" || h.e.EventSource == "" || h.e.EventName == "" {
 		return "", false
 	}

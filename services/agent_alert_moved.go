@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
@@ -28,8 +29,25 @@ import (
 // The role may be shared: this says the calls are alike, and never which
 // workload made them.
 
-// uaVersion is a client's kernel version, which differs between AWS's hosts.
-var uaVersion = regexp.MustCompile(`\bos/([A-Za-z]+)#\S+`)
+var (
+	// uaVersion is a client's kernel version, which differs between AWS's hosts.
+	uaVersion = regexp.MustCompile(`\bos/([A-Za-z]+)#\S+`)
+	// uaFeatures is the AWS SDKs' list of features in use. botocore writes it
+	// from a set, so one function's runs order it differently.
+	uaFeatures = regexp.MustCompile(`(^|\s)m/([A-Za-z0-9+,-]+)`)
+)
+
+// agentAlertClient is the user agent without what changes between runs of one
+// program: the order of its feature list. "" when none was sent. Another
+// version, runtime or feature is another client.
+func agentAlertClient(userAgent string) string {
+	return uaFeatures.ReplaceAllStringFunc(strings.TrimSpace(agentruntime.RedactFree(userAgent)), func(m string) string {
+		at := strings.Index(m, "m/") + len("m/")
+		features := strings.Split(m[at:], ",")
+		slices.Sort(features)
+		return m[:at] + strings.Join(features, ",")
+	})
+}
 
 // agentAlertMovedKey is the fingerprint of a D8 finding whose only news is
 // another AWS address; "" for any other, which stands alone.
@@ -64,7 +82,7 @@ func agentAlertSharedRunKey(h agentAlertHit) string {
 // says: the region called and the address's own, the role, the session its
 // runtime names and the client. "" when any of them is unknown.
 func agentAlertCaller(e agentruntime.Event) string {
-	client := strings.TrimSpace(agentruntime.RedactFree(e.UserAgent))
+	client := agentAlertClient(e.UserAgent)
 	from := awsranges.Current().RegionOf(strings.TrimSpace(e.SourceIP))
 	if client == "" || from == "" || e.PrincipalType != "AssumedRole" || e.SessionIssuerARN == "" || e.SessionName == "" ||
 		e.Attribution().How != agentruntime.AttributionSessionIssuer {

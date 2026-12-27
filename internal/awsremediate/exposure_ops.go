@@ -441,7 +441,7 @@ func prepareExposure(st Step, out *Prepared) {
 			fmt.Sprintf("aws cognito-idp describe-user-pool --region %s --user-pool-id %s", shq(region), shq(id)),
 			fmt.Sprintf("aws cognito-idp update-user-pool --region %s --user-pool-id %s --admin-create-user-config AllowAdminCreateUserOnly=true <every other current setting>", shq(region), shq(id)),
 		}
-		out.Rollback = &PreparedRollback{Description: "Allow self sign-up again (the previous setting, kept in the remediation's before-state).",
+		out.Rollback = &PreparedRollback{Description: "Allow self sign-up again.",
 			CLI: []string{fmt.Sprintf("aws cognito-idp update-user-pool --region %s --user-pool-id %s --admin-create-user-config AllowAdminCreateUserOnly=false <every other current setting>", shq(region), shq(id))}}
 	case OpCognitoDisableUnauth:
 		id, name := str(b, "pool_id"), str(b, "pool_name")
@@ -511,7 +511,7 @@ func prepareExposure(st Step, out *Prepared) {
 		cli = append(cli, "# also delete any signing certificate, SSH public key or service-specific credential the user holds (aws iam list-signing-certificates / list-ssh-public-keys / list-service-specific-credentials)",
 			fmt.Sprintf("aws iam delete-user --user-name %s", shq(u)))
 		out.CLI = cli
-		out.Rollback = &PreparedRollback{Description: "A deleted user cannot be restored: recreate it with the same name, groups and policies (kept in the remediation's before-state). Its keys and password cannot be restored."}
+		out.Rollback = &PreparedRollback{Description: "A deleted user cannot be restored: recreate it with the same name, groups and policies, which the fix recorded. Its keys and password cannot be restored."}
 	}
 }
 
