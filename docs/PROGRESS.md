@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-27 — AS-464: the identity list says what waits on each identity
+
+Branch `feat/identity-attention` from `authsec-staging` `77a4a0a4`. No migration.
+
+- `GET /api/iga/v1/identities` rows carry `attention`: the inventory `identity_id`, its open alerts (count and highest severity) and its open findings, by the detail's own rules. `null` when it could not be read, never 0.
+- `attention=open` lists only those, and `facets=attention` counts them.
+- `sort=origin` puts the customer's own identities first, then those with AuthSec's setup tag, then AWS's service-linked ones. The default order stays `name`.
+- Never sorted by live counts: a row would move between pages while they are read.
+- Test: `TestIdentityListSaysWhatWaits` (integration).
+
+---
+
 ## 2026-12-26 — AS-423, AS-425, AS-426: a policy names who made it and says what is happening to it
 
 Branch `fix/policy-record-names` from `authsec-staging` `9eab0c43`. No migration.

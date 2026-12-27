@@ -1198,10 +1198,10 @@ var (
 
 var listsIdentities = listsSpec[listsIdentityScan]{
 	route:   listsRouteIdentities,
-	sorts:   []string{"name", "kind", "account", "last_confirmed"},
+	sorts:   []string{"name", "kind", "account", "last_confirmed", "origin"},
 	defSort: "name",
 	// region is accepted and never filters: IAM is global (D-75).
-	params:    map[string]bool{"kind": true, "used_by": true, "integration": true, "region": true},
+	params:    map[string]bool{"kind": true, "used_by": true, "attention": true, "integration": true, "region": true},
 	columns:   IdentityColumns,
 	from:      IdentityFrom,
 	countFrom: `iga_identity_accounts ia`,
@@ -1211,9 +1211,12 @@ var listsIdentities = listsSpec[listsIdentityScan]{
 		"kind":           listsJoin(listsOne(listsRank(IdentityKindRankSQL)), listsIdentityName, listsIdentityAccount),
 		"account":        listsJoin(listsIdentityAccount, listsIdentityName),
 		"last_confirmed": listsJoin(listsLastConfirmedKeys(), listsIdentityName, listsIdentityAccount),
+		"origin":         listsJoin(listsOne(listsRank(identityOriginRankSQL)), listsIdentityName, listsIdentityAccount),
 	},
 	facets: map[string]listsFacet{
 		"account": {expr: IdentityAccountSQL, finalize: listsAccountFacet},
+		"attention": {expr: `CASE WHEN ` + identityAttentionSQL + ` THEN '` + identityAttentionOpen + `' ELSE '' END`,
+			finalize: listsLabelled(map[string]string{identityAttentionOpen: "Open alerts or risks"})},
 		"kind": {expr: "ia.account_kind", finalize: listsLabelled(map[string]string{
 			models.CloudIdentityIAMRole:  "IAM role",
 			models.CloudIdentityIAMUser:  "IAM user",
@@ -1240,13 +1243,18 @@ var listsIdentities = listsSpec[listsIdentityScan]{
 		if err != nil {
 			return nil, err
 		}
-		out := make([]IdentityRow, 0, len(rows))
+		attention, err := identityAttention(q, rows)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]IdentityListRow, 0, len(rows))
 		for _, r := range rows {
 			used := Unknown()
 			if c, has := counts[r.ID]; ok && has {
 				used = c
 			}
-			out = append(out, r.Row(accts, used, StaleReasonOf(r.State, r.ID, reasons)))
+			out = append(out, IdentityListRow{IdentityRow: r.Row(accts, used, StaleReasonOf(r.State, r.ID, reasons)),
+				Attention: attention[r.ID]})
 		}
 		return out, nil
 	},
@@ -1292,6 +1300,13 @@ func listsIdentityFilters(p *ListParams, ws uuid.UUID) ([]listsFilter, listsScop
 		fs = append(fs, listsFilter{sql: `EXISTS (SELECT 1 FROM iga_relationship ur
 		      WHERE ur.workspace_id = ia.workspace_id AND ur.relationship_type IN ?
 		        AND ur.target_identity_account_id = ia.id AND ur.state IN ('current', 'stale'))`, args: []any{UsedByTypes}})
+	}
+	waits, perr := listsEnum(p, "attention", identityAttentionOpen)
+	if perr != nil {
+		return nil, sc, false, perr
+	}
+	if len(waits) > 0 {
+		fs = append(fs, listsFilter{facet: "attention", sql: identityAttentionSQL})
 	}
 	return fs, sc, false, nil
 }

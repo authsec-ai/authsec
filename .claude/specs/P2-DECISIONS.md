@@ -83,8 +83,9 @@ defect that should be fixed in the spec itself.
   Other sort keys: `account` on the account id with unknown last in both
   directions; `classification` by rank provider_native_agent < classified_agent
   < unclassified; identity `kind` iam_role < iam_user < iam_group; `service`
-  alphabetical, null last; `last_confirmed` D-1's derived value, nulls last; `-`
-  reverses the rank. *Raise:* §2.14.6 (name, then account) vs §5.3 and the
+  alphabetical, null last; `last_confirmed` D-1's derived value, nulls last;
+  identity `origin` (AS-464) the customer's own < those with AuthSec's setup tag
+  < AWS's `/aws-service-role/` path; `-` reverses the rank. *Raise:* §2.14.6 (name, then account) vs §5.3 and the
   workload index (no account).
 - **D-14 Facets (spec-settled, §5.2 l.5715, §2.14.10 l.1671-1672, §5.1
   l.5600).** Each facet's counts apply every other active filter; the account
