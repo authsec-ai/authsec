@@ -63,7 +63,7 @@ func (ctl *OverviewController) Get(c *gin.Context) {
 		return
 	}
 	// TENANT-EXEMPT: not a statement: the overview runs every statement in the token workspace's RLS transaction.
-	view, down, err := services.Overview(c.Request.Context(), ctl.db(), ws, ctl.now())
+	view, down, err := services.Overview(c.Request.Context(), ctl.db(), ws, viewerID(c), ctl.now())
 	if err != nil {
 		govErrorOut(c, err)
 		return

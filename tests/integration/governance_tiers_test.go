@@ -606,7 +606,7 @@ func TestAgentChangeBreakGlass(t *testing.T) {
 		out.PendingChange.ReviewDueAt == nil || out.Applied == nil || out.Applied.CrownJewel {
 		t.Fatalf("break-glass lowering: %+v %v", out, err)
 	}
-	reviews, err := services.NewApprovalsService(e.db).Reviews(ctx, a.ws, services.ApprovalKindAgentChange, false)
+	reviews, err := services.NewApprovalsService(e.db).Reviews(ctx, a.ws, uuid.Nil, services.ApprovalKindAgentChange, false)
 	if err != nil || len(reviews) != 1 || reviews[0].ID != out.PendingChange.ID {
 		t.Fatalf("break-glass lowering not due a review: %v %v", reviews, err)
 	}

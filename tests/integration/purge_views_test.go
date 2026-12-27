@@ -333,7 +333,7 @@ func TestPurgeViewsCurrentStateLists(t *testing.T) {
 	has("aws identities", iids, []string{a.liveIdent.String()}, []string{a.removedIdnt.String()})
 
 	// Overview: one open case, one stop, one open exposure.
-	view, _, err := services.Overview(ctx, db, a.ws, time.Now())
+	view, _, err := services.Overview(ctx, db, a.ws, uuid.Nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
