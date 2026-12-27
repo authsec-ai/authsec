@@ -81,7 +81,7 @@ func TestDataEventCoverageStates(t *testing.T) {
 		{"failed after a good read", c2(read(30*time.Hour, func(r *models.AWSTrailReading) { r.FailedAt = covAt(time.Hour) }), 0),
 			CapabilityOff, EvidenceUnreadable, "the read failed on 2026-11-24 11:00 UTC. Before that, on 2026-11-23 06:00 UTC: CloudTrail records reads"},
 		{"not recorded", c2(read(time.Hour, func(r *models.AWSTrailReading) { r.S3, r.OtherTypes = nil, []string{"AWS::Lambda::Function"} }), 0),
-			CapabilityOff, EvidenceOff, "No trail AuthSec read records reads or writes of S3 objects. Data events are also recorded for AWS::Lambda::Function."},
+			CapabilityOff, EvidenceOff, "No trail AuthSec read records reads or writes of S3 objects. It also records calls to Lambda functions."},
 		{"never read", c2(nil, 0), CapabilityOff, EvidenceUnknown, "hasn't read which data events"},
 	})
 	azure := capsByID(computeScopeCapabilities(coverageScope{Provider: models.CloudProviderAzure}, coverageWorkspace{}, covNow))

@@ -390,8 +390,8 @@ func guardDutyNeed(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now ti
 			return detect.CoverageAvailable, "", nil
 		}
 	}
-	return detect.CoverageUnavailable, "No GuardDuty finding received in the last 7 days. GuardDuty may be off, its findings may not be " +
-		"forwarded to AuthSec, or it may have found nothing.", nil
+	return detect.CoverageUnavailable, "No GuardDuty finding in the last 7 days. GuardDuty may be off, not connected to AuthSec, " +
+		"or have found nothing.", nil
 }
 
 /* ---------------------------------- skew ---------------------------------- */

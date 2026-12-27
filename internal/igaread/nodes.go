@@ -276,6 +276,15 @@ const IdentityARNSQL = `split_part(ia.source_key, chr(31), 2)`
 // ARN (§2.14.10: "From its ARN"; never unknown for a collected identity).
 const IdentityAccountSQL = `(CASE WHEN ` + IdentityARNSQL + ` LIKE 'arn:%' THEN split_part(` + IdentityARNSQL + `, ':', 5) ELSE '' END)`
 
+// IdentityTaggedAsAuthSecSQL is whether the identity carries one of the two tags
+// AuthSec's own CloudFormation templates set, outside the split roles AuthSec
+// makes for others' workloads: AuthSec changes no role that does (igagov's
+// compile, agentcontain's preview), so a list must not offer to. A tag is a
+// claim anyone with IAM access can set, never proof whose role it is.
+const IdentityTaggedAsAuthSecSQL = `COALESCE(ia.provider_attrs->'tags'->>'ManagedBy' = 'AuthSec'
+         OR (ia.provider_attrs->'tags'->>'authsec:managed-by' = 'authsec'
+             AND ` + IdentityARNSQL + ` NOT LIKE '%:role/authsec/split/%'), false)`
+
 // IdentityKindRankSQL orders identity kinds by rank (D-13): iam_role <
 // iam_user < iam_group.
 const IdentityKindRankSQL = `(CASE ia.account_kind WHEN 'iam_role' THEN 0 WHEN 'iam_user' THEN 1 ELSE 2 END)`
@@ -287,6 +296,7 @@ const IdentityKindRankSQL = `(CASE ia.account_kind WHEN 'iam_role' THEN 0 WHEN '
 const IdentityColumns = `ia.id, ia.display_name, ia.account_kind, ia.source_key, ia.immutable_key,
        ia.lifecycle, ia.retired_reason, ia.first_seen_at,
        ` + IdentityAccountSQL + ` AS account_id,
+       ` + IdentityTaggedAsAuthSecSQL + ` AS tagged_as_authsec,
        sup.state, sup.last_confirmed_at`
 
 // IdentityFrom is the FROM clause behind IdentityColumns.
@@ -304,6 +314,7 @@ type IdentityRecord struct {
 	RetiredReason   string
 	FirstSeenAt     time.Time
 	AccountID       string
+	TaggedAsAuthsec bool
 	State           string
 	LastConfirmedAt *time.Time
 }
@@ -323,6 +334,7 @@ type IdentityRow struct {
 	Account         *Account       `json:"account"`
 	Region          string         `json:"region"`
 	UsedByCount     Exact          `json:"used_by_count"`
+	TaggedAsAuthSec bool           `json:"tagged_as_authsec"`
 	Lifecycle       string         `json:"lifecycle"`
 	RetiredReason   string         `json:"retired_reason,omitempty"`
 	State           string         `json:"state"`
@@ -341,6 +353,7 @@ func (i IdentityRecord) Row(accts *Accounts, usedBy Exact, stale *[]StaleReason)
 		Account:         accts.Of(i.AccountID),
 		Region:          "global",
 		UsedByCount:     usedBy,
+		TaggedAsAuthSec: i.TaggedAsAuthsec,
 		Lifecycle:       i.Lifecycle,
 		RetiredReason:   i.RetiredReason,
 		State:           i.State,
