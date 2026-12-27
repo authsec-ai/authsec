@@ -322,7 +322,11 @@ func findingDrafts(tx *gorm.DB, ws uuid.UUID, st *agentRuntimeState, ais []*AIWo
 		for _, s := range secrets.list {
 			readers := []map[string]any{}
 			for _, r := range s.Readers {
-				readers = append(readers, map[string]any{"identity_id": r, "ai_workload": aiByIdentity[r]})
+				reader := map[string]any{"identity_id": r, "ai_workload": aiByIdentity[r]}
+				if i := st.identities[r]; i != nil {
+					reader["name"] = i.displayName()
+				}
+				readers = append(readers, reader)
 			}
 			out = append(out, findingDraft{Kind: FindingModelKeySecret, SubjectKey: s.ARN,
 				Subject: map[string]any{"arn": s.ARN, "name": s.Name, "region": s.Region},

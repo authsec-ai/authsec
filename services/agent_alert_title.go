@@ -231,8 +231,8 @@ func agentTitleQuote(s string) string { return "`" + strings.TrimSpace(s) + "`" 
 
 // agentTitleActorOf decides the actor from facts, in this order: AuthSec's own
 // role; a person (a console sign-in's credentials, an IAM Identity Center or
-// SAML session); an AI agent; an AI workload; a workload (compute runs as
-// the role); a machine user (an IAM user without a console password); a
+// SAML session); an AI agent; an AI workload (compute runs as an identity
+// that calls models); a workload (compute runs as the role); a machine user (an IAM user without a console password); a
 // principal AuthSec's inventory does not hold; else the principal's type.
 func agentTitleActorOf(in agentTitleInput) agentTitleActor {
 	e, subj, f := in.Event, in.Subject, in.Facts
@@ -246,7 +246,9 @@ func agentTitleActorOf(in agentTitleInput) agentTitleActor {
 		a = agentTitlePersonActor(e, role, user)
 	case subj.Label == agentruntime.LabelAgent:
 		a = agentTitleComputeActor(agentActorAgent, e, subj, f, role, user)
-	case subj.Label == agentruntime.LabelAIWorkload || subj.Label == agentruntime.LabelSuggestedAgent:
+	// The label is the identity's: it made model calls. Only an identity that
+	// compute runs as is called a workload.
+	case f.Workloads > 0 && (subj.Label == agentruntime.LabelAIWorkload || subj.Label == agentruntime.LabelSuggestedAgent):
 		a = agentTitleComputeActor(agentActorAIWorkload, e, subj, f, role, user)
 	case f.Workloads > 0:
 		a = agentTitleComputeActor(agentActorWorkload, e, subj, f, role, user)
