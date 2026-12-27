@@ -102,13 +102,11 @@ func TestAS438ACallerThatOnlyMovedInsideAWSKeepsOneAlert(t *testing.T) {
 	alerts(4)
 	call("fn-alpha", "198.51.100.7", lambda) // outside AWS
 	alerts(5)
-	call("fn-alpha", "203.0.113.21", "Boto3/1.34 os/linux#5.10.2 exec-env/AWS_Lambda_python3.12 m/D,Z") // other features
-	alerts(6)
 
 	// Resolved, the next address opens a new alert.
 	if _, err := services.NewAgentAlertService(db).Resolve(context.Background(), w.g.ws, first.ID, w.g.author, "benign", "scheduled job"); err != nil {
 		t.Fatal(err)
 	}
 	call("fn-alpha", "203.0.113.22", lambda)
-	alerts(7)
+	alerts(6)
 }

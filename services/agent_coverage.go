@@ -32,8 +32,8 @@ import (
 // agent_event_stream itself (its threshold, receipts and revocation), so the
 // stream view and the heartbeat never disagree.
 //
-// HONESTY: a capability AuthSec does not implement is reported "off" with
-// detail "not implemented" -- never "on" for something nothing reads.
+// HONESTY: a capability AuthSec does not have is reported "off", known as
+// "unsupported" (capNone) -- never "on" for something nothing reads.
 
 // Capabilities (spec §3).
 var CoverageCapabilities = []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
@@ -54,8 +54,6 @@ const (
 	GapNone     = "none"
 	GapDeclared = "declared"
 	GapBroken   = "broken"
-
-	capNotImplemented = "not implemented"
 )
 
 // Coverage alert detection and subject label (agent_alert, migration 170).
@@ -431,6 +429,11 @@ func capOff(c, detail, fallback string) CapabilityResult {
 	return CapabilityResult{Capability: c, State: CapabilityOff, Detail: detail, Fallback: fallback}
 }
 
+// capNone is a capability AuthSec does not have in this scope.
+func capNone(c, detail, fallback string) CapabilityResult {
+	return capOff(c, detail, fallback).knownAs(EvidenceUnsupported)
+}
+
 // computeScopeCapabilities decides C1..C13 for one scope from its facts.
 // Pure: the unit tests drive it directly.
 func computeScopeCapabilities(s coverageScope, w coverageWorkspace, now time.Time) []CapabilityResult {
@@ -471,102 +474,102 @@ func computeScopeCapabilities(s coverageScope, w coverageWorkspace, now time.Tim
 	if s.Provider == models.CloudProviderAWS {
 		add(awsDataEventCapability(s.TrailReading, s.DataEventsSeen, now))
 	} else {
-		add(capOff("C2", capNotImplemented, "Management events only."))
+		add(capNone("C2", "AuthSec doesn't read data events here.", "Management events only."))
 	}
 
 	// C3 DNS lookups.
 	switch {
 	case s.Provider == models.CloudProviderAWS && s.DNSRead && !s.DNSError:
-		add(capIs("C3", CapabilityPartial, "Route 53 Resolver query logs read through Logs Insights during scans; lookups are joined, not stored.", "Gateway and provider usage."))
+		add(capIs("C3", CapabilityPartial, "AuthSec reads the Route 53 Resolver query logs during scans to see which model providers workloads look up. It doesn't store the lookups.", "Gateway and provider usage."))
 	case s.Provider == models.CloudProviderAWS && s.DNSRead:
-		add(capIs("C3", CapabilityPartial, "Route 53 Resolver query log reads are failing.", "Gateway and provider usage.").knownAs(EvidenceUnreadable))
+		add(capIs("C3", CapabilityPartial, "AuthSec couldn't read the Route 53 Resolver query logs.", "Gateway and provider usage.").knownAs(EvidenceUnreadable))
 	case s.Provider == models.CloudProviderAWS:
-		add(capOff("C3", "No Route 53 Resolver query logging read for this account.", "Gateway and provider usage."))
+		add(capOff("C3", "No Route 53 Resolver query log was read in this account.", "Gateway and provider usage."))
 	default:
-		add(capOff("C3", capNotImplemented, "Gateway and provider usage."))
+		add(capNone("C3", "AuthSec doesn't read DNS lookups here.", "Gateway and provider usage."))
 	}
 
 	// C4 Flow logs.
-	add(capOff("C4", capNotImplemented, "DNS lookups and provider usage."))
+	add(capNone("C4", "AuthSec doesn't read network flow logs.", "DNS lookups and provider usage."))
 
 	// C5 Provider usage (workspace-wide).
 	if w.ProviderConnections > 0 {
 		add(capIs("C5", CapabilityPartial,
-			fmt.Sprintf("%d model provider organisation(s) connected: hourly usage per key; per-minute buckets and cost not implemented.", w.ProviderConnections),
+			fmt.Sprintf("AuthSec reads the hourly usage of each key from %s. It doesn't read cost or usage by the minute.", plural(int(w.ProviderConnections), "model provider account", "model provider accounts")),
 			"Hourly aggregates."))
 	} else {
-		add(capOff("C5", "No model provider organisation connected.", "Model calls seen in CloudTrail (Bedrock) only."))
+		add(capOff("C5", "No model provider account is connected.", "Model calls recorded by CloudTrail, which are Amazon Bedrock's only."))
 	}
 
 	// C6 Gateway (workspace-wide).
 	if w.Gateways > 0 {
-		add(capIs("C6", CapabilityOn, fmt.Sprintf("%d agent gateway(s) registered with the PDP.", w.Gateways), "Provider usage and CloudTrail."))
+		add(capIs("C6", CapabilityOn, fmt.Sprintf("%s registered.", plural(int(w.Gateways), "agent gateway", "agent gateways")), "Provider usage and CloudTrail."))
 	} else {
-		add(capOff("C6", "No agent gateway registered.", "Provider usage and CloudTrail."))
+		add(capOff("C6", "No agent gateway is registered.", "Provider usage and CloudTrail."))
 	}
 
 	// C7 Who is behind a call.
 	if s.Provider == models.CloudProviderAWS && s.BrokerRoles > 0 {
 		add(capIs("C7", CapabilityPartial,
-			fmt.Sprintf("The broker sets SourceIdentity on brokered sessions of %d role(s); sessions the broker did not open are not attributed to a person.", s.BrokerRoles),
+			fmt.Sprintf("Sessions that AuthSec's broker opens name the person, for %s. Other sessions don't.", plural(int(s.BrokerRoles), "role", "roles")),
 			"The role or user that made the call."))
 	} else if s.Provider == models.CloudProviderAWS {
-		add(capOff("C7", "No role opted in to brokered sessions.", "The role or user that made the call."))
+		add(capOff("C7", "No role opens its sessions through AuthSec's broker, so AuthSec can't name the person behind a call.", "The role or user that made the call."))
 	} else {
-		add(capOff("C7", capNotImplemented, "The identity that made the call."))
+		add(capNone("C7", "AuthSec can't name the person behind a call here.", "The identity that made the call."))
 	}
 
 	// C8 Session revocation.
 	switch {
 	case s.Provider == models.CloudProviderAWS && (s.EnforcementState == "verified" || s.EnforcementState == "partial"):
-		add(capIs("C8", CapabilityPartial, "Role sessions can be revoked (TokenIssueTime deny, 13 h); IAM users, Entra and Kubernetes are not supported.",
-			"Stop the identity (containment)."))
+		add(capIs("C8", CapabilityPartial, "AuthSec can revoke a role's existing sessions. It can't do that for an IAM user.",
+			"Stop the identity."))
 	case s.Provider == models.CloudProviderAWS:
-		add(capOff("C8", "No verified enforcement binding for this account.", "None until the enforcement stack is deployed."))
+		add(capOff("C8", "Enforcement isn't verified in this account.", "None until enforcement is set up."))
 	default:
-		add(capOff("C8", capNotImplemented, "None."))
+		add(capNone("C8", "AuthSec can't revoke sessions here.", "None."))
 	}
 
 	// C9 Platform stops.
 	if s.Provider == models.CloudProviderAzure {
-		add(capOff("C9", capNotImplemented+": Entra accountEnabled is read only.", "Role assignment holds through Azure access policies."))
+		add(capNone("C9", "AuthSec reads whether an Entra account is enabled. It can't disable one.", "An access policy that removes its role assignments."))
 	} else {
-		add(capOff("C9", capNotImplemented, "None."))
+		add(capNone("C9", "AuthSec can't turn an agent off in the platform that runs it.", "None."))
 	}
 
 	// C10 Directory (workspace-wide).
 	if w.SCIM > 0 {
-		add(capIs("C10", CapabilityPartial, "SCIM provisioning active: active and department only; manager, contractor and leave not implemented.", "Workspace members."))
+		add(capIs("C10", CapabilityPartial, "Your directory tells AuthSec who is active and their department. AuthSec doesn't read managers, contractors or leave.", "Workspace members."))
 	} else {
-		add(capOff("C10", "No SCIM connection.", "Workspace members."))
+		add(capOff("C10", "No directory is connected.", "Workspace members."))
 	}
 
 	// C11 Remediation writers.
 	if s.Provider == models.CloudProviderAWS {
 		add(remediationCapability(s.RemediationState))
 	} else {
-		add(capOff("C11", capNotImplemented, "AuthSec prepares the fix, and someone applies it."))
+		add(capNone("C11", "AuthSec can't apply fixes here.", "AuthSec prepares the fix, and someone applies it."))
 	}
 
 	// C12 Classification.
 	if s.Provider == models.CloudProviderAWS || s.Provider == models.CloudProviderAzure {
 		add(classificationCapability(s.Classified))
 	} else {
-		add(capOff("C12", capNotImplemented, "None."))
+		add(capNone("C12", "AuthSec doesn't classify resources here.", "None."))
 	}
 
 	// C13 Delivery (workspace-wide).
 	var ch []string
 	if w.Slack {
-		ch = append(ch, "Slack (non-interactive)")
+		ch = append(ch, "Slack")
 	}
 	if w.SIEMEndpoints > 0 {
-		ch = append(ch, fmt.Sprintf("%d signed SIEM webhook(s)", w.SIEMEndpoints))
+		ch = append(ch, plural(int(w.SIEMEndpoints), "SIEM endpoint", "SIEM endpoints"))
 	}
 	if len(ch) > 0 {
-		add(capIs("C13", CapabilityPartial, strings.Join(ch, " and ")+"; interactive asks, e-mail, ticketing and paging not implemented.", "The console."))
+		add(capIs("C13", CapabilityPartial, "Alerts are sent to "+strings.Join(ch, " and ")+". AuthSec doesn't send email, pages or tickets.", "This console."))
 	} else {
-		add(capOff("C13", "Neither Slack nor a SIEM endpoint configured.", "The console."))
+		add(capOff("C13", "No Slack channel or SIEM endpoint receives alerts.", "This console."))
 	}
 	return out
 }

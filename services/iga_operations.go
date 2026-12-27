@@ -184,6 +184,7 @@ var OperationSecretActions = map[string]bool{
 	"model_provider.rotate":              true,
 	"agent_event_stream.enable":          true,
 	"agent_event_stream.rotate":          true,
+	"agent_alert.siem_endpoint.create":   true,
 }
 
 // OperationsNotCovered are the /api/iga/v1 write route prefixes outside the
