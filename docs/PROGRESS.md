@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-27 — AS-465: the audit log by who acted
+
+Branch `feat/audit-kinds` from `authsec-staging` `0e1cbec1`. No migration.
+
+- `GET /api/iga/v1/audit/events?kind=people|sign_ins|automated`. Every record is exactly one kind; without `kind` all are listed, as before.
+- A sign-in is told by its record class or its resource, so a refused one with no user is never counted as a job.
+- Test: `TestAuditEventsByKind` (integration).
+
+---
+
 ## 2026-12-27 — AS-464: the identity list says what waits on each identity
 
 Branch `feat/identity-attention` from `authsec-staging` `77a4a0a4`. No migration.

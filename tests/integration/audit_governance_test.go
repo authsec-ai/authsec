@@ -447,6 +447,64 @@ func TestAuditOperatorViewIsolation(t *testing.T) {
 	}
 }
 
+// Every record is one kind: a person's, a sign-in's or AuthSec's own job's.
+func TestAuditEventsByKind(t *testing.T) {
+	e := agSetup(t)
+	w := e.gov("ag-kinds")
+	now := time.Now().UTC()
+	person := w.author.String()
+	want := map[string][]string{
+		services.AuditKindPeople:    {"case.close"},
+		services.AuditKindSignIns:   {"admin_login_success", "admin_login_failure", "old_login"},
+		services.AuditKindAutomated: {"scan.scheduled", "case.close_by_job"},
+	}
+	e.event(w.ws, person, "case.close", "POST", "", now)
+	e.event(w.ws, person, "admin_login_success", "", "", now)
+	e.event(w.ws, "", "admin_login_failure", "", "", now) // nobody AuthSec could tell: a sign-in, never a job
+	e.event(w.ws, "", "scan.scheduled", "", "", now)
+	e.event(w.ws, "system:auto_close", "case.close_by_job", "", "", now)
+	// A sign-in whose class was never worked out is told by its resource.
+	old := &monitoring.AuditEvent{WorkspaceID: w.ws.String(), UserID: person, Action: "old_login", Resource: "authentication",
+		RecordClass: monitoring.AuditClassDefault, Timestamp: now}
+	if err := e.log.Write(old); err != nil {
+		t.Fatal(err)
+	}
+	token := e.api.token(w.ws, w.author, w.authorMember, "governance:read")
+	from := "&from=" + now.Add(-time.Minute).Format(time.RFC3339)
+	list := func(query string) map[string]bool {
+		t.Helper()
+		code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?limit=200"+from+query, token, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", query, code, body)
+		}
+		got := map[string]bool{}
+		for _, r := range body["data"].([]any) {
+			got[r.(map[string]any)["action"].(string)] = true
+		}
+		return got
+	}
+	all := list("")
+	for kind, actions := range want {
+		got := list("&kind=" + kind)
+		for _, a := range actions {
+			if !got[a] || !all[a] {
+				t.Errorf("kind %s lacks %q: %v", kind, a, got)
+			}
+			delete(got, a)
+		}
+		for _, other := range want {
+			for _, a := range other {
+				if got[a] {
+					t.Errorf("kind %s also holds %q", kind, a)
+				}
+			}
+		}
+	}
+	if code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?kind=anything", token, nil); code != http.StatusBadRequest || p3ErrCode(body) == "" {
+		t.Fatalf("unknown kind: %d %v", code, body)
+	}
+}
+
 func TestOperatorSuspendBlocksNextRequest(t *testing.T) {
 	e := agSetup(t)
 	raw, err := sql.Open("postgres", os.Getenv("IGA_TEST_DSN"))
