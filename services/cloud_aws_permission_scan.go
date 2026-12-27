@@ -224,6 +224,8 @@ type resourcePolicyCandidate struct {
 	// takes a bucket name, not the ARN NativeID carries. Unused for kms_key,
 	// where GetKeyPolicy accepts the ARN directly.
 	Name string
+	// External is set when the ARN names another account.
+	External bool
 }
 
 // ScanFromSnapshot parses the trust policies and policy documents an
@@ -1309,7 +1311,7 @@ func (s *AWSPermissionScanner) getOrCreateResource(
 	}
 	if typed.Kind == "s3_bucket" || typed.Kind == "kms_key" {
 		out.resourcePolicyCandidates = append(out.resourcePolicyCandidates, resourcePolicyCandidate{
-			ResourceID: stored.ID, Kind: typed.Kind, NativeID: typed.NativeID, Name: typed.Name,
+			ResourceID: stored.ID, Kind: typed.Kind, NativeID: typed.NativeID, Name: typed.Name, External: external,
 		})
 	}
 	return stored.ID, nil
@@ -1453,6 +1455,9 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 			continue
 		}
 		seen[c.NativeID] = true
+		if c.External {
+			continue // KMS gives a key's policy only to its own account
+		}
 
 		var (
 			policy awsdiscovery.ResourcePolicy
@@ -1464,6 +1469,11 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 		case "kms_key":
 			policy, rerr = reader.KeyPolicy(ctx, c.NativeID)
 		default:
+			continue
+		}
+		if errors.Is(rerr, awsdiscovery.ErrOtherAccountsBucket) {
+			// Not a gap in this account: nothing granted here would read it.
+			log.Printf("aws permission scan: resource policy for %s not read: %v", c.NativeID, rerr)
 			continue
 		}
 		reads.Attempt()
