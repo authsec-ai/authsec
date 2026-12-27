@@ -234,18 +234,21 @@ func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (Ov
 
 // overviewCases: open cases by severity and C5's confidence (the weakest
 // automatic join, agentCaseConfidenceSQL), over at most the newest 10 000
-// open cases (truncated says when there are more).
+// open cases (truncated says when there are more), and how many of them nobody
+// is assigned.
 func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	var rows []struct {
 		Severity   string
 		Confidence string
 		N          int64
+		Unassigned int64
 	}
 	if err := tx.Raw(`WITH open AS (
-	                     SELECT c.id, c.severity, c.workspace_id, c.opened_by FROM agent_case c
+	                     SELECT c.id, c.severity, c.workspace_id, c.opened_by, c.assignee_user_id FROM agent_case c
 	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
 	                      ORDER BY c.opened_at DESC LIMIT ?)
-	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n
+	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n,
+	                         count(*) FILTER (WHERE o.assignee_user_id IS NULL) AS unassigned
 	                    FROM open o GROUP BY 1, 2`, ws, overviewMaxOpenCases+1).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -256,9 +259,10 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	for _, s := range severities {
 		matrix[s] = zeroCounts(confidences)
 	}
-	var total int64
+	var total, unassigned int64
 	for _, r := range rows {
 		total += r.N
+		unassigned += r.Unassigned
 		bySev[r.Severity] += r.N
 		byConf[r.Confidence] += r.N
 		if m, ok := matrix[r.Severity]; ok {
@@ -267,7 +271,7 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	}
 	truncated := total > overviewMaxOpenCases
 	return map[string]any{"open": total, "by_severity": bySev, "by_confidence": byConf, "matrix": matrix,
-		"truncated": truncated}, nil
+		"unassigned": unassigned, "truncated": truncated}, nil
 }
 
 func zeroCounts(keys []string) map[string]int64 {

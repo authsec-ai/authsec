@@ -155,6 +155,9 @@ type InventoryRow struct {
 	// observed_at of the Kubernetes sweep that last confirmed a row, the time of
 	// the GitHub scan run that did. null when no confirming reading is recorded.
 	AsOf any `json:"as_of"`
+	// ExecutionRole is the role an AWS workload runs as, in the graph list's
+	// shape (ExecutionRoleOf). Left out on every other row.
+	ExecutionRole map[string]any `json:"execution_role,omitempty"`
 }
 
 // InventoryPublication is the publication state an inventory response carries
@@ -213,12 +216,18 @@ type inventoryRecord struct {
 	LastSeenAt    time.Time
 	ProviderAttrs json.RawMessage
 	AsOf          *time.Time
-	K0            *string `gorm:"column:k0"`
-	K1            *string `gorm:"column:k1"`
-	K2            *string `gorm:"column:k2"`
-	K3            *string `gorm:"column:k3"`
-	K4            *string `gorm:"column:k4"`
-	K5            *string `gorm:"column:k5"`
+	// The workloads list's own (inventoryClass.ownColumns).
+	ExecutionRoleState string
+	ExecutionRoleARN   string `gorm:"column:execution_role_arn"`
+	ExecIdentityID     *uuid.UUID
+	ExecIdentityName   *string
+
+	K0 *string `gorm:"column:k0"`
+	K1 *string `gorm:"column:k1"`
+	K2 *string `gorm:"column:k2"`
+	K3 *string `gorm:"column:k3"`
+	K4 *string `gorm:"column:k4"`
+	K5 *string `gorm:"column:k5"`
 }
 
 func (s inventoryRecord) rowID() uuid.UUID    { return s.ID }
@@ -256,7 +265,12 @@ func (s inventoryRecord) row(refType string, accts *Accounts, rev *Revision) (In
 			graphState, asOf = GraphPublished, T(PublicationTime(rev.PublishedAt))
 		}
 	}
+	var role map[string]any
+	if refType == RefWorkload && s.Provider == models.ProviderAWS {
+		role = ExecutionRoleOf(s.ExecutionRoleState, s.ExecutionRoleARN, s.ExecIdentityID, s.ExecIdentityName)
+	}
 	return InventoryRow{
+		ExecutionRole: role,
 		GraphState:    graphState,
 		AsOf:          asOf,
 		Ref:           R(refType, s.ID),
@@ -297,6 +311,9 @@ type inventoryClass struct {
 	// awsSubScope the AWS region expression ('' when none).
 	awsScope    string
 	awsSubScope string
+	// ownColumns and ownJoin are what only this class's rows read, on the page
+	// query alone: no filter or facet names them.
+	ownColumns, ownJoin string
 
 	spec *listsSpec[inventoryRecord]
 }
@@ -308,6 +325,9 @@ var (
   LEFT JOIN iga_estate_scopes es ON es.workspace_id = w.workspace_id AND es.id = w.estate_scope_id`,
 		kindCol: "w.runtime_kind", supportCol: "workload_id",
 		awsScope: WorkloadAccountSQL, awsSubScope: "w.region",
+		ownColumns: `,
+       w.execution_role_state, w.execution_role_arn, er.identity_id AS exec_identity_id, er.name AS exec_identity_name`,
+		ownJoin: "\n  " + executionLateral,
 	})
 	inventoryIdentities = newInventoryClass(inventoryClass{
 		route: inventoryRouteIdentities, list: listsRouteIdentities, refType: RefIdentity, alias: "ia",
@@ -336,14 +356,14 @@ func newInventoryClass(c inventoryClass) *inventoryClass {
        ` + c.scopeLabelSQL() + ` AS scope_label,
        ` + c.subScopeSQL() + ` AS sub_scope,
        ` + a + `.lifecycle, ` + a + `.retired_reason, sup.state,
-       ` + a + `.first_seen_at, ` + a + `.last_seen_at, ` + a + `.provider_attrs, asof.as_of`
+       ` + a + `.first_seen_at, ` + a + `.last_seen_at, ` + a + `.provider_attrs, asof.as_of` + c.ownColumns
 	c.spec = &listsSpec[inventoryRecord]{
 		route:   c.route,
 		columns: columns,
 		// SupportLateral is the graph lists' D-1 state: current if any support
 		// row is current, else stale if any is stale. Every listed row has a
 		// non-ended support row, so it is never ended here.
-		from:      c.from + "\n  " + SupportLateral(a, c.supportCol) + "\n  " + c.asOfLateral(),
+		from:      c.from + "\n  " + SupportLateral(a, c.supportCol) + "\n  " + c.asOfLateral() + c.ownJoin,
 		countFrom: c.from,
 		idCol:     a + ".id",
 		keys: map[string][]listsKey{

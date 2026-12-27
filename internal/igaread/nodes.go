@@ -149,7 +149,11 @@ const WorkloadColumns = `w.id, w.display_name, w.runtime_kind, w.source_key, w.r
 var WorkloadFrom = `iga_workload w
   LEFT JOIN iga_estate_scopes es ON es.workspace_id = w.workspace_id AND es.id = w.estate_scope_id
   ` + SupportLateral("w", "workload_id") + `
-  LEFT JOIN LATERAL (
+  ` + executionLateral
+
+// executionLateral is er, a workload's (alias w) live execution identity: the
+// WorkloadFrom comment says which row it takes.
+const executionLateral = `LEFT JOIN LATERAL (
         SELECT r.target_identity_account_id AS identity_id, ia.display_name AS name
           FROM iga_relationship r
           JOIN iga_identity_accounts ia
