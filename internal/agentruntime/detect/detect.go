@@ -28,7 +28,9 @@
 // are not about novelty and always evaluate. DECISION N1-4: the learning
 // period is D6-D8's only (§6.4); the widened D3, R-XACCOUNT and
 // R-MODEL-THEN-ACT have none (R-KEY-NEW-PLACE keeps its per-key one: a key's
-// first call has no place to compare with).
+// first call has no place to compare with). D7 is not silent for a role the
+// caller knows is an administrator (EvalContext.AdminRole, AS-447): the first
+// day is no reason to miss that one.
 package detect
 
 import (
@@ -761,8 +763,13 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		// that does not match it is still the first of its kind.
 		if !x.ownRoleOpened(e) && e.EventSource == "sts.amazonaws.com" && e.EventName == "AssumeRole" {
 			if role := strings.TrimSpace(e.RequestFacts[agentruntime.FactRoleARN]); role != "" {
-				if b.learn(KindRole, role, at) && !learning {
-					add(D7, SeverityMedium, "assumed "+role)
+				if b.learn(KindRole, role, at) {
+					switch {
+					case !learning:
+						add(D7, SeverityMedium, "assumed "+role)
+					case x.adminRoleOpened(e):
+						add(D7, SeverityMedium, "assumed "+role+AdminRoleDetail)
+					}
 				}
 			}
 		}

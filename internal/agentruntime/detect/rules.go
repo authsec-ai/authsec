@@ -58,6 +58,10 @@ type EvalContext struct {
 	// and the event is inside the stack's create or update window. Never a
 	// name or a tag. It applies to D1, D3 (IAM and widened) and D4 alone.
 	OwnProvisioning func(agentruntime.Event) bool
+	// AdminRole reports whether the role e opened is an administrator, from
+	// the inventory (nil: not known). It applies to D7 in the identity's
+	// learning period alone (AS-447).
+	AdminRole func(agentruntime.Event) bool
 	// AI: the subject is labelled AI workload, suggested agent or agent.
 	AI bool
 	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).
@@ -105,6 +109,21 @@ func (x EvalContext) ownProvisioning(e agentruntime.Event) bool {
 func (x EvalContext) ownRoleOpened(e agentruntime.Event) bool {
 	return e.EventName == "AssumeRole" && e.EventSource == "sts.amazonaws.com" &&
 		((x.DiscoveryAssume != nil && x.DiscoveryAssume(e)) || (x.ConnectorRoleAssume != nil && x.ConnectorRoleAssume(e)))
+}
+
+// AdminRoleDetail ends the detail of a D7 raised in the learning period. It
+// does not say "for the first time": AuthSec has watched the identity for less
+// than a day.
+const AdminRoleDetail = ", an administrator role, while AuthSec was still learning this identity"
+
+// adminRoleOpened reports whether x says the role e opened is an
+// administrator. A caller of another account is R-XACCOUNT's, which has no
+// learning period: one call, one alert.
+func (x EvalContext) adminRoleOpened(e agentruntime.Event) bool {
+	if caller := callerAccount(e); caller != "" && e.AccountID != "" && caller != e.AccountID {
+		return false
+	}
+	return x.AdminRole != nil && x.AdminRole(e)
 }
 
 // ownEntry is the item (Entry.K) of a call in Window.Calls that ownRoleOpened

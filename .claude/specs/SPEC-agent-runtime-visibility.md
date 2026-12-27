@@ -294,7 +294,7 @@ are AI workloads or agents:
 | D4 | Weakens logging | `cloudtrail:StopLogging`, `DeleteTrail`, `PutEventSelectors`, `UpdateTrail`; `bedrock:DeleteModelInvocationLoggingConfiguration` |
 | D5 | Acts outside its grant | a burst of `AccessDenied` / `UnauthorizedOperation` (N in M minutes) |
 | D6 | New model or volume spike | first call to a model id, or calls > k × its 7-day baseline |
-| D7 | New role assumption | `sts:AssumeRole` into a role it has not assumed before |
+| D7 | New role assumption | `sts:AssumeRole` into a role it has not assumed before; learned silently in the identity's first 24 h, unless the role is an administrator (AS-447) |
 | D8 | Model call from an unexpected place | source IP / region never seen for that identity |
 
 - Each alert: workspace, identity, workload/agent, detection, events, first/last

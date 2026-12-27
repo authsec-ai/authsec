@@ -537,7 +537,10 @@ func agentTitlePredicate(in agentTitleInput) string {
 	base := agentTitleDid(e, in.Facts.Background)
 	switch f.Detection {
 	case detect.D6, detect.D7:
-		if e.ErrorCode == "" {
+		switch {
+		case strings.HasSuffix(detail, detect.AdminRoleDetail):
+			base += ", an administrator role"
+		case e.ErrorCode == "":
 			base += " for the first time"
 		}
 	case detect.D3:
