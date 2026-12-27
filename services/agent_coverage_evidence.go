@@ -182,7 +182,7 @@ func s3Selection(t *models.AWSTrailReading) string {
 	}
 	other := ""
 	if len(t.OtherTypes) > 0 {
-		other = " Data events are also recorded for " + someOf(t.OtherTypes, 5) + "."
+		other = " It also records calls to " + someOf(dataTypeNames(t.OtherTypes), 5) + "."
 	}
 	if len(t.S3) == 0 {
 		return "No trail AuthSec read records reads or writes of S3 objects." + other
@@ -195,6 +195,35 @@ func s3Selection(t *models.AWSTrailReading) string {
 		parts = append(parts, fmt.Sprintf("%d more selections", t.S3More))
 	}
 	return "CloudTrail records " + strings.Join(parts, "; ") + "." + other
+}
+
+// dataTypeWords names CloudTrail's data event resource types as people do.
+var dataTypeWords = map[string]string{
+	"AWS::Bedrock::AgentAlias":         "Bedrock agents",
+	"AWS::Bedrock::KnowledgeBase":      "Bedrock knowledge bases",
+	"AWS::Bedrock::Model":              "Bedrock models",
+	"AWS::Cognito::IdentityPool":       "Cognito identity pools",
+	"AWS::DynamoDB::Table":             "DynamoDB tables",
+	"AWS::Lambda::Function":            "Lambda functions",
+	"AWS::S3::AccessPoint":             "S3 access points",
+	"AWS::S3ObjectLambda::AccessPoint": "S3 Object Lambda access points",
+	"AWS::SNS::Topic":                  "SNS topics",
+	"AWS::SQS::Queue":                  "SQS queues",
+	"AWS::SSM::ManagedNode":            "Systems Manager nodes",
+}
+
+// dataTypeNames are the types in words; one AuthSec has no word for keeps AWS's
+// own ("Kinesis Stream").
+func dataTypeNames(types []string) []string {
+	out := make([]string, 0, len(types))
+	for _, t := range types {
+		word, ok := dataTypeWords[t]
+		if !ok {
+			word = strings.ReplaceAll(strings.TrimPrefix(t, "AWS::"), "::", " ")
+		}
+		out = append(out, word)
+	}
+	return out
 }
 
 func s3SelectionText(s models.AWSS3DataSelection) string {

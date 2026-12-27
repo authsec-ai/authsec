@@ -556,6 +556,7 @@ var contractIdentityRow = contractObj(
 	contractReq("account", contractAccount), // never unknown for a collected identity
 	contractReq("region", contractConst("global")),
 	contractReq("used_by_count", contractExact),
+	contractReq("tagged_as_authsec", contractBool), // additive: a role AuthSec made carries its tag
 	contractReq("lifecycle", contractLifecycle),
 	contractOpt("retired_reason", contractNonEmpty),
 	contractReq("state", contractNodeState),

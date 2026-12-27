@@ -544,6 +544,44 @@ func routineRead(e agentruntime.Event) bool {
 	return slices.Contains(routineReads[svc], name)
 }
 
+// trackingOwnActivity is what each of rows was proven to be when it is
+// AuthSec's own call (ownCall, as the incident list and detection decide it),
+// by row id. idx is the page's index when it was already read; without it the
+// provenance of the page's integrations is read once.
+func trackingOwnActivity(tx *gorm.DB, ws uuid.UUID, rows []trackingRow, idx *selfTrafficIndex) (map[uuid.UUID]string, error) {
+	var connectors []uuid.UUID
+	for i := range rows {
+		if c := rows[i].ConnectorID; rows[i].Provider == agentruntime.ProviderAWS && c != nil && *c != uuid.Nil && !slices.Contains(connectors, *c) {
+			connectors = append(connectors, *c)
+		}
+	}
+	if len(connectors) == 0 {
+		return nil, nil
+	}
+	var envs map[uuid.UUID]*agentDetectEnv
+	if idx != nil {
+		envs = idx.setup
+	} else {
+		var err error
+		if envs, err = loadOwnProvenance(tx, ws, connectors); err != nil {
+			return nil, err
+		}
+	}
+	out := map[uuid.UUID]string{}
+	for i := range rows {
+		c := rows[i].ConnectorID
+		if rows[i].Provider != agentruntime.ProviderAWS || c == nil || envs[*c] == nil {
+			continue
+		}
+		if e, ok := agentEventFromRecord(rows[i].Body); ok {
+			if match, _ := envs[*c].ownCall(e); match != "" {
+				out[rows[i].ID] = match
+			}
+		}
+	}
+	return out, nil
+}
+
 // routine reports whether the stored event ev is AuthSec at its everyday work:
 // a routineRead by one of its roles, its principal opening one, or event
 // delivery through the resources its stack made. It leaves a call out of a

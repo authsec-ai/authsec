@@ -360,7 +360,9 @@ func RLSTransaction(ctx context.Context, db *gorm.DB, opts *sql.TxOptions, fn fu
 	sqlDB, _ := db.DB()
 	role := rlsRole(ctx, sqlDB) // before the transaction: see Transaction
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SELECT set_config('app.workspace_id', ?, true)`, tc.WorkspaceID.String()).Error; err != nil {
+		// jit off: these are short reads and writes. Compiling a query whose
+		// cost Postgres overestimates took longer than running it (AS-454).
+		if err := tx.Exec(`SELECT set_config('app.workspace_id', ?, true), set_config('jit', 'off', true)`, tc.WorkspaceID.String()).Error; err != nil {
 			return fmt.Errorf("tenancy: set app.workspace_id: %w", err)
 		}
 		if role != "" {

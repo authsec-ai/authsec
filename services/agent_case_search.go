@@ -64,9 +64,11 @@ const agentCaseRecordMatchSQL = `EXISTS (SELECT 1
 	 WHERE jsonb_typeof(v.val) = 'string' AND v.val #>> '{}' ILIKE ? ESCAPE '\')`
 
 // agentCaseEventJoinSQL reads the cited events by their key
-// (workspace_id, provider, event_id).
-const agentCaseEventJoinSQL = ` JOIN agent_evidence_event e ON e.workspace_id = ?
-	 AND e.provider IN ('aws', 'azure', 'k8s', 'gateway') AND e.event_id = cited.event_id`
+// (workspace_id, provider, event_id), one lookup for each. OFFSET 0 keeps it
+// that way: a plain join let the planner, which can't tell how many events the
+// alerts' JSON cites, read every event of the workspace instead (AS-454).
+const agentCaseEventJoinSQL = ` JOIN LATERAL (SELECT * FROM agent_evidence_event k WHERE k.workspace_id = ?
+	 AND k.provider IN ('aws', 'azure', 'k8s', 'gateway') AND k.event_id = cited.event_id OFFSET 0) e ON true`
 
 func agentCaseLike(q string) string { return "%" + igaread.EscapeLike(q) + "%" }
 

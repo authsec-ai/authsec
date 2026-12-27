@@ -167,7 +167,7 @@ func (s *RemediationService) planExposureFixDB(tx *gorm.DB, ws uuid.UUID, p *rem
 			}
 		}
 		if p.kind == RemediationCognitoUnauth {
-			p.collateral.Loses = []string{"guest (unauthenticated) identities"}
+			p.collateral.Loses = []string{"guests: anyone who uses the pool without signing in"}
 			p.collateral.Notes = append(p.collateral.Notes, "Apps that use guest access stop getting AWS credentials. Signed-in users are unchanged; "+
 				"the pool's roles stay mapped.")
 			break

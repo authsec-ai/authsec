@@ -523,6 +523,8 @@ func TestP2ListsIdentities(t *testing.T) {
 	refund := a.role("refund-lambda-role", "AROA5XK7QEXAMPLE")
 	shared := a.role("SharedToolRole", "AROASHAREDTOOLROLE01")
 	a.role("IdleRole", "AROAIDLEROLEIDLEROLE")
+	idle := &a.iam.roles[len(a.iam.roles)-1]
+	idle.Tags = []iamtypes.Tag{{Key: aws.String("ManagedBy"), Value: aws.String("AuthSec")}}
 	a.iam.users = append(a.iam.users, iamtypes.User{
 		Arn: aws.String("arn:aws:iam::" + accountA + ":user/ci-deployer"), UserName: aws.String("ci-deployer"),
 		UserId: aws.String("AIDACIDEPLOYER000001"), Path: aws.String("/"), CreateDate: ago(0),
@@ -563,6 +565,9 @@ func TestP2ListsIdentities(t *testing.T) {
 		r := listsRowBy(t, rows, "name", name)
 		if num(r, "used_by_count", "value") != used || dig(r, "used_by_count", "exact") != true {
 			t.Errorf("%s used_by_count = %v, want {%d, exact}", name, r["used_by_count"], used)
+		}
+		if r["tagged_as_authsec"] != (name == "IdleRole") {
+			t.Errorf("%s tagged_as_authsec = %v: only the role with AuthSec's own tag carries it", name, r["tagged_as_authsec"])
 		}
 		if digs(r, "region") != "global" || digs(r, "account", "id") != accountA || digs(r, "state") != "current" {
 			t.Errorf("%s = %v: want region global, account %s, state current", name, r, accountA)
