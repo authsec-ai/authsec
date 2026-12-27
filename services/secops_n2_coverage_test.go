@@ -50,6 +50,7 @@ func TestN2RuleCoverageExactSources(t *testing.T) {
 	sel.feeds = []trailFeed{{Account: "111111111111", Stream: true}}
 	m = ruleCoverageFrom(sel, detect.CoverageAvailable, "")
 	degraded := map[detect.ID]string{detect.D3: "EC2 instance profiles", detect.D5: "authorization refusals",
+		detect.D7:            "sign-ins through an identity provider",
 		detect.RRefusedSweep: "authorization refusals", detect.RXAccount: "sharing calls (EC2", detect.RRhythm: "calls to services",
 		detect.RFastPivot: "calls to services", detect.RKeyNewPlace: "calls to services", detect.ROffAWSRoleCreds: "calls to services",
 		detect.RModelThenAct: "calls to services", detect.RIndicator: "calls to services", detect.RCognitoChain: "calls to services"}
@@ -70,7 +71,7 @@ func TestN2RuleCoverageExactSources(t *testing.T) {
 			t.Errorf("D3 reason misses %s: %s", s, m[detect.D3].Reason)
 		}
 	}
-	for _, id := range []detect.ID{detect.D1, detect.D2, detect.D4, detect.D7, detect.RSecretSweep, detect.RLogSecretSearch,
+	for _, id := range []detect.ID{detect.D1, detect.D2, detect.D4, detect.RSecretSweep, detect.RLogSecretSearch,
 		detect.RAnonS3, detect.RWriteDelete, detect.RGuardDuty} {
 		if m[id].State != detect.CoverageAvailable {
 			t.Errorf("%s is in the selection: %s (%s)", id, m[id].State, m[id].Reason)

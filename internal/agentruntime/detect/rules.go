@@ -62,6 +62,10 @@ type EvalContext struct {
 	// the inventory (nil: not known). It applies to D7 in the identity's
 	// learning period alone (AS-447).
 	AdminRole func(agentruntime.Event) bool
+	// FederatedAdmin reports whether e is the first time its caller opened an
+	// administrator role by signing in through an identity provider (AS-458).
+	// Such a caller has no AWS identity, so its baseline can't say.
+	FederatedAdmin func(agentruntime.Event) bool
 	// AI: the subject is labelled AI workload, suggested agent or agent.
 	AI bool
 	// Compute: the subject runs a workload (Lambda, ECS, EC2, AgentCore).
@@ -115,6 +119,10 @@ func (x EvalContext) ownRoleOpened(e agentruntime.Event) bool {
 // does not say "for the first time": AuthSec has watched the identity for less
 // than a day.
 const AdminRoleDetail = ", an administrator role, while AuthSec was still learning this identity"
+
+// FederatedAdminDetail ends the detail of a D7 raised by a sign-in through an
+// identity provider.
+const FederatedAdminDetail = ", an administrator role, by signing in through an identity provider"
 
 // adminRoleOpened reports whether x says the role e opened is an
 // administrator. A caller of another account is R-XACCOUNT's, which has no

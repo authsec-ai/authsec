@@ -48,3 +48,23 @@ func TestAdminRoleOpenedWhileLearning(t *testing.T) {
 		t.Errorf("AuthSec opening its own role: %q", got)
 	}
 }
+
+// AS-458: a sign-in through an identity provider raises D7 when the caller says
+// it is the first of an administrator role, and never by itself.
+func TestAdminRoleOpenedByFederatedSignIn(t *testing.T) {
+	const admin = "arn:aws:iam::111111111111:role/ops-admin"
+	x := EvalContext{FederatedAdmin: func(agentruntime.Event) bool { return true }}
+	for _, name := range []string{"AssumeRoleWithSAML", "AssumeRoleWithWebIdentity"} {
+		e := cfacts(cev("sts.amazonaws.com", name, c4Now), agentruntime.FactRoleARN, admin)
+		if fs := crun(NewBaseline(c4Now), x, e); len(fs) != 1 || fs[0].Detection != D7 || fs[0].Severity != SeverityMedium ||
+			fs[0].Detail != "assumed "+admin+FederatedAdminDetail {
+			t.Errorf("%s: %+v, want one medium D7", name, fs)
+		}
+		if fs := crun(settled(), EvalContext{}, e); len(fs) != 0 {
+			t.Errorf("%s, not known to be an administrator: %+v", name, fs)
+		}
+		if fs := crun(NewBaseline(c4Now), x, cdenied(e)); chas(fs, D7) {
+			t.Errorf("%s, refused: %+v", name, fs)
+		}
+	}
+}

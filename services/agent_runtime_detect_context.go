@@ -71,6 +71,9 @@ func unresolvedPrincipalKey(e agentruntime.Event) (key, name string, ok bool) {
 		return "key:" + e.AccessKeyID, "access key " + e.AccessKeyID, true
 	case e.PrincipalARN != "":
 		return "arn:" + e.PrincipalARN, e.PrincipalARN, true
+	case e.UserName != "" && (e.PrincipalType == "SAMLUser" || e.PrincipalType == "WebIdentityUser"):
+		// Signed in through an identity provider: AWS names no account.
+		return "account:" + e.PrincipalAccountID + ":" + e.PrincipalID, agentruntime.RedactFree(federatedPerson(e)), true
 	case e.PrincipalAccountID != "" || e.PrincipalID != "":
 		return "account:" + e.PrincipalAccountID + ":" + e.PrincipalID, "principal " + e.PrincipalID + " of account " + e.PrincipalAccountID, true
 	}

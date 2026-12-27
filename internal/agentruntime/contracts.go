@@ -204,6 +204,10 @@ const (
 	FactCognitoLoginPools = "cognito_login_pools"
 	FactTargetAccount     = "target_account"    // sts: the account of roleArn
 	FactRoleSessionName   = "role_session_name" // sts AssumeRole roleSessionName (redacted)
+	// FactSAMLSubjectType is AssumeRoleWithSAML's subjectType, the format of
+	// the name id ("persistent"; "transient": made up for this sign-in).
+	// Detection only (AS-458), never part of the evidence record.
+	FactSAMLSubjectType = "saml_subject_type"
 	// FactPassedRole is the role ARN(s) a call hands to a service (iam:PassRole
 	// use): lambda role, cloudformation roleARN, ecs task/execution role.
 	FactPassedRole = "passed_role_arn"

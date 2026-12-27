@@ -28,6 +28,7 @@ import (
 // agentAdminPolicy is one policy of a role, its document classified and
 // dropped.
 type agentAdminPolicy struct {
+	RoleID     uuid.UUID       `gorm:"column:role_id"`
 	RoleARN    string          `gorm:"column:role_arn"`
 	Attachment string          `gorm:"column:attachment_kind"`
 	Document   json.RawMessage `gorm:"column:document"`
@@ -49,8 +50,21 @@ func openedAdminRoles(tx *gorm.DB, ws uuid.UUID, env *agentDetectEnv, b *detect.
 	if len(arns) == 0 {
 		return nil, nil
 	}
+	admins, err := adminRoles(tx, ws, arns)
+	if err != nil {
+		return nil, err
+	}
+	return func(e agentruntime.Event) bool {
+		_, ok := admins[openedRole(e)]
+		return ok && !env.historical(e)
+	}, nil
+}
+
+// adminRoles are the administrators among the roles arns name, by ARN: their
+// ids in ws's inventory.
+func adminRoles(tx *gorm.DB, ws uuid.UUID, arns []string) (map[string]uuid.UUID, error) {
 	var rows []agentAdminPolicy
-	if err := tx.Raw(`SELECT i.native_id AS role_arn, a.attachment_kind, p.document
+	if err := tx.Raw(`SELECT i.id AS role_id, i.native_id AS role_arn, a.attachment_kind, p.document
 	                    FROM cloud_identity i
 	                    JOIN cloud_policy_attachment a ON a.workspace_id = i.workspace_id AND a.principal_identity_id = i.id
 	                    JOIN cloud_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_row_id
@@ -62,11 +76,13 @@ func openedAdminRoles(tx *gorm.DB, ws uuid.UUID, env *agentDetectEnv, b *detect.
 	for _, r := range rows {
 		policies[r.RoleARN] = append(policies[r.RoleARN], r)
 	}
-	admin := map[string]bool{}
+	admins := map[string]uuid.UUID{}
 	for arn, ps := range policies {
-		admin[arn] = adminByPolicies(ps)
+		if adminByPolicies(ps) {
+			admins[arn] = ps[0].RoleID
+		}
 	}
-	return func(e agentruntime.Event) bool { return admin[openedRole(e)] && !env.historical(e) }, nil
+	return admins, nil
 }
 
 // openedRole is the role a successful sts:AssumeRole opened ("" otherwise).
