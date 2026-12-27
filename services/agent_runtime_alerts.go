@@ -768,6 +768,9 @@ type agentAlertHit struct {
 	// agent_alert_workload_grouping.go); "" groupKey: one credential's alert.
 	wl       *agentAlertWorkload
 	groupKey string
+	// sharedRun: the event is a run of one of the workloads sharing the
+	// identity (AS-445, agent_alert_moved.go).
+	sharedRun bool
 }
 
 func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj agentruntime.Subject, st AgentAlertSettings,
@@ -803,8 +806,8 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			return err
 		}
 		x := env.evalContext(subj, own, own && len(events) > 0 && env.isActuator(events[0]))
-		// AS-390: the one workload this identity's sessions may be runs of.
-		wl, err := loadAgentAlertWorkload(tx, ws, subj)
+		// AS-390, AS-445: the workloads this identity's sessions may be runs of.
+		wls, err := loadAgentAlertWorkloads(tx, ws, subj)
 		if err != nil {
 			return err
 		}
@@ -889,9 +892,7 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			// Activity before AuthSec started watching the account (the
 			// 90 days a first read takes): history, not a fresh incident.
 			h.historical = env.historical(h.e)
-			if !h.historical && agentAlertWorkloadSession(wl, h.e) {
-				h.wl, h.groupKey = wl, agentAlertWorkloadGroupKey(wl, h.f, h.e)
-			}
+			placeAgentAlertRun(&h, subj, wls)
 			old := now.Sub(h.e.EventTime) > agentAlertBackfillAge || h.historical
 			bk := string(h.f.Detection) + "|" + detect.SessionKey(h.e)
 			if h.groupKey != "" {
@@ -1143,14 +1144,18 @@ var agentAlertRecurObjectFacts = []string{agentruntime.FactSecretID, agentruntim
 // the rule, the call, the object facts, the user agent and the place (the
 // source address, or "aws" for any address inside AWS: a scheduled Lambda or
 // ECS task changes address between runs). "" when the rule never folds or
-// the hit has no user agent to tell a job by.
-func agentAlertRecurrenceKey(h agentAlertHit) string {
+// the hit has no user agent to tell a job by. alike: the caller is told as far
+// as the record can (agent_alert_moved.go), so its next run counts at once.
+func agentAlertRecurrenceKey(h agentAlertHit) (key string, alike bool) {
 	if h.f.Detection == detect.D8 {
-		return agentAlertMovedKey(h)
+		return agentAlertMovedKey(h), true
 	}
-	ua := strings.TrimSpace(agentruntime.RedactFree(h.e.UserAgent))
+	if key := agentAlertSharedRunKey(h); key != "" {
+		return key, true
+	}
+	ua := agentAlertClient(h.e.UserAgent)
 	if !agentAlertRecurring[h.f.Detection] || ua == "" || h.e.EventSource == "" || h.e.EventName == "" {
-		return ""
+		return "", false
 	}
 	place := strings.TrimSpace(h.e.SourceIP)
 	if set := awsranges.Current(); set != nil && place != "" {
@@ -1164,7 +1169,7 @@ func agentAlertRecurrenceKey(h agentAlertHit) string {
 		b.WriteString("\n" + k + "=" + h.e.RequestFacts[k])
 	}
 	sum := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), false
 }
 
 // agentAlertRecurrence finds the open alert a recurring pattern extends
@@ -1179,12 +1184,12 @@ func agentAlertRecurrenceKey(h agentAlertHit) string {
 // resolved alert is never extended: once an analyst closed it, the next run
 // opens a new one (a suppression or an automation declaration is how to
 // quiet it for good).
-func agentAlertRecurrence(tx *gorm.DB, ws uuid.UUID, key, recurKey string, h agentAlertHit, at time.Time) ([]agentAlertOpenRow, error) {
+func agentAlertRecurrence(tx *gorm.DB, ws uuid.UUID, key, recurKey string, alike bool, h agentAlertHit, at time.Time) ([]agentAlertOpenRow, error) {
 	if recurKey == "" {
 		return nil, nil
 	}
 	latest := at.Add(-agentAlertRecurMinGap)
-	if h.f.Detection == detect.D8 {
+	if alike {
 		latest = at.Add(agentAlertRecurWindow) // the next run is minutes away, and may arrive first
 	}
 	var open []agentAlertOpenRow
@@ -1315,18 +1320,18 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		grouped = len(open) == 1
 	}
 	recurring := false
-	recurKey := ""
+	recurKey, alike := "", false
 	if !h.historical {
-		recurKey = agentAlertRecurrenceKey(h)
+		recurKey, alike = agentAlertRecurrenceKey(h)
 	}
 	if len(open) == 0 && !h.historical {
 		var err error
-		if open, err = agentAlertRecurrence(tx, ws, key, recurKey, h, at); err != nil {
+		if open, err = agentAlertRecurrence(tx, ws, key, recurKey, alike, h, at); err != nil {
 			return uuid.Nil, err
 		}
 		recurring = len(open) == 1
 	}
-	moved := recurring && h.f.Detection == detect.D8
+	moved := recurring && alike
 	overCap := false
 	if len(open) == 0 && !h.historical {
 		// The rate cap, for every rule (DECISION L2-2), counted within the
@@ -1352,7 +1357,7 @@ func upsertAgentAlert(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, st A
 		cur := open[0]
 		// Over the cap, another session's event is counted on the newest
 		// alert without adding its key or address to the alert (C5-1).
-		// A caller that only moved within AWS keeps its address: the alert is about those.
+		// A caller that only moved within AWS keeps its address: the alert says where it called from.
 		if !grouped && evStrong && AgentCaseStrongSession(cur.SessionKey) && cur.SessionKey != sessKey {
 			keyID = ""
 			if !moved {

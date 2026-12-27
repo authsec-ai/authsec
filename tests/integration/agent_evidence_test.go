@@ -257,7 +257,7 @@ func TestCoverageCapabilitiesAndTier3Declare(t *testing.T) {
 		}
 	}
 	c4 := byCap["C4"]
-	if c4.State != "off" || c4.GapKind != "broken" || !strings.Contains(c4.Detail, "not implemented") {
+	if c4.State != "off" || c4.GapKind != "broken" || !strings.Contains(c4.Detail, "doesn't read network flow logs") {
 		t.Fatalf("C4 %+v", c4)
 	}
 	// Nobody holds governance:approve: refused.

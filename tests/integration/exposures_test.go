@@ -421,7 +421,7 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	}
 	lg := byKind[services.ExposureLogSearched]
 	why, _ := lg["why"].(string)
-	if !strings.Contains(why, "does not claim a secret is in the log group") || strings.Contains(strings.ToLower(lg["title"].(string)), "exposed") {
+	if !strings.Contains(why, "can't say whether a secret was there to find") || !strings.HasPrefix(why, "intruder searched") || strings.Contains(strings.ToLower(lg["title"].(string)), "exposed") {
 		t.Errorf("claim boundary: %v / %v", lg["title"], why)
 	}
 	if ev, _ := lg["evidence"].(map[string]any); ev["label"] != "observed attacker interest" {

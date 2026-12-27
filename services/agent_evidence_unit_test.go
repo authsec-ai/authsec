@@ -104,8 +104,8 @@ func TestComputeScopeCapabilities(t *testing.T) {
 		}
 	}
 	for _, c := range []string{"C4", "C9"} {
-		if !strings.Contains(got[c].Detail, capNotImplemented) {
-			t.Errorf("%s must say not implemented: %q", c, got[c].Detail)
+		if got[c].evidenceOf() != EvidenceUnsupported {
+			t.Errorf("%s must be known as unsupported: %q", c, got[c].Detail)
 		}
 	}
 	aws.Stream.Silent = true

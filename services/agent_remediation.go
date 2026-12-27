@@ -310,6 +310,7 @@ type RemediationView struct {
 	ID              uuid.UUID             `json:"id"`
 	Kind            string                `json:"kind"`
 	Target          RemediationTarget     `json:"target"`
+	TargetName      string                `json:"target_name"` // as the finding that names it does; "" when none does
 	TargetKind      string                `json:"target_kind"`
 	ConnectorID     *uuid.UUID            `json:"connector_id"`
 	AgentID         *uuid.UUID            `json:"agent_id"`
@@ -353,6 +354,7 @@ type remediationRow struct {
 	TargetProvider  string     `gorm:"column:target_provider"`
 	TargetKind      string     `gorm:"column:target_kind"`
 	TargetRef       string     `gorm:"column:target_ref"`
+	TargetName      string     `gorm:"column:target_name"`
 	TargetDetail    string     `gorm:"column:target_detail"`
 	ConnectorID     *uuid.UUID `gorm:"column:connector_id"`
 	AgentID         *uuid.UUID `gorm:"column:agent_id"`
@@ -392,7 +394,13 @@ const remediationCols = `id, kind, target_provider, target_kind, target_ref, tar
 	agent_id, case_id, state, state_reason, mode, mode_reason, reason, requested_by, approved_by, pending_change_id, break_glass,
 	collateral::text AS collateral, prepared::text AS prepared, iac::text AS iac, proof::text AS proof, error, session_name,
 	plan_hash, iac_source_id, pr_number, pr_url, pr_branch, pr_state, pr_count, asks::text AS asks, apply_requested_at,
-	applied_at, proven_at, cancelled_at, created_at, updated_at`
+	applied_at, proven_at, cancelled_at, created_at, updated_at,
+	COALESCE(` + remediationTargetName + `, '') AS target_name`
+
+// remediationTargetName is the name a finding gives a fix's target: an identity
+// pool's reference is an id that says nothing.
+const remediationTargetName = `(SELECT x.resource_name FROM exposure x WHERE x.workspace_id = agent_remediation.workspace_id
+	  AND x.resource_ref = agent_remediation.target_ref AND x.resource_name <> '' ORDER BY x.last_seen_at DESC LIMIT 1)`
 
 type remediationStepRow struct {
 	ID          uuid.UUID  `gorm:"column:id"`
@@ -427,7 +435,7 @@ func rawOr(s, d string) json.RawMessage {
 }
 
 func (r remediationRow) view() RemediationView {
-	v := RemediationView{ID: r.ID, Kind: r.Kind, TargetKind: r.TargetKind, ConnectorID: r.ConnectorID, AgentID: r.AgentID,
+	v := RemediationView{ID: r.ID, Kind: r.Kind, TargetName: r.TargetName, TargetKind: r.TargetKind, ConnectorID: r.ConnectorID, AgentID: r.AgentID,
 		CaseID: r.CaseID, State: r.State, StateReason: r.StateReason, Mode: r.Mode, ModeReason: r.ModeReason, Reason: r.Reason,
 		RequestedBy: r.RequestedBy, ApprovedBy: r.ApprovedBy, PendingChangeID: r.PendingChangeID, BreakGlass: r.BreakGlass,
 		Collateral: rawOr(r.Collateral, "{}"), Prepared: rawOr(r.Prepared, "{}"), IaC: rawOr(r.IaC, "{}"), Proof: rawOr(r.Proof, "{}"),

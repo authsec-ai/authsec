@@ -51,8 +51,6 @@ func (r CapabilityResult) evidenceOf() string {
 		return EvidenceCurrent
 	case r.State == CapabilityPartial:
 		return EvidencePartial
-	case strings.HasPrefix(r.Detail, capNotImplemented):
-		return EvidenceUnsupported
 	}
 	return EvidenceOff
 }

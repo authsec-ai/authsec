@@ -73,8 +73,10 @@ func TestAS438ACallerThatOnlyMovedInsideAWSKeepsOneAlert(t *testing.T) {
 		return rows
 	}
 
-	for i, kernel := range []string{"os/linux#5.10.1", "os/linux#5.10.2", "os/linux#5.10.2"} {
-		call("fn-alpha", fmt.Sprintf("203.0.113.%d", 10+i), "Boto3/1.34 "+kernel+" exec-env/AWS_Lambda_python3.12")
+	// Another host's kernel, and botocore's features in another order (AS-448).
+	for i, ua := range []string{"os/linux#5.10.1 exec-env/AWS_Lambda_python3.12 m/Z,D,b", "os/linux#5.10.2 exec-env/AWS_Lambda_python3.12 m/D,b,Z",
+		"os/linux#5.10.2 exec-env/AWS_Lambda_python3.12 m/b,Z,D"} {
+		call("fn-alpha", fmt.Sprintf("203.0.113.%d", 10+i), "Boto3/1.34 "+ua)
 	}
 	first := alerts(1)[0]
 	if first.EventCount != 3 || len(first.SourceIPs) != 3 {
@@ -91,7 +93,7 @@ func TestAS438ACallerThatOnlyMovedInsideAWSKeepsOneAlert(t *testing.T) {
 		t.Errorf("grouped_by %q, recurrence_count %d: the role is shared, so no workload is named", v.GroupedBy, v.RecurrenceCount)
 	}
 
-	const lambda = "Boto3/1.34 os/linux#5.10.2 exec-env/AWS_Lambda_python3.12"
+	const lambda = "Boto3/1.34 os/linux#5.10.2 exec-env/AWS_Lambda_python3.12 m/D,Z,b"
 	call("fn-beta", "203.0.113.20", lambda) // another function's session
 	alerts(2)
 	call("fn-alpha", "203.0.113.21", "aws-cli/2.17") // another client with the same session name

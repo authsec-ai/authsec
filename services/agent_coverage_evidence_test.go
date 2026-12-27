@@ -85,7 +85,7 @@ func TestDataEventCoverageStates(t *testing.T) {
 		{"never read", c2(nil, 0), CapabilityOff, EvidenceUnknown, "hasn't read which data events"},
 	})
 	azure := capsByID(computeScopeCapabilities(coverageScope{Provider: models.CloudProviderAzure}, coverageWorkspace{}, covNow))
-	checkCoverage(t, []covCase{{"another provider", azure["C2"], CapabilityOff, EvidenceUnsupported, capNotImplemented}})
+	checkCoverage(t, []covCase{{"another provider", azure["C2"], CapabilityOff, EvidenceUnsupported, "doesn't read data events"}})
 }
 
 func TestRemediationAndClassificationCoverage(t *testing.T) {
