@@ -806,6 +806,12 @@ func (s *AgentAlertSink) processIdentity(ctx context.Context, ws uuid.UUID, subj
 			return err
 		}
 		x := env.evalContext(subj, own, own && len(events) > 0 && env.isActuator(events[0]))
+		// AS-447: which roles its events open for the first time are administrators.
+		if b.Learning(cfg, now) {
+			if x.AdminRole, err = openedAdminRoles(tx, ws, env, b, fresh); err != nil {
+				return err
+			}
+		}
 		// AS-390, AS-445: the workloads this identity's sessions may be runs of.
 		wls, err := loadAgentAlertWorkloads(tx, ws, subj)
 		if err != nil {
