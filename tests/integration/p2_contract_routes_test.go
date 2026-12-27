@@ -309,7 +309,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 
 		/* ------------------------------ identities ----------------------------- */
 
-		{route: "GET /identities", path: "/identities?facets=account,kind", shape: contractList(contractIdentityRow, contractListMeta()),
+		{route: "GET /identities", path: "/identities?facets=account,kind", shape: contractList(contractIdentityListRow, contractListMeta()),
 			check: func(t *testing.T, b map[string]any) {
 				rows := digl(b, "data")
 				if len(rows) != 9 || num(b, "meta", "total") != 9 {
@@ -334,7 +334,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 					t.Errorf("identities coverage = %s, want B's denied iam_groups and iam_roles", contractJSON(dig(b, "meta", "coverage")))
 				}
 			}},
-		{route: "GET /identities", path: "/identities?lifecycle=retired", shape: contractList(contractIdentityRow, contractListMeta()),
+		{route: "GET /identities", path: "/identities?lifecycle=retired", shape: contractList(contractIdentityListRow, contractListMeta()),
 			check: func(t *testing.T, b map[string]any) {
 				rows := digl(b, "data")
 				if len(rows) != 1 || digs(rows[0], "ref") != f.temp || digs(rows[0], "retired_reason") != "unsupported" || digs(rows[0], "state") != "ended" {
@@ -897,7 +897,7 @@ func contractParameterCases(t *testing.T, f *contractFixture) []contractCase {
 	}
 	conn := refOf("cloud_connector", f.a.conn)
 	wl := contractList(contractWorkloadRow, contractListMeta())
-	id := contractList(contractIdentityRow, contractListMeta())
+	id := contractList(contractIdentityListRow, contractListMeta())
 	rs := contractList(contractResourceRow, contractListMeta())
 	all := []string{"orphan-fn", "support-bot", "ticket-tools", "ticket-worker"}
 	var out []contractCase

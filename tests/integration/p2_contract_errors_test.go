@@ -410,7 +410,7 @@ func TestP2ContractNotPublished(t *testing.T) {
 		row  contractShape
 	}{
 		{"/workloads", contractWorkloadRow},
-		{"/identities", contractIdentityRow},
+		{"/identities", contractIdentityListRow},
 		{"/resources", contractResourceRow},
 	} {
 		code, body := api.get(c.path)

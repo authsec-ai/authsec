@@ -564,6 +564,19 @@ var contractIdentityRow = contractObj(
 	contractReq("last_confirmed_at", contractNullable(contractTime)),
 )
 
+// GET /identities rows: the identity, and what waits on it (AS-464); null when
+// it was not read.
+var contractIdentityListRow = contractExtend(contractIdentityRow,
+	contractReq("attention", contractNullable(contractObj(
+		contractReq("identity_id", contractNullable(contractNonEmpty)),
+		contractReq("open_alerts", contractObj(
+			contractReq("count", contractInt),
+			contractReq("highest_severity", contractNullable(contractEnum("high", "medium", "low"))),
+		)),
+		contractReq("open_findings", contractInt),
+	))),
+)
+
 // GET /identities/:id: the list fields plus continuity, immutable_key,
 // provider_attrs (D-85), credentials for users (D-86) and sources.
 func contractIdentityDetailData(kind string) contractShape {
