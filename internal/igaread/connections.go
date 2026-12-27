@@ -415,6 +415,10 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	if err != nil {
 		return nil, err
 	}
+	finished, err := connLastFinished(q, runs)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]Connection, 0, len(connectors))
 	for i := range connectors {
@@ -432,6 +436,9 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			continue
 		}
 		cov := models.DecodeScanCoverage(c.Coverage)
+		if last, ok := finished[c.ID]; ok {
+			cov = last
+		}
 		conn := Connection{
 			ID:        c.ID.String(),
 			NativeID:  c.ScopeID,
@@ -588,6 +595,51 @@ func connGCPScope(kind string) (scopeKind, summary string) {
 	}
 }
 
+// connLastFinished is, for each connector whose latest run has not published,
+// the coverage of its newest run that has: what coverage and discovery describe
+// until the later run publishes. The connector's own report can't be used
+// meanwhile. A scan writes it as it goes, and its first part files "complete"
+// before the permission and workload parts have read anything (FinalizeCoverage),
+// so a connection with a known gap read "complete" in the middle of every scan.
+//
+// Where nothing was ever published, a live run gives an empty report (nothing is
+// known yet) and a failed one keeps its own, which says what was refused.
+func connLastFinished(q *Query, runs map[uuid.UUID]*pipelineRun) (map[uuid.UUID]models.ScanCoverage, error) {
+	out := map[uuid.UUID]models.ScanCoverage{}
+	var ids []uuid.UUID
+	for id, run := range runs {
+		if run.Status == models.CloudScanRunPublished {
+			continue
+		}
+		ids = append(ids, id)
+		if run.Live() {
+			out[id] = models.ScanCoverage{}
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		ConnectorID uuid.UUID
+		Coverage    json.RawMessage
+	}
+	if err := q.DB().Raw(`
+		SELECT c.id AS connector_id, r.coverage
+		  FROM cloud_connector c
+		 CROSS JOIN LATERAL (
+		        SELECT l.coverage FROM cloud_scan_run l
+		         WHERE l.workspace_id = c.workspace_id AND l.connector_id = c.id AND l.status = ?
+		         ORDER BY l.requested_at DESC, l.id DESC
+		         LIMIT 1) r
+		 WHERE c.workspace_id = ? AND c.id IN ?`, models.CloudScanRunPublished, q.WS, ids).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.ConnectorID] = models.DecodeScanCoverage(r.Coverage)
+	}
+	return out, nil
+}
+
 // connCloudCoverage is the connector's per-surface coverage as one state and
 // the surfaces not fully read, with the graph lists' own reading of a
 // surface (listsCoverage): reached, unsupported and not_selected are not
@@ -715,8 +767,7 @@ func connAWSGraph(c *models.CloudConnector, run *pipelineRun, pub *Revision) Con
 // journey"): ready when the latest scan finished, as_of its published_at. The
 // Published rule is graph.state's. While a later scan is queued, running or
 // failed, the inventory of the last finished scan still stands, so it is read
-// from the connector's coverage (written with that scan) instead of reporting
-// not ready.
+// from that scan's coverage (connLastFinished) instead of reporting not ready.
 func connAWSDiscovery(run *pipelineRun, cov models.ScanCoverage) ConnectionDiscovery {
 	if run != nil && run.Status == models.CloudScanRunPublished && run.PublishedAt != nil {
 		return ConnectionDiscovery{Ready: true, AsOf: TS(run.PublishedAt)}
