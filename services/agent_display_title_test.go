@@ -313,3 +313,23 @@ func TestDisplayTitleOfAnonymousReads(t *testing.T) {
 		}
 	}
 }
+
+// An identity that made model calls is called an AI workload only when compute
+// runs as it: a role nothing runs as is a role.
+func TestAlertTitleCallsNoRoleAWorkload(t *testing.T) {
+	e := agentruntime.Event{PrincipalType: "AssumedRole", PrincipalARN: "arn:aws:sts::111122223333:assumed-role/ops/session",
+		AccountID: "111122223333", EventSource: "iam.amazonaws.com", EventName: "ListUsers"}
+	for label, want := range map[string]string{
+		agentruntime.LabelAIWorkload:     "Role `ops` (IAM role)",
+		agentruntime.LabelSuggestedAgent: "Role `ops` (IAM role)",
+	} {
+		in := agentTitleInput{Subject: agentruntime.Subject{Name: "ops", Label: label}, Event: e}
+		if got := agentTitleActorOf(in).phrase(); got != want {
+			t.Errorf("%s with no workload: %q, want %q", label, got, want)
+		}
+		in.Facts.Workloads = 2
+		if got := agentTitleActorOf(in).phrase(); got != "AI workload `ops` (IAM role shared by 2 workloads)" {
+			t.Errorf("%s with two workloads: %q", label, got)
+		}
+	}
+}

@@ -327,6 +327,9 @@ type AgentCase struct {
 	// PendingSuggestions counts the suggested links (286) waiting for an
 	// operator's decision to add an alert to this case.
 	PendingSuggestions int `json:"pending_suggestions" gorm:"column:pending_suggestions"`
+	// PendingSuggestionsFrom counts the alerts this case holds that are
+	// suggested for another case and wait for a decision there.
+	PendingSuggestionsFrom int `json:"pending_suggestions_from" gorm:"column:pending_suggestions_from"`
 	// Match is the cited call a list's q found the case by; absent when it
 	// was found by its number or title, or nothing was searched.
 	Match *AgentCaseTimelineEntry `json:"match,omitempty" gorm:"-"`
@@ -515,7 +518,9 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id) AS last_activity_at,
 	` + agentCaseConfidenceSelect + ` AS confidence,
 	(SELECT count(*) FROM agent_case_suggestion sg
-	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions
+	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions,
+	(SELECT count(*) FROM agent_case_alert ca JOIN agent_case_suggestion sg ON sg.workspace_id = ca.workspace_id AND sg.alert_id = ca.alert_id
+	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND sg.case_id <> c.id AND sg.state = 'pending') AS pending_suggestions_from
 	FROM agent_case c`
 
 // agentCaseConfidenceSelect is a case's confidence (DECISION C5-5 as
