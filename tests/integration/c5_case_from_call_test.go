@@ -413,7 +413,8 @@ func TestC5ActivityNamesTheRequestAndTheService(t *testing.T) {
 // exclude_self leaves out AuthSec's everyday calls and nothing else (AS-422):
 // its discovery role's reads and its own principal opening that role. What the
 // role never does by design, whoever only looks like AuthSec, and a call an
-// alert cites stay listed.
+// alert cites stay listed. Each row says when a call was proven AuthSec's own
+// (AS-455), and never for one that only looks like it.
 func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 	const (
 		platform  = "999988887777"
@@ -433,7 +434,9 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 	outside := func(id string) map[string]any {
 		return map[string]any{"type": "AWSAccount", "accountId": platform, "principalId": id}
 	}
-	open := map[string]any{"requestParameters": map[string]any{"roleArn": discovery, "roleSessionName": "scan"}}
+	// The session name AuthSec's scans use: the proof wants it with AuthSec's own principal id.
+	scan := "authsec-discovery-" + strings.ReplaceAll(a.g.conn.String(), "-", "")[:16]
+	open := map[string]any{"requestParameters": map[string]any{"roleArn": discovery, "roleSessionName": scan}}
 	refused := map[string]any{"errorCode": "AccessDenied"}
 
 	var recs []map[string]any
@@ -489,6 +492,7 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 		t.Fatalf("no alert to cite the call with: %v", res.Error)
 	}
 
+	proven := map[string]string{}
 	list := func(query string, applied bool) map[string]bool {
 		t.Helper()
 		code, body := arCall(t, api, http.MethodGet, "/tracking/events"+query, tok, nil)
@@ -498,10 +502,28 @@ func TestC5ActivityWithoutAuthSecsRoutineCalls(t *testing.T) {
 		seen := map[string]bool{}
 		for _, it := range digl(body, "data") {
 			seen[digs(it, "event_id")] = true
+			proven[query+digs(it, "event_id")] = digs(it, "own_activity")
 		}
 		return seen
 	}
 	all, others := list("", false), list("?exclude_self=true", true)
+	want := map[string]string{
+		"a scan's read":                                       services.OwnCallByRole,
+		"AuthSec opening its role":                            services.OwnCallDiscoveryOpened,
+		"a change by the read-only role":                      "",
+		"a role named like AuthSec's":                         "",
+		"another caller of AuthSec's account":                 "",
+		"a federated user who chose the role's ARN as a name": "",
+	}
+	for _, c := range cases {
+		own, checked := want[c.name]
+		if checked && proven[c.id] != own {
+			t.Errorf("%s: own_activity %q, want %q", c.name, proven[c.id], own)
+		}
+		if c.kept && proven["?exclude_self=true"+c.id] != proven[c.id] {
+			t.Errorf("%s: own_activity %q with the filter and %q without", c.name, proven["?exclude_self=true"+c.id], proven[c.id])
+		}
+	}
 	for _, c := range cases {
 		if !all[c.id] || others[c.id] != c.kept {
 			t.Errorf("%s: listed %v, without AuthSec's routine calls %v, want %v", c.name, all[c.id], others[c.id], c.kept)

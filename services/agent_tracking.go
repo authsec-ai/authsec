@@ -221,6 +221,11 @@ type TrackingItem struct {
 	// Missing names the fields this item could not establish, and why.
 	Missing map[string]string `json:"missing"`
 
+	// OwnActivity is what the call was proven to be when it is AuthSec's own
+	// (OwnCall*, agent_own_activity.go); absent for anyone else's and for one
+	// AuthSec can't tell.
+	OwnActivity string `json:"own_activity,omitempty"`
+
 	// RunLink is how run_ref was established (agent_tracking_link.go);
 	// null when nothing AuthSec issued names the call.
 	RunLink *TrackingRunLink `json:"run_link"`
@@ -418,6 +423,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 	var named map[uuid.UUID]agentruntime.EvidenceRecord
 	var self *selfTrafficIndex
 	var states map[uuid.UUID]TrackingDecisionState
+	var own map[uuid.UUID]string
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 			return err
@@ -438,6 +444,9 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 			if self, _, _, err = loadSelfTrafficIndex(tx, ws); err != nil {
 				return err
 			}
+		}
+		if own, err = trackingOwnActivity(tx, ws, rows, self); err != nil {
+			return err
 		}
 		// AS-386: a secret read by name, resolved against the inventory.
 		var more []string
@@ -491,6 +500,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 			it.applyPersisted(d)
 		}
 		it.setDecisionState(states[r.ID])
+		it.OwnActivity = own[r.ID]
 		if f.Queue && it.Candidate.Disposition != TrackingQueue {
 			continue
 		}

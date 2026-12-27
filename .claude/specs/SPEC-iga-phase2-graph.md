@@ -6319,7 +6319,9 @@ some workload runs as), `integration`, `provider`, `lifecycle`; `region` is
 accepted and never filters (IAM is global); sort `name`, `kind`, `account`,
 `last_confirmed` (each also `-`-prefixed); facets `account`, `kind`. Rows:
 `ref`, `name`, `kind`, `arn`, `account`, `region: "global"`, `used_by_count`
-(`{value, exact}`, `value` null when the count timed out), `lifecycle`,
+(`{value, exact}`, `value` null when the count timed out),
+`tagged_as_authsec` (it carries the tag AuthSec's templates set: a claim, so
+nothing is hidden or silenced by it), `lifecycle`,
 `retired_reason?`, `state`, `stale_reason?`, `last_confirmed_at`. The row
 has no `first_seen_at`; detail does.
 
