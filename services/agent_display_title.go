@@ -85,10 +85,12 @@ var displayRules = []displayRule{
 	displayIAM("CreateUser", displayCreated),
 }
 
-// displayRuleCalls are the calls displayRules and displayAnonymousReads know:
+// displayRuleCalls are the calls displayRules, displayAnonymousReads and
+// displayLogSearches know:
 // what a page reads of a case's evidence besides each alert's own call.
 var displayRuleCalls = pq.StringArray{"AttachRolePolicy", "AttachUserPolicy", "AttachGroupPolicy", "StopLogging", "DeleteTrail", "DeleteDetector",
-	"CreateAccessKey", "CreateLoginProfile", "UpdateAssumeRolePolicy", "PutRolePolicy", "PutUserPolicy", "PutGroupPolicy", "CreateRole", "CreateUser", "GetObject"}
+	"CreateAccessKey", "CreateLoginProfile", "UpdateAssumeRolePolicy", "PutRolePolicy", "PutUserPolicy", "PutGroupPolicy", "CreateRole", "CreateUser", "GetObject",
+	"FilterLogEvents", "StartQuery", "StartLiveTail"}
 
 // displayPrincipal is what an IAM call changed: its kind ("role", "user",
 // "group") and name. A group's name isn't kept. "" for another call.
@@ -310,6 +312,62 @@ func displayMoved(a displayCaseAlert, refs []AgentAlertEventRef, e agentruntime.
 		n += " or more"
 	}
 	return displayPlain(did + " from " + n + " new source IPs")
+}
+
+// displayLogGroups is what an alert that covers searches of several log groups
+// searched, by how many ("12 log groups for credential-like text"), and one of
+// those calls: the alert's first names only one group. Counted from the records
+// it cites, held in records; searches AWS refused count only when none was let
+// through. "" for one group.
+func displayLogGroups(detection string, events int, refs []AgentAlertEventRef, records map[string]agentruntime.Event) (string, agentruntime.Event) {
+	var one agentruntime.Event
+	if detection != string(detect.RLogSecretSearch) {
+		return "", one
+	}
+	all, done := events <= len(refs), false
+	calls := make([]agentruntime.Event, 0, len(refs))
+	for _, r := range refs {
+		e, held := records[r.EventID]
+		all = all && held
+		if held && agentruntime.IsLogSearch(e) {
+			calls, done = append(calls, e), done || agentruntime.EventOutcome(e) == "success"
+		}
+	}
+	groups, sought := map[string]bool{}, map[string]bool{}
+	for _, e := range calls {
+		if done && agentruntime.EventOutcome(e) != "success" {
+			continue
+		}
+		named := e.RequestFacts[agentruntime.FactLogGroup]
+		all = all && named != ""
+		for _, g := range strings.Split(named, ",") {
+			if g = strings.TrimSpace(g); g != "" {
+				groups[firstNonEmpty(logGroupARN(g, e.Region, e.AccountID), g)] = true
+			}
+		}
+		one, sought[agentTitleSearchedFor(e)] = e, true
+	}
+	if len(groups) < 2 {
+		return "", one
+	}
+	what := "sensitive text"
+	if s := agentTitleSearchedFor(one); len(sought) == 1 && s != "" {
+		what = s
+	}
+	n := strconv.Itoa(len(groups))
+	if !all {
+		n += " or more"
+	}
+	return n + " log groups for " + what, one
+}
+
+// displayLogSearches is displayLogGroups as a display title.
+func displayLogSearches(a displayCaseAlert, refs []AgentAlertEventRef, records map[string]agentruntime.Event) string {
+	groups, e := displayLogGroups(a.Detection, a.EventCount, refs, records)
+	if groups == "" {
+		return ""
+	}
+	return displayPlain(displaySaid{"searched " + groups, "search " + groups}.say(e))
 }
 
 // displayGuardDuty is a GuardDuty finding by its own title, else its type.
@@ -541,7 +599,7 @@ func displayAlert(a displayCaseAlert, records map[string]agentruntime.Event) dis
 			return displayTitle{stored, TitleSourceStored}
 		}
 	}
-	if s := firstNonEmpty(displayMoved(a, refs, e), displayFinding(f, e, strings.Contains(stored, agentTitleBackground))); s != "" {
+	if s := firstNonEmpty(displayMoved(a, refs, e), displayLogSearches(a, refs, records), displayFinding(f, e, strings.Contains(stored, agentTitleBackground))); s != "" {
 		return displayTitle{s, TitleSourceGenerated}
 	}
 	return displayTitle{stored, TitleSourceStored}
@@ -585,7 +643,7 @@ func setAgentAlertDisplayTitles(tx *gorm.DB, ws uuid.UUID, rows []*AgentAlert, i
 		if r := agentAlertOwnRef(refs); r != nil {
 			all, own = append(all, r.EventID), append(own, r.EventID)
 		}
-		if a.Detection == string(detect.RAnonS3) {
+		if a.Detection == string(detect.RAnonS3) || a.Detection == string(detect.RLogSecretSearch) {
 			for _, r := range refs {
 				all = append(all, r.EventID)
 			}

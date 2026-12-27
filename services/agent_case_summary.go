@@ -271,8 +271,16 @@ func agentCaseAlertTitle(tx *gorm.DB, ws uuid.UUID, a *AgentCaseAlert, f *caseSu
 	facts := agentTitleFactsTx(tx, ws, subj, e)
 	facts.AuthSec = env.isOwn(agentruntime.Event{PrincipalARN: a.PrincipalARN})
 	facts.Background = agentCaseConsoleOnly(*a, f.records)
-	return agentAlertTitle(agentTitleInput{Subject: subj, Event: e, Facts: facts, NameSecrets: true,
-		Finding: detect.Finding{Detection: detect.ID(a.Detection), Severity: a.Severity, Detail: own.Detail}})
+	in := agentTitleInput{Subject: subj, Event: e, Facts: facts, NameSecrets: true,
+		Finding: detect.Finding{Detection: detect.ID(a.Detection), Severity: a.Severity, Detail: own.Detail}}
+	groups, one := displayLogGroups(a.Detection, a.EventCount, refs, f.records)
+	switch outcome := agentruntime.EventOutcome(one); {
+	case groups != "" && outcome == "success":
+		return agentTitleActorOf(in).phrase() + " searched " + groups
+	case groups != "" && outcome == "denied":
+		return agentTitleActorOf(in).phrase() + " was refused " + agentTitleRefusedOn(one, groups, false)
+	}
+	return agentAlertTitle(in)
 }
 
 // agentCaseSentence is the case in one sentence: its strongest alert's title

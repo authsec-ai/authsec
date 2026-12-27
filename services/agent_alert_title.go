@@ -822,11 +822,9 @@ func agentTitleActionOf(e agentruntime.Event) (agentTitleAction, string) {
 	return agentTitleAction{generic: true}, res
 }
 
-// agentTitleLogSearch adds what a log search looked for (its pattern's class;
-// the pattern is never kept).
+// agentTitleLogSearch adds what a log search looked for.
 func agentTitleLogSearch(e agentruntime.Event, res string) string {
-	what := map[string]string{agentruntime.QueryClassCredential: "credential-like text",
-		agentruntime.QueryClassPassword: "password-like text", agentruntime.QueryClassFinancial: "financial data"}[e.RequestFacts[agentruntime.FactQueryClass]]
+	what := agentTitleSearchedFor(e)
 	if res == "" {
 		res = "CloudWatch logs"
 	}
@@ -834,6 +832,13 @@ func agentTitleLogSearch(e agentruntime.Event, res string) string {
 		return res
 	}
 	return res + " for " + what
+}
+
+// agentTitleSearchedFor is what a log search looked for, from its pattern's
+// class (the pattern is never kept); "" for one that says nothing.
+func agentTitleSearchedFor(e agentruntime.Event) string {
+	return map[string]string{agentruntime.QueryClassCredential: "credential-like text",
+		agentruntime.QueryClassPassword: "password-like text", agentruntime.QueryClassFinancial: "financial data"}[e.RequestFacts[agentruntime.FactQueryClass]]
 }
 
 /* -------------------------------- resources ------------------------------- */

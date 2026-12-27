@@ -187,6 +187,59 @@ func TestDisplayTitlesFromEvidence(t *testing.T) {
 	titled("a person's title", read("/cases/"+modelCase), "Model call from a scraper", "analyst")
 }
 
+// A session that searches several log groups is one alert, and the queue, the
+// alert, the case and its sentence say how many, not only the first.
+func TestLogSearchTitlesCountTheGroups(t *testing.T) {
+	db := igaDB(t)
+	c4Setup(t, db)
+	if ok, reason := services.AgentCasesStatus(db); !ok {
+		t.Skipf("case schema not present: %s", reason)
+	}
+	w := c4NewWorld(t, db, "log-search-titles")
+	ws := w.g.ws
+	p3Audit(t, db, ws)
+	api := p3NewOwnersAPI(t, db)
+	tok := api.token(ws, w.g.author, w.g.authorMember, "governance:read")
+	base := time.Now().UTC().Add(-45 * time.Minute).Truncate(time.Second)
+	f := &c5Fixture{base: base, ident: c5Session("search-run", c5AttackerKey, base.Add(-5*time.Minute)), ip: "203.0.113.91", ua: "aws-cli/2.31"}
+	var recs []map[string]any
+	for i, group := range []string{"/example/app", "/example/api", "/example/web", "/example/app"} {
+		recs = append(recs, f.rec(10+i, "logs.amazonaws.com", "FilterLogEvents", map[string]any{"readOnly": true,
+			"requestParameters": map[string]any{"logGroupName": group, "filterPattern": `?AKIA ?"aws_secret_access_key"`}}))
+	}
+	c5Post(t, w, recs...)
+
+	read := func(path string) any {
+		t.Helper()
+		code, body := arCall(t, api, http.MethodGet, path, tok, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", path, code, body)
+		}
+		return dig(body, "data")
+	}
+	const want = "Searched 3 log groups for credential-like text"
+	alerts := 0
+	for _, a := range digl(read("/alerts")) {
+		if digs(a, "detection") == "R-LOG-SECRET-SEARCH" {
+			alerts++
+			if got := digs(a, "display_title"); got != want {
+				t.Fatalf("alert list: %q", got)
+			}
+			if got := digs(read("/alerts/"+digs(a, "id")), "display_title"); got != want {
+				t.Fatalf("alert: %q", got)
+			}
+		}
+	}
+	cases := digl(read("/cases"))
+	if alerts != 1 || len(cases) != 1 || digs(cases[0], "display_title") != want {
+		t.Fatalf("%d alerts, the queue: %v", alerts, cases)
+	}
+	detail := read("/cases/" + digs(cases[0], "id"))
+	if got := digs(detail, "summary", "sentence"); digs(detail, "display_title") != want || !strings.Contains(got, " searched 3 log groups for credential-like text") {
+		t.Fatalf("case: %q, %q", digs(detail, "display_title"), got)
+	}
+}
+
 // A denied read of a parameter verified sensitive before the call is a medium
 // recommendation and no alert. The same denial a day earlier, when it wasn't
 // verified yet, is timeline only, and the explanation says why they differ. A
