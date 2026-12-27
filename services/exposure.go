@@ -795,10 +795,10 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 				roleARNs = append(roleARNs, r.RoleARN)
 			}
 			rc := mergeReach(rs...)
-			why := fmt.Sprintf("Identity pool %s allows unauthenticated (guest) identities and hands them role %s: anyone on the internet can get "+
-				"AWS credentials for that role without signing in.", nonEmptyStr(p.Name, p.PoolID), strings.Join(roleARNs, ", "))
+			why := fmt.Sprintf("Identity pool %s accepts guests, who don't sign in, and gives them role %s. Anyone on the internet can get "+
+				"AWS credentials for that role.", nonEmptyStr(p.Name, p.PoolID), exposureRoleNames(roleARNs))
 			if p.AllowClassicFlow {
-				why += " The classic (basic) flow is on too."
+				why += " Its classic flow is on too, so a guest can ask for any role that trusts the pool."
 			}
 			out = append(out, exposureFinding{Kind: ExposureCognitoUnauth, Fingerprint: p.ARN, Severity: SeverityUnauthRole(rc),
 				ConnectorID: &conn, Account: p.AccountID, Region: p.Region, ResourceType: "cognito_identity_pool", Ref: p.ARN, Name: p.Name,
@@ -809,10 +809,10 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 				Reaches: rc,
 				Fix: map[string]any{"kind": "remediation", "remediation_kind": RemediationCognitoUnauth,
 					"target":      RemediationTarget{Provider: "aws", Ref: p.ARN},
-					"description": "Stop guest identities on the identity pool (its roles stay mapped; the rollback is one setting).",
+					"description": "Stop accepting guests. The pool keeps its roles, so undoing this is one setting.",
 					"alternatives": []any{map[string]any{"remediation_kind": RemediationCognitoSetRoles,
 						"target":      RemediationTarget{Provider: "aws", Ref: p.ARN, Detail: map[string]any{"roles": rolesWithout(byPool[p.ID], "unauthenticated")}},
-						"description": "Remove the unauthenticated role and keep guests (guests then get no credentials)."}}}})
+						"description": "Keep guests, but take their role away, so they get no AWS credentials."}}}})
 		}
 		if len(auth) == 0 {
 			continue
@@ -849,21 +849,30 @@ func evaluateCognito(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 			out = append(out, exposureFinding{Kind: ExposureCognitoSelfSign, Fingerprint: up.ARN + "|" + p.ARN, Severity: SeveritySelfSignUp(rc), Last: read,
 				ConnectorID: &upConn, Account: up.AccountID, Region: up.Region, ResourceType: "cognito_user_pool", Ref: up.ARN, Name: up.Name,
 				Title: "Anyone can sign up to user pool " + nonEmptyStr(up.Name, up.PoolID) + " and get AWS credentials from identity pool " + nonEmptyStr(p.Name, p.PoolID),
-				Why: fmt.Sprintf("User pool %s lets anyone sign themselves up (AllowAdminCreateUserOnly is off), and identity pool %s hands its signed-in "+
-					"users role %s. Anyone who signs up gets AWS credentials for that role.", nonEmptyStr(up.Name, up.PoolID), nonEmptyStr(p.Name, p.PoolID),
-					strings.Join(roleARNs, ", ")),
+				Why: fmt.Sprintf("User pool %s lets anyone sign themselves up, and identity pool %s gives its signed-in users role %s. "+
+					"Anyone who signs up gets AWS credentials for that role.", nonEmptyStr(up.Name, up.PoolID), nonEmptyStr(p.Name, p.PoolID),
+					exposureRoleNames(roleARNs)),
 				Evidence: map[string]any{"user_pool_id": up.PoolID, "allow_admin_create_user_only": false, "mfa_configuration": up.MfaConfig,
 					"estimated_users": up.EstimatedUsers, "identity_pool_id": p.PoolID, "identity_pool_arn": p.ARN, "roles": roleARNs,
 					"audience": "self_signup_users", "source": "cognito-idp:DescribeUserPool, cognito-identity:DescribeIdentityPool, GetIdentityPoolRoles"},
 				Reaches: rc,
 				Fix: map[string]any{"kind": "remediation", "remediation_kind": RemediationCognitoSignUp,
 					"target":      RemediationTarget{Provider: "aws", Ref: up.ARN},
-					"description": "Turn self sign-up off (only administrators create users). Verified only when a later SignUp attempt is refused.",
+					"description": "Turn self sign-up off, so only administrators create users. It counts as verified only when a later sign-up is refused.",
 					"alternatives": []any{map[string]any{"remediation_kind": RemediationCognitoSetRoles, "target": RemediationTarget{Provider: "aws", Ref: p.ARN},
-						"description": "Hand signed-in users a narrower role (target.detail.roles)."}}}})
+						"description": "Give signed-in users a role that can do less."}}}})
 		}
 	}
 	return out, nil
+}
+
+// exposureRoleNames is the roles by name: their ARNs are in the evidence.
+func exposureRoleNames(arns []string) string {
+	names := make([]string, len(arns))
+	for i, a := range arns {
+		names[i] = nonEmptyStr(roleNameOfARN(a), a)
+	}
+	return strings.Join(names, ", ")
 }
 
 func rolesWithout(rs []cognitoRoleRow, kind string) map[string]any {
@@ -973,8 +982,8 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		out = append(out, exposureFinding{Kind: ExposurePublicS3, Fingerprint: b.BucketARN, Severity: SeverityPublicBucket(b.Access, b.CrownJewel), Last: b.LastSeenAt,
 			ConnectorID: &conn, Account: b.AccountID, Region: b.Region, ResourceType: "s3_bucket", Ref: b.BucketARN, Name: b.BucketName,
 			Title: "Bucket " + b.BucketName + " is public",
-			Why: fmt.Sprintf("Block Public Access does not stop the bucket's public %s (neither the account nor the bucket setting covers it): anyone can %s it.",
-				strings.Join(via, " and "), what),
+			Why: fmt.Sprintf("Anyone can %s this bucket through its public %s. Neither the account's nor the bucket's Block Public Access setting stops it.",
+				what, strings.Join(via, " and ")),
 			Evidence: map[string]any{"account_block": json.RawMessage(rawOr(b.AccountBlock, "{}")), "bucket_block": json.RawMessage(rawOr(b.BucketBlock, "{}")),
 				"policy_public": b.PolicyPublic, "acl_public_read": b.ACLPublicRead, "acl_public_write": b.ACLPublicWrite,
 				"public_policy_actions": nonNilStrings(actions), "public_via": nonNilStrings(via),
@@ -982,7 +991,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 			Reaches: reach,
 			Fix: map[string]any{"kind": "remediation", "remediation_kind": RemediationS3BlockPublic,
 				"target":      RemediationTarget{Provider: "aws", Ref: b.BucketARN},
-				"description": "Turn every Block Public Access setting on for the bucket (the rollback restores its previous settings)."}})
+				"description": "Turn on all four Block Public Access settings for the bucket. Undoing this restores the settings it has now."}})
 	}
 	return out, nil
 }
@@ -1087,12 +1096,12 @@ func evaluateOldKeys(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]exposureFindin
 		out = append(out, exposureFinding{Kind: ExposureOldAccessKey, Fingerprint: k.NativeID, Severity: SeverityOldKey(r), ConnectorID: &conn, Last: k.LastSeenAt,
 			Account: k.AccountID, ResourceType: "iam_access_key", Ref: k.NativeID, Name: user,
 			Title: "Old access key " + k.NativeID + " of " + user + " reaches crown jewels",
-			Why: fmt.Sprintf("Key %s of %s is %s, and %s reaches %d crown jewel(s) (%s): a leaked long-term key is the first thing an attacker uses.",
-				k.NativeID, user, strings.Join(reasons, " and "), user, len(r.CrownJewels), strings.Join(names, ", ")),
+			Why: fmt.Sprintf("Key %s of %s is %s, and %s can reach what matters most: %s. A long-term key that leaks works until someone turns it off.",
+				k.NativeID, user, strings.Join(reasons, " and "), user, strings.Join(names, ", ")),
 			Evidence: ev, Reaches: r,
 			Fix: map[string]any{"kind": "remediation", "remediation_kind": RemediationRotateIAMKey,
 				"target":      RemediationTarget{Provider: "aws", Ref: k.IdentityARN, Detail: map[string]any{"access_key_id": k.NativeID}},
-				"description": "Rotate the key (the new one is handed over through a tagged secret), or deactivate it if nothing uses it (a key-level stop)."}})
+				"description": "Rotate the key: the new one is handed over in a secret. If nothing uses the key, stop it instead."}})
 	}
 	note := ""
 	if noJewels > 0 {
@@ -1144,9 +1153,9 @@ func evaluateLogSearches(tx *gorm.DB, ws uuid.UUID, src LogSecretSearchSource, n
 	var out []exposureFinding
 	for _, lg := range keys {
 		a := by[lg]
-		sev, verb := "medium", "attempted (refused)"
+		sev, result := "medium", "AWS refused the search."
 		if a.o.Outcome == "succeeded" {
-			sev, verb = "high", "succeeded"
+			sev, result = "high", "The search succeeded."
 		}
 		name := lg
 		if i := strings.Index(lg, ":log-group:"); i >= 0 {
@@ -1155,19 +1164,19 @@ func evaluateLogSearches(tx *gorm.DB, ws uuid.UUID, src LogSecretSearchSource, n
 		out = append(out, exposureFinding{Kind: ExposureLogSearched, Fingerprint: lg, Severity: sev, ConnectorID: a.o.ConnectorID, First: a.o.FirstSeen, Last: a.o.LastSeen,
 			Account: a.o.AccountID, Region: a.o.Region, ResourceType: "log_group", Ref: lg, Name: name,
 			Title: "Log group " + name + " was searched for secrets",
-			Why: fmt.Sprintf("%s searched this log group for credential-like strings (%s, %s). This is observed attacker interest: AuthSec does not "+
-				"read log content and does not claim a secret is in the log group.", nonEmptyStr(a.o.Principal, "An identity"), LogSecretSearchRule, verb),
+			Why: fmt.Sprintf("%s searched this log group for text that looks like credentials. %s AuthSec doesn't read logs, so it can't say "+
+				"whether a secret was there to find.", nonEmptyStr(roleNameOfARN(a.o.Principal), "An identity"), result),
 			Evidence: map[string]any{"rule": LogSecretSearchRule, "alert_ids": sortedKeys(a.alerts), "searches": a.searches,
 				"outcome": a.o.Outcome, "query_classes": sortedKeys(a.classes), "first_seen": a.o.FirstSeen, "last_seen": a.o.LastSeen,
 				"label": "observed attacker interest", "claim": "searched for secrets, not secrets exposed"},
 			Reaches: ExposureReach{Known: true, Source: "log_group", Statement: reachStatement, Classes: []string{ActionClassRead},
 				Resources:   []ExposureReachResource{{Ref: lg, Name: name, Classes: []string{ActionClassRead}, Path: "logs search by the alert's identity"}},
 				CrownJewels: []ExposureReachResource{}, Notes: []string{}},
-			Fix: map[string]any{"kind": "recommendation", "description": "Close the door the search was looking for; AuthSec never reads or deletes log content.",
+			Fix: map[string]any{"kind": "recommendation", "description": "Stop the search, then make sure these logs hold no credentials. AuthSec never reads or deletes them.",
 				"steps": []string{
-					"Stop the identity that searched (a stop from the alert or its case).",
-					"Have the log group's owner check whether credentials are written to it; rotate any credential found (rotate_iam_key, rotate_secret).",
-					"Stop writing credentials to logs at the source, and limit logs:FilterLogEvents and logs:StartQuery to the identities that need them.",
+					"If the search wasn't expected, stop the identity that made it, from its alert.",
+					"Check whether credentials are written to this log group, and rotate any you find.",
+					"Stop writing credentials to it, and allow logs:FilterLogEvents and logs:StartQuery only for the identities that need them.",
 				}}})
 	}
 	return out, nil

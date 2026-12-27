@@ -52,9 +52,9 @@ const (
 )
 
 const pendingChangeSubject = `COALESCE(
-	    (SELECT COALESCE(a.display_name, f.target_ref) FROM agent_remediation f
-	      LEFT JOIN agent a ON f.target_provider = 'authsec' AND a.workspace_id = f.workspace_id AND a.id::text = f.target_ref
-	      WHERE f.workspace_id = pending_change.workspace_id AND f.id = ` + pendingFixID + `),
+	    (SELECT COALESCE(a.display_name, ` + remediationTargetName + `, target_ref) FROM agent_remediation
+	      LEFT JOIN agent a ON target_provider = 'authsec' AND a.workspace_id = agent_remediation.workspace_id AND a.id::text = target_ref
+	      WHERE agent_remediation.workspace_id = pending_change.workspace_id AND agent_remediation.id = ` + pendingFixID + `),
 	    (SELECT x.title FROM exposure x WHERE x.workspace_id = pending_change.workspace_id AND x.id = ` + pendingExposureID + `),
 	    (SELECT g.name FROM agent_gateway g WHERE g.workspace_id = pending_change.workspace_id AND g.id = ` + pendingGatewayID + `),
 	    payload->>'principal_pattern', payload->>'identity_arn', payload->>'value', '') AS subject_name,

@@ -47,7 +47,9 @@ import (
 //       - an ECS task definition: the session name an ECS task id (32 hex;
 //         ECS names the task role session after the task).
 //     A shared role (several workloads, or a Kubernetes service account
-//     beside one) never groups: two functions must never merge.
+//     beside one) never groups: two functions must never merge. One function's
+//     like runs under it have their own rule, which names no workload
+//     (AS-445, agent_alert_moved.go).
 //   - R-2: only detections that name ONE call on ONE object group (the
 //     recurring set: D1, D2, D3, D4, D7), and only when the target is known
 //     (at least one object fact). Behavioural rules (sweeps, chains, new
@@ -83,24 +85,38 @@ type agentAlertWorkload struct {
 // ecsTaskIDPattern is an ECS task id, the name ECS gives a task role session.
 var ecsTaskIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// loadAgentAlertWorkload reads the workload subj's sessions may be runs of:
-// the identity's only workload, a Lambda function or an ECS task definition
-// running as that identity in the inventory; nil otherwise (R-1).
-func loadAgentAlertWorkload(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject) (*agentAlertWorkload, error) {
-	if subj.IdentityID == uuid.Nil || subj.SharedRole || len(subj.WorkloadIDs) != 1 || subj.Label == AgentAlertLabelUnresolved {
+// loadAgentAlertWorkloads reads the workloads subj's sessions may be runs of:
+// Lambda functions and ECS task definitions running as that identity in the
+// inventory. An identity with one workload has at most one here (R-1); a shared
+// role has each of those that use it.
+func loadAgentAlertWorkloads(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject) ([]agentAlertWorkload, error) {
+	if subj.IdentityID == uuid.Nil || len(subj.WorkloadIDs) == 0 || subj.Label == AgentAlertLabelUnresolved {
 		return nil, nil
 	}
 	var rows []agentAlertWorkload
-	if err := tx.Raw(`SELECT id, runtime_kind, name FROM cloud_workload
-	                   WHERE workspace_id = ? AND id = ? AND identity_id = ? AND connector_id = ? AND runtime_kind IN ?`,
-		ws, subj.WorkloadIDs[0], subj.IdentityID, subj.ConnectorID,
-		[]string{models.WorkloadLambdaFunction, models.WorkloadECSTaskDefinition}).Scan(&rows).Error; err != nil {
-		return nil, err
+	err := tx.Raw(`SELECT id, runtime_kind, name FROM cloud_workload
+	                WHERE workspace_id = ? AND id IN ? AND identity_id = ? AND connector_id = ? AND runtime_kind IN ?
+	                  AND btrim(name) <> '' ORDER BY id`,
+		ws, subj.WorkloadIDs, subj.IdentityID, subj.ConnectorID,
+		[]string{models.WorkloadLambdaFunction, models.WorkloadECSTaskDefinition}).Scan(&rows).Error
+	return rows, err
+}
+
+// placeAgentAlertRun records on h whose run its event is: the identity's one
+// workload's (AS-390), or one of a shared role's, unnamed (AS-445).
+func placeAgentAlertRun(h *agentAlertHit, subj agentruntime.Subject, wls []agentAlertWorkload) {
+	if h.historical {
+		return
 	}
-	if len(rows) != 1 || strings.TrimSpace(rows[0].Name) == "" {
-		return nil, nil
+	if subj.SharedRole || len(subj.WorkloadIDs) != 1 {
+		for i := range wls {
+			h.sharedRun = h.sharedRun || agentAlertWorkloadSession(&wls[i], h.e)
+		}
+		return
 	}
-	return &rows[0], nil
+	if len(wls) == 1 && agentAlertWorkloadSession(&wls[0], h.e) {
+		h.wl, h.groupKey = &wls[0], agentAlertWorkloadGroupKey(&wls[0], h.f, h.e)
+	}
 }
 
 // agentAlertWorkloadSession reports whether e is a run of wl: an assumed-role
@@ -141,19 +157,25 @@ func agentAlertWorkloadGroupKey(wl *agentAlertWorkload, f detect.Finding, e agen
 	if wl == nil || !agentAlertRecurring[f.Detection] || e.EventSource == "" || e.EventName == "" {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("workload_pattern/1\n" + string(f.Detection) + "\n" + wl.ID.String() + "\n" + e.EventSource + "\n" + e.EventName)
-	target := false
-	for _, k := range agentAlertRecurObjectFacts {
-		v := e.RequestFacts[k]
-		if v != "" {
-			target = true
-		}
-		b.WriteString("\n" + k + "=" + v)
-	}
-	if !target {
+	target := agentAlertTargetFacts(e)
+	if target == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(b.String()))
+	sum := sha256.Sum256([]byte("workload_pattern/1\n" + string(f.Detection) + "\n" + wl.ID.String() + "\n" + e.EventSource + "\n" + e.EventName + target))
 	return "wp1:" + hex.EncodeToString(sum[:])
+}
+
+// agentAlertTargetFacts is what e acted on, one fact a line; "" when the record
+// names nothing.
+func agentAlertTargetFacts(e agentruntime.Event) string {
+	var b strings.Builder
+	known := false
+	for _, k := range agentAlertRecurObjectFacts {
+		known = known || e.RequestFacts[k] != ""
+		b.WriteString("\n" + k + "=" + e.RequestFacts[k])
+	}
+	if !known {
+		return ""
+	}
+	return b.String()
 }
