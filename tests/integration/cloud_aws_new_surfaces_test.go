@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -497,6 +498,11 @@ func (f *fakeS3Policy) GetBucketPolicy(_ context.Context, in *s3.GetBucketPolicy
 		return nil, denied("s3:GetBucketPolicy")
 	}
 	return &s3.GetBucketPolicyOutput{Policy: aws.String(p)}, nil
+}
+
+// ListBuckets says the account owns every bucket asked about.
+func (f *fakeS3Policy) ListBuckets(_ context.Context, in *s3.ListBucketsInput, _ ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
+	return &s3.ListBucketsOutput{Buckets: []s3types.Bucket{{Name: in.Prefix}}}, nil
 }
 
 type fakeKMSPolicy struct{}

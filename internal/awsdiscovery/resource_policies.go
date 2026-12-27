@@ -45,6 +45,7 @@ import (
 // S3PolicyAPI is the slice of S3 this package uses.
 type S3PolicyAPI interface {
 	GetBucketPolicy(ctx context.Context, in *s3.GetBucketPolicyInput, opts ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error)
+	ListBuckets(ctx context.Context, in *s3.ListBucketsInput, opts ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
 }
 
 // KMSPolicyAPI is the slice of KMS this package uses.
@@ -132,6 +133,11 @@ func isNoSuchPolicy(err error) bool {
 	return false
 }
 
+// ErrOtherAccountsBucket means S3 refused the policy of a bucket this account
+// doesn't own. S3 gives a bucket's policy only to its owner's identities, so no
+// permission granted here would read it.
+var ErrOtherAccountsBucket = errors.New("the bucket belongs to another AWS account")
+
 // BucketPolicy reads one S3 bucket's resource policy.
 func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName string) (ResourcePolicy, error) {
 	if r.s3 == nil || bucketName == "" {
@@ -142,11 +148,37 @@ func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName stri
 	if region := bucketRegionOf(err); region != "" {
 		out, err = r.s3.GetBucketPolicy(ctx, in, func(o *s3.Options) { o.Region = region })
 	}
+	if r.refusedByOtherAccount(ctx, bucketName, err) {
+		return ResourcePolicy{}, ErrOtherAccountsBucket
+	}
 	var doc string
 	if out != nil {
 		doc = aws.ToString(out.Policy)
 	}
 	return resourcePolicyFrom("s3:GetBucketPolicy", doc, err)
+}
+
+// refusedByOtherAccount reports whether a refused read was of another account's
+// bucket. A bucket's ARN names no account and S3 answers AccessDenied either
+// way, so the account's own bucket list decides: the exact name sorts first
+// among those it prefixes, so one page is enough. A list that can't be read
+// decides nothing, and the refusal stands.
+func (r *ResourcePolicyReader) refusedByOtherAccount(ctx context.Context, bucketName string, err error) bool {
+	switch AWSErrorCode(err) {
+	case "AccessDenied", "MethodNotAllowed":
+	default:
+		return false
+	}
+	out, lerr := r.s3.ListBuckets(ctx, &s3.ListBucketsInput{Prefix: aws.String(bucketName)})
+	if lerr != nil || out == nil {
+		return false
+	}
+	for _, b := range out.Buckets {
+		if aws.ToString(b.Name) == bucketName {
+			return false
+		}
+	}
+	return true
 }
 
 // bucketRegionOf is the region S3 names when it refuses a request because the
