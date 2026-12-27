@@ -150,6 +150,7 @@ func (AgentRuntimeGraphSource) AgentRuntimeFacts(tx *gorm.DB, ws uuid.UUID, subj
 // is the identity's one workload.
 func arGraphFacts(st *agentRuntimeState, ident *arIdentity) *igaread.AgentRuntimeFacts {
 	f := &igaread.AgentRuntimeFacts{
+		IdentityID:   ident.ID,
 		Label:        subjectFromState(st, ident).Label,
 		OpenFindings: st.openFindings[ident.ID],
 		Workloads:    map[uuid.UUID]igaread.AgentRuntimeWorkloadFacts{},

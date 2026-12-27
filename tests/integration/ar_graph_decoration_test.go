@@ -160,6 +160,10 @@ func TestARGraphDecoration(t *testing.T) {
 		if num(ar, "open_alerts", "count") != 2 || digs(ar, "open_alerts", "highest_severity") != "high" || num(ar, "open_findings") != 0 {
 			t.Errorf("%s alerts/findings = %s, want 2 open (highest high), 0 findings", ref, contractJSON(ar))
 		}
+		// The id the alerts list filters by, so the count leads to its alerts.
+		if digs(ar, "identity_id") != cloudRole.String() {
+			t.Errorf("%s identity_id = %v, want the inventory's %s", ref, dig(ar, "identity_id"), cloudRole)
+		}
 		if digs(ar, "suggestion", "id") != suggestion.String() || digs(ar, "suggestion", "state") != "pending" {
 			t.Errorf("%s suggestion = %v", ref, dig(ar, "suggestion"))
 		}
