@@ -158,7 +158,7 @@ func (ctl *AuditGovernanceController) ListEvents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f := services.AuditEventFilter{Actor: c.Query("actor"), Action: c.Query("action")}
+	f := services.AuditEventFilter{Actor: c.Query("actor"), Action: c.Query("action"), Kind: c.Query("kind")}
 	if c.Query("from") != "" {
 		t, ok := timeParam(c, "from", time.Time{})
 		if !ok {

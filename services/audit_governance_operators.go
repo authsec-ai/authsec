@@ -26,8 +26,36 @@ import (
 type AuditEventFilter struct {
 	Actor  string
 	Action string
-	From   *time.Time
-	To     *time.Time
+	// Kind is one of AuditEventKinds, or "" for every record.
+	Kind string
+	From *time.Time
+	To   *time.Time
+}
+
+// The kinds GET /audit/events can be narrowed to. Every record is exactly one.
+const (
+	// AuditKindPeople is what a person did, sign-ins aside.
+	AuditKindPeople = "people"
+	// AuditKindSignIns is every authentication record, a refused one included.
+	AuditKindSignIns = "sign_ins"
+	// AuditKindAutomated is what AuthSec's own jobs did.
+	AuditKindAutomated = "automated"
+)
+
+// auditSignInSQL is an authentication record. One written before record
+// classes (migration 167) was never classed, and is told by its resource.
+// auditJobSQL is a record no person made: no user, "system", or
+// "system:<job>".
+const (
+	auditSignInSQL = `(COALESCE(record_class, '') = 'auth' OR COALESCE(resource, '') = 'authentication')`
+	auditJobSQL    = `(COALESCE(user_id, '') IN ('', 'system') OR user_id LIKE 'system:%')`
+)
+
+// AuditEventKinds holds each kind's condition on audit_events.
+var AuditEventKinds = map[string]string{
+	AuditKindPeople:    `NOT ` + auditSignInSQL + ` AND NOT ` + auditJobSQL,
+	AuditKindSignIns:   auditSignInSQL,
+	AuditKindAutomated: `NOT ` + auditSignInSQL + ` AND ` + auditJobSQL,
 }
 
 // AuditEventView is one audit_events row as the operator view serves it.
@@ -59,7 +87,7 @@ const auditEventViewCols = `id, seq, hash, COALESCE("timestamp", created_at) AS 
 	old_values::text AS old_values, new_values::text AS new_values, COALESCE(error, '') AS error`
 
 // Events lists the workspace's audit events, newest first, filtered by
-// operator (actor), action and time; cursor is the last id of the previous
+// operator (actor), action, kind and time; cursor is the last id of the previous
 // page. Another workspace's operator matches nothing.
 func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEventFilter, cursor string, limit int) ([]AuditEventView, string, error) {
 	if limit <= 0 || limit > MaxGovPage {
@@ -74,6 +102,13 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 	if f.Action != "" {
 		where += ` AND action = ?`
 		args = append(args, f.Action)
+	}
+	if f.Kind != "" {
+		is, ok := AuditEventKinds[f.Kind]
+		if !ok {
+			return nil, "", GovBadParam("kind", "kind must be people, sign_ins or automated.")
+		}
+		where += ` AND ` + is
 	}
 	if f.From != nil {
 		where += ` AND "timestamp" >= ?`
