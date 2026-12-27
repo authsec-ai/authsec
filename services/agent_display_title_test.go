@@ -77,6 +77,51 @@ func TestDisplayTitleOfACallerThatMoved(t *testing.T) {
 	}
 }
 
+// An alert that covers searches of several log groups says how many, never
+// only the first. The same group by name and by ARN is one.
+func TestDisplayTitleOfLogSearches(t *testing.T) {
+	search := func(id, code, class, group string) agentruntime.Event {
+		return agentruntime.Event{EventID: id, EventSource: "logs.amazonaws.com", EventName: "FilterLogEvents", AccountID: "111122223333", Region: "us-east-1",
+			ErrorCode: code, AuthorizationDenied: code != "", RequestFacts: map[string]string{agentruntime.FactLogGroup: group, agentruntime.FactQueryClass: class}}
+	}
+	const cred, denied = agentruntime.QueryClassCredential, "AccessDeniedException"
+	const appARN = "arn:aws:logs:us-east-1:111122223333:log-group:/example/app:*"
+	for name, c := range map[string]struct {
+		calls  []agentruntime.Event
+		events int
+		want   string
+	}{
+		"one group, by name and by ARN": {[]agentruntime.Event{search("a", "", cred, "/example/app"), search("b", "", cred, appARN)}, 2,
+			"Searched log group /example/app for credential-like text"},
+		"several": {[]agentruntime.Event{search("a", "", cred, "/example/app"), search("b", "", cred, "/example/api,/example/web")}, 2,
+			"Searched 3 log groups for credential-like text"},
+		"more than it cites": {[]agentruntime.Event{search("a", "", cred, "/example/app"), search("b", "", cred, "/example/api")}, 900,
+			"Searched 2 or more log groups for credential-like text"},
+		"for more than one thing": {[]agentruntime.Event{search("a", "", cred, "/example/app"), search("b", "", agentruntime.QueryClassFinancial, "/example/api")}, 2,
+			"Searched 2 log groups for sensitive text"},
+		"a refused one is not searched": {[]agentruntime.Event{search("a", "", cred, "/example/app"), search("b", denied, cred, "/example/api")}, 2,
+			"Searched log group /example/app for credential-like text"},
+		"all refused": {[]agentruntime.Event{search("a", denied, cred, "/example/app"), search("b", denied, cred, "/example/api")}, 2,
+			"Attempt to search 2 log groups for credential-like text, denied by AWS"},
+	} {
+		var refs []AgentAlertEventRef
+		records := map[string]agentruntime.Event{}
+		for _, e := range c.calls {
+			result := "succeeded"
+			if e.ErrorCode != "" {
+				result = "attempted"
+			}
+			refs = append(refs, AgentAlertEventRef{EventID: e.EventID, Source: e.EventSource, Name: e.EventName, Detail: "searched logs", Result: result})
+			records[e.EventID] = e
+		}
+		evidence, _ := json.Marshal(refs)
+		a := displayCaseAlert{Detection: string(detect.RLogSecretSearch), Evidence: string(evidence), EventCount: c.events}
+		if got := displayAlert(a, records); got != (displayTitle{c.want, TitleSourceGenerated}) {
+			t.Errorf("%s: %+v, want %q", name, got, c.want)
+		}
+	}
+}
+
 // Incidents that read the same secrets read alike, whichever came first.
 func TestDisplayTitleOfSecretsHasOneOrder(t *testing.T) {
 	read := []string{"prod/stripe", "prod/db"}
