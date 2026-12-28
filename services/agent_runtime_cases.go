@@ -519,7 +519,7 @@ const agentCaseSelect = `SELECT c.id, c.workspace_id, c.number, c.title, c.sever
 	` + agentCaseConfidenceSelect + ` AS confidence,
 	(SELECT count(*) FROM agent_case_suggestion sg
 	  WHERE sg.workspace_id = c.workspace_id AND sg.case_id = c.id AND sg.state = 'pending') AS pending_suggestions,
-	(SELECT count(*) FROM agent_case_alert ca JOIN agent_case_suggestion sg ON sg.workspace_id = ca.workspace_id AND sg.alert_id = ca.alert_id
+	(SELECT count(DISTINCT sg.alert_id) FROM agent_case_alert ca JOIN agent_case_suggestion sg ON sg.workspace_id = ca.workspace_id AND sg.alert_id = ca.alert_id
 	  WHERE ca.workspace_id = c.workspace_id AND ca.case_id = c.id AND sg.case_id <> c.id AND sg.state = 'pending') AS pending_suggestions_from
 	FROM agent_case c`
 

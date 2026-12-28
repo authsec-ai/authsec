@@ -64,7 +64,7 @@ func TestFederatedSignInOpensAnAdminRole(t *testing.T) {
 	got := titles(a)
 	for i, who := range []string{"`alex@example.com`", "`sam@example.com`", "`repo:acme/app:ref:refs/heads/main`", "`us-east-1:"} {
 		if len(got) != 4 || !strings.HasPrefix(got[i], "D7 medium ") || !strings.Contains(got[i], who) ||
-			!strings.HasSuffix(got[i], ", an administrator role") {
+			!strings.HasSuffix(got[i], ", a role configured with administrative permissions") {
 			t.Fatalf("want one D7 each for two people, a repository and a pool:\n%s", strings.Join(got, "\n"))
 		}
 	}

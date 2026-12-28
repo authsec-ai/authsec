@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -488,8 +489,15 @@ func TrackingView(view string, wouldHaveAlerted, hasExisting bool) error {
 	return GovBadParam("view", "view must be combined.")
 }
 
+// trackingFilterUnavailable answers a history filter this server can't apply:
+// an empty page would read as "no such call" (AS-475).
+func trackingFilterUnavailable() error {
+	return govErr(http.StatusServiceUnavailable, TrackingDecisionsUnavailable, "This filter is not available on this server.", nil)
+}
+
 // trackingHistoryFilterSQL is the WHERE part of the history filters for
-// evidence alias ev; ok false: nothing can match (a schema is missing).
+// evidence alias ev; ok false: a schema it reads is missing, so the caller
+// answers trackingFilterUnavailable.
 func trackingHistoryFilterSQL(ev string, wouldHaveAlerted, hasExisting bool, view string, decisions, alerts bool) (string, bool) {
 	retro := func() (string, bool) {
 		if !decisions {

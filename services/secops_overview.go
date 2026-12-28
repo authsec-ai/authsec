@@ -416,6 +416,9 @@ type OverviewYourApprovals struct {
 	ReviewsOverdue int `json:"reviews_overdue"`
 	Yours          int `json:"yours"`
 	Others         int `json:"others"`
+	// NoApprover is how many of Yours and Others nobody else can approve
+	// either, so waiting for another administrator would never end (AS-471).
+	NoApprover int `json:"no_approver"`
 }
 
 func overviewApprovalsForYou(pending, reviews []*ApprovalDecision) OverviewYourApprovals {
@@ -428,6 +431,9 @@ func overviewApprovalsForYou(pending, reviews []*ApprovalDecision) OverviewYourA
 			v.Yours++
 		default:
 			v.Others++
+		}
+		if !d.CanApprove && d.OtherApprovers == 0 {
+			v.NoApprover++
 		}
 	}
 	for _, d := range reviews {

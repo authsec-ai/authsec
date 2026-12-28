@@ -127,7 +127,7 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 		contractReq("pending", contractInt), contractReq("by_kind", contractA2Counts),
 		contractReq("oldest_requested_at", contractNullable(contractTime)), contractReq("overdue_reviews", contractInt),
 		contractReq("for_you", contractNullable(contractObj(contractReq("decide", contractInt), contractReq("reviews_overdue", contractInt),
-			contractReq("yours", contractInt), contractReq("others", contractInt)))),
+			contractReq("yours", contractInt), contractReq("others", contractInt), contractReq("no_approver", contractInt)))),
 		contractReq("route", contractConst("/api/iga/v1/approvals")),
 	)),
 	contractReq("exposures", contractA2Part(

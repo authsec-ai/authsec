@@ -73,7 +73,7 @@ func TestApprovalsSayWhoMayDecide(t *testing.T) {
 		}
 		return dig(body, "data", "approvals", "for_you")
 	}
-	if v := forYou(a.author, a.authorMember); num(v, "decide") != 2 || num(v, "yours") != 2 || num(v, "others") != 0 {
+	if v := forYou(a.author, a.authorMember); num(v, "decide") != 2 || num(v, "yours") != 2 || num(v, "others") != 0 || num(v, "no_approver") != 1 {
 		t.Errorf("the author's overview: %v", v)
 	}
 	if v := forYou(a.approver, w5Membership(t, e.db, a.ws, a.approver)); num(v, "decide") != 1 || num(v, "yours") != 3 {

@@ -364,7 +364,7 @@ func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f Tra
 		dec, _ := agentTrackingDecisionGate.status(s.db)
 		hist, ok := trackingHistoryFilterSQL("agent_evidence_event", f.WouldHaveAlerted, f.HasExistingFinding, f.View, dec, alerts)
 		if !ok {
-			return []TrackingItem{}, "", nil
+			return nil, "", trackingFilterUnavailable()
 		}
 		q += hist
 	}
@@ -614,17 +614,25 @@ func trackingItemOfRecord(r trackingRow, rec agentruntime.EvidenceRecord, classe
 
 	// Sensitivity, as classified at the event's time.
 	it.Sensitivity = trackingSensitivityOf(it.Target.Ref, it.EventTime, classes)
-	if !it.Sensitivity.Verified {
-		it.Missing["sensitivity"] = it.Sensitivity.Basis
-		if r := it.Sensitivity.UnknownReason; r != "" && r != it.Sensitivity.Basis {
-			it.Missing["sensitivity"] += ": " + r
-		}
-	}
+	it.missingSensitivity()
 	it.Missing["scope"] = "no_scope_declaration"
 	it.Missing["run_ref"] = "no_run_link_source"
 
 	it.Candidate = trackingCandidate(it)
 	return it
+}
+
+// missingSensitivity says why the target's sensitivity at the time of the call
+// isn't established, or takes the reason away once it is.
+func (it *TrackingItem) missingSensitivity() {
+	delete(it.Missing, "sensitivity")
+	if it.Sensitivity.Verified {
+		return
+	}
+	it.Missing["sensitivity"] = it.Sensitivity.Basis
+	if r := it.Sensitivity.UnknownReason; r != "" && r != it.Sensitivity.Basis {
+		it.Missing["sensitivity"] += ": " + r
+	}
 }
 
 // trackingSensitivityOf is the target's classification as it applies at

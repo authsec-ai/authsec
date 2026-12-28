@@ -87,10 +87,10 @@ func TestTitleOfAFederatedAdminOpening(t *testing.T) {
 		if got := agentTitleActorOf(in).phrase(); got != c.actor {
 			t.Errorf("%s: actor %q, want %q", name, got, c.actor)
 		}
-		if got, want := agentTitlePredicate(in), "assumed role `ops-admin` (`"+c.call+"`), an administrator role"; got != want {
+		if got, want := agentTitlePredicate(in), "assumed role `ops-admin` (`"+c.call+"`), a role configured with administrative permissions"; got != want {
 			t.Errorf("%s: %q, want %q", name, got, want)
 		}
-		if got, want := displayFinding(f, c.e, false), "Assumed role ops-admin, an administrator role"; got != want {
+		if got, want := displayFinding(f, c.e, false), "Assumed role ops-admin, a role configured with administrative permissions"; got != want {
 			t.Errorf("%s: %q, want %q", name, got, want)
 		}
 	}

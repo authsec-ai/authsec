@@ -273,7 +273,7 @@ func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector
 	}
 	if err := evidence(detect.NeedS3Data, `event_source = 's3.amazonaws.com' AND event_name IN ('GetObject', 'PutObject', 'DeleteObject', 'HeadObject')`,
 		ruleCoverageS3Lookback, detect.CoverageUnavailable,
-		"No S3 data event received in the last 7 days: the trail does not log S3 data events for the buckets in scope."); err != nil {
+		"No S3 data event received in the last 7 days: the trail may not log them for the buckets in scope (or nobody made such a call)."); err != nil {
 		return f, err
 	}
 	if err := evidence(detect.NeedModelCalls, `event_source IN ('bedrock.amazonaws.com', 'bedrock-agentcore.amazonaws.com')

@@ -270,7 +270,7 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 	type key struct{ account, surface string }
 	seen := map[key]bool{}
 	notes := []CoverageNote{}
-	add := func(conn uuid.UUID, gaps []surfaceGap) {
+	add := func(conn uuid.UUID, gaps []surfaceGap, cov models.ScanCoverage) {
 		c := accts.CurrentConnector(conn)
 		if c == nil {
 			return // a removed connector's partitions raise no note
@@ -282,7 +282,7 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 				continue
 			}
 			seen[k] = true
-			notes = append(notes, CoverageNote{AccountID: acct, Surface: g.surface, State: g.state, Affects: workloadCoverageAffects(g.surface)})
+			notes = append(notes, coverageNote(c, g.surface, g.state, workloadCoverageAffects(g.surface), cov))
 		}
 	}
 	revoked := map[uuid.UUID]bool{}
@@ -301,7 +301,7 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 	}
 	for _, n := range nodes {
 		conn := n.part.ConnectorID
-		add(conn, workloadCoverageGaps(n.part, n.run.cov))
+		add(conn, workloadCoverageGaps(n.part, n.run.cov), n.run.cov)
 		for _, p := range n.all {
 			if p.Target == "" {
 				continue
@@ -319,7 +319,7 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 				pick = true
 			}
 			if pick {
-				add(conn, workloadCoverageGaps(p, n.run.cov))
+				add(conn, workloadCoverageGaps(p, n.run.cov), n.run.cov)
 			}
 		}
 		if scope.Permissions {
@@ -328,13 +328,13 @@ func (q *Query) workloadCoverage(accts *Accounts, w *WorkloadRecord, nodes []*wo
 				if st == models.CloudCoverageNotSelected {
 					st = models.CloudCoverageStale
 				}
-				add(conn, []surfaceGap{{models.SurfacePolicyDocuments, st}})
+				add(conn, []surfaceGap{{models.SurfacePolicyDocuments, st}}, n.run.cov)
 			}
 		}
 		noteRevoked(conn)
 	}
 	for _, t := range scope.Trust {
-		add(t.part.ConnectorID, workloadCoverageGaps(t.part, t.run.cov))
+		add(t.part.ConnectorID, workloadCoverageGaps(t.part, t.run.cov), t.run.cov)
 		noteRevoked(t.part.ConnectorID)
 	}
 	sort.Slice(notes, func(i, j int) bool {

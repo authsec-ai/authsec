@@ -592,7 +592,7 @@ func (s *AgentEvidenceService) Replay(ctx context.Context, ws uuid.UUID, q Track
 			}
 			hist, ok := trackingHistoryFilterSQL("agent_evidence_event", q.WouldHaveAlerted, q.HasExistingFinding, q.View, g.decisions, g.alerts)
 			if !ok {
-				return nil
+				return trackingFilterUnavailable()
 			}
 			sq += hist
 		}

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"github.com/authsec-ai/authsec/models"
 	"testing"
 	"time"
 
@@ -44,6 +45,21 @@ func TestAgentCaseSubjectsDeletedCountsPinnedCalls(t *testing.T) {
 		at, why := agentCaseSubjectsDeleted(&v)
 		if why != tc.why || (why == "" && !at.Equal(deleted)) {
 			t.Errorf("%s: %q at %s, want %q", name, why, at, tc.why)
+		}
+	}
+}
+
+// A removed integration retires its identities too: nothing says AWS deleted
+// them, so neither the incident nor an alert's title may (AS-472).
+func TestCaseDeletedTextNeedsAScan(t *testing.T) {
+	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	id := AgentCaseIdentity{PrincipalARN: "arn:aws:iam::111111111111:role/app", Lifecycle: "retired", RetiredAt: &at}
+	for reason, says := range map[string]bool{
+		models.RetiredUnsupported: true, models.RetiredRecreated: true, "connection_removed": false, "": false,
+	} {
+		id.RetiredReason = reason
+		if got := agentCaseDeletedText([]AgentCaseIdentity{id}); (got != "") != says {
+			t.Errorf("%q: %q", reason, got)
 		}
 	}
 }

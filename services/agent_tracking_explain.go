@@ -109,11 +109,15 @@ type TrackingExplanation struct {
 	Statements    []TrackingExplainStatement `json:"statements"`
 	Before        []TrackingExplainEvent     `json:"before"`
 	After         []TrackingExplainEvent     `json:"after"`
-	Decisions     []TrackingDecision         `json:"decisions"`
-	DecisionState string                     `json:"decisions_state"` // persisted, none, decisions_unavailable
-	Coverage      TrackingCoverage           `json:"coverage"`
-	Legend        map[string]string          `json:"legend"`
-	Notifications string                     `json:"notifications"` // none
+	// BeforeTruncated and AfterTruncated: there are more calls in the window
+	// than listed; the nearest ones are.
+	BeforeTruncated bool               `json:"before_truncated"`
+	AfterTruncated  bool               `json:"after_truncated"`
+	Decisions       []TrackingDecision `json:"decisions"`
+	DecisionState   string             `json:"decisions_state"` // persisted, none, decisions_unavailable
+	Coverage        TrackingCoverage   `json:"coverage"`
+	Legend          map[string]string  `json:"legend"`
+	Notifications   string             `json:"notifications"` // none
 }
 
 // trackingExplainIdentity is the inventory row of the acting identity.
@@ -356,10 +360,8 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 		from, to := r.EventTime.Add(-q.Window), r.EventTime.Add(q.Window)
 		out.From, out.To = from.UTC(), to.UTC()
 		in.sessionKnown = r.SessionIssuer != "" && r.SessionName != "" && in.rec.SessionCreatedAt != ""
-		var nb []AgentEvidenceEvent
-		nq := `SELECT ` + agentEvidenceColumns + ` FROM agent_evidence_event
-		        WHERE workspace_id = ? AND event_time >= ? AND event_time <= ? AND id <> ? AND `
-		args := []any{ws, from, to, r.ID}
+		nq := `SELECT ` + agentEvidenceColumns + ` FROM agent_evidence_event WHERE workspace_id = ? AND `
+		args := []any{ws}
 		if in.sessionKnown {
 			nq += `session_issuer = ? AND session_name = ? AND body->>'session_created_at' = ?`
 			args = append(args, r.SessionIssuer, r.SessionName, in.rec.SessionCreatedAt)
@@ -369,13 +371,29 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 		} else {
 			nq += `false`
 		}
-		nq += ` ORDER BY event_time, id LIMIT ?`
-		args = append(args, 2*trackingExplainNeighbours+1)
-		if err := tx.Raw(nq, args...).Scan(&nb).Error; err != nil {
+		// Each direction is read outward from the event, so a busy minute
+		// before it never leaves out what came right before, or all that
+		// came after (AS-473). One row over the limit says there are more.
+		read := func(where string, bound time.Time) ([]AgentEvidenceEvent, bool, error) {
+			var nb []AgentEvidenceEvent
+			err := tx.Raw(nq+where, append(slices.Clone(args), bound, r.EventTime, r.ID, trackingExplainNeighbours+1)...).Scan(&nb).Error
+			if len(nb) > trackingExplainNeighbours {
+				return nb[:trackingExplainNeighbours], true, err
+			}
+			return nb, false, err
+		}
+		before, more, err := read(` AND event_time >= ? AND (event_time, id) < (?, ?) ORDER BY event_time DESC, id DESC LIMIT ?`, from)
+		if err != nil {
 			return err
 		}
-		in.neighbours = nb
-		in.neighboursTruncated = len(nb) > 2*trackingExplainNeighbours
+		slices.Reverse(before)
+		after, moreAfter, err := read(` AND event_time <= ? AND (event_time, id) > (?, ?) ORDER BY event_time, id LIMIT ?`, to)
+		if err != nil {
+			return err
+		}
+		in.neighbours = append(before, after...)
+		out.BeforeTruncated, out.AfterTruncated = more, moreAfter
+		in.truncated = map[string]bool{"before": more, "after": moreAfter}
 		if in.sessionKnown {
 			// The same role in other sessions over the window: counted only.
 			if err := tx.Raw(`SELECT count(*) FROM agent_evidence_event
@@ -480,23 +498,24 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 
 // trackingExplainInput is everything the statements read (in memory).
 type trackingExplainInput struct {
-	row                 trackingRow
-	rec                 agentruntime.EvidenceRecord
-	item                TrackingItem
-	decisions           []TrackingDecision
-	persisted           *trackingDecisionRow
-	earlier             []trackingEarlierDenial
-	identity            *trackingExplainIdentity
-	sessionKnown        bool
-	neighbours          []AgentEvidenceEvent
-	neighboursTruncated bool
-	otherSessions       int64
-	resourceID          *uuid.UUID
-	policies            []trackingExplainPolicy
-	policiesRead        bool
-	cases               []uuid.UUID
-	coverage            TrackingCoverage
-	window              time.Duration
+	row          trackingRow
+	rec          agentruntime.EvidenceRecord
+	item         TrackingItem
+	decisions    []TrackingDecision
+	persisted    *trackingDecisionRow
+	earlier      []trackingEarlierDenial
+	identity     *trackingExplainIdentity
+	sessionKnown bool
+	neighbours   []AgentEvidenceEvent
+	// truncated: per direction ("before", "after"), more calls than were read.
+	truncated     map[string]bool
+	otherSessions int64
+	resourceID    *uuid.UUID
+	policies      []trackingExplainPolicy
+	policiesRead  bool
+	cases         []uuid.UUID
+	coverage      TrackingCoverage
+	window        time.Duration
 }
 
 // trackingEarlierDenial is an earlier denial of the same operation on the same
