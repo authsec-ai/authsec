@@ -4,7 +4,7 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
-## 2026-12-28 — B3: evidence vs tracking decisions, model errors vs throttles (AS-476..AS-478)
+## 2026-12-28 — B3: evidence vs tracking decisions, model errors vs throttles (AS-479..AS-478)
 
 Branch `feat/b3-reconcile` from `authsec-staging` `6bf00c49`. No migration. No production access: code investigation, local tests, and read-only queries for an operator.
 
@@ -18,7 +18,7 @@ Branch `feat/b3-reconcile` from `authsec-staging` `6bf00c49`. No migration. No p
   - Losing the capture and the write together is missing.
   - A poll or backfill delivery whose alert-sink pass fails is never offered again (AS-477). Detection does not run on it either.
   - Poll plus stream with the same event id does not diverge.
-- **Fixed AS-476.** Azure and Kubernetes events were decided under provider `aws`.
+- **Fixed AS-479.** Azure and Kubernetes events were decided under provider `aws`.
   - `trackingBatch.add` and `trackingOrphans` now take AWS events only. Live alerting is unchanged, and old rows are left as they are.
 - **Operator queries.** `docs/b3-reconciliation-queries.sql` holds read-only blocks 0 to 8: denominators, classes by day, the reverse direction, redacted examples, incident #74, the post-fix interval, and model errors by code.
   - Validated on a seeded scratch database, with every class represented.
