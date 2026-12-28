@@ -586,29 +586,63 @@ func resourcePoliciesCompute(q *Query, rec *ResourceRecord, accts *Accounts, inc
 	if includeEnded {
 		lifecycles = append(lifecycles, models.IGALifecycleRetired)
 	}
-	var rows []rpRow
-	if err := q.DB().Raw(`SELECT e.id AS statement_id, e.effect, e.sid, e.statement_index, e.conditional, e.negated,
-	                             e.native_rights, e.lifecycle,
-	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind, p.lifecycle AS policy_life,
-	                             t.resource_id, t.target_mode
+	// Two statements, each served by an index: the targets by
+	// idx_iga_et_resource, then their statements by id. One join let the
+	// planner hash a sequential scan of every statement of the workspace
+	// (B1 EXPLAIN: 29 ms of 5,000 statements for 304 rows).
+	var trows []struct {
+		EntitlementID uuid.UUID
+		ResourceID    uuid.UUID
+		TargetMode    string
+	}
+	if err := q.DB().Raw(`SELECT t.entitlement_id, t.resource_id, t.target_mode
 	                        FROM iga_entitlement_target t
-	                        JOIN iga_entitlements e ON e.workspace_id = t.workspace_id AND e.id = t.entitlement_id
-	                        JOIN iga_policy p ON p.workspace_id = e.workspace_id AND p.id = e.policy_id
 	                       WHERE t.workspace_id = ? AND t.resource_id IN ?
-	                         AND e.provider = 'aws' AND p.provider = 'aws' AND e.lifecycle IN ?
-	                       ORDER BY e.id, t.target_mode, t.ordinal
+	                       ORDER BY t.entitlement_id, t.target_mode, t.ordinal
 	                       LIMIT ?`,
-		q.WS, ids, lifecycles, ResourcePoliciesTargetCap+1).Scan(&rows).Error; err != nil {
+		q.WS, ids, ResourcePoliciesTargetCap+1).Scan(&trows).Error; err != nil {
 		return view, nil, err
 	}
-	if len(rows) > ResourcePoliciesTargetCap {
+	if len(trows) > ResourcePoliciesTargetCap {
 		// The last statement's rows may be cut: drop it whole.
-		rows = rows[:ResourcePoliciesTargetCap]
-		lastID := rows[len(rows)-1].StatementID
-		for len(rows) > 0 && rows[len(rows)-1].StatementID == lastID {
-			rows = rows[:len(rows)-1]
+		trows = trows[:ResourcePoliciesTargetCap]
+		lastID := trows[len(trows)-1].EntitlementID
+		for len(trows) > 0 && trows[len(trows)-1].EntitlementID == lastID {
+			trows = trows[:len(trows)-1]
 		}
 		truncate(ResourcePoliciesBoundStatements)
+	}
+	stmtIDs := []uuid.UUID{}
+	for i, tr := range trows {
+		if i == 0 || trows[i-1].EntitlementID != tr.EntitlementID {
+			stmtIDs = append(stmtIDs, tr.EntitlementID)
+		}
+	}
+	var stmts []rpRow
+	if len(stmtIDs) > 0 {
+		if err := q.DB().Raw(`SELECT e.id AS statement_id, e.effect, e.sid, e.statement_index, e.conditional, e.negated,
+		                             e.native_rights, e.lifecycle,
+		                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind, p.lifecycle AS policy_life
+		                        FROM iga_entitlements e
+		                        JOIN iga_policy p ON p.workspace_id = e.workspace_id AND p.id = e.policy_id
+		                       WHERE e.workspace_id = ? AND e.id IN ?
+		                         AND e.provider = 'aws' AND p.provider = 'aws' AND e.lifecycle IN ?`,
+			q.WS, stmtIDs, lifecycles).Scan(&stmts).Error; err != nil {
+			return view, nil, err
+		}
+	}
+	stmtOf := make(map[uuid.UUID]rpRow, len(stmts))
+	for _, st := range stmts {
+		stmtOf[st.StatementID] = st
+	}
+	rows := make([]rpRow, 0, len(trows))
+	for _, tr := range trows {
+		st, ok := stmtOf[tr.EntitlementID]
+		if !ok {
+			continue // another lifecycle, or not an AWS statement
+		}
+		st.ResourceID, st.TargetMode = tr.ResourceID, tr.TargetMode
+		rows = append(rows, st)
 	}
 
 	// 3. Classify each statement.
@@ -760,71 +794,68 @@ func resourcePoliciesPage(items []rpItem, after *resourcePoliciesAfter, limit in
 
 /* --------------------------------- holders --------------------------------- */
 
-// resourcePoliciesHolderCounts counts distinct holders (optional work: a
-// timeout is {value: null, exact: false}). Each count is capped at TotalCap.
+// resourcePoliciesHolderCounts counts distinct holders in ONE pass over the
+// listed policies' assignments (optional work: a timeout is {value: null,
+// exact: false}): any assignment; a non-boundary assignment of an Allow's
+// policy; any assignment of a Deny's. Above TotalCap a count is a lower bound.
 func resourcePoliciesHolderCounts(q *Query, items []rpItem, includeEnded, truncated bool) (ResourcePoliciesHolderCounts, error) {
 	unknown := Exact{Value: nil, Exact: false}
 	out := ResourcePoliciesHolderCounts{Total: unknown, Allow: unknown, Deny: unknown}
-	all, allow, deny := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+	seen := map[uuid.UUID]bool{}
+	var all, allow, deny []uuid.UUID
 	for _, it := range items {
-		all[it.row.PolicyID] = true
+		id := it.row.PolicyID
+		if !seen[id] {
+			seen[id] = true
+			all = append(all, id)
+		}
 		switch it.cat {
 		case ResourcePolicyAllow:
-			allow[it.row.PolicyID] = true
+			allow = append(allow, id)
 		case ResourcePolicyDeny:
-			deny[it.row.PolicyID] = true
+			deny = append(deny, id)
 		}
 	}
-	states := rpAssignmentStates(includeEnded)
-	count := func(tx *gorm.DB, policies map[uuid.UUID]bool, noBoundary bool) (Exact, error) {
-		if len(policies) == 0 {
-			return ExactOf(0), nil
-		}
-		ids := make([]uuid.UUID, 0, len(policies))
-		for id := range policies {
-			ids = append(ids, id)
-		}
-		extra := ""
-		if noBoundary {
-			extra = ` AND a.assignment_kind <> '` + models.AssignmentBoundary + `'`
-		}
-		var n int64
-		if err := tx.Raw(`SELECT count(*) FROM (
-		                      SELECT DISTINCT a.holder_identity_account_id
-		                        FROM iga_policy_assignment a
-		                        JOIN iga_identity_accounts ia
-		                          ON ia.workspace_id = a.workspace_id AND ia.id = a.holder_identity_account_id AND ia.provider = 'aws'
-		                       WHERE a.workspace_id = ? AND a.policy_id IN ? AND a.state IN ?`+extra+`
-		                       LIMIT ?) x`, q.WS, ids, states, TotalCap+1).Row().Scan(&n); err != nil {
-			return unknown, err
-		}
+	if len(all) == 0 {
+		z := ExactOf(0)
+		return ResourcePoliciesHolderCounts{Total: z, Allow: z, Deny: z}, nil
+	}
+	// An empty IN list is never sent: a nil uuid matches no policy.
+	if len(allow) == 0 {
+		allow = []uuid.UUID{uuid.Nil}
+	}
+	if len(deny) == 0 {
+		deny = []uuid.UUID{uuid.Nil}
+	}
+	render := func(n int64) Exact {
 		if n > TotalCap {
 			v := int64(TotalCap)
-			return Exact{Value: &v, Exact: false}, nil
+			return Exact{Value: &v, Exact: false}
 		}
 		if truncated {
-			return Exact{Value: &n, Exact: false}, nil
+			return Exact{Value: &n, Exact: false}
 		}
-		return ExactOf(n), nil
+		return ExactOf(n)
 	}
+	var n struct{ Total, Allow, Deny int64 }
 	ok, err := q.Optional(func(tx *gorm.DB) error {
-		var err error
-		if out.Total, err = count(tx, all, false); err != nil {
-			return err
-		}
-		if out.Allow, err = count(tx, allow, true); err != nil {
-			return err
-		}
-		out.Deny, err = count(tx, deny, false)
-		return err
+		return tx.Raw(`SELECT count(DISTINCT a.holder_identity_account_id) AS total,
+		                      count(DISTINCT a.holder_identity_account_id)
+		                            FILTER (WHERE a.policy_id IN ? AND a.assignment_kind <> '`+models.AssignmentBoundary+`') AS allow,
+		                      count(DISTINCT a.holder_identity_account_id) FILTER (WHERE a.policy_id IN ?) AS deny
+		                 FROM iga_policy_assignment a
+		                 JOIN iga_identity_accounts ia
+		                   ON ia.workspace_id = a.workspace_id AND ia.id = a.holder_identity_account_id AND ia.provider = 'aws'
+		                WHERE a.workspace_id = ? AND a.policy_id IN ? AND a.state IN ?`,
+			allow, deny, q.WS, all, rpAssignmentStates(includeEnded)).Scan(&n).Error
 	})
 	if err != nil {
 		return out, err
 	}
 	if !ok {
-		return ResourcePoliciesHolderCounts{Total: unknown, Allow: unknown, Deny: unknown}, nil
+		return out, nil
 	}
-	return out, nil
+	return ResourcePoliciesHolderCounts{Total: render(n.Total), Allow: render(n.Allow), Deny: render(n.Deny)}, nil
 }
 
 func rpAssignmentStates(includeEnded bool) []string {
