@@ -84,8 +84,11 @@ func policyReadFailed(kind, nativeID string, err error) models.CloudResourcePoli
 	if strings.HasPrefix(api, "sts:") {
 		r.API = api // the assume underneath failed, not the policy call
 	}
-	if l := awsdiscovery.ErrorCode(err); code == "" && l != "UnknownError" {
-		code = l // a fixed label for an error without AWS's code: RequestTimeout, Throttling ...
+	if l := awsdiscovery.ErrorCode(err); code == "" && l != "UnknownError" && l != "AccessDenied" {
+		// A fixed label for an error AWS gave no code for (RequestTimeout,
+		// Throttling ...). Never "AccessDenied": that label is ours, and a
+		// refusal is only what AWS itself answered.
+		code = l
 	}
 	r.ErrorCode = code
 	switch {
@@ -97,8 +100,7 @@ func policyReadFailed(kind, nativeID string, err error) models.CloudResourcePoli
 				r.DeniedBy = by
 			}
 		}
-		if (r.DeniedBy != "" && r.DeniedBy != awsdiscovery.DenialIdentityPolicy) ||
-			strings.HasPrefix(r.API, "sts:") || errors.Is(err, awsdiscovery.ErrNotAssumable) {
+		if (r.DeniedBy != "" && r.DeniedBy != awsdiscovery.DenialIdentityPolicy) || strings.HasPrefix(r.API, "sts:") {
 			r.Remedy = models.RemedySetupChange
 		}
 	case models.IsRetryCode(code) || errors.Is(err, awsdiscovery.ErrThrottled):

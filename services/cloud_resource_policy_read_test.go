@@ -38,14 +38,27 @@ func TestPolicyReadFailed(t *testing.T) {
 		{"odd", &smithy.GenericAPIError{Code: "Bizarre", Message: "?"},
 			models.PolicyCauseUnknown, models.RemedyRetry, "Bizarre", ""},
 		{"no code", errors.New("boom"), models.PolicyCauseUnknown, models.RemedyRetry, "", ""},
-		{"not assumable", awsdiscovery.ErrNotAssumable,
-			models.PolicyCauseCollectorDenied, models.RemedySetupChange, "AccessDenied", ""},
+		// Our own label is not AWS's answer: no code, no grant.
+		{"no AWS answer", awsdiscovery.ErrNotAssumable, models.PolicyCauseUnknown, models.RemedyRetry, "", ""},
 	} {
 		r := policyReadFailed("s3_bucket", arn, c.err)
 		if r.Outcome != models.PolicyReadFailed || r.Cause != c.cause || r.Remedy != c.remedy ||
 			r.ErrorCode != c.code || r.DeniedBy != c.by || r.API != "s3:GetBucketPolicy" {
 			t.Errorf("%s: %+v, want %s/%s code %q by %q", c.name, r, c.cause, c.remedy, c.code, c.by)
 		}
+	}
+}
+
+// A refused assume-role underneath the policy call names STS's call and is
+// the integration's trust to fix, never a grant on the role.
+func TestPolicyReadFailedAssume(t *testing.T) {
+	err := &smithy.OperationError{ServiceID: "S3", OperationName: "GetBucketPolicy",
+		Err: &smithy.OperationError{ServiceID: "STS", OperationName: "AssumeRole",
+			Err: &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: sts:AssumeRole"}}}
+	r := policyReadFailed("s3_bucket", "arn:aws:s3:::b", err)
+	if r.API != "sts:AssumeRole" || r.Cause != models.PolicyCauseCollectorDenied || r.Remedy != models.RemedySetupChange ||
+		r.ErrorCode != "AccessDenied" {
+		t.Errorf("assume refused: %+v, want sts:AssumeRole, collector_permission_denied, setup_change", r)
 	}
 }
 
