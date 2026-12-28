@@ -172,9 +172,13 @@ func trackingPreOf(cfg detect.Config, b *detect.Baseline, e agentruntime.Event, 
 	return &trackingPre{Learning: b.Learning(cfg, now), ActionSeen: b.Seen(detect.KindAction, actionOf(e.EventSource, e.EventName))}
 }
 
-// add records e and its findings (after the severity settings).
+// add records e and its findings (after the severity settings). Only AWS
+// events are decided: tracking is an AWS policy, a decision row's provider is
+// always aws, and the gap report calls every other provider unsupported. An
+// Azure or Kubernetes event reaches the alert sink through the same dispatch;
+// deciding it stored an "aws" decision that matched no AWS evidence (B3).
 func (t *trackingBatch) add(e agentruntime.Event, pre *trackingPre, fs []detect.Finding, tooOld, historical bool) {
-	if t == nil || e.EventID == "" {
+	if t == nil || e.EventID == "" || e.ProviderOf() != agentruntime.ProviderAWS {
 		return
 	}
 	in := &trackingEventIn{e: e, pre: pre, findings: fs, historical: historical}
@@ -1011,8 +1015,14 @@ func (s *AgentAlertSink) trackingOrphans(ctx context.Context, ws, connectorID uu
 	b := newTrackingBatch(agentruntime.Subject{})
 	now := s.now().UTC()
 	for _, e := range orphans {
+		if e.ProviderOf() != agentruntime.ProviderAWS {
+			continue // not assessed (trackingBatch.add)
+		}
 		b.add(e, nil, nil, false, false)
 		b.trackingOrphanAWSEvent(e, env, cfg, now)
+	}
+	if len(b.events) == 0 {
+		return
 	}
 	// Nothing was raised for them, so their inputs are captured on their own,
 	// even when the delivery's deadline has just passed.
