@@ -30,7 +30,7 @@ var trackingReasonWords = map[string]string{
 	"existing_finding":            "a live alert already cites this call",
 	"denied":                      "AWS denied the call",
 	"sensitive_target":            "its target was classified sensitive at the time",
-	"target_unknown":              "its target isn't known",
+	"target_unknown":              "its target wasn't matched to a resource",
 	"sensitivity_not_verified":    "its target isn't verified as sensitive",
 	"no_supporting_signal":        "nothing else about the call stood out",
 	"attribution_missing":         "its caller isn't in the inventory",
@@ -78,7 +78,8 @@ func trackingAssessmentSentence(disposition, severity string, reasons []string) 
 	return s
 }
 
-// trackingTargetUnknownWords says why a call's target isn't known.
+// trackingTargetUnknownWords says why a call's target wasn't matched to a
+// resource. The request may still name one, which is shown beside this (AS-476).
 var trackingTargetUnknownWords = map[string]string{
 	agentruntime.TargetReasonMissing:      "the record doesn't name one",
 	agentruntime.TargetReasonAmbiguous:    "the record names more than one possible target",
@@ -94,14 +95,14 @@ var trackingTargetUnknownWords = map[string]string{
 	agentruntime.TargetReasonNameAmbiguous: "the request names the secret only by name, and AuthSec's inventory holds more than one secret of that name" +
 		" in this account and region",
 	"not_recorded": "this record was stored before AuthSec kept targets",
-	"not_tracked":  "AuthSec doesn't extract a target for this operation",
+	"not_tracked":  "AuthSec does that for some operations only, and this isn't one",
 }
 
 // trackingSensitivityUnknownWords says why the target's sensitivity at the
 // event's time isn't known.
 var trackingSensitivityUnknownWords = map[string]string{
 	"not_inventoried":          "the target isn't in the inventory",
-	"no_target":                "the call's target isn't known",
+	"no_target":                "the call's target wasn't matched to a resource",
 	"observation_time_unknown": "AuthSec doesn't know when it was classified",
 	"observed_after_event":     "it was classified after the call",
 	"not_a_classification":     "nobody has classified it",

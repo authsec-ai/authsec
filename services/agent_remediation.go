@@ -305,6 +305,18 @@ type RemediationPR struct {
 	State  string `json:"state"`
 }
 
+// RemediationApproval is how the request to apply a fix stands. The fix's own
+// state stays awaiting_approval after its request was rejected or expired, and
+// the approvals inbox lists waiting requests only: without this a reader can't
+// tell the two apart, or either from a request approved a moment ago (AS-477).
+type RemediationApproval struct {
+	State       string     `json:"state"` // pending, applied (approved), rejected or expired
+	RequestedAt time.Time  `json:"requested_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	DecidedAt   *time.Time `json:"decided_at"` // approved, rejected or expired then; null while it waits
+	Reason      string     `json:"reason"`     // given with the decision; "" when none was
+}
+
 // RemediationView is a remediation as the API shows it.
 type RemediationView struct {
 	ID              uuid.UUID             `json:"id"`
@@ -323,6 +335,7 @@ type RemediationView struct {
 	RequestedBy     uuid.UUID             `json:"requested_by"`
 	ApprovedBy      *uuid.UUID            `json:"approved_by"`
 	PendingChangeID *uuid.UUID            `json:"pending_change_id"`
+	Approval        *RemediationApproval  `json:"approval_request"` // null when none was made
 	BreakGlass      bool                  `json:"break_glass"`
 	Collateral      json.RawMessage       `json:"collateral"`
 	Prepared        json.RawMessage       `json:"prepared"`
@@ -367,6 +380,7 @@ type remediationRow struct {
 	RequestedBy     uuid.UUID  `gorm:"column:requested_by"`
 	ApprovedBy      *uuid.UUID `gorm:"column:approved_by"`
 	PendingChangeID *uuid.UUID `gorm:"column:pending_change_id"`
+	Approval        string     `gorm:"column:approval"`
 	BreakGlass      bool       `gorm:"column:break_glass"`
 	Collateral      string     `gorm:"column:collateral"`
 	Prepared        string     `gorm:"column:prepared"`
@@ -395,12 +409,25 @@ const remediationCols = `id, kind, target_provider, target_kind, target_ref, tar
 	collateral::text AS collateral, prepared::text AS prepared, iac::text AS iac, proof::text AS proof, error, session_name,
 	plan_hash, iac_source_id, pr_number, pr_url, pr_branch, pr_state, pr_count, asks::text AS asks, apply_requested_at,
 	applied_at, proven_at, cancelled_at, created_at, updated_at,
-	COALESCE(` + remediationTargetName + `, '') AS target_name`
+	COALESCE(` + remediationTargetName + `, '') AS target_name,
+	COALESCE(` + remediationApproval + `, '') AS approval`
 
 // remediationTargetName is the name a finding gives a fix's target: an identity
 // pool's reference is an id that says nothing.
 const remediationTargetName = `(SELECT x.resource_name FROM exposure x WHERE x.workspace_id = agent_remediation.workspace_id
 	  AND x.resource_ref = agent_remediation.target_ref AND x.resource_name <> '' ORDER BY x.last_seen_at DESC LIMIT 1)`
+
+// remediationApproval is the fix's request as it stands now: one past its
+// expiry is expired before anything marks it so (expireIfDue). A request ended
+// early (its integration was removed) ended when it was marked.
+const remediationApproval = `(SELECT json_build_object(
+	    'state', CASE WHEN p.state = 'pending' AND p.expires_at <= now() THEN 'expired' ELSE p.state END,
+	    'requested_at', p.requested_at, 'expires_at', p.expires_at,
+	    'decided_at', CASE WHEN p.state = 'expired' THEN LEAST(p.updated_at, p.expires_at)
+	                       WHEN p.state = 'pending' AND p.expires_at <= now() THEN p.expires_at
+	                       ELSE COALESCE(p.approved_at, p.rejected_at, p.applied_at) END,
+	    'reason', p.decision_reason)::text
+	  FROM pending_change p WHERE p.workspace_id = agent_remediation.workspace_id AND p.id = agent_remediation.pending_change_id)`
 
 type remediationStepRow struct {
 	ID          uuid.UUID  `gorm:"column:id"`
@@ -443,6 +470,12 @@ func (r remediationRow) view() RemediationView {
 		ApplyRequested: utcPtr(r.ApplyRequested), AppliedAt: utcPtr(r.AppliedAt), ProvenAt: utcPtr(r.ProvenAt), CancelledAt: utcPtr(r.CancelledAt)}
 	v.Target = RemediationTarget{Provider: r.TargetProvider, Ref: r.TargetRef}
 	_ = json.Unmarshal([]byte(r.TargetDetail), &v.Target.Detail)
+	if r.Approval != "" {
+		var a RemediationApproval
+		if json.Unmarshal([]byte(r.Approval), &a) == nil {
+			v.Approval = &a
+		}
+	}
 	if r.PRNumber != nil {
 		v.PR = &RemediationPR{Number: *r.PRNumber, URL: r.PRURL, Branch: r.PRBranch, State: r.PRState}
 	}

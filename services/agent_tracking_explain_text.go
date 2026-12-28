@@ -393,7 +393,7 @@ func trackingExplainStatements(in trackingExplainInput, before, after []Tracking
 			reason = it.Target.Basis
 		}
 		add(TrackingExplainStatement{Question: "target", Status: TrackingUnavailable, Basis: "target_" + it.Target.Basis,
-			Statement: "The target isn't known" + because(trackingTargetUnknownWords[reason]) + ".", Facts: map[string]any{"basis": it.Target.Basis}, EvidenceRefs: []string{evRef}})
+			Statement: "The target wasn't matched to a resource" + because(trackingTargetUnknownWords[reason]) + ".", Facts: map[string]any{"basis": it.Target.Basis}, EvidenceRefs: []string{evRef}})
 	}
 
 	/* --------------------------------- denial -------------------------------- */
@@ -571,7 +571,7 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 	switch {
 	case in.item.Target.Ref == nil:
 		st.Status, st.Basis = TrackingUnavailable, "no_target"
-		st.Statement = "Why AWS denied it isn't known: the call's target isn't known, so it can't be checked against the caller's policies."
+		st.Statement = "Why AWS denied it isn't known: the call's target wasn't matched to a resource, so it can't be checked against the caller's policies."
 		return st
 	case in.identity == nil:
 		st.Status, st.Basis = TrackingUnavailable, "identity_not_inventoried"
