@@ -4,6 +4,40 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-28 — B3: evidence vs tracking decisions, model errors vs throttles (AS-476..AS-478)
+
+Branch `feat/b3-reconcile` from `authsec-staging` `6bf00c49`. No migration. No production access: code investigation, local tests, and read-only queries for an operator.
+
+- **Traced every denominator.**
+  - The gaps report counts evidence received in `[from, to)` (30 days by default, 90 at most), every provider, and leaves out purged connectors.
+  - Decisions are keyed by event, policy version and revision, so a row count is not an event count. GuardDuty decisions have no evidence row by design.
+  - `cloud_usage` counts model calls from the CloudTrail poll only, attributed identities only. Throttled is a subset of errors. Errors are throttled, plus other codes, plus `errors_unsplit` from before 01a1df86.
+- **Fourteen mechanisms, each classified** (`docs/b3-reconciliation.md` §2).
+  - AS-427 losses from before 556 are missing and irrecoverable.
+  - A write failure after 556 is pending or failed, and recovered automatically.
+  - Losing the capture and the write together is missing.
+  - A poll or backfill delivery whose alert-sink pass fails is never offered again (AS-477). Detection does not run on it either.
+  - Poll plus stream with the same event id does not diverge.
+- **Fixed AS-476.** Azure and Kubernetes events were decided under provider `aws`.
+  - `trackingBatch.add` and `trackingOrphans` now take AWS events only. Live alerting is unchanged, and old rows are left as they are.
+- **Operator queries.** `docs/b3-reconciliation-queries.sql` holds read-only blocks 0 to 8: denominators, classes by day, the reverse direction, redacted examples, incident #74, the post-fix interval, and model errors by code.
+  - Validated on a seeded scratch database, with every class represented.
+- **Tests.** Integration on the scratch database `b3rc__work` (`127.0.0.1:55250`):
+  - `TestB3OneEventByStreamAndPollIsOneRowAndOneDecision`
+  - `TestB3InterruptedWriteRedeliveredByThePollIsRecovered`
+  - `TestB3AlertSinkFailureOnThePollLeavesEvidenceWithoutDecision`
+  - `TestB3LateArrivalAndCaptureLoss`
+  - `TestB3NonAWSEventsGetNoAWSDecision`, which failed before the fix.
+  - Unit: `TestB3DayErrorsAreThrottlesPlusOtherCodesPlusUnsplit`.
+  - The existing recovery, gap, tracking, alert and ingest integration tests pass.
+- **Checks.** `go build ./...` and `go vet ./services/ ./tests/integration/` are clean. The tenant ratchet reads 72 (baseline 72).
+- **Next.**
+  1. An operator runs the queries (`docs/b3-reconciliation.md` §8).
+  2. If the post-fix interval reconciles, close B3.
+  3. Otherwise follow the decision tree in §5: the poll dispatch ledger for AS-477, the late-live mark for AS-478.
+
+---
+
 ## 2026-12-27 — AS-465: the audit log by who acted
 
 Branch `feat/audit-kinds` from `authsec-staging` `0e1cbec1`. No migration.
