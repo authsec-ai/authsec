@@ -59,13 +59,23 @@ type CoverageNote struct {
 	API       string     `json:"api,omitempty"`
 	ErrorCode string     `json:"error_code,omitempty"`
 	ScannedAt *time.Time `json:"scanned_at,omitempty"`
+	// Cause and Remedy say why the surface was not reached and what can help,
+	// from the state and code the run stored (models.SurfaceCause; B2,
+	// AS-481): grant_permission only with an AccessDenied-family code for
+	// API. Absent when the run recorded no state for the surface.
+	Cause  string `json:"cause,omitempty"`
+	Remedy string `json:"remedy,omitempty"`
 }
 
 // coverageNote is the note of one surface a run did not reach, with the cause
 // the run recorded for it.
 func coverageNote(conn *ConnectorInfo, surface, state, affects string, cov models.ScanCoverage) CoverageNote {
+	stored := cov.Surfaces[surface]
 	n := CoverageNote{Surface: surface, State: state, Affects: affects,
-		API: cov.Surfaces[surface].API, ErrorCode: cov.Surfaces[surface].ErrorCode}
+		API: stored.API, ErrorCode: stored.ErrorCode}
+	if stored.State != "" { // the state the run recorded, before not_selected reads as stale
+		n.Cause, n.Remedy = models.SurfaceCause(surface, stored.State, stored.API, stored.ErrorCode)
+	}
 	if conn != nil { // a connector no longer listed keeps its gap, unnamed
 		n.AccountID, n.Integration = conn.AccountID, R(RefConnector, conn.ID)
 	}
