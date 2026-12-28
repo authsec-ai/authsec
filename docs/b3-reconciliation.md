@@ -304,7 +304,7 @@ multi-version or non-AWS decisions, no decision without an evidence row (block
 **Every one of the 102 is `missing:lost_before_556_processed`** (50 received
 2026-12-24, 52 on 2026-12-25, all first by the stream): the alert pipeline
 handled each one (marker or alert citation) and the decision written after its
-alert was lost, the AS-427 mechanism. None is `never_offered` (AS-477 did not
+alert was lost, the AS-427 mechanism. None is `never_offered` (AS-482 did not
 occur here) and none is pending, failed or expired. #74 cites five events; one
 of them (an anonymous S3 GetObject of 2026-12-25 12:05 UTC) is among the 102,
 the other four have a `tracking/4` decision.
@@ -322,7 +322,7 @@ buckets counting the first batch twice), not model errors other than throttles.
 
 **Decision (§5).** The post-fix interval reconciles exactly (25,500 = 25,500),
 and the model-error difference is fully explained by data written before the
-split. B3 closes with no new machinery. AS-477 and AS-478 stay open as risks
+split. B3 closes with no new machinery. AS-482 and AS-483 stay open as risks
 that did not occur in this data.
 
 **Repair.** The 102 original decisions cannot be recreated: their inputs were
