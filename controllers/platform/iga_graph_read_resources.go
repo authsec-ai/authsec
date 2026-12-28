@@ -27,7 +27,7 @@ func (ctl *IGAGraphReadController) GetResourceAccess(c *gin.Context) {
 }
 
 // GetResourcePolicies handles GET /api/iga/v1/resources/:id/policies (B1,
-// AS-476): which statements could affect the resource, directly or through a
+// AS-485): which statements could affect the resource, directly or through a
 // pattern, paged by statement.
 func (ctl *IGAGraphReadController) GetResourcePolicies(c *gin.Context) {
 	ctl.serve(c, func(g graphCall) (any, error) {

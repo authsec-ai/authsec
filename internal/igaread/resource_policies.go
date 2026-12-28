@@ -1,7 +1,7 @@
 package igaread
 
 // GET /api/iga/v1/resources/:id/policies (SPEC-2026-12-28-iga-backend.md B1,
-// AS-476): which policy statements COULD affect this resource, at one
+// AS-485): which policy statements COULD affect this resource, at one
 // published revision -- the statements that name it directly, and the ones
 // that name it through a pattern (a wildcard selector, or a policy variable),
 // each with the identities holding its policy.

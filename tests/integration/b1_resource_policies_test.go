@@ -1,6 +1,6 @@
 package integration
 
-// B1 (SPEC-2026-12-28-iga-backend.md, AS-476): GET /resources/:id/policies --
+// B1 (SPEC-2026-12-28-iga-backend.md, AS-485): GET /resources/:id/policies --
 // which statements could affect a resource, directly or through a pattern,
 // with their holders -- through the REAL route table over graphs the REAL scan
 // worker and projector built.

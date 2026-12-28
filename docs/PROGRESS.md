@@ -4,7 +4,7 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
-## 2026-12-28 — AS-476: which policies could affect this resource (B1)
+## 2026-12-28 — AS-485: which policies could affect this resource (B1)
 
 Branch `feat/b1-resource-reach` from `authsec-staging` `6bf00c49`. No migration.
 

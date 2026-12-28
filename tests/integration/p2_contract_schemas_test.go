@@ -965,7 +965,7 @@ var contractResourceAccess = contractObj(
 	contractReq("meta", contractListMeta()),
 )
 
-// GET /resources/:id/policies (B1, AS-476): the statements that could
+// GET /resources/:id/policies (B1, AS-485): the statements that could
 // affect the resource, direct and by pattern, paged by statement.
 var contractResourcePoliciesLimitation = contractObj(contractReq("code", contractNonEmpty), contractReq("text", contractNonEmpty))
 
@@ -1346,7 +1346,7 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("resources", contractBool), contractReq("graph", contractBool),
 		contractReq("evidence", contractBool), contractReq("changes", contractBool),
 		contractReq("classification", contractBool), contractReq("coverage", contractBool),
-		contractReq("resource_policies", contractBool), // B1 (AS-476)
+		contractReq("resource_policies", contractBool), // B1 (AS-485)
 	)),
 	contractReq("schema_head", contractNullable(contractNonEmpty)),
 	// Phase 3 (SPEC-iga-phase3-policy.md §4.3, T3.02).
