@@ -110,13 +110,17 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 		contractReq("open", contractInt), contractReq("by_severity", contractA2Counts),
 		contractReq("by_confidence", contractA2Counts), contractReq("matrix", contractMap(contractA2Counts)),
 		contractReq("unassigned", contractInt), contractReq("truncated", contractBool),
+		contractReq("by_assignee", contractArr(contractObj(
+			contractReq("user_id", contractNullable(contractNonEmpty)), contractReq("open", contractInt),
+			contractReq("high", contractInt), contractReq("oldest_opened_at", contractTime),
+		))),
 	)),
 	contractReq("stops", contractA2Part(
 		contractReq("inconclusive", contractInt), contractReq("by_proof_state", contractA2Counts),
 		contractReq("items", contractArr(contractObj(
 			contractReq("id", contractNonEmpty), contractReq("level", contractNonEmpty), contractReq("state", contractNonEmpty),
 			contractReq("proof_state", contractEnum("unproven", "cannot_verify")), contractReq("identity_id", contractNonEmpty),
-			contractReq("target", contractStr), contractReq("created_at", contractTime),
+			contractReq("identity_arn", contractStr), contractReq("target", contractStr), contractReq("created_at", contractTime),
 		))),
 	)),
 	contractReq("approvals", contractA2Part(
@@ -432,6 +436,12 @@ func TestA2OverviewPartsAndIsolation(t *testing.T) {
 		num(d, "cases", "by_confidence", "medium") != 1 || num(d, "cases", "by_confidence", "strong") != 1 ||
 		num(d, "cases", "matrix", "high", "medium") != 1 || dig(d, "cases", "truncated") != false {
 		t.Errorf("cases: %s", a2JSON(d["cases"]))
+	}
+	// Who has them: nobody's first, then per person, together every open case.
+	load, _ := dig(d, "cases", "by_assignee").([]any)
+	if len(load) != 2 || dig(load[0], "user_id") != nil || num(load[0], "open") != 1 || dig(load[1], "user_id") == nil ||
+		num(load[1], "open") != 1 || num(load[0], "high")+num(load[1], "high") != 1 {
+		t.Errorf("cases by assignee: %s", a2JSON(load))
 	}
 	// Stops: unproven and cannot_verify, not proven, not released.
 	items, _ := dig(d, "stops", "items").([]any)
