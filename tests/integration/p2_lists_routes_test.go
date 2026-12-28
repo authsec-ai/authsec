@@ -114,10 +114,11 @@ func TestP2ListsRoutesPermissionsAndCrossWorkspace(t *testing.T) {
 		"GET /external-principals/:id":               {path: "/external-principals/" + f.principal.String(), perm: read, want: 404},
 		"GET /external-principals/:id/referenced-by": {path: "/external-principals/" + f.principal.String() + "/referenced-by", perm: read, want: 404},
 
-		"GET /resources":             {path: "/resources", perm: read, want: 200},
-		"GET /resources/:id":         {path: "/resources/" + res, perm: read, want: 404},
-		"GET /resources/:id/access":  {path: "/resources/" + res + "/access", perm: read, want: 404},
-		"GET /resources/:id/changes": {path: "/resources/" + res + "/changes", perm: read, want: 404},
+		"GET /resources":              {path: "/resources", perm: read, want: 200},
+		"GET /resources/:id":          {path: "/resources/" + res, perm: read, want: 404},
+		"GET /resources/:id/access":   {path: "/resources/" + res + "/access", perm: read, want: 404},
+		"GET /resources/:id/policies": {path: "/resources/" + res + "/policies", perm: read, want: 404},
+		"GET /resources/:id/changes":  {path: "/resources/" + res + "/changes", perm: read, want: 404},
 
 		// direction is required on /graph and /graph/expand (D-35), so the
 		// probes are otherwise well-formed: the foreign id is the only fault.

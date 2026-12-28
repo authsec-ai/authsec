@@ -79,6 +79,10 @@ ALLOWED_SHARED=(
   "cloud_policy_document:r"
   "cloud_resource_policy_coverage:r"
   "cloud_resource_policy_observation:r"
+  # Each bucket and key policy read's outcome and cause (570, AS-481), read by
+  # the resource detail's resource_policy_coverage. Written only by the
+  # collector (services/cloud_resource_policy_read.go).
+  "cloud_resource_policy_read:r"
   # IAM policies (035), read by W9 history's daily
   # snapshot of who holds which policy. Collected model, read-only.
   "cloud_policy:r"
