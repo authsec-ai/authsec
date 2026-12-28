@@ -965,6 +965,110 @@ var contractResourceAccess = contractObj(
 	contractReq("meta", contractListMeta()),
 )
 
+// GET /resources/:id/policies (B1, AS-476): the statements that could
+// affect the resource, direct and by pattern, paged by statement.
+var contractResourcePoliciesLimitation = contractObj(contractReq("code", contractNonEmpty), contractReq("text", contractNonEmpty))
+
+var contractResourcePolicies = contractObj(
+	contractReq("data", contractObj(
+		contractReq("resource", contractObj(
+			contractReq("ref", contractRef("resource")),
+			contractReq("text", contractNonEmpty),
+			contractReq("kind", contractResourceKind),
+			contractReq("type", contractNonEmpty),
+			contractReq("service", contractNullable(contractNonEmpty)),
+			contractReq("account", contractNullable(contractAccount)),
+			contractReq("region", contractNullable(contractNonEmpty)),
+			contractReq("lifecycle", contractLifecycle),
+			contractReq("state", contractNodeState),
+			contractReq("last_confirmed_at", contractNullable(contractTime)),
+			contractReq("patterns_matched", contractBool),
+		)),
+		contractReq("claim", contractConst("could_affect")),
+		contractReq("claim_text", contractNonEmpty),
+		contractReq("statements", contractArr(contractObj(
+			contractReq("category", contractEnum("allow", "deny", "exclusion")),
+			contractReq("effect", contractEnum("allow", "deny")),
+			contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+			contractReq("statement", contractObj(
+				contractReq("ref", contractRef("statement")),
+				contractReq("sid", contractStr),
+				contractReq("index", contractNullable(contractInt)),
+				contractReq("actions", contractArr(contractNonEmpty)),
+				contractReq("not_actions", contractArr(contractNonEmpty)),
+				contractReq("conditional", contractBool),
+				contractReq("negated", contractBool),
+				contractReq("lifecycle", contractLifecycle),
+			)),
+			contractReq("policy", contractObj(
+				contractReq("ref", contractRef("policy")),
+				contractReq("name", contractNonEmpty),
+				contractReq("kind", contractPolicyKind),
+				contractReq("lifecycle", contractLifecycle),
+			)),
+			contractReq("action_scope", contractObj(
+				contractReq("mode", contractEnum("actions", "not_actions")),
+				contractReq("service", contractStr),
+				contractReq("applies", contractBool),
+				contractReq("actions", contractArr(contractReachAction)),
+			)),
+			contractReq("matches", contractArrMin(1, contractObj(
+				contractReq("expression", contractNonEmpty),
+				contractReq("mode", contractEnum("resource", "not_resource")),
+				contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+				contractReq("implicit", contractBool),
+				contractReq("target", contractRef("resource")),
+				contractReq("state", contractNodeState),
+			))),
+			contractReq("exclusions", contractObj(
+				contractReq("not_resource", contractArr(contractObj(
+					contractReq("expression", contractNonEmpty),
+					contractReq("excludes_this", contractBool),
+				))),
+				contractReq("not_action", contractArr(contractNonEmpty)),
+			)),
+			contractReq("conditions", contractObj(
+				contractReq("conditional", contractBool),
+				contractReq("condition", contractAnyValue),
+				contractReq("evaluated", contractConst(false)),
+			)),
+			contractReq("freshness", contractObj(
+				contractReq("state", contractNodeState),
+				contractReq("last_confirmed_at", contractNullable(contractTime)),
+			)),
+			contractReq("applies_to", contractConst("holders_only")),
+			contractReq("holders", contractArr(contractObj(
+				contractReq("ref", contractRef("identity")),
+				contractReq("name", contractNonEmpty),
+				contractReq("kind", contractIdentityKind),
+				contractReq("arn", contractStr),
+				contractReq("account", contractNullable(contractAccount)),
+				contractReq("assignments", contractArrMin(1, contractEnum("attached", "inline", "boundary"))),
+				contractReq("state", contractEdgeState),
+				contractReq("cross_account", contractBool),
+			))),
+			contractReq("holders_more", contractBool),
+			contractReq("holders_total", contractExact),
+			contractReq("limitations", contractArr(contractNonEmpty)),
+		))),
+		contractReq("summary", contractObj(
+			contractReq("statements", contractObj(
+				contractReq("total", contractExact), contractReq("allow", contractExact), contractReq("deny", contractExact),
+				contractReq("exclusion", contractExact), contractReq("exact", contractExact), contractReq("pattern", contractExact),
+			)),
+			contractReq("matches", contractExact),
+			contractReq("not_applicable", contractExact),
+			contractReq("holders", contractObj(
+				contractReq("total", contractExact), contractReq("allow", contractExact), contractReq("deny", contractExact),
+			)),
+		)),
+		contractReq("truncated", contractNullable(contractObj(contractReq("bound_by", contractEnum("selectors", "statements"))))),
+		contractReq("unsupported", contractArr(contractResourcePoliciesLimitation)),
+		contractReq("limitations", contractArrMin(1, contractResourcePoliciesLimitation)),
+	)),
+	contractReq("meta", contractListMeta()),
+)
+
 /* ------------------------------ agent runtime ------------------------------ */
 
 // An AWS identity's or workload's agent-runtime picture (agent_runtime.go),
@@ -1242,6 +1346,7 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("resources", contractBool), contractReq("graph", contractBool),
 		contractReq("evidence", contractBool), contractReq("changes", contractBool),
 		contractReq("classification", contractBool), contractReq("coverage", contractBool),
+		contractReq("resource_policies", contractBool), // B1 (AS-476)
 	)),
 	contractReq("schema_head", contractNullable(contractNonEmpty)),
 	// Phase 3 (SPEC-iga-phase3-policy.md §4.3, T3.02).
