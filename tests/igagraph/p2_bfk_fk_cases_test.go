@@ -582,6 +582,14 @@ var bfkCases = []bfkCase{
 	{fk: "exposure_scan_state_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.exposureScanState("connector_id", p.conn)
 	}},
+	// 570 (B2): a per-object policy read names its connector and its run.
+	bfkAnchorCase("cloud_resource_policy_read_workspace_id_fkey", (*bfkSide).policyRead),
+	{fk: "cloud_resource_policy_read_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.policyRead("connector_id", p.conn)
+	}},
+	{fk: "cloud_resource_policy_read_run_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.policyRead("scan_run_id", p.id("run"))
+	}},
 	// 390: an AI-label correction names its account's connector.
 	{fk: "agent_label_override_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.labelOverride("connector_id", p.conn)

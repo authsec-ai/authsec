@@ -866,6 +866,7 @@ var cloudPurgeSteps = []purgeStep{
 	{"cloud_resource_policy_observation", `DELETE FROM cloud_resource_policy_observation WHERE workspace_id = @ws
 	   AND scan_run_id IN (SELECT id FROM cloud_scan_run WHERE workspace_id = @ws AND connector_id = @conn)`},
 	{"cloud_resource_policy_coverage", `DELETE FROM cloud_resource_policy_coverage WHERE workspace_id = @ws AND connector_id = @conn`},
+	{"cloud_resource_policy_read", `DELETE FROM cloud_resource_policy_read WHERE workspace_id = @ws AND connector_id = @conn`},
 	// Content-addressed policy documents nothing names any more.
 	{"cloud_policy_document", `DELETE FROM cloud_policy_document d WHERE d.workspace_id = @ws
 	   AND NOT EXISTS (SELECT 1 FROM cloud_resource_policy_observation o WHERE o.workspace_id = d.workspace_id AND o.document_hash = d.document_hash)

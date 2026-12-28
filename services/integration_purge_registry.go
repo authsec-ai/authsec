@@ -37,6 +37,7 @@ var IntegrationPurgeRules = map[string]string{
 	"cloud_cognito_identity_pool_role":  "delete",
 	"cloud_resource_policy_coverage":    "delete",
 	"cloud_resource_policy_observation": "delete: by the integration's runs",
+	"cloud_resource_policy_read":        "delete: the graph scan's per-object policy reads (570)",
 	"cloud_policy_document":             "delete: documents the integration's collection read that nothing else names",
 	"cloud_scan_checkpoint":             "delete",
 	"cloud_scan_schedule":               "delete",

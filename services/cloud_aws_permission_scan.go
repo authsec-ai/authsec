@@ -1440,6 +1440,15 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 	}
 	reader, err := s.resourcePolicyReaderFor(ctx, workspaceID, connectorID)
 	if err != nil {
+		// No reader, no read: each candidate says so (B2), then the surface
+		// reports the error as before.
+		done := map[string]bool{}
+		for _, c := range out.resourcePolicyCandidates {
+			if !done[c.NativeID] {
+				done[c.NativeID] = true
+				s.recordPolicyRead(policyReadFailed(c.Kind, c.NativeID, err))
+			}
+		}
 		return 0, err
 	}
 
@@ -1456,7 +1465,14 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 		}
 		seen[c.NativeID] = true
 		if c.External {
-			continue // KMS gives a key's policy only to its own account
+			// KMS gives a key's policy only to its own account: connecting
+			// that account is what would read it.
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseUnsupported, models.RemedySetupChange))
+			continue
+		}
+		if !reader.Reads(c.Kind) {
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseDisabled, models.RemedySetupChange))
+			continue
 		}
 
 		var (
@@ -1474,16 +1490,20 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 		if errors.Is(rerr, awsdiscovery.ErrOtherAccountsBucket) {
 			// Not a gap in this account: nothing granted here would read it.
 			log.Printf("aws permission scan: resource policy for %s not read: %v", c.NativeID, rerr)
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseUnsupported, models.RemedySetupChange))
 			continue
 		}
 		reads.Attempt()
 		if rerr != nil {
 			log.Printf("aws permission scan: resource policy for %s: %v", c.NativeID, rerr)
 			reads.Fail(c.NativeID, resourcePolicySourceAPI(c.Kind), rerr)
+			s.recordPolicyRead(policyReadFailed(c.Kind, c.NativeID, rerr))
 			continue
 		}
 		checked++
+		read := policyReadAnswered(c.Kind, c.NativeID, policy)
 		if s.evidence == nil || policy.Document == "" {
+			s.recordPolicyRead(read)
 			continue
 		}
 		if werr := s.evidence.Record(
@@ -1497,9 +1517,20 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 			},
 		); werr != nil {
 			log.Printf("aws permission scan: resource policy evidence for %s: %v", c.NativeID, werr)
+			// Read, but not recorded: the page cannot show it.
+			read.Cause, read.Remedy = models.PolicyCauseProcessingError, models.RemedyRetry
 		}
+		s.recordPolicyRead(read)
 	}
 	return checked, reads.Err(nil)
+}
+
+// recordPolicyRead keeps one read's outcome (B2). Bonus evidence like the
+// reads themselves: a failed write is logged, never a failed scan.
+func (s *AWSPermissionScanner) recordPolicyRead(r models.CloudResourcePolicyRead) {
+	if err := s.evidence.RecordPolicyRead(r); err != nil {
+		log.Printf("aws permission scan: resource policy read outcome for %s: %v", r.ResourceNativeID, err)
+	}
 }
 
 // resourcePolicySourceAPI names the call each resource kind's policy came

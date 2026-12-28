@@ -81,6 +81,14 @@ type ResourcePolicy struct {
 	Statements  []PolicyStatement
 	HasDeny     bool
 	ParseFailed bool
+	// Absent is AWS's answer that the resource has no policy (S3's
+	// NoSuchBucketPolicy, or a success with no document); Missing that the
+	// resource itself does not exist (S3's NoSuchBucket, KMS's
+	// NotFoundException -- a KMS key always has its default policy). Both
+	// are clean answers, never a failed read, and kept apart so a coverage
+	// reader can say which (B2, AS-481). Neither carries a Document.
+	Absent  bool
+	Missing bool
 }
 
 // resourcePolicyFrom parses a raw policy document (or its absence) into a
@@ -90,13 +98,19 @@ type ResourcePolicy struct {
 // say "s3:GetBucketPolicy AccessDenied" rather than a bare message.
 func resourcePolicyFrom(call, doc string, readErr error) (ResourcePolicy, error) {
 	if readErr != nil {
+		if isMissingResource(readErr) {
+			return ResourcePolicy{Missing: true}, nil
+		}
 		if isNoSuchPolicy(readErr) {
 			// No resource policy at all is a real, common, and CLEAN answer --
 			// most buckets and keys rely on identity-based policies alone. It
 			// is not the same as a denied read, which learns nothing.
-			return ResourcePolicy{}, nil
+			return ResourcePolicy{Absent: true}, nil
 		}
 		return ResourcePolicy{}, withCallName(call, readErr)
+	}
+	if doc == "" {
+		return ResourcePolicy{Absent: true}, nil
 	}
 	stmts, _, err := ParsePolicyDocument(doc)
 	if err != nil {
@@ -129,6 +143,35 @@ func isNoSuchPolicy(err error) bool {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.ErrorCode() == "NoSuchBucketPolicy" || apiErr.ErrorCode() == "NoSuchBucket"
+	}
+	return false
+}
+
+// isMissingResource reports whether AWS answered that the resource itself does
+// not exist: S3's NoSuchBucket, KMS's NotFoundException (GetKeyPolicy names
+// the default policy every key has, so "not found" is the key).
+func isMissingResource(err error) bool {
+	var kmsNotFound *kmstypes.NotFoundException
+	if errors.As(err, &kmsNotFound) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorCode() == "NoSuchBucket" || apiErr.ErrorCode() == "NotFoundException"
+	}
+	return false
+}
+
+// Reads reports whether the reader has a client for a resource kind
+// ("s3_bucket", "kms_key"). Without one BucketPolicy and KeyPolicy answer an
+// empty policy, which a caller recording outcomes must not take for "no
+// policy".
+func (r *ResourcePolicyReader) Reads(kind string) bool {
+	switch kind {
+	case "s3_bucket":
+		return r != nil && r.s3 != nil
+	case "kms_key":
+		return r != nil && r.kms != nil
 	}
 	return false
 }
