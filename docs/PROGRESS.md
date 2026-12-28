@@ -4,6 +4,19 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-28 — AS-485: which policies could affect this resource (B1)
+
+Branch `feat/b1-resource-reach` from `authsec-staging` `6bf00c49`. No migration.
+
+- `GET /api/iga/v1/resources/:id/policies` (`iga:read`): the statements that name the resource directly, through a pattern (`*`, `?`) or through a policy variable (`${...}` read as `*`), at one published revision, with their holders. `/capabilities` `features.resource_policies`.
+- Each statement: `category` allow / deny / exclusion (a NotResource that matches the resource is an exclusion whatever the effect, never a deny), `basis`, `action_scope` (reach's `reachApplicable`), every matching expression in `matches` (the implicit `*` of a NotResource statement marked), `exclusions` (NotResource entries, NotAction), `conditions` (verbatim, `evaluated: false`), `freshness`, `applies_to: holders_only`, holders (capped at 25, `holders_total`, groups not expanded) and `limitations`.
+- `summary` keeps statement totals (by category and basis, distinct statements), match totals and holder totals apart; a statement that names the resource only by a pattern and none of whose actions apply to its service is left out and counted in `not_applicable`.
+- Bounded: 5,000 pattern references, 20,000 (statement, target) rows; past either, `truncated.bound_by` and lower-bound totals. Paged by statement (deny, allow, exclusion; exact before pattern; policy; index) with cursors bound to the workspace, revision, resource and filters. `category` filter, `include_ended` (retired statements, ended assignments).
+- `/resources/:id/access` and its exact counts are unchanged.
+- Matching reuses `awsactions.MatchARN` and reach's `reachApplicable`. EXPLAIN ANALYZE under RLS on 5,000 statements (500 wildcard, 23 pattern references, 16,900 grants, 840 assignments, 1,373 references), shared laptop: an exact bucket /policies 76 ms p50 (SQL 42 ms) against /access 34 ms (SQL 8 ms); "*" /policies 59 ms (SQL 20 ms) against /access 125 ms (SQL 84 ms). Heaviest statements: the pattern scan of iga_resources (no index on kind; about 6-9 ms here, linear in references), the statement read and one-pass holder counts (no index on iga_policy_assignment.policy_id).
+- Tests: `TestB1ResourcePoliciesMatching`, `TestB1ResourcePoliciesForwardReversePairing`, `TestB1ResourcePoliciesRetiredStaleAndMissingData`, `TestB1ResourcePoliciesTwoWorkspaces`; contract cases for the route.
+- Next: the console's resource page can read it (`src/entities/inventory/api.ts`); pattern-to-pattern overlap for pattern anchors is not computed.
+
 ## 2026-12-28 — B3: evidence vs tracking decisions, model errors vs throttles (AS-479..AS-483)
 
 Branch `feat/b3-reconcile` from `authsec-staging` `6bf00c49`. No migration. No production access: code investigation, local tests, and read-only queries for an operator.

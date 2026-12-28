@@ -601,6 +601,21 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 					t.Errorf("access meta = %s, want the two holders counted", contractJSON(b["meta"]))
 				}
 			}},
+		{route: "GET /resources/:id/policies", path: "/resources/" + u(f.bucket) + "/policies", shape: contractResourcePolicies,
+			check: func(t *testing.T, b map[string]any) {
+				if dig(b, "data", "resource", "patterns_matched") != true || digs(b, "data", "resource", "ref") != f.bucket {
+					t.Errorf("bucket policies = %s, want patterns matched against the exact bucket", contractJSON(dig(b, "data", "resource")))
+				}
+				if num(b, "meta", "total") != int64(len(digl(b, "data", "statements"))) {
+					t.Errorf("policies meta = %s, want total = the statements on one page", contractJSON(b["meta"]))
+				}
+			}},
+		{route: "GET /resources/:id/policies", path: "/resources/" + u(f.tickets) + "/policies", shape: contractResourcePolicies,
+			check: func(t *testing.T, b map[string]any) {
+				if dig(b, "data", "resource", "patterns_matched") != false || !strings.Contains(contractJSON(dig(b, "data", "unsupported")), "anchor_is_pattern") {
+					t.Errorf("support-tickets/* policies = %s, want an anchor that is a pattern, flagged", contractJSON(b["data"]))
+				}
+			}},
 		{route: "GET /resources/:id/access", path: "/resources/" + u(f.finance) + "/access", shape: contractResourceAccess,
 			check: func(t *testing.T, b map[string]any) {
 				ex := digl(b, "data", "excluded_by")

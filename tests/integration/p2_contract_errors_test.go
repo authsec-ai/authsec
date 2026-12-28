@@ -449,7 +449,7 @@ func TestP2ContractNotPublished(t *testing.T) {
 		"/workloads/" + id + "/changes", "/workloads/" + id + "/classification",
 		"/identities/" + id, "/identities/" + id + "/used-by", "/identities/" + id + "/permissions", "/identities/" + id + "/changes",
 		"/external-principals/" + id, "/external-principals/" + id + "/referenced-by",
-		"/resources/" + id, "/resources/" + id + "/access", "/resources/" + id + "/changes",
+		"/resources/" + id, "/resources/" + id + "/access", "/resources/" + id + "/policies", "/resources/" + id + "/changes",
 		"/graph" + qs("root", "workload:"+id, "direction", "forward"),
 		"/graph/expand" + qs("node", "identity:"+id, "edge", "grant", "direction", "forward"),
 		"/graph/path" + qs("from", "workload:"+id, "to", "resource:"+uuid.NewString()),
