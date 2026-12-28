@@ -32,7 +32,8 @@ type AuditEventFilter struct {
 	To   *time.Time
 }
 
-// The kinds GET /audit/events can be narrowed to. Every record is exactly one.
+// The kinds GET /audit/events can be narrowed to. Every record is exactly one
+// of people, sign_ins and automated; decisions are a part of people.
 const (
 	// AuditKindPeople is what a person did, sign-ins aside.
 	AuditKindPeople = "people"
@@ -40,6 +41,10 @@ const (
 	AuditKindSignIns = "sign_ins"
 	// AuditKindAutomated is what AuthSec's own jobs did.
 	AuditKindAutomated = "automated"
+	// AuditKindDecisions is what a person settled: approved, rejected,
+	// accepted, answered, reviewed, resolved, closed, reopened, or said what
+	// an identity is.
+	AuditKindDecisions = "decisions"
 )
 
 // auditSignInSQL is an authentication record. One written before record
@@ -49,13 +54,20 @@ const (
 const (
 	auditSignInSQL = `(COALESCE(record_class, '') = 'auth' OR COALESCE(resource, '') = 'authentication')`
 	auditJobSQL    = `(COALESCE(user_id, '') IN ('', 'system') OR user_id LIKE 'system:%')`
+	// auditPersonSQL is a record of what a person did, sign-ins aside.
+	// auditDecisionSQL is told by the verb an action's name ends with, so an
+	// action added later is one without being listed here. No "?" in the
+	// pattern: gorm would read it as a bind.
+	auditPersonSQL   = `NOT ` + auditSignInSQL + ` AND NOT ` + auditJobSQL
+	auditDecisionSQL = `COALESCE(action, '') ~ '[._](approve|approved|reject|rejected|denied|accept|answer|confirm|decide|dismiss|override|review|resolve|close|reopen)$'`
 )
 
 // AuditEventKinds holds each kind's condition on audit_events.
 var AuditEventKinds = map[string]string{
-	AuditKindPeople:    `NOT ` + auditSignInSQL + ` AND NOT ` + auditJobSQL,
+	AuditKindPeople:    auditPersonSQL,
 	AuditKindSignIns:   auditSignInSQL,
 	AuditKindAutomated: `NOT ` + auditSignInSQL + ` AND ` + auditJobSQL,
+	AuditKindDecisions: auditPersonSQL + ` AND ` + auditDecisionSQL,
 }
 
 // AuditEventView is one audit_events row as the operator view serves it.
@@ -106,7 +118,7 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 	if f.Kind != "" {
 		is, ok := AuditEventKinds[f.Kind]
 		if !ok {
-			return nil, "", GovBadParam("kind", "kind must be people, sign_ins or automated.")
+			return nil, "", GovBadParam("kind", "kind must be people, decisions, sign_ins or automated.")
 		}
 		where += ` AND ` + is
 	}

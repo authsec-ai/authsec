@@ -454,11 +454,13 @@ func TestAuditEventsByKind(t *testing.T) {
 	now := time.Now().UTC()
 	person := w.author.String()
 	want := map[string][]string{
-		services.AuditKindPeople:    {"case.close"},
+		services.AuditKindPeople:    {"case.close", "access_request_approved", "policy_create"},
 		services.AuditKindSignIns:   {"admin_login_success", "admin_login_failure", "old_login"},
 		services.AuditKindAutomated: {"scan.scheduled", "case.close_by_job"},
 	}
 	e.event(w.ws, person, "case.close", "POST", "", now)
+	e.event(w.ws, person, "access_request_approved", "POST", "", now)
+	e.event(w.ws, person, "policy_create", "POST", "", now)
 	e.event(w.ws, person, "admin_login_success", "", "", now)
 	e.event(w.ws, "", "admin_login_failure", "", "", now) // nobody AuthSec could tell: a sign-in, never a job
 	e.event(w.ws, "", "scan.scheduled", "", "", now)
@@ -499,6 +501,11 @@ func TestAuditEventsByKind(t *testing.T) {
 				}
 			}
 		}
+	}
+	// Decisions are the part of what people did that settled something: never a
+	// change on its own, and never a job's closing.
+	if got := list("&kind=" + services.AuditKindDecisions); !got["case.close"] || !got["access_request_approved"] || got["policy_create"] || got["case.close_by_job"] || got["admin_login_success"] {
+		t.Errorf("kind decisions: %v", got)
 	}
 	if code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?kind=anything", token, nil); code != http.StatusBadRequest || p3ErrCode(body) == "" {
 		t.Fatalf("unknown kind: %d %v", code, body)
