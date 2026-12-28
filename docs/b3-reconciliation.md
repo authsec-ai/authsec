@@ -269,3 +269,66 @@ Checks: `go build ./...` and `go vet ./services/ ./tests/integration/` are clean
   2. Decide by section 5.
   3. Merge the guard with the next tracking change.
   4. Design the poll dispatch ledger (mechanism 5) and the late-live mark (mechanism 13) only if block 6 shows post-fix gaps in those classes.
+
+## 11. Production result (2026-12-28, read replica, read-only)
+
+Run by Ritam with cluster read access on 2026-12-28 against the production read
+replica: `docs/b3-reconciliation-queries.sql`, every block READ ONLY and rolled
+back, one workspace (the only one with AWS evidence, and the one holding #74),
+every AWS connector, from 2026-01-01 to cutoff 2026-12-28T06:52:37Z (replica
+replay point minus 10 minutes), fresh private salt. Counts only below.
+
+**Deployed:** 475 at 2026-12-21 12:03 UTC, 556 at 2026-12-26 12:29:57 UTC (both
+succeeded); the work queue exists.
+
+**Evidence vs decisions (all time to cutoff):**
+
+| | events |
+|---|---|
+| AWS evidence rows (distinct events) | 76,002 |
+| decided events (distinct provider+event_id) | 75,900 |
+| gap | 102 |
+
+The gap is the audit's gap exactly (49,272 - 49,170 = 102): it did not grow
+after the audit. Populations agree: no GuardDuty, test, historical, revision > 1,
+multi-version or non-AWS decisions, no decision without an evidence row (block
+3 empty), 37 decisions recovered from captured inputs, work queue empty.
+
+**By interval (block 6):**
+
+| interval | AWS evidence | recorded | pending | failed | missing |
+|---|---|---|---|---|---|
+| historical (before 556) | 50,502 | 50,400 | 0 | 0 | 102 |
+| post-fix (556 to cutoff) | 25,500 | 25,500 | 0 | 0 | 0 |
+
+**Every one of the 102 is `missing:lost_before_556_processed`** (50 received
+2026-12-24, 52 on 2026-12-25, all first by the stream): the alert pipeline
+handled each one (marker or alert citation) and the decision written after its
+alert was lost, the AS-427 mechanism. None is `never_offered` (AS-477 did not
+occur here) and none is pending, failed or expired. #74 cites five events; one
+of them (an anonymous S3 GetObject of 2026-12-25 12:05 UTC) is among the 102,
+the other four have a `tracking/4` decision.
+
+**Model errors vs throttles.** From the stored evidence (block 7): 1,265 model
+call errors, all `ThrottlingException`, all on 2026-12-24; 0 errors of any other
+code; 2 AccessDenied (denied, not errors); 2,233 successful calls. In
+`cloud_usage` (block 8): the 2026-12-24 day buckets hold 1,360 errors, all
+`errors_unsplit` (written before throttles were split out), while the
+identities' all-time totals hold 1,264 errors with throttled 0. The day buckets
+hold 96 more errors than the totals over 7 of 8 identities, the
+`first_batch_counted_twice` class. No later day has an error. So the audit's
+"errors > throttled" difference is stored-count history (unsplit days, and day
+buckets counting the first batch twice), not model errors other than throttles.
+
+**Decision (§5).** The post-fix interval reconciles exactly (25,500 = 25,500),
+and the model-error difference is fully explained by data written before the
+split. B3 closes with no new machinery. AS-477 and AS-478 stay open as risks
+that did not occur in this data.
+
+**Repair.** The 102 original decisions cannot be recreated: their inputs were
+never captured (before 556), so only a retrospective reading is possible, which
+would need its own dry run, rollback plan and approval; not proposed. The
+model-usage day buckets could be recomputed from the stored evidence (kept 90
+days), which holds every call and its code: a derivation, not a synthesis. That
+also needs a dry run (`cmd/model-usage-day-report`), a rollback plan and explicit
+approval before anything is written; not done.
