@@ -4,6 +4,21 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-28 — AS-476: which policies could affect this resource (B1)
+
+Branch `feat/b1-resource-reach` from `authsec-staging` `6bf00c49`. No migration.
+
+- `GET /api/iga/v1/resources/:id/policies` (`iga:read`): the statements that name the resource directly, through a pattern (`*`, `?`) or through a policy variable (`${...}` read as `*`), at one published revision, with their holders. `/capabilities` `features.resource_policies`.
+- Each statement: `category` allow / deny / exclusion (a NotResource that matches the resource is an exclusion whatever the effect, never a deny), `basis`, `action_scope` (reach's `reachApplicable`), every matching expression in `matches` (the implicit `*` of a NotResource statement marked), `exclusions` (NotResource entries, NotAction), `conditions` (verbatim, `evaluated: false`), `freshness`, `applies_to: holders_only`, holders (capped at 25, `holders_total`, groups not expanded) and `limitations`.
+- `summary` keeps statement totals (by category and basis, distinct statements), match totals and holder totals apart; a statement that names the resource only by a pattern and none of whose actions apply to its service is left out and counted in `not_applicable`.
+- Bounded: 5,000 pattern references, 20,000 (statement, target) rows; past either, `truncated.bound_by` and lower-bound totals. Paged by statement (deny, allow, exclusion; exact before pattern; policy; index) with cursors bound to the workspace, revision, resource and filters. `category` filter, `include_ended` (retired statements, ended assignments).
+- `/resources/:id/access` and its exact counts are unchanged.
+- Matching reuses `awsactions.MatchARN` and reach's `reachApplicable`. EXPLAIN on 5,000 statements (500 wildcard): see the B1 handback.
+- Tests: `TestB1ResourcePoliciesMatching`, `TestB1ResourcePoliciesForwardReversePairing`, `TestB1ResourcePoliciesRetiredStaleAndMissingData`, `TestB1ResourcePoliciesTwoWorkspaces`; contract cases for the route.
+- Next: the console's resource page can read it (`src/entities/inventory/api.ts`); pattern-to-pattern overlap for pattern anchors is not computed.
+
+---
+
 ## 2026-12-27 — AS-465: the audit log by who acted
 
 Branch `feat/audit-kinds` from `authsec-staging` `0e1cbec1`. No migration.
