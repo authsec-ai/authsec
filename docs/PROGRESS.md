@@ -4,6 +4,23 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-28 — AS-481: why a bucket or key policy is not known (B2)
+
+Branch `feat/b2-coverage-gaps` from `authsec-staging` `6bf00c49` (after PR #187). Migration 570. AS-476..480 are left for the parallel B1 work.
+
+- Gap inventory first: `docs/b2-coverage-gap-inventory.md`. Only the graph scan's bucket and key policy reads lacked a per-object record. Identity policies, SSM parameters and the governance pipeline get their cause from data already stored.
+- Migration 570 `cloud_resource_policy_read`: one row per scan run and object. It holds the outcome, the cause, the call, AWS's code, the denying policy type and the remedy. RLS, purge rule, B9 classification and bootstrap block are included.
+- The collector now tells three answers apart: no such bucket or key, no policy, and no client.
+- Reads:
+  - `GET /resources/:id` gains `resource_policy_coverage`.
+  - `meta.coverage` notes and `GET /coverage` surfaces gain `cause` and `remedy`.
+  - The account's `resource_policies` note leaves a bucket whose own read was answered.
+- Parity: a fresh database (208 migrations applied) matches a 558 database upgraded by this build (1 applied).
+- Tests:
+  - Integration: `TestB2PolicyCoverageEveryOutcome`, `TestB2DeniedThenGrantedClearsTheWarning`, `TestB2WorkloadDeniedIsNotCollectorDenied`, `TestB2PolicyCoverageTwoTenants`.
+  - Unit: `TestSurfaceCause`, `TestPolicyReadFailed*`, `TestResourcePolicyAnswers`.
+  - The existing rdetail, contract, coverage, S3b, purge, B9 and RLS suites pass.
+
 ## 2026-12-28 — AS-485: which policies could affect this resource (B1)
 
 Branch `feat/b1-resource-reach` from `authsec-staging` `6bf00c49`. No migration.

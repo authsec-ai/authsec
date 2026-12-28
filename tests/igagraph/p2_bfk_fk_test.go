@@ -147,6 +147,9 @@ var bfkCloudTables = map[string]bfkCloudTable{
 	"cloud_cognito_identity_pool":      {false, "265 (SecOps C6)"},
 	"cloud_cognito_identity_pool_role": {false, "265 (SecOps C6), 296"},
 	"cloud_s3_public_access":           {false, "266 (SecOps C6)"},
+	// B2 (AS-481): the graph scan's per-object policy reads, composite keys
+	// from the start.
+	"cloud_resource_policy_read": {false, "570 (B2)"},
 }
 
 // Reasons shared by the exemptions below. Each proposal keeps the key's

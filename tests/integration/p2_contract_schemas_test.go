@@ -30,6 +30,11 @@ var (
 	contractExternalKind  = contractEnum("aws_account", "aws_principal", "aws_service", "oidc", "saml", "k8s_service_account")
 	contractClassifyValue = contractEnum("provider_native_agent", "classified_agent", "unclassified")
 	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "access_lost")
+	// B2 (AS-481): why a policy or surface is not known, and what can help.
+	contractPolicyCause = contractEnum("unsupported", "excluded_by_view", "disabled", "outside_selected_region",
+		"collector_permission_denied", "viewer_permission_denied", "missing_resource", "confirmed_no_policy",
+		"incomplete_scan", "unreadable_document", "processing_error", "unknown")
+	contractRemedy = contractEnum("retry", "grant_permission", "setup_change", "none")
 
 	// account is {id, label, connected} (§2.14.14); where the object may have
 	// no stated account the field is contractNullable(contractAccount).
@@ -57,6 +62,8 @@ var (
 		contractOpt("api", contractNonEmpty),
 		contractOpt("error_code", contractNonEmpty),
 		contractOpt("scanned_at", contractTime),
+		contractOpt("cause", contractPolicyCause),
+		contractOpt("remedy", contractRemedy),
 	)
 
 	// stale_reason (D-74), present on stale rows only.
@@ -918,6 +925,28 @@ var contractResourceDetail = contractDetail(
 			contractReq("has_deny", contractNullable(contractBool)),
 		)),
 		contractReq("resource_policy_supported", contractBool),
+		contractReq("resource_policy_coverage", contractObj(
+			contractReq("cause", contractNullable(contractPolicyCause)),
+			contractReq("remedy", contractRemedy),
+			contractReq("reads", contractArr(contractObj(
+				contractReq("integration", contractRef("cloud_connector")),
+				contractReq("account_id", contractAccountID),
+				contractReq("attempted", contractBool),
+				contractReq("outcome", contractEnum("read", "failed", "skipped")),
+				contractReq("cause", contractNullable(contractPolicyCause)),
+				contractReq("api", contractNonEmpty),
+				contractReq("error_code", contractNullable(contractNonEmpty)),
+				contractReq("denied_by", contractNullable(contractNonEmpty)),
+				contractReq("remedy", contractRemedy),
+				contractReq("collected_at", contractTime),
+				contractReq("scan_run", contractRunRef),
+				contractReq("last_reliable", contractNullable(contractObj(
+					contractReq("cause", contractNullable(contractPolicyCause)),
+					contractReq("collected_at", contractTime),
+					contractReq("scan_run", contractRunRef),
+				))),
+			))),
+		)),
 		contractReq("sources", contractArrMin(1, contractSource)),
 	),
 	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
@@ -1714,6 +1743,8 @@ var contractCoverageSurface = contractObj(
 	contractReq("run", contractRunRef),
 	contractReq("ref", contractCoverageRef),
 	contractReq("fix", contractNullable(contractNonEmpty)),
+	contractReq("cause", contractNullable(contractPolicyCause)),
+	contractReq("remedy", contractNullable(contractRemedy)),
 	contractReq("items", contractNullable(contractArr(contractObj(
 		contractReq("policy", contractNonEmpty), contractReq("version", contractStr), contractReq("error", contractNonEmpty))))),
 	contractReq("truncated", contractBool),

@@ -679,6 +679,12 @@ func (s *bfkSide) cognitoPoolRole(set ...any) bfkRow {
 		"audience", "authenticated_users"}, set)
 }
 
+func (s *bfkSide) policyRead(set ...any) bfkRow {
+	return bfkRowOf("cloud_resource_policy_read", []any{"workspace_id", s.ws, "connector_id", s.conn,
+		"scan_run_id", s.id("run"), "resource_native_id", "arn:aws:s3:::" + bfkFresh("bucket"),
+		"resource_kind", "s3_bucket", "outcome", "read", "remedy", "none", "read_at", time.Now()}, set)
+}
+
 func (s *bfkSide) s3PublicAccess(set ...any) bfkRow {
 	name := bfkFresh("bucket")
 	return bfkRowOf("cloud_s3_public_access", []any{"id", uuid.New(), "workspace_id", s.ws, "connector_id", s.conn,

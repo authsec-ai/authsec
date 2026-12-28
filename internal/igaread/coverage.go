@@ -129,6 +129,11 @@ type CoverageSurface struct {
 	SinceRun  any            `json:"since_run"`
 	Prevents  any            `json:"prevents"`
 	Fix       any            `json:"fix"`
+	// Cause and Remedy (B2, AS-481): why the surface was not reached and what
+	// can help, from its stored state and code (models.SurfaceCause). null
+	// when it was reached.
+	Cause  any `json:"cause"`
+	Remedy any `json:"remedy"`
 	Run       string         `json:"run"`
 	// Ref is the coverage claim (§5.2), for the Evidence panel.
 	Ref string `json:"ref"`
@@ -364,6 +369,9 @@ func (q *Query) Coverage(accounts []string) ([]CoverageAccount, error) {
 			}
 			if d, ok := detail.Surfaces[name]; ok && d.Items != nil {
 				entry.Items, entry.Truncated = d.Items, d.Truncated
+			}
+			if cause, remedy := models.SurfaceCause(name, s.State, s.API, s.ErrorCode); cause != "" {
+				entry.Cause, entry.Remedy = cause, remedy
 			}
 			switch s.State {
 			case models.CloudCoverageReached:
