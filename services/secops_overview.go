@@ -271,9 +271,42 @@ func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 			m[r.Confidence] += r.N
 		}
 	}
+	byAssignee, err := overviewCaseLoad(tx, ws)
+	if err != nil {
+		return nil, err
+	}
 	truncated := total > overviewMaxOpenCases
 	return map[string]any{"open": total, "by_severity": bySev, "by_confidence": byConf, "matrix": matrix,
-		"unassigned": unassigned, "truncated": truncated}, nil
+		"unassigned": unassigned, "by_assignee": byAssignee, "truncated": truncated}, nil
+}
+
+// OverviewCaseLoad is one person's open cases; UserID nil is the cases nobody has.
+type OverviewCaseLoad struct {
+	UserID         *uuid.UUID `json:"user_id"`
+	Open           int64      `json:"open"`
+	High           int64      `json:"high"`
+	OldestOpenedAt time.Time  `json:"oldest_opened_at"`
+}
+
+// overviewCaseLoad: the open cases per assignee, nobody's first, then the
+// most loaded; at most overviewItems rows. Over the same cases as the counts.
+func overviewCaseLoad(tx *gorm.DB, ws uuid.UUID) ([]OverviewCaseLoad, error) {
+	out := []OverviewCaseLoad{}
+	if err := tx.Raw(`WITH open AS (
+	                     SELECT c.severity, c.opened_at, c.assignee_user_id FROM agent_case c
+	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
+	                      ORDER BY c.opened_at DESC LIMIT ?)
+	                  SELECT o.assignee_user_id AS user_id, count(*) AS open,
+	                         count(*) FILTER (WHERE o.severity = 'high') AS high, min(o.opened_at) AS oldest_opened_at
+	                    FROM open o GROUP BY 1
+	                   ORDER BY (o.assignee_user_id IS NULL) DESC, 2 DESC, 1 LIMIT ?`,
+		ws, overviewMaxOpenCases+1, overviewItems).Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].OldestOpenedAt = out[i].OldestOpenedAt.UTC()
+	}
+	return out, nil
 }
 
 func zeroCounts(keys []string) map[string]int64 {
@@ -293,8 +326,11 @@ type OverviewStop struct {
 	State      string    `json:"state"`
 	ProofState string    `json:"proof_state"`
 	IdentityID uuid.UUID `json:"identity_id"`
-	Target     string    `json:"target"`
-	CreatedAt  time.Time `json:"created_at"`
+	// IdentityARN names the stop when Target is empty: an identity or
+	// older-sessions stop is on the identity itself.
+	IdentityARN string    `json:"identity_arn"`
+	Target      string    `json:"target"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // overviewStops: stops not released whose proof is unproven or
@@ -312,7 +348,7 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 		return nil, err
 	}
 	items := []OverviewStop{}
-	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, target, created_at FROM agent_containment
+	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, identity_arn, target, created_at FROM agent_containment
 	                   WHERE workspace_id = ? AND state NOT IN ('released', 'ended') AND proof_state IN ? AND effective IS NOT FALSE
 	                     AND `+notRemovedConnectorSQL("agent_containment", "connector_id")+`
 	                   ORDER BY created_at DESC, id DESC LIMIT ?`, ws, overviewInconclusive, overviewItems).Scan(&items).Error; err != nil {
