@@ -120,6 +120,8 @@ func graphFeatures(on bool) gin.H {
 		"changes":        on,
 		"classification": on,
 		"coverage":       on,
+		// B1 (AS-476): GET /resources/:id/policies.
+		"resource_policies": on,
 	}
 }
 

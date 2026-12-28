@@ -41,6 +41,9 @@ func RegisterIGAGraphReadRoutes(g gin.IRoutes, ctl *IGAGraphReadController, requ
 	g.GET("/resources", read, ctl.ListResources)
 	g.GET("/resources/:id", read, ctl.GetResource)
 	g.GET("/resources/:id/access", read, ctl.GetResourceAccess)
+	// B1 (AS-476): the statements that could affect the resource, direct and
+	// by pattern, with their holders.
+	g.GET("/resources/:id/policies", read, ctl.GetResourcePolicies)
 	g.GET("/resources/:id/changes", read, ctl.GetResourceChanges)
 
 	g.GET("/graph", read, ctl.GetGraph)
