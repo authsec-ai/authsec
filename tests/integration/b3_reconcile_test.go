@@ -292,3 +292,37 @@ func b3Envelopes(recs []map[string]any) []map[string]any {
 	}
 	return out
 }
+
+// An Azure (or Kubernetes) event reaches the alert sink through the same
+// dispatch. Tracking decides AWS events only (the gap report calls the rest
+// unsupported), so such an event must not get a decision stored under
+// provider 'aws': that row would count as an AWS decision while matching no
+// AWS evidence row.
+func TestB3NonAWSEventsGetNoAWSDecision(t *testing.T) {
+	db := igaDB(t)
+	c4Setup(t, db)
+	w := c4NewWorld(t, db, "b3-azure")
+	ws := w.g.ws
+	at := time.Now().UTC().Add(-15 * time.Minute)
+	var evs []agentruntime.Event
+	for i := 0; i < 3; i++ {
+		evs = append(evs, agentruntime.Event{Provider: agentruntime.ProviderAzure, EventID: "b3-azure-" + uuid.NewString(),
+			EventTime: at.Add(time.Duration(i) * time.Second), EventSource: "azure:microsoft.keyvault",
+			EventName: "Microsoft.KeyVault/vaults/secrets/read", PrincipalType: "User",
+			PrincipalID: "00000000-0000-0000-0000-00000000b3a1", PrincipalARN: "b3-user@example.test", SourceIP: "198.51.100.30"})
+	}
+	ctx := agentruntime.WithDelivery(context.Background(), agentruntime.Delivery{Kind: agentruntime.DeliveryAzureDiag})
+	if err := agentruntime.Dispatch(ctx, ws, w.g.conn, evs); err != nil {
+		t.Fatal(err)
+	}
+	var stored, decided int64
+	db.Raw(`SELECT count(*) FROM agent_evidence_event WHERE workspace_id = ? AND provider = 'azure'`, ws).Scan(&stored)
+	db.Raw(`SELECT count(*) FROM agent_tracking_decision WHERE workspace_id = ?`, ws).Scan(&decided)
+	if stored != 3 || decided != 0 {
+		t.Fatalf("azure evidence stored (%d of 3), no decision under any provider (%d)", stored, decided)
+	}
+	rep := b3Gaps(t, db, ws, time.Now().UTC().Add(10*time.Minute))
+	if rep.States[services.TrackingStateUnsupported] != 3 {
+		t.Fatalf("not assessed: %+v", rep.States)
+	}
+}
