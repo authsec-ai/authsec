@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"sort"
@@ -32,7 +33,8 @@ type AuditEventFilter struct {
 	To   *time.Time
 }
 
-// The kinds GET /audit/events can be narrowed to. Every record is exactly one.
+// The kinds GET /audit/events can be narrowed to. Every record is exactly one
+// of people, sign_ins and automated; decisions are a part of people.
 const (
 	// AuditKindPeople is what a person did, sign-ins aside.
 	AuditKindPeople = "people"
@@ -40,6 +42,10 @@ const (
 	AuditKindSignIns = "sign_ins"
 	// AuditKindAutomated is what AuthSec's own jobs did.
 	AuditKindAutomated = "automated"
+	// AuditKindDecisions is what a person settled: approved, rejected,
+	// accepted, answered, reviewed, resolved, closed, reopened, or said what
+	// an identity is.
+	AuditKindDecisions = "decisions"
 )
 
 // auditSignInSQL is an authentication record. One written before record
@@ -49,13 +55,20 @@ const (
 const (
 	auditSignInSQL = `(COALESCE(record_class, '') = 'auth' OR COALESCE(resource, '') = 'authentication')`
 	auditJobSQL    = `(COALESCE(user_id, '') IN ('', 'system') OR user_id LIKE 'system:%')`
+	// auditPersonSQL is a record of what a person did, sign-ins aside.
+	// auditDecisionSQL is told by the verb an action's name ends with, so an
+	// action added later is one without being listed here. No "?" in the
+	// pattern: gorm would read it as a bind.
+	auditPersonSQL   = `NOT ` + auditSignInSQL + ` AND NOT ` + auditJobSQL
+	auditDecisionSQL = `COALESCE(action, '') ~ '[._](approve|approved|reject|rejected|denied|accept|answer|confirm|decide|dismiss|override|review|resolve|close|reopen)$'`
 )
 
 // AuditEventKinds holds each kind's condition on audit_events.
 var AuditEventKinds = map[string]string{
-	AuditKindPeople:    `NOT ` + auditSignInSQL + ` AND NOT ` + auditJobSQL,
+	AuditKindPeople:    auditPersonSQL,
 	AuditKindSignIns:   auditSignInSQL,
 	AuditKindAutomated: `NOT ` + auditSignInSQL + ` AND ` + auditJobSQL,
+	AuditKindDecisions: auditPersonSQL + ` AND ` + auditDecisionSQL,
 }
 
 // AuditEventView is one audit_events row as the operator view serves it.
@@ -78,6 +91,9 @@ type AuditEventView struct {
 	OldValues   JSONText  `json:"old_values,omitempty"`
 	NewValues   JSONText  `json:"new_values,omitempty"`
 	Error       string    `json:"error,omitempty"`
+	// CaseNumber is the number of the incident the record is about or belongs
+	// to, read with the page: it is not part of the record or its hash.
+	CaseNumber *int `json:"case_number,omitempty" gorm:"-"`
 }
 
 const auditEventViewCols = `id, seq, hash, COALESCE("timestamp", created_at) AS timestamp, COALESCE(request_id, '') AS request_id,
@@ -106,7 +122,7 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 	if f.Kind != "" {
 		is, ok := AuditEventKinds[f.Kind]
 		if !ok {
-			return nil, "", GovBadParam("kind", "kind must be people, sign_ins or automated.")
+			return nil, "", GovBadParam("kind", "kind must be people, decisions, sign_ins or automated.")
 		}
 		where += ` AND ` + is
 	}
@@ -129,7 +145,10 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 	args = append(args, limit+1)
 	var rows []AuditEventView
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT `+auditEventViewCols+` FROM audit_events WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...).Scan(&rows).Error
+		if err := tx.Raw(`SELECT `+auditEventViewCols+` FROM audit_events WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		return setAuditCaseNumbers(tx, ws, rows)
 	})
 	if err != nil {
 		return nil, "", err
@@ -143,6 +162,60 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 		rows = []AuditEventView{}
 	}
 	return rows, next, nil
+}
+
+// auditCaseOf is the incident a record is about, belongs to (case_id), or was
+// started from (from_kind "case"); uuid.Nil when it names none.
+func auditCaseOf(r AuditEventView) uuid.UUID {
+	if r.Resource == "agent_case" {
+		id, _ := uuid.Parse(r.ResourceID)
+		return id
+	}
+	var v struct {
+		CaseID   any `json:"case_id"`
+		FromKind any `json:"from_kind"`
+		FromID   any `json:"from_id"`
+	}
+	if len(r.NewValues) == 0 || json.Unmarshal([]byte(r.NewValues), &v) != nil {
+		return uuid.Nil
+	}
+	ref, _ := v.CaseID.(string)
+	if ref == "" && v.FromKind == "case" {
+		ref, _ = v.FromID.(string)
+	}
+	id, _ := uuid.Parse(ref)
+	return id
+}
+
+// setAuditCaseNumbers names the incidents of one page of records with one
+// read. Only the number: a title can hold a secret's name, and reading the
+// audit log is not the right to read incidents.
+func setAuditCaseNumbers(tx *gorm.DB, ws uuid.UUID, rows []AuditEventView) error {
+	of := make([]uuid.UUID, len(rows))
+	var ids []uuid.UUID
+	for i, r := range rows {
+		if of[i] = auditCaseOf(r); of[i] != uuid.Nil {
+			ids = append(ids, of[i])
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var cases []struct {
+		ID     uuid.UUID
+		Number int
+	}
+	if err := tx.Raw(`SELECT id, number FROM agent_case WHERE workspace_id = ? AND id IN ?`, ws, ids).Scan(&cases).Error; err != nil {
+		return err
+	}
+	number := make(map[uuid.UUID]*int, len(cases))
+	for _, c := range cases {
+		number[c.ID] = &c.Number
+	}
+	for i := range rows {
+		rows[i].CaseNumber = number[of[i]]
+	}
+	return nil
 }
 
 /* ------------------------------ tiers (P3) ------------------------------- */

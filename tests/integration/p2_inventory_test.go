@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/routes"
 	"github.com/authsec-ai/authsec/services"
@@ -129,6 +130,15 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 	repo := invRow(t, rows, "acme/web")
 	invWant(t, "github resource", []any{repo["native_id"], repo["sub_scope"], repo["state"], repo["attrs"]},
 		[]any{"acme/web", "acme/web", "current", map[string]any{"private": true}})
+
+	// A role is a resource only as a policy's target: by name it would come
+	// first, and it is listed after what holds data, across pages too.
+	h.add(invNode{table: "iga_resources", name: "a-role", provider: "aws", kind: "iam_role",
+		key: igagraph.ResourceRefKey("arn:aws:iam::" + invAccountHome + ":role/a-role"), seen: time.Hour}, invByConnector, "current")
+	rows, body = l.list(invResources + qs("limit", "3"))
+	invWant(t, "resources before what a policy names", invNames(rows), []string{"acme/web", table, "secrets"})
+	rows, _ = l.list(invResources + qs("limit", "3", "cursor", digs(body, "meta", "next_cursor")))
+	invWant(t, "a policy's target last", invNames(rows), []string{"a-role"})
 }
 
 // Listed means: a non-ended support row from any source, not a legacy GitHub

@@ -99,8 +99,9 @@ var inventorySummaryParams = map[string]bool{
 	"subscription": true, "resource_group": true,
 }
 
-// inventorySorts are the sort values: by name (then id), or most recently
-// seen first (then id, descending).
+// inventorySorts are the sort values: by name (then id; an IAM object named in
+// a policy comes after the other resources), or most recently seen first (then
+// id, descending).
 var inventorySorts = []string{"name", "-last_seen"}
 
 var inventoryFacetNames = []string{"provider", "kind", "scope", "subscription", "resource_group"}
@@ -314,6 +315,8 @@ type inventoryClass struct {
 	// ownColumns and ownJoin are what only this class's rows read, on the page
 	// query alone: no filter or facet names them.
 	ownColumns, ownJoin string
+	// beforeName are the keys the name sort puts first.
+	beforeName []listsKey
 
 	spec *listsSpec[inventoryRecord]
 }
@@ -342,6 +345,9 @@ var (
 		kindCol: "r.resource_kind", supportCol: "resource_id",
 		// What the reference's ARN states (never the scanning connector's).
 		awsScope: ResourceAccountSQL, awsSubScope: ResourceRegionSQL,
+		// An IAM role, user or policy is here only because a policy names it as
+		// a target: it comes after what holds data or runs.
+		beforeName: listsOne(listsRank(`(CASE WHEN r.resource_kind LIKE 'iam\_%' THEN 1 ELSE 0 END)`)),
 	})
 )
 
@@ -367,7 +373,7 @@ func newInventoryClass(c inventoryClass) *inventoryClass {
 		countFrom: c.from,
 		idCol:     a + ".id",
 		keys: map[string][]listsKey{
-			"name":      listsOne(listsText("lower(" + a + ".display_name)")),
+			"name":      listsJoin(c.beforeName, listsOne(listsText("lower("+a+".display_name)"))),
 			"last_seen": listsOne(listsRank("(extract(epoch FROM " + a + ".last_seen_at) * 1000000)::bigint")),
 		},
 		facets: map[string]listsFacet{
