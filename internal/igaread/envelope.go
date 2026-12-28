@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authsec-ai/authsec/models"
 	"gorm.io/gorm"
 )
 
@@ -48,6 +49,31 @@ type CoverageNote struct {
 	Surface   string `json:"surface"`
 	State     string `json:"state"`
 	Affects   string `json:"affects"`
+	// Integration is the connector whose scan left the gap, so the console can
+	// open the setup that would fix it (AS-470).
+	Integration string `json:"integration,omitempty"`
+	// API and ErrorCode are the call that failed and the code AWS answered, as
+	// collection stamped them (D-71): absent when it recorded none, never
+	// guessed. The provider's own message is not carried here; GET /coverage
+	// has it. ScannedAt is when the scan this is read from finished (AS-470).
+	API       string     `json:"api,omitempty"`
+	ErrorCode string     `json:"error_code,omitempty"`
+	ScannedAt *time.Time `json:"scanned_at,omitempty"`
+}
+
+// coverageNote is the note of one surface a run did not reach, with the cause
+// the run recorded for it.
+func coverageNote(conn *ConnectorInfo, surface, state, affects string, cov models.ScanCoverage) CoverageNote {
+	n := CoverageNote{Surface: surface, State: state, Affects: affects,
+		API: cov.Surfaces[surface].API, ErrorCode: cov.Surfaces[surface].ErrorCode}
+	if conn != nil { // a connector no longer listed keeps its gap, unnamed
+		n.AccountID, n.Integration = conn.AccountID, R(RefConnector, conn.ID)
+	}
+	if cov.FinishedAt != nil {
+		at := PublicationTime(*cov.FinishedAt)
+		n.ScannedAt = &at
+	}
+	return n
 }
 
 // ListMeta is the list envelope's meta (§5.2). Facets maps a facet name to its

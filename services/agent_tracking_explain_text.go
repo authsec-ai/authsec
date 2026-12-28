@@ -103,7 +103,7 @@ func trackingWindowStatement(in trackingExplainInput, question string, evs []Tra
 	mins := int(window / time.Minute)
 	st := TrackingExplainStatement{Question: question, EvidenceRefs: []string{}, Facts: map[string]any{
 		"events": len(evs), "window_minutes": mins, "scope": strings.ReplaceAll(scope, " ", "_"),
-		"truncated": in.neighboursTruncated}}
+		"truncated": in.truncated[dir]}}
 	if len(evs) == 0 {
 		if in.coverage.State == "complete" {
 			st.Status, st.Basis = TrackingObservedFact, "none_received_coverage_complete"
@@ -140,8 +140,12 @@ func trackingWindowStatement(in trackingExplainInput, question string, evs []Tra
 		}
 	}
 	st.Facts["succeeded"], st.Facts["refused"] = ok, denied
-	st.Statement = fmt.Sprintf("%s by %s in the %d minutes %s (%d succeeded, %d denied by AWS). Nearest: %s.",
-		trackingCount(len(evs), "call", "calls"), scope, mins, dir, ok, denied, strings.Join(parts, "; "))
+	atLeast := ""
+	if in.truncated[dir] {
+		atLeast = "At least "
+	}
+	st.Statement = fmt.Sprintf("%s%s by %s in the %d minutes %s (of those read, %d succeeded and %d were denied by AWS). Nearest: %s.",
+		atLeast, trackingCount(len(evs), "call", "calls"), scope, mins, dir, ok, denied, strings.Join(parts, "; "))
 	st.Statement += trackingSameOperation(in, evs)
 	if in.coverage.State != "complete" {
 		st.Statement += " Not every region was read for that time, so calls may be missing."

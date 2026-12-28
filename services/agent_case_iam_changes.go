@@ -30,6 +30,9 @@ type AgentCaseIAMPrincipal struct {
 	Name       string     `json:"name"`
 	ARN        string     `json:"arn,omitempty"`
 	IdentityID *uuid.UUID `json:"identity_id"`
+	// AccountID is the account the call changed it in: two accounts can hold
+	// the same name. "" for a caller, whose ARN says it.
+	AccountID string `json:"account_id,omitempty"`
 }
 
 // AgentCaseIAMWorkload runs as a changed role.
@@ -152,7 +155,7 @@ func readAgentCaseIAMChanges(tx *gorm.DB, ws uuid.UUID, calls []agentruntime.Eve
 	var changed []uuid.UUID
 	for i := range out {
 		c, account := &out[i], accounts[events[i]]
-		c.EventRef = refOf[events[i]]
+		c.EventRef, c.Changed.AccountID = refOf[events[i]], account
 		if d, ok := decided[events[i]]; ok {
 			c.Assessment = agentCaseIAMAssessmentOf(d)
 		}

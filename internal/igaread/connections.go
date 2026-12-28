@@ -227,6 +227,9 @@ type ConnectionCoverage struct {
 type ConnectionGap struct {
 	Surface string `json:"surface"`
 	State   string `json:"state"`
+	// ErrorCode is the code the provider answered the failed read with, when
+	// the scan recorded one (AS-470): "denied" alone also covers a time-out.
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // ConnectionGraph is "is what was read in a numbered publication".
@@ -675,7 +678,7 @@ func connCloudCoverage(cov models.ScanCoverage, deselected []string) ConnectionC
 		default:
 			attempted++
 		}
-		out.Gaps = append(out.Gaps, ConnectionGap{Surface: surface, State: s.State})
+		out.Gaps = append(out.Gaps, ConnectionGap{Surface: surface, State: s.State, ErrorCode: s.ErrorCode})
 	}
 	sort.Slice(out.Gaps, func(i, j int) bool { return out.Gaps[i].Surface < out.Gaps[j].Surface })
 	// "denied" is a refusal and only a refusal: a scan that reached nothing

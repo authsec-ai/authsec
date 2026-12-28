@@ -895,7 +895,7 @@ func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]Cov
 				state = models.CloudCoverageStale
 			}
 			if affects := listsAffects(list, surface, sc); affects != "" {
-				notes = append(notes, CoverageNote{AccountID: conn.AccountID, Surface: surface, State: state, Affects: affects})
+				notes = append(notes, coverageNote(conn, surface, state, affects, cov))
 			}
 		}
 	}

@@ -146,7 +146,8 @@ func (a *Accounts) StaleNote(conn uuid.UUID, affects string) *CoverageNote {
 	if l := a.lost[conn]; l != nil {
 		text = affects + ": not refreshed since access was lost at " + l.Since.UTC().Format(time.RFC3339)
 	}
-	return &CoverageNote{AccountID: c.AccountID, Surface: "*", State: CoverageAccessLost, Affects: text}
+	return &CoverageNote{AccountID: c.AccountID, Surface: "*", State: CoverageAccessLost, Affects: text,
+		Integration: R(RefConnector, c.ID)}
 }
 
 // ConnectorForAccount returns the connector reading an account, or nil.

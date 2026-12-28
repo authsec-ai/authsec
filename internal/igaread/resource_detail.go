@@ -54,7 +54,12 @@ type ResourceDetailView struct {
 	RetiredReason  *string             `json:"retired_reason"`
 	Existence      string              `json:"existence"`
 	ResourcePolicy ResourcePolicyState `json:"resource_policy"`
-	Sources        []ResourceSource    `json:"sources"`
+	// ResourcePolicySupported is whether the scan behind resource_policy reads
+	// this type's own policy at all (ResourcePolicyTypes). Where it does not,
+	// read = false is a limit of this view, not a missing permission or a
+	// failed scan (AS-470).
+	ResourcePolicySupported bool             `json:"resource_policy_supported"`
+	Sources                 []ResourceSource `json:"sources"`
 }
 
 // ResourcePolicyState is resource_policy (§5.3, D-19): whether a bucket or key
@@ -168,6 +173,8 @@ func (r *Reader) ResourceDetail(ctx context.Context, rawID string, vals url.Valu
 				Existence:      ResourceExistenceNotVerified,
 				ResourcePolicy: policy,
 				Sources:        sources,
+
+				ResourcePolicySupported: ResourcePolicyTypes[ResourceType(rec.DisplayName)],
 			},
 			Meta: ResourceDetailMeta{DetailMeta: NewDetailMeta(q), Coverage: cov},
 		}
@@ -333,7 +340,7 @@ func resourceCoverage(q *Query, accts *Accounts, resourceID uuid.UUID, identity 
 			case models.CloudCoverageNotSelected:
 				state = models.CloudCoverageStale
 			}
-			notes = append(notes, CoverageNote{AccountID: conn.AccountID, Surface: surface, State: state, Affects: affects[surface]})
+			notes = append(notes, coverageNote(conn, surface, state, affects[surface], cov))
 		}
 	}
 	sort.SliceStable(notes, func(i, j int) bool {

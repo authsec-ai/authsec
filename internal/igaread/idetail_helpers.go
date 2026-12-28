@@ -278,7 +278,7 @@ func idetailCoverage(q *Query, accts *Accounts, pairs string, pairArgs []any, wa
 				continue
 			}
 			if affects := want.affects(surface); affects != "" {
-				notes = append(notes, CoverageNote{AccountID: conn.AccountID, Surface: surface, State: state, Affects: affects})
+				notes = append(notes, coverageNote(conn, surface, state, affects, cov))
 			}
 		}
 	}

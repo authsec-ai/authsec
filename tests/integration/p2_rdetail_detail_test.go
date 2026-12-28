@@ -652,6 +652,23 @@ func TestP2RDetailCoverageEveryGapThatBears(t *testing.T) {
 	if got := rdetailJSON(t, dig(body, "data", "resource_policy")); got != `{"has_deny":null,"read":false}` {
 		t.Errorf("locked resource_policy = %s, want not read", got)
 	}
+	// AS-470: the gap carries the call AWS refused, its code and the scan it is
+	// from; and the page is told whether this type's policy is read at all.
+	for _, n := range digl(body, "meta", "coverage") {
+		if digs(n, "surface") != "resource_policies" {
+			continue
+		}
+		if digs(n, "api") != "s3:GetBucketPolicy" || digs(n, "error_code") != "AccessDenied" || digs(n, "scanned_at") == "" ||
+			!strings.HasSuffix(digs(n, "integration"), a.conn.String()) {
+			t.Errorf("locked's resource_policies note = %s, want its integration, the refused call, its code and the scan's time", rdetailJSON(t, n))
+		}
+	}
+	if dig(body, "data", "resource_policy_supported") != true {
+		t.Errorf("a bucket's own policy is read by the scan, got %v", dig(body, "data", "resource_policy_supported"))
+	}
+	if got := dig(rdetailGet(t, api, "/resources/"+lockedObjects), "data", "resource_policy_supported"); got != false {
+		t.Errorf("no policy is read for an object selector, got %v", got)
+	}
 	if got, want := strings.Join(listsNotes(rdetailGet(t, api, "/resources/"+lockedObjects)), ","), groupsA+","+groupsB; got != want {
 		t.Errorf("locked/* meta.coverage = %q, want only %q: no policy is read for an object selector", got, want)
 	}

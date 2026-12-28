@@ -55,7 +55,7 @@ func TestDisplayTitleOfAnAdminRoleOpened(t *testing.T) {
 		PrincipalType: "IAMUser", PrincipalAccountID: "111122223333", PrincipalARN: "arn:aws:iam::111122223333:user/example",
 		RequestFacts: map[string]string{agentruntime.FactRoleARN: role}}
 	for detail, want := range map[string]string{
-		"assumed " + role + detect.AdminRoleDetail: "Assumed role ops-admin, an administrator role",
+		"assumed " + role + detect.AdminRoleDetail: "Assumed role ops-admin, a role configured with administrative permissions",
 		"assumed " + role:                          "Assumed role ops-admin for the first time",
 	} {
 		if got := displayFinding(detect.Finding{Detection: detect.D7, Detail: detail}, e, false); got != want {

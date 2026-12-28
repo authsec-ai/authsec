@@ -320,6 +320,13 @@ func TestDeniedSensitiveReadIsExplained(t *testing.T) {
 	if d, said = explain(banner); digs(d, "suggested_title") != "c5-app read banner" || said["earlier_call"] != "" {
 		t.Fatalf("the banner read: %q %q", digs(d, "suggested_title"), said["earlier_call"])
 	}
+	// What the inventory says today never rewrites what the call was judged on.
+	dtExec(t, db, `UPDATE cloud_resource SET sensitivity = 'low', classification_observed_at = now() WHERE workspace_id = ? AND native_id = ?`,
+		ws, arn("/example/ledger"))
+	if got := trkState(t, db, ws, denied["eventID"].(string)).Sensitivity; got.Value != "high" || !got.Verified || got.ValidAtEvent != "true" ||
+		got.Current == nil || got.Current.Value != "low" {
+		t.Fatalf("sensitivity at the time of the call: %+v (today %+v)", got, got.Current)
+	}
 	// How the earlier one was judged is said only from what was stored.
 	dtExec(t, db, `DELETE FROM agent_tracking_decision WHERE workspace_id = ? AND event_id = ?`, ws, earlier["eventID"])
 	if _, said = explain(denied); !strings.Contains(said["earlier_call"], "isn't recorded") {
@@ -343,5 +350,47 @@ func TestDeniedSensitiveReadIsExplained(t *testing.T) {
 		ws, w.g.conn, arn("/other/ledger"), c4Account)
 	if d, _ = explain(denied); digs(d, "suggested_title") != "c5-app attempted to read /example/ledger" {
 		t.Fatalf("ambiguous: %q", digs(d, "suggested_title"))
+	}
+}
+
+// A busy session never hides what came right before a call, or all that came
+// after it: each direction is read outward and says when there is more.
+func TestTrackingExplainReadsBothDirections(t *testing.T) {
+	db := igaDB(t)
+	c4Setup(t, db)
+	w := c4NewWorld(t, db, "explain-window")
+	ws := w.g.ws
+	p3Audit(t, db, ws)
+	api := p3NewOwnersAPI(t, db)
+	tok := api.token(ws, w.g.author, w.g.authorMember, "governance:read governance:enforce")
+	base := time.Now().UTC().Add(-45 * time.Minute).Truncate(time.Second)
+	f := &c5Fixture{base: base, ident: c5Session("app-run", c5CIKey, base.Add(-30*time.Minute)), ip: "198.51.100.20", ua: "aws-cli/2.15.0"}
+	read := func(at int) map[string]any {
+		return f.rec(at, "ssm.amazonaws.com", "GetParameter", map[string]any{"requestParameters": map[string]any{"name": "/example/banner"}, "readOnly": true})
+	}
+	var recs []map[string]any
+	for i := 1; i <= 230; i++ {
+		recs = append(recs, read(-i))
+	}
+	at := read(0)
+	recs = append(recs, at, read(3), read(1), read(2))
+	c5Post(t, w, recs...)
+
+	code, body := arCall(t, api, http.MethodGet, "/tracking/events/"+c5EventRef(t, db, ws, at["eventID"].(string)).String()+"/explain", tok, nil)
+	if code != http.StatusOK {
+		t.Fatalf("explain: %d %v", code, body)
+	}
+	before, after := digl(body, "data", "before"), digl(body, "data", "after")
+	if len(before) != 100 || num(before[99], "offset_seconds") != -1 || dig(body, "data", "before_truncated") != true {
+		t.Errorf("%d before, nearest %v, truncated %v", len(before), before[len(before)-1], dig(body, "data", "before_truncated"))
+	}
+	if len(after) != 3 || num(after[0], "offset_seconds") != 1 || dig(body, "data", "after_truncated") != false {
+		t.Errorf("%d after: %v, truncated %v", len(after), after, dig(body, "data", "after_truncated"))
+	}
+	for _, s := range digl(body, "data", "statements") {
+		if q, said := digs(s, "question"), digs(s, "statement"); q == "before" && !strings.HasPrefix(said, "At least 100 calls") ||
+			q == "after" && !strings.HasPrefix(said, "3 calls") {
+			t.Errorf("%s: %q", q, said)
+		}
 	}
 }

@@ -200,7 +200,7 @@ func agentTitleFactsTx(tx *gorm.DB, ws uuid.UUID, subj agentruntime.Subject, e a
 		if err := agentCaseSubjectLifecycle(sp, ws, ids); err != nil {
 			return err
 		}
-		if agentCaseNodeGone(ids[0].Lifecycle) {
+		if agentCaseNodeGone(ids[0].Lifecycle) && agentCaseDeletedReasons[ids[0].RetiredReason] {
 			f.Gone, f.GoneAt = true, ids[0].RetiredAt
 		}
 		return nil
@@ -543,7 +543,7 @@ func agentTitlePredicate(in agentTitleInput) string {
 	case detect.D6, detect.D7:
 		switch {
 		case strings.HasSuffix(detail, detect.AdminRoleDetail), strings.HasSuffix(detail, detect.FederatedAdminDetail):
-			base += ", an administrator role"
+			base += ", a role configured with administrative permissions"
 		case e.ErrorCode == "":
 			base += " for the first time"
 		}

@@ -433,14 +433,15 @@ func agentCaseConsoleOnly(a AgentCaseAlert, records map[string]agentruntime.Even
 }
 
 // agentCaseDeletedText says every identity of the case was deleted, with
-// when ("" unless all were).
+// when ("" unless all were). A removed integration retires an identity
+// without deleting it, so only the retirements a scan makes count (AS-472).
 func agentCaseDeletedText(ids []AgentCaseIdentity) string {
 	if len(ids) == 0 {
 		return ""
 	}
 	var said []string
 	for _, id := range ids {
-		if !agentCaseNodeGone(id.Lifecycle) {
+		if !agentCaseNodeGone(id.Lifecycle) || !agentCaseDeletedReasons[id.RetiredReason] {
 			return ""
 		}
 		s := agentTitleQuote(firstNonEmpty(agentTitleShortName(id.PrincipalARN), id.SubjectName)) + " was deleted"

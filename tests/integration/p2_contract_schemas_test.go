@@ -53,6 +53,10 @@ var (
 		contractReq("surface", contractNonEmpty),
 		contractReq("state", contractSurfaceState),
 		contractReq("affects", contractNonEmpty),
+		contractOpt("integration", contractNonEmpty),
+		contractOpt("api", contractNonEmpty),
+		contractOpt("error_code", contractNonEmpty),
+		contractOpt("scanned_at", contractTime),
 	)
 
 	// stale_reason (D-74), present on stale rows only.
@@ -913,6 +917,7 @@ var contractResourceDetail = contractDetail(
 			contractReq("read", contractBool),
 			contractReq("has_deny", contractNullable(contractBool)),
 		)),
+		contractReq("resource_policy_supported", contractBool),
 		contractReq("sources", contractArrMin(1, contractSource)),
 	),
 	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),

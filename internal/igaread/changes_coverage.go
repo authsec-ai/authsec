@@ -255,9 +255,9 @@ func changesMetaCoverage(q *Query, accts *Accounts, obj changesObject, node *cha
 		if run == nil {
 			continue
 		}
-		acct := ""
-		if c := accts.Connector(s.ConnectorID); c != nil {
-			acct = c.AccountID
+		acct, conn := "", accts.Connector(s.ConnectorID)
+		if conn != nil {
+			acct = conn.AccountID
 		}
 		var gaps []surfaceGap
 		if part, ok := changesPartition(obj, node, s); ok {
@@ -282,7 +282,7 @@ func changesMetaCoverage(q *Query, accts *Accounts, obj changesObject, node *cha
 				continue
 			}
 			done[k] = true
-			notes = append(notes, CoverageNote{AccountID: acct, Surface: g.surface, State: state, Affects: affects})
+			notes = append(notes, coverageNote(conn, g.surface, state, affects, run.cov))
 		}
 	}
 	sort.Slice(notes, func(i, j int) bool {

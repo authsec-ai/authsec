@@ -56,7 +56,7 @@ func TestAdminRoleOpenedInAnIdentitysFirstDay(t *testing.T) {
 	c4Poll(t, a.g.ws, a.g.conn, open(admin, now.Add(-3*time.Minute)))
 	alerts := c4Alerts(t, db, a.g.ws)
 	if d7 := alerts["D7"]; len(alerts) != 1 || d7.EventCount != 1 || d7.Severity != "medium" ||
-		!strings.Contains(d7.Title, "ops-admin") || !strings.HasSuffix(d7.Title, ", an administrator role") {
+		!strings.Contains(d7.Title, "ops-admin") || !strings.HasSuffix(d7.Title, ", a role configured with administrative permissions") {
 		t.Fatalf("want one D7, for the administrator role: %+v", alerts)
 	}
 

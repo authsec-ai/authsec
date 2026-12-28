@@ -1099,6 +1099,20 @@ func trackingPersisted(tx *gorm.DB, ws uuid.UUID, provider string, ids []string)
 	return out, nil
 }
 
+// sensitivityThen puts back the target's sensitivity as the stored decision
+// read it: what the inventory says today never rewrites what was known when
+// the call was judged (AS-474). A decision that stored none changes nothing.
+func (it *TrackingItem) sensitivityThen(stored []byte) {
+	var c trackingContext
+	if len(stored) == 0 || json.Unmarshal(stored, &c) != nil || c.Sensitivity.Basis == "" {
+		return
+	}
+	// Current stays what the inventory says today.
+	c.Sensitivity.Current = it.Sensitivity.Current
+	it.Sensitivity = c.Sensitivity
+	it.missingSensitivity()
+}
+
 // applyPersisted replaces it's read-time candidate with the persisted one.
 func (it *TrackingItem) applyPersisted(r trackingDecisionRow) {
 	c := TrackingCandidate{Mode: r.Mode, Evaluation: "persisted", PolicyVersion: r.PolicyVersion,
@@ -1116,6 +1130,7 @@ func (it *TrackingItem) applyPersisted(r trackingDecisionRow) {
 	c.Historical, c.Test = &hist, &test
 	c.trackingPersistedMeta(r.Context)
 	it.Candidate = c
+	it.sensitivityThen(r.Context)
 	if len(r.Observed) > 0 {
 		it.LiveDecision = json.RawMessage(r.Observed)
 	}
