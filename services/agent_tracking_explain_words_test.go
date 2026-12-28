@@ -3,6 +3,7 @@ package services
 import (
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/authsec-ai/authsec/models"
@@ -27,6 +28,29 @@ func TestTrackingExplainWordsHaveNoCodes(t *testing.T) {
 			if said := v.MapIndex(k).String(); said == "" || code.MatchString(said) {
 				t.Errorf("%s %v: %q", name, k, said)
 			}
+		}
+	}
+}
+
+// A target with no match in the inventory can still be named by the request, and
+// a console shows that name beside these sentences: none may call it unknown
+// (AS-476).
+func TestExplainNeverCallsAnUnmatchedTargetUnknown(t *testing.T) {
+	for reason, why := range trackingTargetUnknownWords {
+		in := trackingExplainInput{}
+		in.row.Outcome = "denied"
+		in.item.Target = TrackingTarget{Basis: "unknown", UnknownReason: reason}
+		in.item.Sensitivity = TrackingSensitivity{Value: "unknown", Basis: "no_target", UnknownReason: "no_target"}
+		in.item.Candidate.Disposition, in.item.Candidate.Reasons = TrackingTimeline, []string{"denied", "target_unknown"}
+		said := map[string]bool{}
+		for _, st := range trackingExplainStatements(in, nil, nil) {
+			if strings.Contains(st.Statement, "target isn't known") {
+				t.Errorf("%s: %q", reason, st.Statement)
+			}
+			said[st.Statement] = true
+		}
+		if want := "The target wasn't matched to a resource: " + why + "."; !said[want] {
+			t.Errorf("%s: %q isn't said", reason, want)
 		}
 	}
 }
