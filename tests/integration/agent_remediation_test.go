@@ -325,6 +325,75 @@ func TestRemediationRemoveGrantWriteSecondPersonProofAndIsolation(t *testing.T) 
 	}
 }
 
+// AS-477: a fix whose request was rejected or expired still says it awaits
+// approval, so the fix itself says how its request ended.
+func TestRemediationSaysHowItsApprovalRequestEnded(t *testing.T) {
+	db := igaDB(t)
+	w := remSeed(t, db, "rao", true)
+	remInstall(t, db, w.fake, nil)
+	pol := w.fake.PolicyARN("/", "S3Wide")
+	w.fake.AddPolicy(pol, remS3Doc, nil)
+	w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil).Attached = []string{pol}
+	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
+	pcs := services.NewPendingChangeService(db)
+
+	request := func() (string, uuid.UUID) {
+		t.Helper()
+		code, body := api.do("POST", "/remediations", map[string]any{"kind": "remove_grant", "reason": "agent can delete buckets",
+			"target": map[string]any{"provider": "aws", "ref": w.roleARN, "detail": map[string]any{"policy_arn": pol}}})
+		if code != 200 {
+			t.Fatalf("create: %d %v", code, body)
+		}
+		id := remData(body)["id"].(string)
+		if a := remData(body)["approval_request"]; a != nil {
+			t.Fatalf("a draft has a request: %v", a)
+		}
+		code, body = api.do("POST", "/remediations/"+id+"/apply", nil)
+		if code != 200 {
+			t.Fatalf("apply: %d %v", code, body)
+		}
+		return id, uuid.MustParse(remData(body)["pending_change"].(map[string]any)["id"].(string))
+	}
+	// The same answer on the fix and on its row in the list.
+	outcome := func(id, want string, decided bool) map[string]any {
+		t.Helper()
+		_, body := api.do("GET", "/remediations/"+id, nil)
+		fix := remData(body)
+		a, _ := fix["approval_request"].(map[string]any)
+		if fix["state"] != "awaiting_approval" || a["state"] != want || (a["decided_at"] != nil) != decided {
+			t.Fatalf("fix %v, request %v, want %s", fix["state"], a, want)
+		}
+		_, body = api.do("GET", "/remediations?state=awaiting_approval", nil)
+		for _, r := range body["data"].([]any) {
+			if row := r.(map[string]any); row["id"] == id && fmt.Sprint(row["approval_request"]) != fmt.Sprint(a) {
+				t.Fatalf("listed as %v, read as %v", row["approval_request"], a)
+			}
+		}
+		return a
+	}
+
+	id, pc := request()
+	outcome(id, "pending", false)
+	if _, _, err := pcs.Reject(context.Background(), w.ws, pc, w.approver, "not this week"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if a := outcome(id, "rejected", true); a["reason"] != "not this week" {
+		t.Fatalf("reason %v", a["reason"])
+	}
+	if code, body := api.do("POST", "/remediations/"+id+"/cancel", nil); code != 200 {
+		t.Fatalf("cancel: %d %v", code, body)
+	}
+
+	// Past its expiry it is expired, though nothing has marked it yet.
+	id, pc = request()
+	if err := db.Exec(`UPDATE pending_change SET expires_at = now() - interval '1 minute' WHERE workspace_id = ? AND id = ?`, w.ws, pc).Error; err != nil {
+		t.Fatal(err)
+	}
+	if a := outcome(id, "expired", true); a["decided_at"] != a["expires_at"] {
+		t.Fatalf("ended at %v, expired at %v", a["decided_at"], a["expires_at"])
+	}
+}
+
 func TestRemediationPreparedWithoutRole(t *testing.T) {
 	db := igaDB(t)
 	w := remSeed(t, db, "prep", false)
