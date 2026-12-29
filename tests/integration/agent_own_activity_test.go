@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -256,9 +257,39 @@ func TestAuthSecOwnActivityIsOperationalNotBehavioural(t *testing.T) {
 		t.Fatalf("setup refusals: %+v", r)
 	}
 	for _, o := range r.Operations {
-		if o.InPolicy || o.Permission == "" {
+		if o.InPolicy || o.Permission == "" || o.Comparison != services.SetupPermissionMissing || o.EventSource == "" {
 			t.Errorf("%+v: the setup role's policy doesn't allow it", o)
 		}
+	}
+	if want := (services.SetupComparisonTotals{Operations: 4, Evaluated: 4, Missing: 4}); r.Totals != want {
+		t.Errorf("setup totals %+v, want %+v", r.Totals, want)
+	}
+
+	// The incident's own ten calls against the same policy, whatever window
+	// the integration's health reads. Counts are of operations, not calls.
+	cmp, err := svc.SetupComparison(ctx, old.ws, refusals)
+	if err != nil || !cmp.Available || cmp.Calls != 10 || cmp.Capped || cmp.FirstAt == nil || cmp.LastAt == nil || !cmp.LastAt.After(*cmp.FirstAt) ||
+		cmp.ConnectorID == nil || *cmp.ConnectorID != old.conn || !strings.HasSuffix(cmp.RoleARN, ":role/"+execRole(old)) || cmp.PolicyNewer ||
+		cmp.DefinedIn == nil || cmp.DefinedIn.TemplateVersion == nil || cmp.Totals != (services.SetupComparisonTotals{Operations: 4, Evaluated: 4, Missing: 4}) {
+		t.Fatalf("the incident's comparison: %+v %v", cmp, err)
+	}
+	// The stack updated its policy after the calls: they were refused under
+	// an earlier one, and the comparison says so.
+	p3exec(t, db, `UPDATE aws_managed_resource SET stack_updated_at = now() WHERE workspace_id = ?`, old.ws)
+	if cmp, err := svc.SetupComparison(ctx, old.ws, refusals); err != nil || !cmp.PolicyNewer {
+		t.Fatalf("a policy written after the calls: %+v %v", cmp, err)
+	}
+	// Another incident has none, and another workspace can't read this one.
+	for _, c := range after.Rows {
+		if c.ID == refusals {
+			continue
+		}
+		if cmp, err := svc.SetupComparison(ctx, old.ws, c.ID); err != nil || cmp.Available || cmp.Reason != services.SetupCompareNoCalls || len(cmp.Operations) != 0 {
+			t.Errorf("%s: %+v %v", c.Title, cmp, err)
+		}
+	}
+	if _, err := svc.SetupComparison(ctx, other.ws, refusals); !errors.As(err, &ge) || ge.Status != http.StatusNotFound {
+		t.Fatalf("another workspace read the comparison: %v", err)
 	}
 
 	// Another workspace on the same AWS account, whose stack isn't this one:
