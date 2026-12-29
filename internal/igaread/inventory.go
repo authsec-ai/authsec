@@ -321,6 +321,12 @@ type inventoryClass struct {
 	spec *listsSpec[inventoryRecord]
 }
 
+// inventoryResourceKind is a resource's kind as the list states it. A policy's
+// own text is a pattern when it carries a policy variable as much as when it
+// carries a wildcard ("b1-${aws:username}" names no bucket), though only a
+// wildcard is stored as a selector.
+const inventoryResourceKind = `(CASE WHEN r.provider = 'aws' AND r.display_name LIKE '%${%' THEN 'selector' ELSE r.resource_kind END)`
+
 var (
 	inventoryWorkloads = newInventoryClass(inventoryClass{
 		route: inventoryRouteWorkloads, list: listsRouteWorkloads, refType: RefWorkload, alias: "w",
@@ -342,7 +348,7 @@ var (
 	inventoryResources = newInventoryClass(inventoryClass{
 		route: inventoryRouteResources, list: listsRouteResources, refType: RefResource, alias: "r",
 		from:    `iga_resources r`,
-		kindCol: "r.resource_kind", supportCol: "resource_id",
+		kindCol: inventoryResourceKind, supportCol: "resource_id",
 		// What the reference's ARN states (never the scanning connector's).
 		awsScope: ResourceAccountSQL, awsSubScope: ResourceRegionSQL,
 		// An IAM role, user or policy is here only because a policy names it as
