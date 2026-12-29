@@ -51,7 +51,6 @@ const (
 	CaseHarmlessAuthSecOwn         = "authsec_own"
 	CaseHarmlessAuthSecStack       = "authsec_stack"
 	CaseHarmlessPersonInConsole    = "person_in_console"
-	CaseHarmlessIdentityDeleted    = "identity_deleted"
 	CaseHarmlessBeforeMonitoring   = "before_monitoring"
 	CaseHarmlessDeclaredAutomation = "declared_automation"
 )
@@ -309,6 +308,9 @@ func agentCaseSentence(v *AgentCaseView, f *caseSummaryFacts) string {
 /* ----------------------------- likely harmless ---------------------------- */
 
 // agentCaseHarmless lists the reasons that hold for every alert of the case.
+// An identity that was deleted since is not one: that says nothing of what it
+// did, and deleting it is also how tracks are covered (AS-490). The deletion
+// is in attribution.identities.
 func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEnv) []AgentCaseHarmlessReason {
 	out := []AgentCaseHarmlessReason{}
 	if len(v.Alerts) == 0 {
@@ -355,9 +357,6 @@ func agentCaseHarmless(v *AgentCaseView, f *caseSummaryFacts, env *agentDetectEn
 	if console {
 		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessPersonInConsole, Text: "Every call in this incident was a read the AWS console makes by itself " +
 			"(cost, billing, Health, notifications) while a person signed in to the console browsed, and AWS refused it: that person may not see those widgets."})
-	}
-	if t := agentCaseDeletedText(v.Attribution.Identities); t != "" {
-		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessIdentityDeleted, Text: t})
 	}
 	if historical {
 		out = append(out, AgentCaseHarmlessReason{Code: CaseHarmlessBeforeMonitoring,
@@ -430,27 +429,6 @@ func agentCaseConsoleOnly(a AgentCaseAlert, records map[string]agentruntime.Even
 		}
 	}
 	return true
-}
-
-// agentCaseDeletedText says every identity of the case was deleted, with
-// when ("" unless all were). A removed integration retires an identity
-// without deleting it, so only the retirements a scan makes count (AS-472).
-func agentCaseDeletedText(ids []AgentCaseIdentity) string {
-	if len(ids) == 0 {
-		return ""
-	}
-	var said []string
-	for _, id := range ids {
-		if !agentCaseNodeGone(id.Lifecycle) || !agentCaseDeletedReasons[id.RetiredReason] {
-			return ""
-		}
-		s := agentTitleQuote(firstNonEmpty(agentTitleShortName(id.PrincipalARN), id.SubjectName)) + " was deleted"
-		if id.RetiredAt != nil {
-			s += " on " + id.RetiredAt.UTC().Format("2006-01-02")
-		}
-		said = append(said, s)
-	}
-	return "The identity in this incident no longer exists: " + strings.Join(said, "; ") + " (AuthSec's scan saw it gone)."
 }
 
 func joinUnique(items []string) string {

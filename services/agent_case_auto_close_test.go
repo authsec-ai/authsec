@@ -50,16 +50,24 @@ func TestAgentCaseSubjectsDeletedCountsPinnedCalls(t *testing.T) {
 }
 
 // A removed integration retires its identities too: nothing says AWS deleted
-// them, so neither the incident nor an alert's title may (AS-472).
-func TestCaseDeletedTextNeedsAScan(t *testing.T) {
-	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-	id := AgentCaseIdentity{PrincipalARN: "arn:aws:iam::111111111111:role/app", Lifecycle: "retired", RetiredAt: &at}
+// them, so neither an incident nor an alert's title may (AS-472).
+func TestAlertTitleDeletedNeedsAScan(t *testing.T) {
 	for reason, says := range map[string]bool{
 		models.RetiredUnsupported: true, models.RetiredRecreated: true, "connection_removed": false, "": false,
 	} {
-		id.RetiredReason = reason
-		if got := agentCaseDeletedText([]AgentCaseIdentity{id}); (got != "") != says {
-			t.Errorf("%q: %q", reason, got)
+		if agentCaseDeletedReasons[reason] != says {
+			t.Errorf("%q counts as deleted: %v", reason, !says)
 		}
+	}
+}
+
+// An identity deleted since says nothing of what it did (AS-490).
+func TestCaseDeletedIdentityIsNotHarmless(t *testing.T) {
+	at, arn := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC), "arn:aws:iam::111111111111:role/app"
+	v := &AgentCaseView{Alerts: []AgentCaseAlert{{}}}
+	v.Alerts[0].PrincipalARN = arn
+	v.Attribution.Identities = []AgentCaseIdentity{{PrincipalARN: arn, Lifecycle: "retired", RetiredReason: models.RetiredUnsupported, RetiredAt: &at}}
+	if got := agentCaseHarmless(v, &caseSummaryFacts{}, &agentDetectEnv{}); len(got) != 0 {
+		t.Errorf("harmless because it was deleted: %v", got)
 	}
 }

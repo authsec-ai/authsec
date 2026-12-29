@@ -23,7 +23,7 @@ import (
 //	<Actor kind> <name> (<identity>) <outcome> <action> on <resource>
 //
 //	Person `authsec` (IAM user, signed in to the AWS console) was refused `ce:GetCostAndUsage` on Cost Explorer billing data
-//	Role `aad-lab-scheduler-stop-role` (IAM role, deleted on 2026-12-03) turned off CloudTrail logging on trail `aad-test-trail` (`StopLogging`)
+//	Role `aad-lab-scheduler-stop-role` (IAM role, deleted by 2026-12-03) turned off CloudTrail logging on trail `aad-test-trail` (`StopLogging`)
 //
 // The rule stays a separate field (agent_alert.detection, detect.Name): rule
 // settings, suppressions and filters read it, never the title. A title is
@@ -65,8 +65,8 @@ type agentTitleFacts struct {
 	// MachineUser: an IAM user whose newest credential report says it has no
 	// console password. ConsolePassword: the report says it has one.
 	MachineUser, ConsolePassword bool
-	// Gone: the graph retired the identity (deleted in AWS); GoneAt when its
-	// lifecycle history has the time.
+	// Gone: the graph retired the identity (deleted in AWS); GoneAt when the
+	// scan that no longer found it ran. AWS's own deletion time isn't known.
 	Gone   bool
 	GoneAt *time.Time
 	// Background: a refused read the AWS console makes by itself while a
@@ -275,7 +275,7 @@ func agentTitleActorOf(in agentTitleInput) agentTitleActor {
 	if f.Gone {
 		gone := "deleted"
 		if f.GoneAt != nil {
-			gone += " on " + f.GoneAt.UTC().Format("2006-01-02")
+			gone += " by " + f.GoneAt.UTC().Format("2006-01-02")
 		}
 		a.ident = append(a.ident, gone)
 	}

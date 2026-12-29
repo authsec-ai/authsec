@@ -363,9 +363,10 @@ available, detail, how_to_enable, connector_id?}]}`.
   alerts until <time>".
 - `likely_harmless`, each only when it holds for every alert: `authsec_own`,
   `person_in_console` (every cited call a refused console read, from the
-  record's `from_console`), `identity_deleted` (every identity retired, with
-  the date), `before_monitoring` (every alert `historical`, migration 390),
+  record's `from_console`), `before_monitoring` (every alert `historical`,
+  migration 390),
   `declared_automation` (every alert lowered by an automation declaration).
+  A deleted identity is not a reason (AS-490): it is in `attribution.identities`.
 - `next_steps`, in order: `close_benign`, `stop_access` (the case's stop
   scopes), `contain_workload` (the containment preview's workload level),
   `plan_fix` (remediation readiness), `leaked_key_response` (a cited AKIA key of
