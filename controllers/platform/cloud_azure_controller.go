@@ -198,7 +198,8 @@ func (ctl *CloudAzureController) GetSession(c *gin.Context) {
 type connectAzureRequest struct {
 	SessionID string `json:"session_id"`
 	// SubscriptionIDs narrows Reader assignment to these subscriptions.
-	// Empty means every subscription the administrator can see.
+	// Left out means every subscription the administrator can see; an empty
+	// list means none of them, only the tenant's directory.
 	SubscriptionIDs []string `json:"subscription_ids"`
 }
 

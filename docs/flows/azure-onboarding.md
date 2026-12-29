@@ -638,7 +638,7 @@ All routes are under `/authsec/discovery`, require authentication, and need
 | GET | `/azure/oauth/status` | read | Is the option configured |
 | POST | `/azure/oauth/start` | admin | `{tenant?, login_hint?}` returns `{authorize_url, state}` |
 | GET | `/azure/oauth/session?session_id=` | read | Preview tenant and subscriptions, with `can_assign_reader` |
-| POST | `/azure/oauth/connect` | admin | `{session_id, subscription_ids?}`: the onboarding itself |
+| POST | `/azure/oauth/connect` | admin | `{session_id, subscription_ids?}`: the onboarding itself. Without `subscription_ids`, every visible subscription; with `[]`, none, only the directory |
 | POST | `/azure/connect-custom` | admin | `{tenant_id, client_id, client_secret}`: onboarding with the customer's own app (see "Your own app") |
 | GET | `/azure/connectors` | read | Tenant and subscription rows |
 | GET | `/azure/connectors/:id` | read | One row |
