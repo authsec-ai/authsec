@@ -282,6 +282,12 @@ func TestAccessPolicyAzure(t *testing.T) {
 	if err != nil || len(pv.Blockers) != 0 || !strings.Contains(pv.Sentence, "Block read on Azure") {
 		t.Fatalf("block preview: %+v %v", pv, err)
 	}
+	l.wantAffected(pv, blocked, uuid.Nil)
+	app := l.workloadOf("orders-app", blocked, "current")
+	if pv, err = l.svc.Preview(ctx, l.ws, intent("block", blocked)); err != nil {
+		t.Fatal(err)
+	}
+	l.wantAffected(pv, blocked, app)
 	v, err := l.svc.Create(ctx, l.ws, l.user, services.AccessPolicyRequest{AccessIntent: intent("block", blocked), Name: "az block", Reason: "t"})
 	if err != nil {
 		t.Fatalf("create block: %v", err)

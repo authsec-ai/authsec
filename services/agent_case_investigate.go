@@ -111,6 +111,11 @@ type AgentCaseIdentity struct {
 	Lifecycle     string     `json:"lifecycle,omitempty"`
 	RetiredReason string     `json:"retired_reason,omitempty"`
 	RetiredAt     *time.Time `json:"retired_at,omitempty"`
+	// Deletion is AWS's own record of its deletion, when AuthSec holds one:
+	// RetiredAt is only when a scan noticed. GET /cases/:id only.
+	Deletion *igaread.IdentityDeletion `json:"deletion,omitempty"`
+	// lastSeen is when a scan last found it, for a retired identity.
+	lastSeen time.Time
 	// resourceAccount is the AWS account its calls were made in.
 	resourceAccount string
 }
@@ -188,7 +193,7 @@ func agentCaseSubjectLifecycle(tx *gorm.DB, ws uuid.UUID, idents []AgentCaseIden
 		case ok && strings.HasPrefix(id.PrincipalARN, "arn:"):
 			id.Lifecycle = n.Lifecycle
 			if agentCaseNodeGone(n.Lifecycle) {
-				id.RetiredReason = n.RetiredReason
+				id.RetiredReason, id.lastSeen = n.RetiredReason, n.LastSeenAt
 				if at, found := retiredAt[n.ID]; found {
 					utc := at.UTC()
 					id.RetiredAt = &utc

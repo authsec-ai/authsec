@@ -541,6 +541,12 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	}
 	list := make([]detect.Indicator, 0, len(feed))
 	for _, f := range feed {
+		// Past its stated age an entry no longer matches, as a workspace's own
+		// stops at its expiry: an address changes hands, and coverage already
+		// counts only entries within their age.
+		if f.Stale {
+			continue
+		}
 		list = append(list, detect.Indicator{Kind: f.Kind, Value: f.Value, Source: f.Source})
 	}
 	// N1-8: the workspace's own live entries (agent_indicator_entries.go).

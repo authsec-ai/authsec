@@ -55,10 +55,39 @@ type AgentCaseActivityBasis struct {
 	TargetNotRecorded int `json:"target_not_recorded"`
 }
 
-// agentCaseActivity is one case's class and basis.
+// AgentCaseCitedAnswers is how the provider answered every call a case's
+// alerts cite. NoRecord are the cited calls AuthSec holds no record of, and
+// NotCited the calls the rules matched past those the alerts cite: how either
+// was answered isn't known, which never means they failed.
+type AgentCaseCitedAnswers struct {
+	Succeeded int `json:"succeeded"`
+	Refused   int `json:"refused"`
+	Failed    int `json:"failed"`
+	NoRecord  int `json:"no_record"`
+	NotCited  int `json:"not_cited"`
+}
+
+// agentCaseActivity is one case's class, its basis and its calls' answers.
 type agentCaseActivity struct {
-	class string
-	basis AgentCaseActivityBasis
+	class   string
+	basis   AgentCaseActivityBasis
+	answers AgentCaseCitedAnswers
+}
+
+// evidenceRank is how far the case's evidence goes, highest first: a cited
+// call succeeded; whether one did isn't known; every one was refused or
+// failed; all of it is AuthSec's own, verified. The severity stays the
+// alerts': this only orders cases of one severity.
+func (a agentCaseActivity) evidenceRank() int {
+	switch {
+	case a.class == AgentCaseActivityAuthSec:
+		return 0
+	case a.answers.Succeeded > 0:
+		return 3
+	case a.basis.Cited == 0 || a.answers.NoRecord+a.answers.NotCited > 0:
+		return 2
+	}
+	return 1
 }
 
 // agentCaseTally counts one case's cited calls as they are read.
@@ -66,10 +95,27 @@ type agentCaseTally struct {
 	cited, matched, other, noTarget int
 	records, uncited                int // cited but not API calls; matched but not cited
 	checks, unproven                map[string]int
+	answers                         AgentCaseCitedAnswers
+}
+
+func (t *agentCaseTally) answer(r *agentCaseActivityRow) {
+	if !r.Held {
+		t.answers.NoRecord++
+		return
+	}
+	switch agentCaseCallResult(r.Outcome, r.ErrorCode) {
+	case "succeeded":
+		t.answers.Succeeded++
+	case "refused":
+		t.answers.Refused++
+	default:
+		t.answers.Failed++
+	}
 }
 
 func (t *agentCaseTally) add(env *agentDetectEnv, r agentCaseActivityRow) {
 	t.cited++
+	t.answer(&r)
 	match, doubt := r.verdict(env)
 	switch {
 	case match != "":
@@ -103,7 +149,7 @@ func (t *agentCaseTally) result() agentCaseActivity {
 	case t.other == t.cited:
 		class = AgentCaseActivityCustomer
 	}
-	return agentCaseActivity{class: class, basis: AgentCaseActivityBasis{Cited: t.cited, Matched: t.matched,
+	return agentCaseActivity{class: class, answers: t.answers, basis: AgentCaseActivityBasis{Cited: t.cited, Matched: t.matched,
 		Checks: activityCounts(t.checks), Unproven: activityCounts(t.unproven), TargetNotRecorded: t.noTarget}}
 }
 
@@ -129,6 +175,8 @@ type agentCaseActivityRow struct {
 	IsCall      bool            `gorm:"column:is_call"`
 	Held        bool            `gorm:"column:held"`
 	Provider    string          `gorm:"column:provider"`
+	Outcome     string          `gorm:"column:outcome"`
+	ErrorCode   string          `gorm:"column:error_code"`
 	ConnectorID *uuid.UUID      `gorm:"column:connector_id"`
 	Body        json.RawMessage `gorm:"column:body"`
 	event       agentruntime.Event
@@ -191,11 +239,12 @@ func agentCaseActivities(tx *gorm.DB, ws uuid.UUID, caseSQL string, caseArgs []a
 	}
 	for _, p := range past {
 		if t := tallies[p.CaseID]; t != nil {
-			t.uncited = p.N
+			t.uncited, t.answers.NotCited = p.N, p.N
 		}
 	}
 	rows, err := tx.Raw(`SELECT DISTINCT ON (cited.case_id, cited.event_id) cited.case_id, `+agentCaseCitedCallSQL+` AS is_call,
-	                            e.id IS NOT NULL AS held, COALESCE(e.provider, '') AS provider, e.connector_id, e.body - 'provenance' AS body
+	                            e.id IS NOT NULL AS held, COALESCE(e.provider, '') AS provider, COALESCE(e.outcome, '') AS outcome,
+	                            COALESCE(e.error_code, '') AS error_code, e.connector_id, e.body - 'provenance' AS body
 	                       FROM (`+agentCaseCitedSQL+`) cited LEFT`+agentCaseEventJoinSQL+`
 	                      WHERE cited.case_id = ANY(?::uuid[])
 	                      ORDER BY cited.case_id, cited.event_id, e.provider`, ws, ws, ws, idArg).Rows()
@@ -231,7 +280,8 @@ func agentCaseActivities(tx *gorm.DB, ws uuid.UUID, caseSQL string, caseArgs []a
 	return out, nil
 }
 
-// setAgentCaseActivity puts each row's class, basis and recurrence key on it.
+// setAgentCaseActivity puts each row's class, basis, answers and recurrence key
+// on it.
 // known holds classes already read; nil reads them for rows.
 func setAgentCaseActivity(tx *gorm.DB, ws uuid.UUID, rows []AgentCase, known map[uuid.UUID]agentCaseActivity) error {
 	if len(rows) == 0 {
@@ -270,7 +320,7 @@ func setAgentCaseActivity(tx *gorm.DB, ws uuid.UUID, rows []AgentCase, known map
 	for i := range rows {
 		r := &rows[i]
 		if a, ok := known[r.ID]; ok {
-			r.ActivityClass, r.ActivityBasis = a.class, &a.basis
+			r.ActivityClass, r.ActivityBasis, r.CitedAnswers = a.class, &a.basis, &a.answers
 		}
 		if s := of[r.ID]; len(s.identities) == 1 && r.ActivityClass != "" {
 			r.RecurrenceKey = recurrenceKey(strings.Join(s.detections, ","), s.identities[0], r.ActivityClass, r.Severity, r.State)

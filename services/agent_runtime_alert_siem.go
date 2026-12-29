@@ -38,6 +38,8 @@ type AgentAlertSIEMEndpoint struct {
 	SecretSet bool      `json:"secret_set" gorm:"column:secret_set"`
 	CreatedBy uuid.UUID `json:"created_by" gorm:"column:created_by"`
 	CreatedAt time.Time `json:"created_at" gorm:"column:created_at"`
+	// Deliveries is what happened to the alerts sent to it, in a list.
+	Deliveries *AgentAlertSIEMDeliveries `json:"deliveries,omitempty" gorm:"-"`
 }
 
 // AgentAlertSIEMTestResult is POST /siem-endpoints/:id/test.
@@ -112,9 +114,17 @@ func sanitizeAgentAlertSIEMError(err error) error {
 func (s *AgentAlertService) ListSIEMEndpoints(ctx context.Context, ws uuid.UUID) ([]AgentAlertSIEMEndpoint, error) {
 	var out []AgentAlertSIEMEndpoint
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Raw(`SELECT id, url, enabled, secret_ref <> '' AS secret_set, created_by, created_at
+		if err := tx.Raw(`SELECT id, url, enabled, secret_ref <> '' AS secret_set, created_by, created_at
 		                 FROM agent_alert_siem_endpoint WHERE workspace_id = ? AND deleted_at IS NULL
-		                ORDER BY created_at, id`, ws).Scan(&out).Error
+		                ORDER BY created_at, id`, ws).Scan(&out).Error; err != nil {
+			return err
+		}
+		sums, err := agentAlertSIEMSummaries(tx, ws)
+		for i := range out {
+			d := sums[out[i].ID]
+			out[i].Deliveries = &d
+		}
+		return err
 	})
 	if out == nil {
 		out = []AgentAlertSIEMEndpoint{}

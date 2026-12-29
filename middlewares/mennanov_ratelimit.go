@@ -140,6 +140,29 @@ var (
 	}
 )
 
+// ConsoleReadRateLimit is for the IGA console's reads (AS-505). One page asks
+// for up to ten things at once and a team shares an office address, so the
+// general budget is spent in about a minute of ordinary work by one person.
+// Every one of these reads checks the session; writes keep the general budget.
+var ConsoleReadRateLimit = RateLimitConfig{
+	Limit:    1200,
+	Window:   time.Minute,
+	Endpoint: "console_read",
+}
+
+// consoleReadPrefixes are the IGA console's reads, relative to /authsec.
+var consoleReadPrefixes = []string{"/api/iga/v1/", "/discovery/"}
+
+func isConsoleReadPath(path string) bool {
+	rel := strings.TrimPrefix(path, "/authsec")
+	for _, p := range consoleReadPrefixes {
+		if strings.HasPrefix(rel, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // ingestRateLimitPaths are the event-ingest endpoints, relative to /authsec.
 var ingestRateLimitPaths = []string{"/ingest/aws/events", "/ingest/otlp/v1/traces"}
 
@@ -166,6 +189,9 @@ func MennovRateLimitMiddleware() gin.HandlerFunc {
 
 		// Determine rate limit config based on path
 		config := selectRateLimitConfig(path)
+		if c.Request.Method == http.MethodGet && isConsoleReadPath(path) {
+			config = ConsoleReadRateLimit
+		}
 
 		// Create rate limiter key: IP + endpoint type
 		key := fmt.Sprintf("%s:%s", clientIP, config.Endpoint)

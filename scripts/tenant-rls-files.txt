@@ -130,6 +130,7 @@ services/agent_alert_admin_role.go
 services/agent_alert_federated_admin.go
 services/agent_runtime_alert_delivery.go
 services/agent_runtime_alert_siem.go
+services/agent_alert_siem_history.go
 services/agent_runtime_alert_rules.go
 services/agent_runtime_alert_suppression.go
 services/agent_automation_identity.go
@@ -150,6 +151,7 @@ services/agent_case_impact.go
 services/agent_case_setup_comparison.go
 services/agent_case_search.go
 services/agent_case_activity.go
+services/agent_identity_deleted.go
 services/aws_setup_refusals.go
 services/agent_case_held_stops.go
 controllers/platform/agent_runtime_ingest_controller.go
@@ -234,6 +236,7 @@ services/secops_wiring.go
 # SecOps C4 (watch and detect): every statement in a workspace transaction;
 # the platform-wide indicator feed read carries its TENANT-EXEMPT reason.
 services/agent_runtime_detect_context.go
+services/agent_rule_runs.go
 services/aws_managed_resource.go
 services/aws_own_provisioning.go
 services/agent_alert_citations.go

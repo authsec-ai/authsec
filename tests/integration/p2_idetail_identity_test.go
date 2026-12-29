@@ -16,7 +16,9 @@ import (
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/google/uuid"
 
+	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/models"
+	"github.com/authsec-ai/authsec/services"
 )
 
 func TestP2IdetailIdentityOverview(t *testing.T) {
@@ -203,6 +205,14 @@ func TestP2IdetailRetiredIdentityReadable(t *testing.T) {
 	listsFunctions(a, "us-east-1", "ticket-tools", shared)
 	l.scanAndProject(a)
 	oldID := idetailIdentityID(t, l, "SharedToolRole")
+	c4Setup(t, l.db)
+	prev := igaread.SetAgentRuntimeSource(services.AgentRuntimeGraphSource{})
+	t.Cleanup(func() { igaread.SetAgentRuntimeSource(prev) })
+	// AWS recorded the deletion between the two scans (AS-501).
+	p3exec(t, l.db, `UPDATE iga_identity_accounts SET last_seen_at = now() - interval '1 hour' WHERE id = ?`, oldID)
+	deleted := time.Now().UTC().Add(-30 * time.Minute).Truncate(time.Second)
+	c4Poll(t, l.ws, a.conn, c4Rec("ev-recreated", deleted, "iam.amazonaws.com", "DeleteRole", c4Leaked(), map[string]any{
+		"recipientAccountId": accountA, "requestParameters": map[string]any{"roleName": "SharedToolRole"}, "readOnly": false}))
 	a.role("SharedToolRole", "AROASHAREDTOOLROLE02") // recreated: a new RoleId
 	time.Sleep(10 * time.Millisecond)
 	l.scanAndProject(a)
@@ -213,9 +223,15 @@ func TestP2IdetailRetiredIdentityReadable(t *testing.T) {
 		digs(d, "immutable_key") != "AROASHAREDTOOLROLE01" || digs(d, "last_confirmed_at") == "" {
 		t.Errorf("old identity = %s, want retired recreated, its own RoleId and last confirmation", idetailJSON(d))
 	}
+	if digs(d, "deletion", "event_id") != "ev-recreated" || digs(d, "deletion", "at") != deleted.Format(time.RFC3339) || digs(d, "deletion", "by") != c4LeakedUser {
+		t.Errorf("deletion = %v, want AWS's record at %s", d["deletion"], deleted)
+	}
 	newID := idetailIdentityID(t, l, "SharedToolRole")
 	if newID == oldID {
 		t.Fatal("setup: the recreation reused the old id")
+	}
+	if n := dig(idetailGet(t, api, "/identities/"+newID.String()), "data", "deletion"); n != nil {
+		t.Errorf("the role with its name now carries a deletion: %v", n)
 	}
 	// Its tabs name it, retired, so the console can say "no current data".
 	ub := idetailGet(t, api, "/identities/"+oldID.String()+"/used-by")

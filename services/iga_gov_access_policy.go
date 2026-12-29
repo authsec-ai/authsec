@@ -349,9 +349,13 @@ type (
 		Warnings     []AccessIssue        `json:"warnings"`
 		Blockers     []AccessIssue        `json:"blockers"`
 	}
+	// AccessAlsoAffected is one identity the policy names and the workloads
+	// that run as it. WorkloadsChecked says the graph was asked: an empty
+	// list then means none is known, which is not proof that nothing uses it.
 	AccessAlsoAffected struct {
 		IdentityAccountID uuid.UUID           `json:"identity_account_id"`
 		Workloads         []AccessWorkloadRef `json:"workloads"`
+		WorkloadsChecked  bool                `json:"workloads_checked"`
 	}
 )
 
@@ -366,7 +370,6 @@ type accessPlan struct {
 	docHash  string
 	actions  []string
 	res      []string
-	usedBy   map[uuid.UUID][]AccessWorkloadRef
 	warnings []AccessIssue
 	azure    *azurePlan // an Azure resource: role assignments, not an IAM policy
 	k8s      *k8sPlan   // a Kubernetes role: binding subjects the agent removes
@@ -617,9 +620,6 @@ func (s *GovAccess) plan(ctx context.Context, ws uuid.UUID, in igagov.AccessInte
 				map[string]any{"field": "access", "escalations": esc})
 		}
 	}
-	if p.usedBy, err = s.usedBy(ctx, ws, p.roleIDs()); err != nil {
-		return nil, err
-	}
 	for _, n := range t.Notes(norm.Effect, norm.Access) {
 		p.warnings = append(p.warnings, AccessIssue{Code: n.Code, Message: n.Message})
 	}
@@ -738,15 +738,28 @@ func (s *GovAccess) secretListed(ctx context.Context, ws uuid.UUID, seenBy []uui
 	return &AccessIssue{Code: GovCodeExistenceNotVerified, Message: "AuthSec could not confirm from a complete scan that this secret exists; check the name."}, nil
 }
 
-func (p *accessPlan) roleIDs() []uuid.UUID {
-	out := make([]uuid.UUID, 0, len(p.roles))
+// identityIDs are the identities the policy names, whichever cloud they are in.
+func (p *accessPlan) identityIDs() []uuid.UUID {
+	out := make([]uuid.UUID, 0, len(p.intent.Roles))
 	for _, r := range p.roles {
 		out = append(out, r.Identity.ID)
+	}
+	if p.azure != nil {
+		for _, pr := range p.azure.principals {
+			out = append(out, pr.IdentityID)
+		}
+	}
+	if p.k8s != nil {
+		for _, sp := range p.k8s.subjects {
+			out = append(out, sp.identity)
+		}
 	}
 	return out
 }
 
-// usedBy lists the workloads that run as each role (Discovery's used-by).
+// usedBy lists the workloads that run as each identity (Discovery's used-by):
+// AWS roles, Azure principals and Kubernetes ServiceAccounts alike. A link the
+// last scan could not re-read (stale) is not one that ended, so it counts.
 func (s *GovAccess) usedBy(ctx context.Context, ws uuid.UUID, ids []uuid.UUID) (map[uuid.UUID][]AccessWorkloadRef, error) {
 	var out map[uuid.UUID][]AccessWorkloadRef
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
@@ -774,8 +787,8 @@ func usedByTx(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (map[uuid.UUID][]Acces
 	if err := tx.Table("iga_relationship AS r").
 		Select("r.target_identity_account_id, w.id, w.display_name, w.runtime_kind").
 		Joins("JOIN iga_workload AS w ON w.workspace_id = r.workspace_id AND w.id = r.source_workload_id").
-		Where("r.workspace_id = ? AND r.target_identity_account_id IN ? AND r.relationship_type IN ? AND r.state = ?",
-			ws, ids, []string{models.RelTypeExecutesAs, models.RelTypeTaskExecutionRole}, "current").
+		Where("r.workspace_id = ? AND r.target_identity_account_id IN ? AND r.relationship_type IN ? AND r.state <> ?",
+			ws, ids, []string{models.RelTypeExecutesAs, models.RelTypeTaskExecutionRole}, models.RelEnded).
 		Order("w.display_name").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -827,7 +840,7 @@ func (s *GovAccess) checks(ctx context.Context, ws uuid.UUID, p *accessPlan) []e
 		n, err := s.attachedCount(ctx, ws, r.Connector, r.Identity.ARN)
 		if err != nil {
 			p.warnings = append(p.warnings, AccessIssue{Code: "quota_unchecked",
-				Message: "AuthSec could not read how many policies " + r.Identity.Name + " has attached: " + err.Error()})
+				Message: "AuthSec could not read how many policies " + r.Identity.Name + " has attached: " + issueOf(err).Message})
 			continue
 		}
 		switch {
@@ -903,13 +916,17 @@ func (s *GovAccess) Preview(ctx context.Context, ws uuid.UUID, in igagov.AccessI
 	for _, e := range s.checks(ctx, ws, p) {
 		out.Blockers = append(out.Blockers, issueOf(e))
 	}
+	usedBy, err := s.usedBy(ctx, ws, p.identityIDs())
+	if err != nil {
+		return nil, err
+	}
 	if p.azure != nil {
 		names := make([]string, 0, len(p.azure.principals))
 		for _, pr := range p.azure.principals {
 			names = append(names, pr.Name)
 			out.Documents = append(out.Documents, AccessDocumentView{IdentityAccountID: pr.IdentityID, RoleName: pr.Name,
 				PolicyName: "Azure role assignments", Document: p.doc})
-			out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: pr.IdentityID, Workloads: []AccessWorkloadRef{}})
+			out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: pr.IdentityID, Workloads: usedBy[pr.IdentityID], WorkloadsChecked: true})
 		}
 		out.Sentence = azureSentence(p.intent, p.azure.target, names)
 		out.Warnings = append(out.Warnings, p.warnings...)
@@ -921,7 +938,7 @@ func (s *GovAccess) Preview(ctx context.Context, ws uuid.UUID, in igagov.AccessI
 			names = append(names, sp.name)
 			out.Documents = append(out.Documents, AccessDocumentView{IdentityAccountID: sp.identity, RoleName: sp.name,
 				PolicyName: "Kubernetes binding subjects", Document: p.doc})
-			out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: sp.identity, Workloads: []AccessWorkloadRef{}})
+			out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: sp.identity, Workloads: usedBy[sp.identity], WorkloadsChecked: true})
 		}
 		out.Sentence = k8sSentence(p.intent, p.k8s, names)
 		out.Warnings = append(out.Warnings, p.warnings...)
@@ -932,7 +949,7 @@ func (s *GovAccess) Preview(ctx context.Context, ws uuid.UUID, in igagov.AccessI
 		names = append(names, r.Identity.Name)
 		out.Documents = append(out.Documents, AccessDocumentView{IdentityAccountID: r.Identity.ID, RoleName: r.Identity.Name,
 			PolicyName: igagov.AccessPolicyName(r.Identity.RoleID, "00000000-0000-0000-0000-000000000000", 1), Document: p.doc})
-		out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: r.Identity.ID, Workloads: p.usedBy[r.Identity.ID]})
+		out.AlsoAffected = append(out.AlsoAffected, AccessAlsoAffected{IdentityAccountID: r.Identity.ID, Workloads: usedBy[r.Identity.ID], WorkloadsChecked: true})
 	}
 	out.Sentence = igagov.AccessSentence(p.intent, p.target, names)
 	out.Warnings = append(out.Warnings, p.warnings...)

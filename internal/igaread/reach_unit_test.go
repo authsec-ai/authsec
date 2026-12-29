@@ -78,6 +78,15 @@ func TestReachDeniesAndBoundary(t *testing.T) {
 	if d := reachDenies(n, row, read); len(d) != 0 {
 		t.Fatalf("NotResource excludes: %+v", d)
 	}
+	// AS-500: a boundary's own Deny refuses whatever the boundary allows, and
+	// is named as the boundary's.
+	own := stmt([]string{"s3:*"}, nil, "*")
+	own.PolicyName, own.PolicyKind = "Ceiling", "boundary"
+	n = &reachNode{boundary: []*reachStmt{stmt([]string{"*"}, nil, "*")}, boundaryDenies: []*reachStmt{own}}
+	n.Boundary = &ReachPolicyRef{Name: "Ceiling"}
+	if d := reachDenies(n, row, read); len(d) != 1 || d[0].Policy.Name != "Ceiling" || !reachFullyDenied(d) {
+		t.Fatalf("the boundary's own deny: %+v", d)
+	}
 
 	n = &reachNode{}
 	if reachBoundaryOf(n, row, read) != nil {

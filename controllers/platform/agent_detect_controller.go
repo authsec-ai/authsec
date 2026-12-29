@@ -160,16 +160,24 @@ func (ctl *AgentEvidenceController) ListIndicators(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": rows})
 }
 
-// ListRuleCoverage handles GET /coverage/rules.
+// ListRuleCoverage handles GET /coverage/rules: each rule's coverage, and in
+// runs when each last ran and last matched. A run is known for
+// meta.runs_kept_hours.
 func (ctl *AgentEvidenceController) ListRuleCoverage(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	rows, err := services.RuleCoverageList(c.Request.Context(), ctl.db(), ws, time.Now().UTC())
+	now := time.Now().UTC()
+	rows, err := services.RuleCoverageList(c.Request.Context(), ctl.db(), ws, now)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows})
+	runs, err := services.RuleRuns(c.Request.Context(), ctl.db(), ws, now)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "runs": runs, "meta": gin.H{"runs_kept_hours": int(services.RuleRunsKept.Hours())}})
 }

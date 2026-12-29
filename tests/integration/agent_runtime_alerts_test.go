@@ -346,6 +346,33 @@ func TestAgentRuntimeAlertSIEMDeliverySigned(t *testing.T) {
 		t.Errorf("delivery status %q, want sent", status)
 	}
 
+	// AS-498: the endpoint says what arrived, and its history names the alert;
+	// a failed and a waiting delivery are told apart, newest first.
+	failed, waiting := acAlert(t, db, a.ws, a.conn, uuid.New(), nil, "D2", "high", time.Now(), time.Now()),
+		acAlert(t, db, a.ws, a.conn, uuid.New(), nil, "D3", "high", time.Now(), time.Now())
+	p3exec(t, db, `INSERT INTO agent_alert_delivery (workspace_id, alert_id, channel, endpoint_id, status, attempt, last_error, next_attempt_at, created_at)
+		VALUES (?, ?, 'siem', ?, 'failed', 8, 'the endpoint answered 500 Internal Server Error', now(), now() + interval '1 minute'),
+		       (?, ?, 'siem', ?, 'pending', 0, '', now() + interval '1 day', now() + interval '2 minutes')`,
+		a.ws, failed, ep.ID, a.ws, waiting, ep.ID)
+	if eps, err = svc.ListSIEMEndpoints(ctx, a.ws); err != nil || len(eps) != 1 || eps[0].Deliveries == nil {
+		t.Fatalf("list: %+v %v", eps, err)
+	}
+	if d := eps[0].Deliveries; d.Sent != 1 || d.Failed != 1 || d.Waiting != 1 || d.LastSentAt == nil || !strings.Contains(d.LastError, "500") {
+		t.Fatalf("deliveries: %+v", d)
+	}
+	first, next, err := svc.ListSIEMDeliveries(ctx, a.ws, ep.ID, "", 2)
+	if err != nil || len(first) != 2 || next == "" || first[0].AlertID != waiting || first[0].NextAttemptAt == nil ||
+		first[1].AlertID != failed || first[1].Attempts != 8 || first[1].NextAttemptAt != nil || first[1].AlertTitle == "" {
+		t.Fatalf("first page: %+v %q %v", first, next, err)
+	}
+	if rest, next, err := svc.ListSIEMDeliveries(ctx, a.ws, ep.ID, next, 2); err != nil || len(rest) != 1 || next != "" ||
+		rest[0].AlertID != alerts[0].ID || rest[0].Status != "sent" || rest[0].SentAt == nil {
+		t.Fatalf("last page: %+v %v", rest, err)
+	}
+	if _, _, err := svc.ListSIEMDeliveries(ctx, b.ws, ep.ID, "", 0); err == nil || !strings.Contains(err.Error(), "not_found") {
+		t.Fatalf("B reads A's deliveries: %v", err)
+	}
+
 	// A test POST is signed the same way.
 	res, err := svc.TestSIEMEndpoint(ctx, a.ws, ep.ID)
 	if err != nil || !res.Delivered {

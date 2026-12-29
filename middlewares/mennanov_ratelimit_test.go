@@ -209,3 +209,34 @@ func TestSlidingWindowBehavior(t *testing.T) {
 		assert.Equal(t, http.StatusOK, resp.Code, "Should allow request after window expires")
 	})
 }
+
+// AS-505: a team on one address reads the console without spending the general
+// budget; writes to the same routes, which may check a code, still have it.
+func TestConsoleReadsHaveTheirOwnRateLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(MennovRateLimitMiddleware())
+	router.Any("/*path", func(c *gin.Context) { c.Status(http.StatusOK) })
+	refusedAfter := func(method, path, ip string, sent int) int {
+		for i := range sent {
+			req := httptest.NewRequest(method, path, nil)
+			req.RemoteAddr = ip + ":1234"
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, req)
+			if resp.Code == http.StatusTooManyRequests {
+				return i
+			}
+		}
+		return sent
+	}
+	for _, path := range []string{"/api/iga/v1/overview", "/authsec/discovery/connections"} {
+		ip := "198.51.100.7"
+		if path != "/api/iga/v1/overview" {
+			ip = "198.51.100.8"
+		}
+		assert.Equal(t, 300, refusedAfter(http.MethodGet, path, ip, 300), "reads of %s", path)
+		assert.Equal(t, GeneralRateLimit.Limit, refusedAfter(http.MethodPost, path, ip, 300), "writes to %s", path)
+	}
+	assert.Equal(t, ConsoleReadRateLimit.Limit, refusedAfter(http.MethodGet, "/api/iga/v1/overview", "198.51.100.9", 1300))
+	assert.Equal(t, GeneralRateLimit.Limit, refusedAfter(http.MethodGet, "/authsec/uflow/version", "198.51.100.9", 300), "other reads")
+}

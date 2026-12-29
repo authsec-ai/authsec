@@ -170,7 +170,7 @@ func (s *AgentIndicatorService) List(ctx context.Context, ws uuid.UUID, all bool
 	out := make([]AgentIndicatorEntry, 0, len(feed))
 	for _, f := range feed {
 		out = append(out, AgentIndicatorEntry{ID: f.ID, Kind: f.Kind, Value: f.Value, Source: f.Source, AddedAt: f.PublishedAt.UTC(),
-			ExpiresAt: f.PublishedAt.UTC().Add(time.Duration(f.MaxAgeDays) * 24 * time.Hour), Scope: "platform", Live: true})
+			ExpiresAt: f.PublishedAt.UTC().Add(time.Duration(f.MaxAgeDays) * 24 * time.Hour), Scope: "platform", Live: !f.Stale})
 	}
 	var rows []AgentIndicatorEntry
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
