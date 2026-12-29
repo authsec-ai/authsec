@@ -592,6 +592,9 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 	}
 	facts := map[string]any{"policies_read": rd.Policies, "unreadable_policies": rd.Unreadable,
 		"inventory_read_at": lastRead.UTC(), "conditions_evaluated": false}
+	if len(in.policiesUnread) > 0 {
+		facts["unread_surfaces"] = in.policiesUnread
+	}
 	st.Facts = facts
 	describe := func(ms []trackingPolicyMatch) ([]map[string]any, []string, bool) {
 		var list []map[string]any
@@ -644,6 +647,12 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 	case rd.BoundaryPresent && !rd.BoundaryAllows:
 		st.Status, st.Basis = TrackingInferredFact, "permissions_boundary_does_not_allow"
 		st.Statement = fmt.Sprintf("The caller's permissions boundary doesn't allow %s on %s.", action, target) + caveat(false)
+	case len(rd.Allow) == 0 && len(rd.CondAllow) == 0 && len(in.policiesUnread) > 0:
+		// No allow among the policies on record proves nothing while some
+		// weren't read (AS-492).
+		st.Status, st.Basis = TrackingUnavailable, "policies_partly_read"
+		st.Statement = fmt.Sprintf("Why AWS denied it isn't known: AuthSec's last scan didn't read all of the caller's policies. The ones it has neither allow nor deny %s on %s.",
+			action, target)
 	case len(rd.Allow) == 0 && len(rd.CondAllow) == 0:
 		st.Status, st.Basis = TrackingInferredFact, "no_allow_in_configured_policies"
 		st.Statement = fmt.Sprintf("None of the caller's policies allows %s on %s.", action, target) + caveat(false)
@@ -651,8 +660,12 @@ func trackingDenialCause(in trackingExplainInput) TrackingExplainStatement {
 		list, names, _ := describe(append(append([]trackingPolicyMatch{}, rd.Allow...), rd.CondAllow...))
 		facts["allowing"] = list
 		st.Status, st.Basis = TrackingUnavailable, "configured_policies_allow"
-		st.Statement = fmt.Sprintf("The caller's policies allow %s on %s: %s. Something AuthSec doesn't check for this call denied it: "+
-			"a service control policy, a resource policy, a session policy or a condition.", action, target, strings.Join(names, ", "))
+		others := "a service control policy, a resource policy, a session policy or a condition"
+		if len(in.policiesUnread) > 0 {
+			others = "a service control policy, a resource policy, a session policy, a condition, or a policy of the caller that the last scan didn't read"
+		}
+		st.Statement = fmt.Sprintf("The caller's policies allow %s on %s: %s. Something AuthSec doesn't check for this call denied it: %s.",
+			action, target, strings.Join(names, ", "), others)
 	}
 	return st
 }

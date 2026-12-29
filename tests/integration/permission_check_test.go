@@ -9,11 +9,16 @@ package integration
 // Needs IGA_TEST_DSN (skipped otherwise).
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/authsec-ai/authsec/internal/igaread"
+	"github.com/authsec-ai/authsec/services"
 )
 
 func TestPermissionCheckSaysWhatWasCompared(t *testing.T) {
@@ -135,4 +140,54 @@ func TestPermissionCheckBoundary(t *testing.T) {
 			t.Errorf("%s on %s: %s, boundary %v, want %s %s", c.action, c.arn, digs(b, "data", "outcome"), dig(b, "data", "boundary"), c.outcome, c.allows)
 		}
 	}
+}
+
+// AS-492: why AWS denied a call is inferred from the policies on record. That
+// none of them allows it is said only when the last scan read them all; a
+// policy it wasn't let read may be the one that decides.
+func TestDenialCauseNeedsEveryPolicyRead(t *testing.T) {
+	l, a := b1Lab(t, "pcheck-denial")
+	l.scanAndProject(a)
+	event := func(id, role, action string) uuid.UUID {
+		t.Helper()
+		arn, target := "arn:aws:iam::"+a.id+":role/"+role, b1Payroll+"/salaries.csv"
+		body, _ := json.Marshal(map[string]any{"v": 3, "provider": "aws", "event_id": id, "event_source": "s3.amazonaws.com", "event_name": action,
+			"outcome": "denied", "session_issuer": arn, "session_name": "job", "resources": []string{target}, "target": target, "target_basis": "resources"})
+		var refs []uuid.UUID
+		if err := l.db.Raw(`INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal, account_id,
+		                        region, event_source, event_name, outcome, raw_hash, body, session_issuer, session_name, error_code)
+		                    VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, ?, 'us-east-1', 's3.amazonaws.com', ?, 'denied',
+		                           md5(?) || md5(?), ?::jsonb, ?, 'job', 'AccessDenied') RETURNING id`,
+			l.ws, id, a.conn, arn, a.id, action, id, id, string(body), arn).Scan(&refs).Error; err != nil || len(refs) != 1 {
+			t.Fatalf("event %s: %v %v", id, refs, err)
+		}
+		return refs[0]
+	}
+	cause := func(ref uuid.UUID) (string, string) {
+		t.Helper()
+		out, err := services.NewAgentEvidenceService(l.db).Explain(context.Background(), l.ws, services.TrackingExplainQuery{EventRef: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range out.Statements {
+			if s.Question == "denial" && s.Basis != "aws_error_code" { // AWS's own answer comes first
+				return s.Status, s.Basis
+			}
+		}
+		t.Fatal("no statement on the denial")
+		return "", ""
+	}
+	want := func(when string, ref uuid.UUID, status, basis string) {
+		t.Helper()
+		if s, b := cause(ref); s != status || b != basis {
+			t.Errorf("%s: %s %s, want %s %s", when, s, b, status, basis)
+		}
+	}
+	put, get := event("pcheck-put", "PayrollRole", "DeleteObject"), event("pcheck-get", "HardDeniedLater", "GetObject")
+	want("every policy read", put, services.TrackingInferredFact, "no_allow_in_configured_policies")
+	want("a caller not in the inventory", get, services.TrackingUnavailable, "identity_not_inventoried")
+
+	a.iam.fail["GetAccountAuthorizationDetails:Role"] = denied("iam:GetAccountAuthorizationDetails")
+	l.scanAndProject(a)
+	want("roles not read", put, services.TrackingUnavailable, "policies_partly_read")
 }

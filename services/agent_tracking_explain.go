@@ -15,6 +15,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsactions"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 )
 
 /* agent_tracking_explain.go: the incident explanation of one tracked event
@@ -445,6 +446,9 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 			in.policies = uniq
 			sort.Slice(in.policies, func(i, j int) bool { return in.policies[i].ID.String() < in.policies[j].ID.String() })
 			in.policiesRead = true
+			if in.policiesUnread, err = trackingPoliciesUnread(tx, ws, *in.identity); err != nil {
+				return err
+			}
 		}
 
 		// The cases that hold it as evidence: a citing alert's, or one a
@@ -513,9 +517,45 @@ type trackingExplainInput struct {
 	resourceID    *uuid.UUID
 	policies      []trackingExplainPolicy
 	policiesRead  bool
+	// policiesUnread: the reads of the last published scan the caller's
+	// policies come from, and that it didn't finish. With any, a policy that
+	// isn't there may only not have been read.
+	policiesUnread []string
 	cases         []uuid.UUID
 	coverage      TrackingCoverage
 	window        time.Duration
+}
+
+// trackingPoliciesUnread names the surfaces an identity's policies are read
+// from that its integration's last published scan did not fully read, sorted;
+// none when it read them all, or when no scan of it is on record.
+func trackingPoliciesUnread(tx *gorm.DB, ws uuid.UUID, id trackingExplainIdentity) ([]string, error) {
+	var runs []struct{ Coverage []byte }
+	if err := tx.Raw(`SELECT r.coverage FROM cloud_scan_run r
+	                    JOIN cloud_identity i ON i.workspace_id = r.workspace_id AND i.connector_id = r.connector_id
+	                   WHERE r.workspace_id = ? AND i.id = ? AND r.status = ?
+	                   ORDER BY r.generation DESC LIMIT 1`, ws, id.ID, models.CloudScanRunPublished).Scan(&runs).Error; err != nil {
+		return nil, err
+	}
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	bears := []string{models.SurfaceIAMPolicies, models.SurfacePolicyDocuments, models.SurfacePermissionScan}
+	switch id.Kind {
+	case models.CloudIdentityIAMRole:
+		bears = append(bears, models.SurfaceIAMRoles)
+	case models.CloudIdentityIAMUser:
+		bears = append(bears, models.SurfaceIAMUsers, models.SurfaceIAMGroups)
+	}
+	missed := models.DecodeScanCoverage(runs[0].Coverage).IntendedIncomplete()
+	var out []string
+	for _, surface := range bears {
+		if _, ok := missed[surface]; ok {
+			out = append(out, surface)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // trackingEarlierDenial is an earlier denial of the same operation on the same
