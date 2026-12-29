@@ -135,7 +135,7 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 		contractReq("open", contractInt), contractReq("open_by_severity", contractA2Counts),
 	)),
 	contractReq("sources", contractA2Part(
-		contractReq("silent", contractInt), contractReq("by_state", contractA2Counts),
+		contractReq("silent", contractInt), contractReq("silent_guardduty", contractInt), contractReq("by_state", contractA2Counts),
 		contractReq("items", contractArr(contractObj(
 			contractReq("source", contractNonEmpty), contractReq("connector_id", contractNullable(contractNonEmpty)),
 			contractReq("account_id", contractStr), contractReq("source_ref", contractNonEmpty),

@@ -535,10 +535,18 @@ func overviewSources(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, trun
 		return a.Before(*b)
 	})
 	n := int64(len(silent))
+	// Counted over every silent source, not the listed ones: GuardDuty sends
+	// only what it finds, so its silence is not a source that stopped.
+	guardDuty := int64(0)
+	for i := range silent {
+		if silent[i].Source == CoverageSourceGuardDuty {
+			guardDuty++
+		}
+	}
 	if len(silent) > overviewItems {
 		silent = silent[:overviewItems]
 	}
-	return map[string]any{"silent": n, "by_state": states, "items": silent, "truncated": truncated,
+	return map[string]any{"silent": n, "silent_guardduty": guardDuty, "by_state": states, "items": silent, "truncated": truncated,
 		"route": "/api/iga/v1/coverage/sources"}, nil
 }
 
