@@ -258,6 +258,12 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 			return appendGovEvent(tx, ws, GovEventRemediationProven, models.GovActorSystem, "remediation", govEventRefs{},
 				map[string]any{"remediation_id": id, "kind": r.Kind, "target_ref": r.TargetRef, "steps": counted})
 		}
+		if r.State == RemediationProven && !out.Proven {
+			// Checked again and it no longer holds (the setting was changed
+			// back): the answer says so, and the record of what was verified
+			// at proven_at stays, or nothing could show it had been true.
+			return nil
+		}
 		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ?`, remJSON(out), ws, id).Error
 	})
 	if err != nil {

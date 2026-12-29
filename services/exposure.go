@@ -186,8 +186,11 @@ type ExposureView struct {
 	// FixHref is the console page that shows this exposure and its fix, in
 	// its workspace (§5.4 item 4: the IGA console origin + ?ws=; console_link.go). ""
 	// when no console origin is configured. Additive (track a4-console).
-	FixHref     string    `json:"fix_href" gorm:"-"`
-	WorkspaceID uuid.UUID `json:"-" gorm:"column:workspace_id"`
+	FixHref string `json:"fix_href" gorm:"-"`
+	// AfterFix compares the verified fix with a later detection (GET
+	// /exposures/:id only; absent unless a scan found it again after that).
+	AfterFix    *ExposureAfterFix `json:"after_fix,omitempty" gorm:"-"`
+	WorkspaceID uuid.UUID         `json:"-" gorm:"column:workspace_id"`
 }
 
 // ExposureConsolePath is an exposure's console page.
@@ -328,10 +331,17 @@ func GetExposure(ctx context.Context, db *gorm.DB, ws, id uuid.UUID) (*ExposureV
 	var out *ExposureView
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		v, err := readExposure(tx, ws, id, false)
+		if err != nil {
+			return err
+		}
 		out = v
+		out.AfterFix, err = readExposureAfterFix(tx, ws, v)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func readExposure(tx *gorm.DB, ws, id uuid.UUID, lock bool) (*ExposureView, error) {
