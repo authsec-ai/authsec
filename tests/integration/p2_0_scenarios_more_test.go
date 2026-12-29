@@ -347,8 +347,8 @@ func TestP2SchemaVerificationErrorFailsClosed(t *testing.T) {
 	if body.Data.GraphProjection != services.GraphProjectionMisconfigured || body.Data.Reason == nil || *body.Data.Reason == "" {
 		t.Errorf("/capabilities = %s, want misconfigured with a reason", rec.Body.String())
 	}
-	if len(body.Data.Features) != 9 {
-		t.Errorf("features = %v, want the eight §5.3 keys and resource_policies (B1, AS-485)", body.Data.Features)
+	if len(body.Data.Features) != 10 {
+		t.Errorf("features = %v, want the eight §5.3 keys, resource_policies (B1, AS-485) and permission_check (AS-486)", body.Data.Features)
 	}
 }
 
