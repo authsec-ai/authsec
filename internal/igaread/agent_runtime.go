@@ -133,6 +133,19 @@ type AgentRuntimeSource interface {
 	AgentRuntimeFacts(tx *gorm.DB, ws uuid.UUID, subjects []AgentRuntimeSubject) (map[string]*AgentRuntimeFacts, error)
 	// ModelActions are the IAM actions model-level containment denies.
 	ModelActions() []string
+	// IdentityDeletion is AWS's own record of the deletion of the role or user
+	// with this ARN, between the scan that last found it and the one that no
+	// longer did (nil: none is held, which proves nothing).
+	IdentityDeletion(tx *gorm.DB, ws uuid.UUID, arn string, seen, gone time.Time) (*IdentityDeletion, error)
+}
+
+// IdentityDeletion is when an identity was deleted, by whom (the caller's
+// ARN) and the CloudTrail event that says so, with AuthSec's record of it.
+type IdentityDeletion struct {
+	At         time.Time `json:"at"`
+	By         string    `json:"by"`
+	EventID    string    `json:"event_id"`
+	EvidenceID uuid.UUID `json:"evidence_id"`
 }
 
 var (

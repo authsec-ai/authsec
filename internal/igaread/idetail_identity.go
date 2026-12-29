@@ -28,11 +28,14 @@ import (
 // why a retired object is retired (§5.2 "Retired objects"; D-98).
 type IdentityDetail struct {
 	IdentityRow
-	RetiredReason *string        `json:"retired_reason"`
-	FirstSeenAt   any            `json:"first_seen_at"`
-	Continuity    string         `json:"continuity"`
-	ImmutableKey  string         `json:"immutable_key"`
-	ProviderAttrs map[string]any `json:"provider_attrs"`
+	RetiredReason *string `json:"retired_reason"`
+	// Deletion is AWS's own record of a retired role's or user's deletion,
+	// when AuthSec holds one: a scan knows only that it is gone.
+	Deletion      *IdentityDeletion `json:"deletion,omitempty"`
+	FirstSeenAt   any               `json:"first_seen_at"`
+	Continuity    string            `json:"continuity"`
+	ImmutableKey  string            `json:"immutable_key"`
+	ProviderAttrs map[string]any    `json:"provider_attrs"`
 	// Credentials is present for users only: a role or group holds no access
 	// keys, and an absent list claims nothing about them.
 	Credentials *[]IdentityCredential `json:"credentials,omitempty"`
@@ -177,6 +180,8 @@ func (r *Reader) GetIdentity(ctx context.Context, rawID string, vals url.Values)
 			if detail.AgentRuntime, err = identityAgentRuntime(q, id, ident.AccountKind, ident.SourceKey, ident.ImmutableKey); err != nil {
 				return err
 			}
+		} else if detail.Deletion, err = identityDeletion(q, ident); err != nil {
+			return err
 		}
 		meta := IdentityTabMeta{DetailMeta: NewDetailMeta(q)}
 		if meta.Coverage, err = idetailCoverage(q, accts, idetailSupportPairs, []any{q.WS, id},
@@ -190,6 +195,24 @@ func (r *Reader) GetIdentity(ctx context.Context, rawID string, vals url.Values)
 		return nil, err
 	}
 	return out, nil
+}
+
+// identityDeletion is AWS's record of a retired identity's deletion, looked
+// for between the scan that last found it and the one that retired it.
+func identityDeletion(q *Query, ident *idetailIdentityRow) (*IdentityDeletion, error) {
+	src := agentRuntimeSource()
+	if src == nil {
+		return nil, nil
+	}
+	var rows []struct{ Seen, Gone time.Time }
+	if err := q.DB().Raw(`SELECT ia.last_seen_at AS seen, le.occurred_at AS gone
+	                        FROM iga_identity_accounts ia
+	                        JOIN iga_lifecycle_event le ON le.workspace_id = ia.workspace_id AND le.identity_account_id = ia.id AND le.event = ?
+	                       WHERE ia.workspace_id = ? AND ia.id = ?
+	                       ORDER BY le.occurred_at DESC LIMIT 1`, models.LifecycleRetired, q.WS, ident.ID).Scan(&rows).Error; err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return src.IdentityDeletion(q.DB(), q.WS, NativeOfKey(ident.SourceKey), rows[0].Seen, rows[0].Gone)
 }
 
 // idetailDetailSurfaces is what bears on an identity's Overview: its own

@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-29 — What the end-to-end review had left open (AS-497..AS-505)
+
+Branch `fix/iga-remaining-limits` from `authsec-staging` `3f097bfa`. No migration, nothing removed from an answer.
+
+- `GET /agent-runtime/cases?order=consequence` (AS-497): the evidence is ranked over every matching case, not over the page. `cited_answers` counts how the cited calls were answered; `no_record` and `not_cited` mean not known, never failed.
+- `GET /agent-runtime/siem-endpoints/:id/deliveries` and `deliveries` on the list (AS-498, `services/agent_alert_siem_history.go`).
+- `runs` on `GET /coverage/rules` (AS-499, `services/agent_rule_runs.go`). Rules have no schedule: a rule's last run is the newest call of its kind that was processed. Read over 400,000 calls it takes about 0.13 s.
+- `deletion` on a retired identity (AS-501, `services/agent_identity_deleted.go`), only from the matching CloudTrail record.
+- A boundary's own Deny counts in reach (AS-500); affected workloads for Azure and Kubernetes policies (AS-502); a published indicator stops at its age (AS-503).
+- The IGA console's reads have their own request budget per address (AS-505, `middlewares/mennanov_ratelimit.go`): the general one, 100 a minute, was spent by opening about 15 pages.
+- Found and left open: AS-504, the 1,000-resource cap of reach is applied before the sort.
+
 ## 2026-12-29 — End-to-end review: what was compared, verified and approved (AS-486..AS-489)
 
 Branch `fix/iga-end-to-end` from `authsec-staging` `6a3db8aa`. No migration. No production data was read and nothing was changed in AWS.

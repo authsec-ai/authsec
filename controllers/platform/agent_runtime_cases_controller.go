@@ -200,7 +200,8 @@ func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 // ListCases handles GET /cases. q finds a case by number, title, an alert's
 // title or a call its alerts cite; meta.searched says so when q was applied.
 // order=priority puts the worst of every case found first (open, severity,
-// last alert), and meta.order says it was applied.
+// last alert); order=consequence compares, within a severity, what each
+// case's evidence shows before its last alert. meta.order says which applied.
 // activity_class keeps one class or several, separated by commas. On a first
 // page and on a filtered one, meta.total counts the cases found and
 // meta.activity_counts each class among the cases the other filters match.

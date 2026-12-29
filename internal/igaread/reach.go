@@ -53,6 +53,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1265,7 +1266,9 @@ func reachActionMatch(s *reachStmt, a ReachAction) string {
 
 func reachDenies(n *reachNode, r *ReachResource, actions []ReachAction) []ReachDeny {
 	out := []ReachDeny{}
-	for _, d := range n.denies {
+	// A boundary's own Deny refuses like any other: AWS evaluates an explicit
+	// Deny in every policy that applies, whatever the boundary allows.
+	for _, d := range slices.Concat(n.denies, n.boundaryDenies) {
 		rm := reachResourceMatch(d, r)
 		if rm == "none" {
 			continue

@@ -86,6 +86,30 @@ func newKapLab(t *testing.T, more ...string) *kapLab {
 	return k
 }
 
+// workloadOf is a workload that runs as identity, by a link in this state.
+func (l *apLab) workloadOf(name string, identity uuid.UUID, state string) uuid.UUID {
+	l.t.Helper()
+	id := uuid.New()
+	p3exec(l.t, l.db, `INSERT INTO iga_workload (id, workspace_id, runtime_kind, display_name, region, source_key) VALUES (?, ?, 'deployment', ?, '', ?)`,
+		id, l.ws, name, "test\x1f"+id.String())
+	p3exec(l.t, l.db, `INSERT INTO iga_relationship (workspace_id, relationship_type, source_workload_id, target_identity_account_id, basis, state, source_key)
+		VALUES (?, 'executes_as', ?, ?, 'observed', ?, ?)`, l.ws, id, identity, state, "rel:"+id.String())
+	return id
+}
+
+// wantAffected: the preview was asked who runs as the identity, and says this
+// one workload (uuid.Nil: none known). AS-502.
+func (l *apLab) wantAffected(pv *services.AccessPreview, identity, workload uuid.UUID) {
+	l.t.Helper()
+	if len(pv.AlsoAffected) != 1 || pv.AlsoAffected[0].IdentityAccountID != identity || !pv.AlsoAffected[0].WorkloadsChecked {
+		l.t.Fatalf("also affected: %+v", pv.AlsoAffected)
+	}
+	got := pv.AlsoAffected[0].Workloads
+	if got == nil || (workload == uuid.Nil) != (len(got) == 0) || (len(got) > 0 && (len(got) != 1 || got[0].ID != workload)) {
+		l.t.Fatalf("workloads affected: %+v, want %s", got, workload)
+	}
+}
+
 func (k *kapLab) intent(effect string, sas []uuid.UUID, access ...string) igagov.AccessIntent {
 	end := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	in := igagov.AccessIntent{Effect: effect, Resource: igagov.AccessResource{ResourceID: k.role.String()}, Access: access, EndsAt: &end}
@@ -199,7 +223,11 @@ func TestAccessPolicyK8sLifecycle(t *testing.T) {
 		t.Fatalf("access of booker: %+v %v", grants, err)
 	}
 	in := k.intent("block", []uuid.UUID{k.booker}, "all")
+	api := k.workloadOf("booker-api", k.booker, "stale")
 	pv, err := k.svc.Preview(ctx, k.ws, in)
+	if err == nil {
+		k.wantAffected(pv, k.booker, api)
+	}
 	if err != nil || len(pv.Blockers) != 0 || !strings.Contains(pv.Sentence, "Block all access on Kubernetes Role agents/secret-reader (cluster "+kapCluster+")") ||
 		!hasWarning(pv, "k8s_whole_binding") || len(pv.Documents) != 1 || !strings.Contains(string(pv.Documents[0].Document), `"booker-secrets"`) {
 		t.Fatalf("preview: %+v %v", pv, err)
