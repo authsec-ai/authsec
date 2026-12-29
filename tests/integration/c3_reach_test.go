@@ -253,3 +253,27 @@ func TestC3IdentityReach(t *testing.T) {
 		t.Fatal("a mismatched context workspace must be refused")
 	}
 }
+
+// AS-504: the list is ranked before it is cut, so what a pattern matches last
+// is kept when it matters most.
+func TestC3ReachKeepsTheMostSensitiveWhenCut(t *testing.T) {
+	l, a := c3ReachLab(t)
+	l.scanAndProject(a)
+	p3exec(t, l.db, `INSERT INTO cloud_resource (id, workspace_id, connector_id, kind, native_id, name, sensitivity)
+		SELECT gen_random_uuid(), c.workspace_id, c.connector_id, 's3_bucket', 'arn:aws:s3:::c3-' || b.name, 'c3-' || b.name, b.sensitivity
+		  FROM (SELECT workspace_id, connector_id FROM cloud_resource WHERE workspace_id = ? LIMIT 1) c,
+		       (SELECT 'a-' || lpad(n::text, 4, '0') AS name, 'med' AS sensitivity FROM generate_series(1, ?) n
+		        UNION ALL SELECT 'z-last', 'high') b`, l.ws, igaread.ReachRowCap+100)
+	var userID string
+	l.db.Raw(`SELECT id::text FROM iga_identity_accounts WHERE workspace_id = ? AND display_name = 'c3-dev'`, l.ws).Scan(&userID)
+
+	code, body := l.api().get("/identities/" + userID + "/reach?assume_hops=3")
+	mustStatus(t, "reach", code, body, http.StatusOK)
+	rows := digl(body, "data", "resources")
+	if len(rows) != igaread.ReachRowCap || digs(body, "data", "truncated", "bound_by") != "resources" {
+		t.Fatalf("rows %d, truncated %v", len(rows), dig(body, "data", "truncated"))
+	}
+	if digs(rows[0], "text") != c3Payroll || c3Row(t, body, "arn:aws:s3:::c3-z-last") == nil {
+		t.Fatalf("the crown jewel and the highly sensitive bucket must be kept: first %v", dig(rows[0], "text"))
+	}
+}
