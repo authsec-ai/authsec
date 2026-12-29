@@ -439,6 +439,34 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	byKind = expByKind(expList(t, api, ""))
 	expSeen(t, "old key", byKind[services.ExposureOldAccessKey], read, read)
 	expSeen(t, "log group", byKind[services.ExposureLogSearched], searched.Add(-time.Hour), searched)
+	// The user's other key was rotated: that fix isn't this key's, and a link
+	// an older release made to it is taken back. This key's own rotation is,
+	// and finding a key whose rotation was verified again is no reversal.
+	rotation := func(key string) uuid.UUID {
+		id := uuid.New()
+		arExec(t, db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, target_detail, mode, reason, requested_by, state, proven_at)
+			VALUES (?, ?, 'rotate_iam_key', 'aws', 'iam_user', ?, jsonb_build_object('access_key_id', ?::text), 'write', 'x', ?, 'proven', now() - interval '9 days')`,
+			id, w.ws, byKind[services.ExposureOldAccessKey]["fix"].(map[string]any)["target"].(map[string]any)["ref"], key, uuid.New())
+		return id
+	}
+	linked := func() any {
+		t.Helper()
+		if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		return expByKind(expList(t, api, ""))[services.ExposureOldAccessKey]["remediation_id"]
+	}
+	otherKey := rotation("AKIAEXPOSURENEW0001")
+	arExec(t, db, `UPDATE exposure SET remediation_id = ? WHERE workspace_id = ? AND kind = ?`, otherKey, w.ws, services.ExposureOldAccessKey)
+	if got := linked(); got != nil {
+		t.Errorf("the other key's rotation answers for this one: %v", got)
+	}
+	if own := rotation("AKIAEXPOSUREOLD0001"); linked() != own.String() {
+		t.Errorf("its own rotation isn't linked: %v", linked())
+	}
+	if code, body := api.do("GET", "/exposures/"+byKind[services.ExposureOldAccessKey]["id"].(string), nil); code != 200 || remData(body)["after_fix"] != nil {
+		t.Errorf("a rotated key found again reads as a reversal: %d %v", code, remData(body)["after_fix"])
+	}
 	// The source stops reporting: the exposure is fixed (no longer observed).
 	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws}))
 	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
@@ -782,9 +810,21 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 	set, _ := a["settings"].([]any)
 	if a["conclusion"] != services.ExposureAfterFixChanged || a["remediation_id"] != fix || a["observed_at"] != again.Format(time.RFC3339) || len(set) != 1 ||
 		fmt.Sprint(set[0]) != "map[observed:true setting:allow_unauthenticated verified:false]" || a["closed_at"] != nil ||
-		a["changes_state"] != services.ExposureChangesNone {
+		a["changes_state"] != services.ExposureChangesUnavailable {
 		t.Fatalf("after the fix: %v", a)
 	}
+	// "None recorded" needs CloudTrail read for all of the time between the two reads.
+	arExec(t, db, `INSERT INTO cloud_trail_cursor (workspace_id, connector_id, region, stream, window_from, covered_from, read_to)
+		VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?)`, w.ws, w.conn, start.Add(-time.Hour), start.Add(-time.Hour), again.Add(24*time.Hour))
+	if a := after(); a["changes_state"] != services.ExposureChangesNone {
+		t.Fatalf("with CloudTrail read throughout: %v", a["changes_state"])
+	}
+	// A later scan's reading isn't the one this finding rests on.
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = false, last_seen_at = ? WHERE workspace_id = ?`, again.Add(time.Hour), w.ws)
+	if a := after(); a["conclusion"] != services.ExposureAfterFixNotComparable {
+		t.Fatalf("compared with a reading of another time: %v", a)
+	}
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = true, last_seen_at = ? WHERE workspace_id = ?`, again, w.ws)
 
 	// Checked again, the fix no longer holds; what was verified stays recorded.
 	_, body = api.do("GET", "/remediations/"+fix+"/proof", nil)
@@ -811,6 +851,10 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 	change(901, again.Add(-time.Hour), "success", "us-east-1:other")
 	change(902, again.Add(-time.Hour), "denied", "us-east-1:guest")
 	change(903, start.Add(-time.Hour), "success", "us-east-1:guest")
+	change(905, again.Add(time.Minute), "success", "us-east-1:guest") // after the scan that found it
+	for i := 0; i < 6; i++ {                                          // another pool's never hide this one's
+		change(910+i, again.Add(-time.Minute), "success", "us-east-1:other")
+	}
 	if a := after(); a["changes_state"] != services.ExposureChangesNone {
 		t.Fatalf("a change that isn't this pool's, or isn't since: %v", a["changes"])
 	}

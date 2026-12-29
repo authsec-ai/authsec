@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,8 +28,12 @@ import (
 // back, and neither the verification nor the scan is wrong. Two that agree
 // mean the finding rests on something this fix doesn't change. A setting
 // either read lacks is "unknown" and supports neither. Who changed it is only
-// what CloudTrail recorded: a recorded change to that resource after the
-// verification is listed as evidence, and none recorded proves nothing.
+// what CloudTrail recorded: a recorded change to that resource between the two
+// reads is listed as evidence. None recorded is said only when CloudTrail was
+// read for all of that time, and even then proves nothing.
+//
+// A fix that sets no such setting has no comparison: a key rotation is verified
+// while the old key still works, so finding that key again is no reversal.
 
 // What the two reads say together.
 const (
@@ -37,17 +42,15 @@ const (
 	ExposureAfterFixNotComparable = "not_comparable"
 )
 
-// What the evidence store says about changes since the verification.
+// What the evidence store says about changes between the two reads.
+// Unavailable: CloudTrail wasn't read, or not for all of that time.
 const (
 	ExposureChangesRecorded    = "recorded"
 	ExposureChangesNone        = "none_recorded"
 	ExposureChangesUnavailable = "unavailable"
 )
 
-const (
-	exposureAfterFixScanRows = 500
-	exposureAfterFixChanges  = 5
-)
+const exposureAfterFixChanges = 5
 
 // ExposureSettingRead is one setting as each read reported it (nil: not read).
 type ExposureSettingRead struct {
@@ -56,8 +59,8 @@ type ExposureSettingRead struct {
 	Observed *bool  `json:"observed"`
 }
 
-// ExposureSettingChange is a recorded successful change to the resource after
-// the fix was verified. It names the resource, not the value it set.
+// ExposureSettingChange is a recorded successful change to the resource
+// between the two reads. It names the resource, not the value it set.
 type ExposureSettingChange struct {
 	EvidenceID uuid.UUID `json:"evidence_id"`
 	EventID    string    `json:"event_id"`
@@ -120,6 +123,9 @@ func readExposureAfterFix(tx *gorm.DB, ws uuid.UUID, v *ExposureView) (*Exposure
 		return nil, nil
 	}
 	fix := fixes[0]
+	if _, ok := exposureFixChanges[fix.Kind]; !ok {
+		return nil, nil
+	}
 	out := &ExposureAfterFix{RemediationID: fix.ID, VerifiedAt: fix.ProvenAt.UTC(), ObservedAt: v.LastSeenAt.UTC(),
 		Conclusion: ExposureAfterFixNotComparable, Settings: []ExposureSettingRead{}, ChangesState: ExposureChangesUnavailable,
 		Changes: []ExposureSettingChange{}}
@@ -175,12 +181,15 @@ func exposureVerifiedSettings(kind, proof string) map[string]bool {
 	return out
 }
 
-// exposureObservedSettings are the same settings as the last scan stored them.
+// exposureObservedSettings are the same settings as the scan that found the
+// exposure stored them. A row of another time is a later scan's, whose
+// findings aren't in v yet: comparing it would explain v by a setting v
+// doesn't rest on.
 func exposureObservedSettings(tx *gorm.DB, ws uuid.UUID, kind string, v *ExposureView) (map[string]bool, error) {
 	out := map[string]bool{}
 	one := func(name, q string) error {
 		var got []bool
-		if err := tx.Raw(q, ws, v.ResourceRef).Scan(&got).Error; err != nil {
+		if err := tx.Raw(q+` AND last_seen_at = ?`, ws, v.ResourceRef, v.LastSeenAt).Scan(&got).Error; err != nil {
 			return err
 		}
 		if len(got) > 0 {
@@ -195,8 +204,8 @@ func exposureObservedSettings(tx *gorm.DB, ws uuid.UUID, kind string, v *Exposur
 		return out, one("allow_admin_create_user_only", `SELECT NOT self_sign_up FROM cloud_cognito_user_pool WHERE workspace_id = ? AND arn = ?`)
 	case RemediationS3BlockPublic:
 		var got []string
-		if err := tx.Raw(`SELECT bucket_block::text FROM cloud_s3_public_access WHERE workspace_id = ? AND bucket_arn = ?`,
-			ws, v.ResourceRef).Scan(&got).Error; err != nil {
+		if err := tx.Raw(`SELECT bucket_block::text FROM cloud_s3_public_access WHERE workspace_id = ? AND bucket_arn = ? AND last_seen_at = ?`,
+			ws, v.ResourceRef, v.LastSeenAt).Scan(&got).Error; err != nil {
 			return nil, err
 		}
 		var b awsdiscovery.PublicAccessBlock
@@ -245,8 +254,8 @@ func (a *ExposureAfterFix) compare(verified, observed map[string]bool) {
 	}
 }
 
-// readChanges lists the recorded changes to the resource after the
-// verification, newest first.
+// readChanges lists the recorded changes to the resource between the two
+// reads, newest first.
 func (a *ExposureAfterFix) readChanges(tx *gorm.DB, ws uuid.UUID, kind string, v *ExposureView) error {
 	ch, ok := exposureFixChanges[kind]
 	// TENANT-EXEMPT: the evidence schema check reads the Postgres catalog only.
@@ -266,27 +275,44 @@ func (a *ExposureAfterFix) readChanges(tx *gorm.DB, ws uuid.UUID, kind string, v
 		EventName string
 		EventTime time.Time
 		Caller    string
-		Facts     string
 	}
-	if err := tx.Raw(`SELECT id, event_id, event_name, event_time, principal_detail AS caller, COALESCE(body->'facts', '{}'::jsonb)::text AS facts
+	// The resource as remFactsMatch reads it: another one's changes, however
+	// many, never push this one's out.
+	if err := tx.Raw(`SELECT id, event_id, event_name, event_time, principal_detail AS caller
 	       FROM agent_evidence_event WHERE workspace_id = ? AND provider = 'aws' AND event_source = ? AND event_name IN ? AND outcome = 'success'
-	         AND account_id = ? AND event_time > ? ORDER BY event_time DESC, id DESC LIMIT ?`,
-		ws, ch.source, ch.names, v.AccountID, a.VerifiedAt, exposureAfterFixScanRows).Scan(&rows).Error; err != nil {
+	         AND account_id = ? AND event_time > ? AND event_time <= ? AND lower(body->'facts'->>?) IN ?
+	       ORDER BY event_time DESC, id DESC LIMIT ?`,
+		ws, ch.source, ch.names, v.AccountID, a.VerifiedAt, a.ObservedAt, ch.fact,
+		[]string{strings.ToLower(want), strings.ToLower(agentruntime.RedactFree(want))}, exposureAfterFixChanges).Scan(&rows).Error; err != nil {
 		return err
 	}
-	a.ChangesState = ExposureChangesNone
+	if len(rows) == 0 {
+		read, err := exposureTrailRead(tx, ws, v, a.VerifiedAt, a.ObservedAt)
+		if err == nil && read {
+			a.ChangesState = ExposureChangesNone
+		}
+		return err
+	}
+	a.ChangesState = ExposureChangesRecorded
 	for _, r := range rows {
-		var facts map[string]string
-		_ = json.Unmarshal([]byte(r.Facts), &facts)
-		if matched, differs := remFactsMatch(map[string]string{ch.fact: want}, facts); matched == 0 || differs {
-			continue // names another resource, or none
-		}
-		a.ChangesState = ExposureChangesRecorded
-		if len(a.Changes) == exposureAfterFixChanges {
-			break
-		}
 		a.Changes = append(a.Changes, ExposureSettingChange{EvidenceID: r.ID, EventID: r.EventID, EventName: r.EventName,
 			EventTime: r.EventTime.UTC(), Caller: agentruntime.RedactPrincipalARN(r.Caller)})
 	}
 	return nil
+}
+
+// exposureTrailRead reports whether CloudTrail was read for all of from..to
+// where v's resource is (every region, when v names none).
+func exposureTrailRead(tx *gorm.DB, ws uuid.UUID, v *ExposureView, from, to time.Time) (bool, error) {
+	if v.ConnectorID == nil {
+		return false, nil
+	}
+	cov, err := trackingCoverageOf(tx, ws, []uuid.UUID{*v.ConnectorID}, from, to)
+	if err != nil {
+		return false, err
+	}
+	if v.Region == "" {
+		return cov.State == "complete", nil
+	}
+	return slices.ContainsFunc(cov.Regions, func(r TrackingCoverageRegion) bool { return r.Region == v.Region && r.State != "gap" }), nil
 }

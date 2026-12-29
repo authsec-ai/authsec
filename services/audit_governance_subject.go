@@ -86,8 +86,9 @@ func setAuditSubjects(tx *gorm.DB, ws uuid.UUID, rows []AuditEventView) error {
 	if want := ids["agent_remediation"]; len(want) > 0 && RequireRemediation(tx) == nil {
 		var got []AuditFix
 		if err := tx.Raw(`SELECT id, kind, target_ref, state, applied_at, proven_at, COALESCE(`+remediationTargetName+`, '') AS target_name,
-		        (SELECT x.id FROM exposure x WHERE x.workspace_id = agent_remediation.workspace_id AND x.remediation_id = agent_remediation.id
-		          ORDER BY x.last_seen_at DESC LIMIT 1) AS exposure_id
+		        (SELECT e.id FROM exposure e WHERE e.workspace_id = agent_remediation.workspace_id
+		            AND (e.remediation_id = agent_remediation.id OR (`+exposureFixAnswers("e", "agent_remediation")+`))
+		          ORDER BY (e.remediation_id = agent_remediation.id) DESC NULLS LAST, e.last_seen_at DESC LIMIT 1) AS exposure_id
 		      FROM agent_remediation WHERE workspace_id = ? AND id IN ?`, ws, want).Scan(&got).Error; err != nil {
 			return err
 		}
