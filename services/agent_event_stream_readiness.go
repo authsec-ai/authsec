@@ -370,7 +370,7 @@ func (p *LiveMonitoringProbe) read(ctx context.Context, ws, connectorID uuid.UUI
 		if ctx.Err() != nil {
 			return nil
 		}
-		f := &awsdiscovery.ReadFault{Call: "sts:AssumeRole", Code: "session", Message: truncate(err.Error(), 300)}
+		f := &awsdiscovery.ReadFault{Call: "sts:AssumeRole", Code: faultSession, Message: truncate(err.Error(), 300)}
 		return &MonitoringSnapshot{ReadAt: p.now().UTC(), Fault: f}
 	}
 	snap := ReadMonitoring(rctx, api, connectorID, in)
@@ -562,6 +562,10 @@ func (c check) setupState() string {
 	return SetupPending
 }
 
+// faultSession is the code of a read that never started: the discovery role did
+// not open.
+const faultSession = "session"
+
 func faultCheck(f *awsdiscovery.ReadFault, what, basis string) check {
 	if f != nil && f.Denied {
 		return check{Status: CompUnable, ReasonCode: RRInsufficientPermissions, Action: RAUpdateDiscoveryStack, Basis: basis,
@@ -569,7 +573,13 @@ func faultCheck(f *awsdiscovery.ReadFault, what, basis string) check {
 				awsdiscovery.MonitoringReadsTemplateVersion}
 	}
 	msg := what + " could not be read"
-	if f != nil {
+	if f != nil && f.Code == faultSession {
+		// Nothing was read at all: the role itself did not open.
+		msg += ": AuthSec could not open its discovery role"
+		if f.Message != "" {
+			msg += ": " + f.Message
+		}
+	} else if f != nil {
 		msg += ": " + f.Error()
 	}
 	return check{Status: CompUnable, ReasonCode: RRReadFailed, Action: RARetry, Basis: basis, Message: msg}

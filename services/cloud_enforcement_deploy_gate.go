@@ -33,7 +33,7 @@ func NewEnforcementBindingDeployGate(svc *EnforcementBindingService) GovBindingG
 			return err
 		}
 		if len(rows) == 0 {
-			return govConflict("enforcement_not_enabled", "The account has no enforcement binding; set it up in Policy › Setup.", nil)
+			return govConflict("enforcement_not_enabled", "The account has no enforcement binding; set up enforcement for this account first.", nil)
 		}
 		b, err := svc.EnsureFresh(ctx, ws, rows[0].ID, DefaultBindingSelfTestMaxAge)
 		if err != nil {

@@ -430,7 +430,11 @@ func (ctl *AgentRuntimeCasesController) decideSuggestion(c *gin.Context, accept 
 	} else {
 		sg, err = ctl.svc().ExpectRevision(rev).RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
 	}
-	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, map[string]any{"suggestion_id": sid, "reason": body.Reason}, err)
+	audit := map[string]any{"suggestion_id": sid, "reason": body.Reason}
+	if sg != nil {
+		audit["alert_id"] = sg.AlertID // which alert was decided on: the record names nothing else
+	}
+	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, audit, err)
 }
 
 func (ctl *AgentRuntimeCasesController) done(c *gin.Context, ws uuid.UUID, action, id string, status int, data, audit any, err error) {

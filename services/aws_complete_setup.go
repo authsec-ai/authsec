@@ -907,7 +907,7 @@ func trailAction(p planInput, short, reason string, regions []string) CompleteSe
 	qc.TemplateURL = p.Config.ComponentTemplateURL(awsdiscovery.TrailTemplateFile)
 	switch {
 	case qc.TemplateURL == "":
-		qc.Reason = setupStr("no published template location is configured (" + envAWSTemplateBaseURL + ")")
+		qc.Reason = setupStr(noPublishedTemplate)
 	case p.Consent.CreateTrail:
 		u, err := awsdiscovery.ComponentQuickCreateURL(awsdiscovery.TrailTemplateFile, p.LaunchRegion, qc.TemplateURL, name,
 			map[string]string{"ConnectorId": p.ConnectorID.String()})
@@ -940,7 +940,7 @@ func detectorAction(p planInput, short string, regions []string, required bool) 
 		Links: []CSQuickCreateLink{}}
 	qc.TemplateURL = p.Config.ComponentTemplateURL(awsdiscovery.GuardDutyTemplateFile)
 	if qc.TemplateURL == "" {
-		qc.Reason = setupStr("no published template location is configured (" + envAWSTemplateBaseURL + ")")
+		qc.Reason = setupStr(noPublishedTemplate)
 	}
 	for _, reg := range regions {
 		name := awsdiscovery.GuardDutyStackName(short, reg)

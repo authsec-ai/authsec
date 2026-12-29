@@ -322,6 +322,10 @@ type StreamDelivery struct {
 	GuardDuty          []StreamRegionState `json:"guardduty"`
 	SilentAfterMinutes int                 `json:"silent_after_minutes"`
 	Note               string              `json:"note"`
+	// LastAttempt is the last delivery this replica answered and with which
+	// status, as in the health view (null when it answered none): a refused
+	// credential shows here while Regions still count earlier events.
+	LastAttempt *IngestAttempt `json:"last_attempt"`
 }
 
 type heartbeatRow struct {
@@ -602,16 +606,20 @@ func NormalizeLaunchRegion(r string) (string, error) {
 	return r, nil
 }
 
+// noPublishedTemplate is why a stack has no launch link: a customer reads it,
+// so it names what to do, not the deployment setting (envAWSTemplateBaseURL).
+const noPublishedTemplate = "this AuthSec deployment has not published its AWS templates; ask whoever runs it to publish them"
+
 func eventStreamQuickCreateAvailable() (bool, string) {
 	cfg, err := LoadAWSCallbackConfig()
 	if err != nil {
 		return false, "the template settings are invalid: " + err.Error()
 	}
 	if cfg.TemplateBaseURL == "" {
-		return false, "no published template location is configured (" + envAWSTemplateBaseURL + ")"
+		return false, noPublishedTemplate
 	}
 	if AgentEventIngestURL() == "" {
-		return false, "no public ingest URL is configured (" + AgentEventIngestURLEnv + " or the OAuth base URL)"
+		return false, "this AuthSec deployment has no public address for AWS to deliver events to; ask whoever runs it to set one"
 	}
 	return true, ""
 }

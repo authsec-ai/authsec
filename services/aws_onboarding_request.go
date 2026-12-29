@@ -748,7 +748,7 @@ func (s *AWSOnboardingRequestService) Create(ctx context.Context, ws uuid.UUID, 
 			"Live monitoring cannot be set up: no public ingest URL is configured.", nil)
 	}
 	if tu := s.cfg.IntegrationTemplateURL(); tu == "" {
-		return nil, onbErr(AWSOnbCodeNotConfigured, "no published template location is configured")
+		return nil, onbErr(AWSOnbCodeNotConfigured, noPublishedTemplate)
 	} else if err := s.templateCheck(ctx, tu); err != nil {
 		log.Printf("[aws-req] ALERT stage=create code=%s template=%s err=%v", AWSOnbCodeTemplateMissing, tu, err)
 		return nil, onbErr(AWSOnbCodeTemplateMissing, "the AuthSec template for this release is not available right now; use manual setup")
