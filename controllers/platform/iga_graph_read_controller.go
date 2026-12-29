@@ -122,6 +122,8 @@ func graphFeatures(on bool) gin.H {
 		"coverage":       on,
 		// B1 (AS-485): GET /resources/:id/policies.
 		"resource_policies": on,
+		// AS-486: GET /identities/:id/permission-check.
+		"permission_check": on,
 	}
 }
 

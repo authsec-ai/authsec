@@ -448,6 +448,7 @@ func TestP2ContractNotPublished(t *testing.T) {
 		"/workloads/" + id, "/workloads/" + id + "/identities", "/workloads/" + id + "/resources",
 		"/workloads/" + id + "/changes", "/workloads/" + id + "/classification",
 		"/identities/" + id, "/identities/" + id + "/used-by", "/identities/" + id + "/permissions", "/identities/" + id + "/changes",
+		"/identities/" + id + "/permission-check" + qs("resource", "arn:aws:s3:::x", "action", "s3:GetObject"),
 		"/external-principals/" + id, "/external-principals/" + id + "/referenced-by",
 		"/resources/" + id, "/resources/" + id + "/access", "/resources/" + id + "/policies", "/resources/" + id + "/changes",
 		"/graph" + qs("root", "workload:"+id, "direction", "forward"),
