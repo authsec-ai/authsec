@@ -43,6 +43,13 @@ const (
 	SetupReasonServiceAmbiguous = "service_ambiguous"
 	// SetupReasonPolicyUnknown: no template policy is recorded for the role.
 	SetupReasonPolicyUnknown = "policy_unknown"
+	// SetupReasonVersionUnknown: the stack's template version isn't one whose
+	// policy AuthSec can state, so there is nothing certain to compare with.
+	SetupReasonVersionUnknown = "template_version_unknown"
+	// SetupReasonScopeNotCompared: the policy names the action, for certain
+	// resources or under a condition, and the call isn't compared with those.
+	// The policy itself may be what refused it.
+	SetupReasonScopeNotCompared = "scope_not_compared"
 )
 
 // SetupRefusedOperation is one operation AWS refused the setup role.
@@ -51,9 +58,10 @@ type SetupRefusedOperation struct {
 	Operation   string `json:"operation"`    // the call's name in CloudTrail
 	Permission  string `json:"permission"`   // the IAM action it needs ("" when not known)
 	Calls       int    `json:"calls"`
-	// InPolicy: the role's policy, as AuthSec's template writes it, allows
-	// the action, so something else refused it. False says nothing by itself:
-	// Comparison tells a permission the policy lacks from one not compared.
+	// InPolicy: the role's policy, in the stack's template version, names the
+	// action, whatever limits it. Neither value is a cause: Comparison tells a
+	// permission the policy gives on every resource, one it lacks, and one
+	// that wasn't compared.
 	InPolicy   bool   `json:"in_policy"`
 	Comparison string `json:"comparison"` // present | missing | unverified
 	Reason     string `json:"reason"`     // why it is unverified, else ""
@@ -112,18 +120,37 @@ func setupPermissionOf(source, name string) (action, reason string) {
 	return action, ""
 }
 
-// setupComparisonOf compares one refused call with r's template policy. A
-// permission is missing only when the action is one AWS lists: a CloudTrail
-// name that is no IAM action would otherwise read as a gap in the policy.
+// setupComparisonOf compares one refused call with the policy the stack's own
+// template version gives r. A permission is present only where no resource or
+// condition narrows it, and missing only when the action is one AWS lists: a
+// CloudTrail name that is no IAM action would otherwise read as a gap in the
+// policy.
 func (r *awsManagedResource) setupComparisonOf(source, name string) SetupRefusedOperation {
 	o := SetupRefusedOperation{EventSource: source, Operation: name, Comparison: SetupPermissionUnverified}
 	o.Permission, o.Reason = setupPermissionOf(source, name)
-	switch {
-	case o.Permission == "":
-	case len(r.expected().PolicyActions) == 0:
+	if o.Permission == "" {
+		return o
+	}
+	if len(r.expected().PolicyActions) == 0 {
 		o.Reason = SetupReasonPolicyUnknown
-	case r.allows(o.Permission):
-		o.Comparison, o.InPolicy = SetupPermissionPresent, true
+		return o
+	}
+	grants, err := awsdiscovery.ManagedRoleGrantsAt(r.TemplateVersion, r.LogicalID)
+	if err != nil {
+		o.Reason = SetupReasonVersionUnknown
+		return o
+	}
+	everywhere := false
+	for _, g := range grants {
+		if slices.ContainsFunc(g.Actions, func(p string) bool { return awsactions.Matches(p, o.Permission) }) {
+			o.InPolicy, everywhere = true, everywhere || !g.Narrowed
+		}
+	}
+	switch {
+	case everywhere:
+		o.Comparison = SetupPermissionPresent
+	case o.InPolicy:
+		o.Reason = SetupReasonScopeNotCompared
 	case awsactions.Classify(o.Permission).Matched > 0 || applicationAutoScalingOnly[name]:
 		o.Comparison = SetupPermissionMissing
 	default:

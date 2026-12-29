@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -115,6 +116,45 @@ func ManagedRoleInlineShapeAt(version, logical string, ctx ManagedShapeContext) 
 	}
 	shape, err := documentShape(yamlChild(pols[0], "PolicyDocument"), ctx)
 	return name, shape, err
+}
+
+// ManagedRoleGrant is one Allow statement of a role's inline policy: its
+// actions, and whether its resources or conditions narrow them. A narrowed
+// statement naming an action may still not allow a given call.
+type ManagedRoleGrant struct {
+	Actions  []string
+	Narrowed bool
+}
+
+// ManagedRoleGrantsAt is the inline policy the published template version
+// gives the role logical, by statement: ErrTemplateVersion unless that
+// version's document is verified. It needs no stack context, because
+// resources are only told apart from "*". A statement that isn't a plain
+// Allow of listed actions (a Deny could take one back) is an error.
+func ManagedRoleGrantsAt(version, logical string) ([]ManagedRoleGrant, error) {
+	n, err := managedTemplateResourceAt(version, logical)
+	if err != nil {
+		return nil, err
+	}
+	var out []ManagedRoleGrant
+	for _, p := range yamlSeq(yamlChild(yamlChild(n, "Properties"), "Policies")) {
+		for _, st := range yamlSeq(yamlChild(yamlChild(p, "PolicyDocument"), "Statement")) {
+			actions, err := resolveList(yamlChild(st, "Action"), ManagedShapeContext{})
+			if err != nil {
+				return nil, err
+			}
+			if yamlValue(yamlChild(st, "Effect")) != "Allow" || len(actions) == 0 {
+				return nil, fmt.Errorf("%w: %s has a statement that isn't a plain Allow", ErrShapeUnresolved, logical)
+			}
+			res, err := resolveList(yamlChild(st, "Resource"), ManagedShapeContext{})
+			every := err == nil && slices.Contains(res, "*")
+			out = append(out, ManagedRoleGrant{Actions: actions, Narrowed: !every || yamlChild(st, "Condition") != nil})
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: %s has no inline policy", ErrShapeUnresolved, logical)
+	}
+	return out, nil
 }
 
 func documentShape(doc *yaml.Node, ctx ManagedShapeContext) ([]string, error) {

@@ -288,6 +288,12 @@ func TestAuthSecOwnActivityIsOperationalNotBehavioural(t *testing.T) {
 			t.Errorf("%s: %+v %v", c.Title, cmp, err)
 		}
 	}
+	// Records that aren't held make the counts lower bounds; with none left, or
+	// no setup role on record, that is the reason, never "none refused".
+	p3exec(t, db, `DELETE FROM agent_evidence_event WHERE id = (SELECT id FROM agent_evidence_event WHERE workspace_id = ? AND outcome = 'denied' ORDER BY event_time LIMIT 1)`, old.ws)
+	if cmp, err := svc.SetupComparison(ctx, old.ws, refusals); err != nil || !cmp.Available || !cmp.Capped || cmp.Calls != 9 {
+		t.Errorf("one record gone: %+v %v", cmp, err)
+	}
 	if _, err := svc.SetupComparison(ctx, other.ws, refusals); !errors.As(err, &ge) || ge.Status != http.StatusNotFound {
 		t.Fatalf("another workspace read the comparison: %v", err)
 	}
