@@ -534,6 +534,41 @@ func TestAuditEventsByKind(t *testing.T) {
 			t.Errorf("%v names incident %v, want %v", rec["action"], rec["case_number"], want)
 		}
 	}
+	// A record names the fix or finding it is about by the reference it holds:
+	// two approvals at one moment name their own, a request about anything else
+	// names nothing, and another workspace's is not named.
+	fixA, fixB, fixTheirs, finding := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for id, ws := range map[uuid.UUID]uuid.UUID{fixA: w.ws, fixB: w.ws, fixTheirs: other.ws} {
+		p3exec(t, e.db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, mode, reason, requested_by)
+			VALUES (?, ?, 'remove_grant', 'aws', 'iam_role', ?, 'write', 'x', ?)`, id, ws, "role-"+id.String(), uuid.New())
+	}
+	p3exec(t, e.db, `INSERT INTO exposure (id, workspace_id, kind, severity, resource_type, resource_ref, resource_name, title, why, remediation_id, fingerprint)
+		VALUES (?, ?, 'public_s3_bucket', 'high', 's3_bucket', ?, 'acme-exports', 'x', 'x', ?, ?)`, finding, w.ws, "role-"+fixA.String(), fixA, finding.String())
+	for action, rec := range map[string][3]string{
+		"approve.a":     {"pending_change", uuid.NewString(), `{"kind": "remediation.apply", "target_ref": "agent_remediation:` + fixA.String() + `"}`},
+		"approve.b":     {"pending_change", uuid.NewString(), `{"kind": "remediation.apply", "target_ref": "agent_remediation:` + fixB.String() + `:old_key"}`},
+		"approve.other": {"pending_change", uuid.NewString(), `{"target_ref": "agent_remediation:` + fixTheirs.String() + `"}`},
+		"approve.rule":  {"pending_change", uuid.NewString(), `{"target_ref": "agent_alert_suppression"}`},
+		"accept.risk":   {"exposure", finding.String(), `{}`},
+	} {
+		if err := e.log.Write(&monitoring.AuditEvent{WorkspaceID: w.ws.String(), UserID: person, Action: action,
+			Resource: rec[0], ResourceID: rec[1], NewValues: &rec[2], Timestamp: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, page = e.call(http.MethodGet, "/api/iga/v1/audit/events?limit=5", token, nil)
+	for _, r := range page["data"].([]any) {
+		action := digs(r, "action")
+		if got, want := digs(r, "fix", "id"), map[string]string{"approve.a": fixA.String(), "approve.b": fixB.String()}[action]; got != want {
+			t.Errorf("%s names fix %q, want %q", action, got, want)
+		}
+		if action == "approve.a" && (digs(r, "fix", "target_name") != "acme-exports" || digs(r, "fix", "exposure_id") != finding.String() || digs(r, "fix", "kind") != "remove_grant") {
+			t.Errorf("the fix: %v", dig(r, "fix"))
+		}
+		if got := digs(r, "exposure", "resource_name"); (got == "acme-exports") != (action == "accept.risk") {
+			t.Errorf("%s names finding %q", action, got)
+		}
+	}
 	if code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?kind=anything", token, nil); code != http.StatusBadRequest || p3ErrCode(body) == "" {
 		t.Fatalf("unknown kind: %d %v", code, body)
 	}

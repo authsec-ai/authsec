@@ -294,6 +294,21 @@ func TestP2InventoryFilters(t *testing.T) {
 	invWant(t, "-last_seen", invNames(rows), []string{"stale-mixed", "checkout", "repo-agent", "Deploy_100%", "billing-fn"})
 }
 
+// A policy's text with a variable in it names no resource, though only a
+// wildcard is stored as a selector: the list says so, and leaves it out with
+// the other patterns (AS-496).
+func TestP2InventoryPolicyVariableIsAPattern(t *testing.T) {
+	l := newInvLab(t, nil)
+	const variable = "arn:aws:s3:::home-${aws:username}"
+	l.home.add(invNode{table: "iga_resources", name: variable, provider: "aws", kind: "s3_bucket", key: igagraph.ResourceRefKey(variable),
+		attrs: map[string]any{"account_connected": true}, seen: time.Hour}, invByConnector, "current")
+	rows, _ := l.list(invResources + "?kind=selector")
+	invWant(t, "patterns", invNames(rows), []string{variable})
+	invWant(t, "its kind", invRow(t, rows, variable)["kind"], "selector")
+	rows, _ = l.list(invResources + "?provider=aws&exclude_kind=selector")
+	invWant(t, "resources only", invNames(rows), []string{"arn:aws:dynamodb:us-east-1:" + invAccountHome + ":table/orders"})
+}
+
 // Keyset paging under a signed cursor bound to the workspace, the route, the
 // filter set and the sort.
 func TestP2InventoryPaging(t *testing.T) {

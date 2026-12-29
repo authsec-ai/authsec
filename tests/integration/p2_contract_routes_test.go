@@ -471,6 +471,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 			}},
 		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.priya) + "/reach", shape: contractReach},
 		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.ops) + "/reach", shape: contractReach},
+		{route: "GET /identities/:id/permission-check", path: "/identities/" + u(f.shared) + "/permission-check?resource=arn:aws:s3:::nobody-names-it&action=s3:GetObject", shape: contractPermissionCheck},
 		{route: "GET /identities/:id/changes", path: "/identities/" + u(f.shared) + "/changes", shape: contractChanges,
 			check: func(t *testing.T, b map[string]any) {
 				if ev := contractEvents(b); ev["relationship_started"] == nil || ev["policy_detached"] == nil || ev["first_seen"] == nil {

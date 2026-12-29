@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-29 — End-to-end review: what was compared, verified and approved (AS-486..AS-489)
+
+Branch `fix/iga-end-to-end` from `authsec-staging` `6a3db8aa`. No migration. No production data was read and nothing was changed in AWS.
+
+- `GET /identities/:id/permission-check` (AS-486, `internal/igaread/permission_check.go`, feature `permission_check`): one action on one exact resource against every statement the identity holds.
+- `after_fix` on `GET /exposures/:id` (AS-487, `services/exposure_after_fix.go`). The scan stamps the time it started and a failed read never advances `last_seen_at`, so a `last_seen_at` after `proven_at` is a real later read: the setting changed after the verification. Who changed it is only what CloudTrail recorded.
+- `GET /agent-runtime/cases/:id/setup-comparison`, and comparison states and totals on `setup_refusals` (AS-488). CloudTrail names EC2 and Application Auto Scaling the same: an operation both have is `service_ambiguous`.
+- `fix` and `exposure` on audit events (AS-489, `services/audit_governance_subject.go`).
+- Two administrators deciding one request at once: exactly one decision stands and AWS is written at most once (`TestRemediationOneRequestTwoAdmins`; no code change was needed).
+
 ## 2026-12-28 — AS-481: why a bucket or key policy is not known (B2)
 
 Branch `feat/b2-coverage-gaps` from `authsec-staging` `6bf00c49` (after PR #187). Migration 570. AS-476..480 are left for the parallel B1 work.

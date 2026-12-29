@@ -332,6 +332,7 @@ func (ctl *AgentRuntimeIngestController) GetEventStream(c *gin.Context) {
 		eventStreamError(c, err)
 		return
 	}
+	delivery.LastAttempt = ctl.svc.LastIngestAttempt(id.String())
 	choices := services.EventStreamDeployChoices{CreateTrail: queryTrue(c, "create_trail"), ForwardGuardDuty: queryTrue(c, "forward_guardduty")}
 	setup, readiness, stacks, err := ctl.svc.SetupAndReadiness(c.Request.Context(), ws, id, view, delivery, queryTrue(c, "refresh"))
 	if err != nil {

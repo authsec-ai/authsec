@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/authsec-ai/authsec/middlewares"
 	"math/rand"
@@ -391,6 +392,77 @@ func TestRemediationSaysHowItsApprovalRequestEnded(t *testing.T) {
 	}
 	if a := outcome(id, "expired", true); a["decided_at"] != a["expires_at"] {
 		t.Fatalf("ended at %v, expired at %v", a["decided_at"], a["expires_at"])
+	}
+}
+
+// P0-04: two administrators decide one request at the same time. Exactly one
+// decision stands, AWS is written once or not at all, the other is told the
+// request is no longer pending, and the requester's next read agrees.
+func TestRemediationOneRequestTwoAdmins(t *testing.T) {
+	db := igaDB(t)
+	w := remSeed(t, db, "two", true)
+	remInstall(t, db, w.fake, nil)
+	pol := w.fake.PolicyARN("/", "S3Wide")
+	w.fake.AddPolicy(pol, remS3Doc, nil)
+	role := w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
+	name := "Cara two"
+	second, secondM := classMember(t, db, w.ws, &name, "cara-two@test.local", "active")
+	remGrant(t, db, secondM, "approve")
+	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
+	pcs := services.NewPendingChangeService(db)
+	for round, reject := range []bool{false, true, false, true} {
+		role.Attached = []string{pol}
+		before := w.fake.Count("iam:DetachRolePolicy")
+		code, body := api.do("POST", "/remediations", map[string]any{"kind": "remove_grant", "reason": "agent can delete buckets",
+			"target": map[string]any{"provider": "aws", "ref": w.roleARN, "detail": map[string]any{"policy_arn": pol}}})
+		if code != 200 {
+			t.Fatalf("create: %d %v", code, body)
+		}
+		id := remData(body)["id"].(string)
+		if code, body = api.do("POST", "/remediations/"+id+"/apply", nil); code != 200 {
+			t.Fatalf("apply: %d %v", code, body)
+		}
+		pc := uuid.MustParse(remData(body)["pending_change"].(map[string]any)["id"].(string))
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, admin := range []uuid.UUID{w.approver, second} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if reject && i == 1 {
+					_, _, errs[i] = pcs.Reject(context.Background(), w.ws, pc, admin, "not now")
+					return
+				}
+				_, _, errs[i] = pcs.Approve(context.Background(), w.ws, pc, admin)
+			}()
+		}
+		wg.Wait()
+		won, lost := 0, 1
+		if errs[0] != nil {
+			won, lost = 1, 0
+		}
+		var ge *services.GovError
+		if errs[won] != nil || !errors.As(errs[lost], &ge) || ge.Code != services.GovCodeChangeNotPending {
+			t.Fatalf("round %d: decisions %v and %v", round, errs[0], errs[1])
+		}
+		rejected := reject && won == 1
+		wrote := w.fake.Count("iam:DetachRolePolicy") - before
+		_, body = api.do("GET", "/remediations/"+id, nil)
+		fix := remData(body)
+		if rejected {
+			if a, _ := fix["approval_request"].(map[string]any); wrote != 0 || a["state"] != "rejected" {
+				t.Fatalf("round %d: rejected, yet %d writes and %v", round, wrote, a)
+			}
+			_, _ = api.do("POST", "/remediations/"+id+"/cancel", nil)
+			continue
+		}
+		if wrote != 1 || fix["state"] != "applied" || fix["approved_by"] != []string{w.approver.String(), second.String()}[won] {
+			t.Fatalf("round %d: %d writes, %v approved by %v", round, wrote, fix["state"], fix["approved_by"])
+		}
+		// The requester's open tab still offers to cancel: nothing is undone by it.
+		if code, body := api.do("POST", "/remediations/"+id+"/cancel", nil); code != 409 || len(role.Attached) != 0 {
+			t.Fatalf("round %d: cancelling an applied fix: %d %v", round, code, body)
+		}
 	}
 }
 

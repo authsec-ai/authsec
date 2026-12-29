@@ -25,6 +25,7 @@ import (
 //	GET  /cases/:id                 governance:read or discovery:read
 //	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit=&scope=evidence (C5; tracking block, AS-317; the case's own calls only, AS-419)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
+//	GET  /cases/:id/setup-comparison governance:read or discovery:read (the case's refused setup calls against the setup role's template policy)
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
 //	POST /cases/:id/suggestions/:sid/reject  governance:enforce  {reason?}      tier 1
@@ -86,6 +87,7 @@ func RegisterAgentRuntimeCaseRoutes(g gin.IRoutes, ctl *AgentRuntimeCasesControl
 	g.GET("/cases/:id", read, ctl.requireSchema, ctl.GetCase)
 	g.GET("/cases/:id/timeline", read, ctl.requireSchema, ctl.CaseTimeline)
 	g.GET("/cases/:id/reach", read, ctl.requireSchema, ctl.CaseReach)
+	g.GET("/cases/:id/setup-comparison", read, ctl.requireSchema, ctl.CaseSetupComparison)
 	g.GET("/cases/:id/suggestions", read, ctl.requireSchema, ctl.ListSuggestions)
 	g.POST("/cases/:id/suggestions/:sid/accept", write, ctl.requireSchema, ctl.AcceptSuggestion)
 	g.POST("/cases/:id/suggestions/:sid/reject", write, ctl.requireSchema, ctl.RejectSuggestion)
@@ -343,6 +345,26 @@ func (ctl *AgentRuntimeCasesController) CaseReach(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": v})
 }
 
+// CaseSetupComparison handles GET /cases/:id/setup-comparison: what AWS refused
+// AuthSec's setup role in this incident, operation by operation, against the
+// policy AuthSec's template gives that role.
+func (ctl *AgentRuntimeCasesController) CaseSetupComparison(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	v, err := ctl.svc().SetupComparison(c.Request.Context(), ws, id)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": v})
+}
+
 // ListSuggestions handles GET /cases/:id/suggestions (C5).
 func (ctl *AgentRuntimeCasesController) ListSuggestions(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
@@ -408,7 +430,11 @@ func (ctl *AgentRuntimeCasesController) decideSuggestion(c *gin.Context, accept 
 	} else {
 		sg, err = ctl.svc().ExpectRevision(rev).RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
 	}
-	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, map[string]any{"suggestion_id": sid, "reason": body.Reason}, err)
+	audit := map[string]any{"suggestion_id": sid, "reason": body.Reason}
+	if sg != nil {
+		audit["alert_id"] = sg.AlertID // which alert was decided on: the record names nothing else
+	}
+	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, audit, err)
 }
 
 func (ctl *AgentRuntimeCasesController) done(c *gin.Context, ws uuid.UUID, action, id string, status int, data, audit any, err error) {

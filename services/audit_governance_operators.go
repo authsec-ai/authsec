@@ -94,6 +94,10 @@ type AuditEventView struct {
 	// CaseNumber is the number of the incident the record is about or belongs
 	// to, read with the page: it is not part of the record or its hash.
 	CaseNumber *int `json:"case_number,omitempty" gorm:"-"`
+	// Fix and Exposure are what the record is about, by the reference it holds
+	// (audit_governance_subject.go): like CaseNumber, no part of the record.
+	Fix      *AuditFix      `json:"fix,omitempty" gorm:"-"`
+	Exposure *AuditExposure `json:"exposure,omitempty" gorm:"-"`
 }
 
 const auditEventViewCols = `id, seq, hash, COALESCE("timestamp", created_at) AS timestamp, COALESCE(request_id, '') AS request_id,
@@ -148,7 +152,10 @@ func (s *AuditGovService) Events(ctx context.Context, ws uuid.UUID, f AuditEvent
 		if err := tx.Raw(`SELECT `+auditEventViewCols+` FROM audit_events WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...).Scan(&rows).Error; err != nil {
 			return err
 		}
-		return setAuditCaseNumbers(tx, ws, rows)
+		if err := setAuditCaseNumbers(tx, ws, rows); err != nil {
+			return err
+		}
+		return setAuditSubjects(tx, ws, rows)
 	})
 	if err != nil {
 		return nil, "", err

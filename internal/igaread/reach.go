@@ -246,10 +246,11 @@ type ReachDeny struct {
 }
 
 // ReachBoundary is the acting principal's boundary against the path:
-// inside (every action), partly, or outside (none).
+// inside (every action), partly, outside (none), or unknown when none of its
+// statements were read: it still limits the path, but not how is known.
 type ReachBoundary struct {
 	Policy ReachPolicyRef `json:"policy"`
-	Allows string         `json:"allows"` // inside | partly | outside
+	Allows string         `json:"allows"` // inside | partly | outside | unknown
 }
 
 // ReachSummary counts the rows.
@@ -387,6 +388,7 @@ type reachStmt struct {
 	GrantID      uuid.UUID
 	Effect       string
 	Kind         string // assignment kind (deny/boundary rows)
+	State        string // of the grant or assignment: current, or stale when the last scan didn't confirm it
 	Sid          string
 	Index        *int
 	Conditional  bool
@@ -416,6 +418,11 @@ type reachNode struct {
 	allows   []*reachStmt // own and groups' Allow grants
 	denies   []*reachStmt // own and groups' Deny statements
 	boundary []*reachStmt // own boundary's Allow statements
+	// boundaryDenies are its Deny statements; boundaryUnread: none of its
+	// statements is on record (AWS wouldn't show its document).
+	boundaryDenies []*reachStmt
+	boundaryUnread bool
+	boundaryID     uuid.UUID
 }
 
 func reachOf(q *Query, raw string, opts ReachOptions) (*ReachView, error) {
@@ -593,26 +600,50 @@ func reachLoadAccess(q *Query, nodes []*reachNode) error {
 	}
 
 	var allows []*reachStmt
-	if err := q.DB().Raw(`SELECT e.id, g.subject_identity_account_id AS holder, g.id AS grant_id, e.effect, '' AS kind,
+	if err := q.DB().Raw(`SELECT e.id, g.subject_identity_account_id AS holder, g.id AS grant_id, e.effect, '' AS kind, g.state,
 	                             e.sid, e.statement_index AS "index", e.conditional, e.negated, e.native_rights,
 	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind
 	        FROM iga_access_edges g
 	        JOIN iga_entitlements e ON e.workspace_id = g.workspace_id AND e.id = g.entitlement_id AND e.effect = 'allow'
 	        JOIN iga_policy p ON p.workspace_id = e.workspace_id AND p.id = e.policy_id
 	       WHERE g.workspace_id = ? AND g.provider = 'aws' AND g.subject_identity_account_id IN ? AND g.state IN ?
-	       ORDER BY lower(p.display_name), p.id, e.statement_index NULLS LAST, e.id, g.id`, q.WS, holders, live).Scan(&allows).Error; err != nil {
+	       ORDER BY lower(p.display_name), p.id, e.statement_index NULLS LAST, e.id, g.state, g.id`, q.WS, holders, live).Scan(&allows).Error; err != nil {
 		return err
 	}
+	// The boundary in force (current before stale, newest first), from its
+	// assignment: one whose document wasn't read, or that only denies, has no
+	// Allow statement and is a ceiling all the same.
+	var bounds []struct {
+		Holder, Policy uuid.UUID
+		Name, Kind     string
+		Stated         bool
+	}
+	if err := q.DB().Raw(`SELECT a.holder_identity_account_id AS holder, p.id AS policy, p.display_name AS name, p.policy_kind AS kind,
+	                             EXISTS (SELECT 1 FROM iga_entitlements e
+	                                      WHERE e.workspace_id = p.workspace_id AND e.policy_id = p.id AND e.lifecycle = 'active') AS stated
+	        FROM iga_policy_assignment a
+	        JOIN iga_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_id AND p.provider = 'aws'
+	       WHERE a.workspace_id = ? AND a.holder_identity_account_id IN ? AND a.state IN ? AND a.assignment_kind = ?
+	       ORDER BY a.state, a.valid_from DESC, p.id`, q.WS, ids, live, models.AssignmentBoundary).Scan(&bounds).Error; err != nil {
+		return err
+	}
+	for _, b := range bounds {
+		if n := byID[b.Holder]; n.Boundary == nil {
+			n.Boundary = &ReachPolicyRef{Ref: R(RefPolicy, b.Policy), Name: b.Name, Kind: b.Kind}
+			n.boundaryID, n.boundaryUnread = b.Policy, !b.Stated
+		}
+	}
 	var restricts []*reachStmt
-	if err := q.DB().Raw(`SELECT DISTINCT e.id, a.holder_identity_account_id AS holder, e.effect, a.assignment_kind AS kind,
+	if err := q.DB().Raw(`SELECT DISTINCT e.id, a.holder_identity_account_id AS holder, e.effect, a.assignment_kind AS kind, a.state,
 	                             e.sid, e.statement_index AS "index", e.conditional, e.negated, e.native_rights,
 	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind
 	        FROM iga_policy_assignment a
 	        JOIN iga_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_id AND p.provider = 'aws'
 	        JOIN iga_entitlements e ON e.workspace_id = p.workspace_id AND e.policy_id = p.id AND e.lifecycle = 'active'
 	       WHERE a.workspace_id = ? AND a.holder_identity_account_id IN ? AND a.state IN ?
-	         AND ((a.assignment_kind <> ? AND e.effect = 'deny') OR (a.assignment_kind = ? AND e.effect = 'allow'))`,
-		q.WS, holders, live, models.AssignmentBoundary, models.AssignmentBoundary).Scan(&restricts).Error; err != nil {
+	         AND (a.assignment_kind = ? OR e.effect = 'deny')
+	       ORDER BY a.state, e.id`,
+		q.WS, holders, live, models.AssignmentBoundary).Scan(&restricts).Error; err != nil {
 		return err
 	}
 	stmtIDs := map[uuid.UUID]bool{}
@@ -643,10 +674,13 @@ func reachLoadAccess(q *Query, nodes []*reachNode) error {
 		prep(s)
 		if s.Kind == models.AssignmentBoundary {
 			// A boundary is the holder's own; a group's (which AWS does not
-			// allow) is never a member's ceiling.
-			if n := byID[s.Holder]; n != nil {
-				n.boundary = append(n.boundary, s)
-				n.Boundary = &ReachPolicyRef{Ref: R(RefPolicy, s.PolicyID), Name: s.PolicyName, Kind: s.PolicyKind}
+			// allow) is never a member's ceiling, and neither is one replaced.
+			if n := byID[s.Holder]; n != nil && n.boundaryID == s.PolicyID {
+				if s.Effect == models.EffectDeny {
+					n.boundaryDenies = append(n.boundaryDenies, s)
+				} else {
+					n.boundary = append(n.boundary, s)
+				}
 			}
 			continue
 		}
@@ -1272,6 +1306,9 @@ func reachFullyDenied(ds []ReachDeny) bool {
 func reachBoundaryOf(n *reachNode, r *ReachResource, actions []ReachAction) *ReachBoundary {
 	if n.Boundary == nil {
 		return nil
+	}
+	if n.boundaryUnread {
+		return &ReachBoundary{Policy: *n.Boundary, Allows: "unknown"}
 	}
 	inside, outside := 0, 0
 	for _, a := range actions {

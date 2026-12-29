@@ -250,15 +250,29 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 	// Record it, and promote.
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		if out.Proven && (r.State == RemediationApplied || r.State == RemediationPRMerged || r.State == RemediationPrepared) {
-			if err := tx.Exec(`UPDATE agent_remediation SET state = 'proven', proven_at = ?, proof = ?::jsonb, state_reason = '', updated_at = now()
-			    WHERE workspace_id = ? AND id = ? AND state = ?`, now, remJSON(out), ws, id, r.State).Error; err != nil {
-				return err
+			res := tx.Exec(`UPDATE agent_remediation SET state = 'proven', proven_at = ?, proof = ?::jsonb, state_reason = '', updated_at = now()
+			    WHERE workspace_id = ? AND id = ? AND state = ?`, now, remJSON(out), ws, id, r.State)
+			if res.Error != nil {
+				return res.Error
 			}
 			out.State = RemediationProven
+			if res.RowsAffected == 0 {
+				// A check that ran at the same time recorded it first (or the
+				// fix moved on): its record stands, once.
+				return tx.Raw(`SELECT state FROM agent_remediation WHERE workspace_id = ? AND id = ?`, ws, id).Scan(&out.State).Error
+			}
 			return appendGovEvent(tx, ws, GovEventRemediationProven, models.GovActorSystem, "remediation", govEventRefs{},
 				map[string]any{"remediation_id": id, "kind": r.Kind, "target_ref": r.TargetRef, "steps": counted})
 		}
-		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ?`, remJSON(out), ws, id).Error
+		if r.State == RemediationProven && !out.Proven {
+			// Checked again and it no longer holds (the setting was changed
+			// back): the answer says so, and the record of what was verified
+			// at proven_at stays, or nothing could show it had been true.
+			return nil
+		}
+		// A check that proved it since this one started keeps its record.
+		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ? AND (state <> ? OR ?)`,
+			remJSON(out), ws, id, RemediationProven, out.Proven).Error
 	})
 	if err != nil {
 		return nil, err

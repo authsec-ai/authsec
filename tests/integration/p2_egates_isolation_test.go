@@ -212,8 +212,12 @@ func TestP2EgatesE14CrossWorkspaceAccess(t *testing.T) {
 			if r.Method == http.MethodPost {
 				body = classify
 			}
+			query := ""
+			if strings.HasSuffix(r.Path, "/permission-check") { // both parameters are required, and an invalid one answers first
+				query = qs("resource", "arn:aws:s3:::egates-any/key", "action", "s3:GetObject")
+			}
 			for _, rid := range []string{id(ref), ref} { // D-5: bare and typed
-				probes = append(probes, egatesProbe{path: strings.Replace(strings.TrimPrefix(r.Path, "/api/iga/v1"), ":id", rid, 1),
+				probes = append(probes, egatesProbe{path: strings.Replace(strings.TrimPrefix(r.Path, "/api/iga/v1"), ":id", rid, 1) + query,
 					body: body, want: 404, control: r.Method == http.MethodGet})
 			}
 		} else if !ok {

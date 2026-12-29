@@ -325,7 +325,8 @@ func ContainCapabilityTx(ctx context.Context, tx *gorm.DB, ws, connectorID uuid.
 			c.WorkloadReason = "the enforcement stack was deployed without EnableWorkloadContainment=true, or its self-test has not proven it (" +
 				strings.Join(anyStrings(ge.Detail["missing"]), "; ") + ")"
 		} else {
-			c.WorkloadReason = govMessage(err)
+			// Said inside a sentence, which ends it.
+			c.WorkloadReason = strings.TrimSuffix(govMessage(err), ".")
 		}
 	} else {
 		c.Workload = true

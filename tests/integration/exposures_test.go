@@ -439,6 +439,34 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	byKind = expByKind(expList(t, api, ""))
 	expSeen(t, "old key", byKind[services.ExposureOldAccessKey], read, read)
 	expSeen(t, "log group", byKind[services.ExposureLogSearched], searched.Add(-time.Hour), searched)
+	// The user's other key was rotated: that fix isn't this key's, and a link
+	// an older release made to it is taken back. This key's own rotation is,
+	// and finding a key whose rotation was verified again is no reversal.
+	rotation := func(key string) uuid.UUID {
+		id := uuid.New()
+		arExec(t, db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, target_detail, mode, reason, requested_by, state, proven_at)
+			VALUES (?, ?, 'rotate_iam_key', 'aws', 'iam_user', ?, jsonb_build_object('access_key_id', ?::text), 'write', 'x', ?, 'proven', now() - interval '9 days')`,
+			id, w.ws, byKind[services.ExposureOldAccessKey]["fix"].(map[string]any)["target"].(map[string]any)["ref"], key, uuid.New())
+		return id
+	}
+	linked := func() any {
+		t.Helper()
+		if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		return expByKind(expList(t, api, ""))[services.ExposureOldAccessKey]["remediation_id"]
+	}
+	otherKey := rotation("AKIAEXPOSURENEW0001")
+	arExec(t, db, `UPDATE exposure SET remediation_id = ? WHERE workspace_id = ? AND kind = ?`, otherKey, w.ws, services.ExposureOldAccessKey)
+	if got := linked(); got != nil {
+		t.Errorf("the other key's rotation answers for this one: %v", got)
+	}
+	if own := rotation("AKIAEXPOSUREOLD0001"); linked() != own.String() {
+		t.Errorf("its own rotation isn't linked: %v", linked())
+	}
+	if code, body := api.do("GET", "/exposures/"+byKind[services.ExposureOldAccessKey]["id"].(string), nil); code != 200 || remData(body)["after_fix"] != nil {
+		t.Errorf("a rotated key found again reads as a reversal: %d %v", code, remData(body)["after_fix"])
+	}
 	// The source stops reporting: the exposure is fixed (no longer observed).
 	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws}))
 	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
@@ -699,5 +727,167 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 		if strings.Contains(dump, s) {
 			t.Fatal("a secret value is in a remediation row")
 		}
+	}
+}
+
+// P0-01: guests turned off, read back and verified, then found on again by a
+// later scan. The exposure says what each read saw and when, keeps the
+// verified record, and lists the recorded change; it never names a cause the
+// evidence doesn't.
+func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
+	db := igaDB(t)
+	w, b := remSeed(t, db, "expr", true), remSeed(t, db, "exprb", true)
+	expCleanup(t, db, w.ws)
+	expConnectorTemplate(t, db, w, awsdiscovery.TemplateVersion)
+	arExec(t, db, `UPDATE cloud_remediation_binding SET template_version = ? WHERE workspace_id = ?`, awsdiscovery.ExposureFixTemplateVersion, w.ws)
+	x, err := remediatetest.NewExposure(w.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expInstall(t, db, x)
+	pool := x.AddIdentityPool("us-east-1", "us-east-1:guest", true, map[string]string{"unauthenticated": w.roleARN})
+	seen := &expAWS{account: w.account, guests: true, authRole: w.roleARN, guestRole: w.roleARN}
+	t.Cleanup(services.SetExposureScanClients(expClients{byConn: map[uuid.UUID]*expAWS{w.conn: seen}}))
+	scan := func(guests bool, at time.Time) {
+		t.Helper()
+		seen.mu.Lock()
+		seen.guests = guests
+		seen.mu.Unlock()
+		if _, err := services.ScanExposures(context.Background(), db, w.ws, w.conn, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := newExpAPI(t, db)
+	api.as(w.ws, w.bystander, w.bystanderM)
+	start := time.Now().UTC().Truncate(time.Second)
+	scan(true, start)
+	id := expByKind(expList(t, api, ""))[services.ExposureCognitoUnauth]["id"].(string)
+	detail := func() map[string]any {
+		t.Helper()
+		code, body := api.do("GET", "/exposures/"+id, nil)
+		if code != 200 {
+			t.Fatalf("exposure: %d %v", code, body)
+		}
+		return remData(body)
+	}
+
+	code, body := api.do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth, "reason": "guests",
+		"target": map[string]any{"provider": "aws", "ref": pool.ARN}})
+	if code != 200 {
+		t.Fatalf("plan: %d %v", code, body)
+	}
+	fix := remData(body)["id"].(string)
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, start); err != nil { // links the fix
+		t.Fatal(err)
+	}
+	if got := expApply(t, api, db, w, fix); got["state"] != "applied" || pool.AllowUnauthenticated {
+		t.Fatalf("apply: %v", got["state"])
+	}
+	expFeedTrail(t, db, w, x)
+	_, body = api.as(w.ws, w.bystander, w.bystanderM).do("GET", "/remediations/"+fix+"/proof", nil)
+	if p := remData(body); p["proven"] != true {
+		t.Fatalf("not verified: %v", p)
+	}
+	// Still listed from the earlier scan: nothing was read since, so nothing
+	// says it came back.
+	if e := detail(); e["after_fix"] != nil {
+		t.Fatalf("a scan from before the verification counts as found again: %v", e["after_fix"])
+	}
+
+	// A later scan finds guests on again.
+	pool.AllowUnauthenticated = true
+	again := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	scan(true, again)
+	after := func() map[string]any {
+		t.Helper()
+		a, _ := detail()["after_fix"].(map[string]any)
+		if a == nil {
+			t.Fatalf("found again after its verified fix, and nothing says so")
+		}
+		return a
+	}
+	a := after()
+	set, _ := a["settings"].([]any)
+	if a["conclusion"] != services.ExposureAfterFixChanged || a["remediation_id"] != fix || a["observed_at"] != again.Format(time.RFC3339) || len(set) != 1 ||
+		fmt.Sprint(set[0]) != "map[observed:true setting:allow_unauthenticated verified:false]" || a["closed_at"] != nil ||
+		a["changes_state"] != services.ExposureChangesUnavailable {
+		t.Fatalf("after the fix: %v", a)
+	}
+	// "None recorded" needs CloudTrail read for all of the time between the two reads.
+	arExec(t, db, `INSERT INTO cloud_trail_cursor (workspace_id, connector_id, region, stream, window_from, covered_from, read_to)
+		VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?)`, w.ws, w.conn, start.Add(-time.Hour), start.Add(-time.Hour), again.Add(24*time.Hour))
+	if a := after(); a["changes_state"] != services.ExposureChangesNone {
+		t.Fatalf("with CloudTrail read throughout: %v", a["changes_state"])
+	}
+	// A later scan's reading isn't the one this finding rests on.
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = false, last_seen_at = ? WHERE workspace_id = ?`, again.Add(time.Hour), w.ws)
+	if a := after(); a["conclusion"] != services.ExposureAfterFixNotComparable {
+		t.Fatalf("compared with a reading of another time: %v", a)
+	}
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = true, last_seen_at = ? WHERE workspace_id = ?`, again, w.ws)
+
+	// Checked again, the fix no longer holds; what was verified stays recorded.
+	_, body = api.do("GET", "/remediations/"+fix+"/proof", nil)
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("still proven with guests on: %v", p)
+	}
+	var proven bool
+	if err := db.Raw(`SELECT (proof->>'proven')::bool FROM agent_remediation WHERE workspace_id = ? AND id = ?`, w.ws, fix).Row().Scan(&proven); err != nil || !proven {
+		t.Fatalf("the verified record was overwritten: %v %v", proven, err)
+	}
+	if a := after(); a["conclusion"] != services.ExposureAfterFixChanged {
+		t.Fatalf("after checking again: %v", a)
+	}
+
+	// A recorded change to this pool is evidence; one to another pool, a
+	// refused one and one from before the verification are not.
+	change := func(n int, at time.Time, outcome, poolID string) {
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, ?, ?, 'cognito-identity.amazonaws.com', 'UpdateIdentityPool', ?, ?, ?::jsonb, 2)`,
+			w.ws, uuid.NewString(), w.conn, at, "arn:aws:iam::"+w.account+":role/deploy", "arn:aws:sts::"+w.account+":assumed-role/deploy/run-7", w.account,
+			outcome, fmt.Sprintf("%064x", n), fmt.Sprintf(`{"facts":{"identity_pool_id":%q}}`, poolID))
+	}
+	change(901, again.Add(-time.Hour), "success", "us-east-1:other")
+	change(902, again.Add(-time.Hour), "denied", "us-east-1:guest")
+	change(903, start.Add(-time.Hour), "success", "us-east-1:guest")
+	change(905, again.Add(time.Minute), "success", "us-east-1:guest") // after the scan that found it
+	for i := 0; i < 6; i++ {                                          // another pool's never hide this one's
+		change(910+i, again.Add(-time.Minute), "success", "us-east-1:other")
+	}
+	if a := after(); a["changes_state"] != services.ExposureChangesNone {
+		t.Fatalf("a change that isn't this pool's, or isn't since: %v", a["changes"])
+	}
+	change(904, again.Add(-30*time.Minute), "success", "us-east-1:guest")
+	a = after()
+	if ch, _ := a["changes"].([]any); a["changes_state"] != services.ExposureChangesRecorded || len(ch) != 1 || !strings.Contains(fmt.Sprint(ch[0]), "assumed-role/deploy") {
+		t.Fatalf("the recorded change: %v", a)
+	}
+
+	// A scan in between that no longer found it is the closing record.
+	scan(false, again.Add(6*time.Hour))
+	if e := detail(); e["status"] != "fixed" || e["after_fix"] != nil {
+		t.Fatalf("closed: %v %v", e["status"], e["after_fix"])
+	}
+	scan(true, again.Add(12*time.Hour))
+	if a := after(); a["closed_at"] == nil || a["conclusion"] != services.ExposureAfterFixChanged {
+		t.Fatalf("found again after a scan closed it: %v", a)
+	}
+
+	// A new fix planned for it takes the link; the verified one is still compared.
+	code, body = api.do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth, "reason": "guests again",
+		"target": map[string]any{"provider": "aws", "ref": pool.ARN}})
+	if code != 200 {
+		t.Fatalf("second plan: %d %v", code, body)
+	}
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, again.Add(13*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := detail(); e["remediation_id"] != remData(body)["id"] || after()["remediation_id"] != fix {
+		t.Fatalf("with a second fix planned: linked %v, compared %v", e["remediation_id"], e["after_fix"])
+	}
+
+	if code, _ := api.as(b.ws, b.bystander, b.bystanderM).do("GET", "/exposures/"+id, nil); code != 404 {
+		t.Fatalf("B reads A's exposure: %d", code)
 	}
 }

@@ -400,7 +400,7 @@ func renderIaCForm(ctx context.Context, gh iacpr.GitHub, ws uuid.UUID, c models.
 	// AUTHSEC_DISABLE_POLICY_WORKER and no IaC adapters) is a 503 -- neither
 	// silently becomes export.
 	if len(srcs) == 0 {
-		return nil, govConflict(GovCodeIaCSourceMissing, "No IaC source is mapped for this account; map one under Policy > Setup, or choose Export.",
+		return nil, govConflict(GovCodeIaCSourceMissing, "No IaC source is mapped for this account; map one for this account, or choose Export.",
 			map[string]any{"account_id": c.AccountID, "connector_id": c.ConnectorID, "role_id": c.RoleID})
 	}
 	if gh == nil {

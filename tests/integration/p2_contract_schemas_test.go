@@ -796,7 +796,7 @@ var (
 			contractReq("covers", contractEnum("all", "some")), contractReq("conditional", contractBool),
 		))),
 		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
-			contractReq("allows", contractEnum("inside", "partly", "outside"))))),
+			contractReq("allows", contractEnum("inside", "partly", "outside", "unknown"))))),
 		contractReq("target", contractNonEmpty),
 	)
 	contractReachResource = contractObj(
@@ -845,6 +845,37 @@ var (
 		),
 		contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
 	)
+)
+
+// GET /identities/:id/permission-check (AS-486): what the identity's configured
+// policies say about one action on one exact resource.
+var contractPermissionCheck = contractDetail(
+	contractObj(
+		contractReq("identity", contractIdentitySubject),
+		contractReq("resource", contractObj(contractReq("arn", contractNonEmpty), contractReq("ref", contractNullable(contractRef("resource"))))),
+		contractReq("action", contractObj(contractReq("asked", contractNonEmpty), contractReq("iam", contractNonEmpty), contractReq("known", contractBool))),
+		contractReq("claim", contractConst("configured_policy_match")),
+		contractReq("outcome", contractEnum("explicit_deny", "possible_deny", "outside_boundary", "allow", "no_match", "incomplete", "unsupported")),
+		contractReq("counts", contractObj(contractReq("allow", contractInt), contractReq("allow_uncertain", contractInt),
+			contractReq("deny", contractInt), contractReq("deny_uncertain", contractInt))),
+		contractReq("statements", contractArr(contractObj(
+			contractReq("effect", contractEnum("allow", "deny")), contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+			contractReq("statement", contractObj(contractReq("ref", contractRef("statement")), contractReq("sid", contractStr),
+				contractReq("index", contractNullable(contractInt)))),
+			contractReq("policy", contractReachPolicy), contractReq("via", contractEnum("identity", "group", "boundary")),
+			contractReq("group", contractNullable(contractObj(contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty)))),
+			contractReq("matched_resource", contractObj(contractReq("arn", contractNonEmpty), contractReq("ref", contractRef("resource")))),
+			contractReq("state", contractEnum("current", "stale")),
+			contractReq("conditional", contractBool), contractReq("condition", contractAnyValue), contractReq("certain", contractBool),
+		))),
+		contractReq("statements_more", contractBool),
+		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
+			contractReq("allows", contractEnum("inside", "conditionally", "outside", "unknown"))))),
+		contractReq("compared", contractInt), contractReq("complete", contractBool),
+		contractReq("unsupported", contractArr(contractResourcePoliciesLimitation)),
+		contractReq("limitations", contractArrMin(1, contractResourcePoliciesLimitation)),
+	),
+	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
 )
 
 /* ---------------------------- external principals -------------------------- */
@@ -1376,6 +1407,7 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("evidence", contractBool), contractReq("changes", contractBool),
 		contractReq("classification", contractBool), contractReq("coverage", contractBool),
 		contractReq("resource_policies", contractBool), // B1 (AS-485)
+		contractReq("permission_check", contractBool),  // AS-486
 	)),
 	contractReq("schema_head", contractNullable(contractNonEmpty)),
 	// Phase 3 (SPEC-iga-phase3-policy.md §4.3, T3.02).

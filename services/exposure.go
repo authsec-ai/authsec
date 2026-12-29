@@ -186,8 +186,11 @@ type ExposureView struct {
 	// FixHref is the console page that shows this exposure and its fix, in
 	// its workspace (§5.4 item 4: the IGA console origin + ?ws=; console_link.go). ""
 	// when no console origin is configured. Additive (track a4-console).
-	FixHref     string    `json:"fix_href" gorm:"-"`
-	WorkspaceID uuid.UUID `json:"-" gorm:"column:workspace_id"`
+	FixHref string `json:"fix_href" gorm:"-"`
+	// AfterFix compares the verified fix with a later detection (GET
+	// /exposures/:id only; absent unless a scan found it again after that).
+	AfterFix    *ExposureAfterFix `json:"after_fix,omitempty" gorm:"-"`
+	WorkspaceID uuid.UUID         `json:"-" gorm:"column:workspace_id"`
 }
 
 // ExposureConsolePath is an exposure's console page.
@@ -328,10 +331,17 @@ func GetExposure(ctx context.Context, db *gorm.DB, ws, id uuid.UUID) (*ExposureV
 	var out *ExposureView
 	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		v, err := readExposure(tx, ws, id, false)
+		if err != nil {
+			return err
+		}
 		out = v
+		out.AfterFix, err = readExposureAfterFix(tx, ws, v)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func readExposure(tx *gorm.DB, ws, id uuid.UUID, lock bool) (*ExposureView, error) {
@@ -380,6 +390,14 @@ type ExposureRefreshResult struct {
 	Reopened int            `json:"reopened"`
 	ByKind   map[string]int `json:"by_kind"`
 	Notes    []string       `json:"notes"`
+}
+
+// exposureFixAnswers: remediation r is one of exposure e's fix kind on its
+// target. A key's rotation targets the user, who can have two keys: it
+// answers only for the key it replaces.
+func exposureFixAnswers(e, r string) string {
+	return e + `.fix->>'remediation_kind' = ` + r + `.kind AND ` + e + `.fix->'target'->>'ref' = ` + r + `.target_ref
+		      AND (` + r + `.kind <> 'rotate_iam_key' OR ` + e + `.fix->'target'->'detail'->>'access_key_id' = ` + r + `.target_detail->>'access_key_id')`
 }
 
 // RefreshExposures evaluates every kind from the stored inventory and the
@@ -494,12 +512,18 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 			}
 		}
 		// The remediation of each exposure's fix: the latest one of its kind
-		// on its target.
-		if err := tx.Exec(`UPDATE exposure e SET remediation_id = r.id FROM (
-		        SELECT DISTINCT ON (kind, target_ref) id, kind, target_ref FROM agent_remediation WHERE workspace_id = ?
-		         ORDER BY kind, target_ref, created_at DESC) r
-		    WHERE e.workspace_id = ? AND e.fix->>'remediation_kind' = r.kind AND e.fix->'target'->>'ref' = r.target_ref
-		      AND e.remediation_id IS DISTINCT FROM r.id`, ws, ws).Error; err != nil {
+		// on its target. A link to the rotation of the user's other key is
+		// taken back.
+		if err := tx.Exec(`UPDATE exposure e SET remediation_id = NULL FROM agent_remediation r
+		    WHERE e.workspace_id = ? AND r.workspace_id = e.workspace_id AND r.id = e.remediation_id AND r.kind = 'rotate_iam_key'
+		      AND e.fix->'target'->'detail'->>'access_key_id' <> r.target_detail->>'access_key_id'`, ws).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`UPDATE exposure e SET remediation_id = r.id FROM agent_remediation r
+		    WHERE e.workspace_id = ? AND r.workspace_id = e.workspace_id AND `+exposureFixAnswers("e", "r")+` AND e.remediation_id IS DISTINCT FROM r.id
+		      AND r.id = (SELECT l.id FROM agent_remediation l WHERE l.workspace_id = r.workspace_id AND l.kind = r.kind AND l.target_ref = r.target_ref
+		                     AND (r.kind <> 'rotate_iam_key' OR l.target_detail->>'access_key_id' = r.target_detail->>'access_key_id')
+		                   ORDER BY l.created_at DESC, l.id LIMIT 1)`, ws).Error; err != nil {
 			return err
 		}
 		// Expired acceptances reopen.

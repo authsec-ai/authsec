@@ -68,7 +68,7 @@ func RequireEnforcementV2(ctx context.Context, db *gorm.DB, ws, connectorID uuid
 		return err
 	}
 	if len(rows) == 0 {
-		return govConflict(GovCodeEnforcementNotEnabled, "The account has no enforcement binding; set it up in Policy › Setup.", nil)
+		return govConflict(GovCodeEnforcementNotEnabled, "The account has no enforcement binding; set up enforcement for this account first.", nil)
 	}
 	b := rows[0]
 	if b.State != models.EnforcementBindingVerified {
@@ -76,7 +76,7 @@ func RequireEnforcementV2(ctx context.Context, db *gorm.DB, ws, connectorID uuid
 			map[string]any{"binding_id": b.ID, "state": b.State})
 	}
 	if !awsdiscovery.IsEnforcementTemplateV2(b.TemplateVersion) {
-		return govConflict(GovCodeBindingTemplateV1, "This feature needs the enforcement stack on template v2; update the stack in Policy › Setup.",
+		return govConflict(GovCodeBindingTemplateV1, "This feature needs the enforcement stack on template v2; update this account's enforcement stack.",
 			map[string]any{"binding_id": b.ID, "template_version": b.TemplateVersion,
 				"required_template_version": awsdiscovery.EnforcementTemplateVersionV2})
 	}
