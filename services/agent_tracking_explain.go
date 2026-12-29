@@ -417,22 +417,34 @@ func (s *AgentEvidenceService) Explain(ctx context.Context, ws uuid.UUID, q Trac
 			}
 		}
 
-		// The identity's configured policies (attached, inline, boundary),
-		// for a denial with a known target only.
+		// The identity's configured policies (attached, inline, its boundary,
+		// and those of the groups an IAM user is in), for a denial with a
+		// known target only.
 		if r.Outcome == "denied" && in.identity != nil && in.item.Target.Ref != nil {
+			holders := []uuid.UUID{in.identity.ID}
+			if in.identity.Kind == models.CloudIdentityIAMUser {
+				var groups []uuid.UUID
+				if err := tx.Raw(`SELECT m.group_identity_id FROM cloud_group_membership m
+				                   WHERE m.workspace_id = ? AND m.user_identity_id = ? AND `+notRemovedConnectorSQL("m", "connector_id"),
+					ws, in.identity.ID).Scan(&groups).Error; err != nil {
+					return err
+				}
+				holders = append(holders, groups...)
+			}
 			if err := tx.Raw(`SELECT p.id, p.name, p.policy_kind, a.attachment_kind, p.document,
 			                         (p.document IS NULL OR p.document_error <> '') AS unreadable, p.first_seen_at, p.last_seen_at
 			                    FROM cloud_policy_attachment a
 			                    JOIN cloud_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_row_id
-			                   WHERE a.workspace_id = ? AND a.principal_identity_id = ? AND `+
+			                   WHERE a.workspace_id = ? AND a.principal_identity_id = ANY(?) AND `+
 				notRemovedConnectorSQL("p", "connector_id")+`
+			                     AND (a.attachment_kind <> 'boundary' OR a.principal_identity_id = ?)
 			                  UNION
 			                  SELECT p.id, p.name, p.policy_kind, 'inline' AS attachment_kind, p.document,
 			                         (p.document IS NULL OR p.document_error <> '') AS unreadable, p.first_seen_at, p.last_seen_at
 			                    FROM cloud_policy p
-			                   WHERE p.workspace_id = ? AND p.policy_kind = 'inline' AND p.holder_identity_id = ? AND `+
+			                   WHERE p.workspace_id = ? AND p.policy_kind = 'inline' AND p.holder_identity_id = ANY(?) AND `+
 				notRemovedConnectorSQL("p", "connector_id"),
-				ws, in.identity.ID, ws, in.identity.ID).Scan(&in.policies).Error; err != nil {
+				ws, pq.Array(holders), in.identity.ID, ws, pq.Array(holders)).Scan(&in.policies).Error; err != nil {
 				return err
 			}
 			seen := map[uuid.UUID]bool{}
@@ -521,14 +533,15 @@ type trackingExplainInput struct {
 	// policies come from, and that it didn't finish. With any, a policy that
 	// isn't there may only not have been read.
 	policiesUnread []string
-	cases         []uuid.UUID
-	coverage      TrackingCoverage
-	window        time.Duration
+	cases          []uuid.UUID
+	coverage       TrackingCoverage
+	window         time.Duration
 }
 
 // trackingPoliciesUnread names the surfaces an identity's policies are read
 // from that its integration's last published scan did not fully read, sorted;
-// none when it read them all, or when no scan of it is on record.
+// none when it read them all. With no such scan, or one that states no
+// coverage, none of them is known to have been read.
 func trackingPoliciesUnread(tx *gorm.DB, ws uuid.UUID, id trackingExplainIdentity) ([]string, error) {
 	var runs []struct{ Coverage []byte }
 	if err := tx.Raw(`SELECT r.coverage FROM cloud_scan_run r
@@ -537,9 +550,6 @@ func trackingPoliciesUnread(tx *gorm.DB, ws uuid.UUID, id trackingExplainIdentit
 	                   ORDER BY r.generation DESC LIMIT 1`, ws, id.ID, models.CloudScanRunPublished).Scan(&runs).Error; err != nil {
 		return nil, err
 	}
-	if len(runs) == 0 {
-		return nil, nil
-	}
 	bears := []string{models.SurfaceIAMPolicies, models.SurfacePolicyDocuments, models.SurfacePermissionScan}
 	switch id.Kind {
 	case models.CloudIdentityIAMRole:
@@ -547,7 +557,15 @@ func trackingPoliciesUnread(tx *gorm.DB, ws uuid.UUID, id trackingExplainIdentit
 	case models.CloudIdentityIAMUser:
 		bears = append(bears, models.SurfaceIAMUsers, models.SurfaceIAMGroups)
 	}
-	missed := models.DecodeScanCoverage(runs[0].Coverage).IntendedIncomplete()
+	var cov models.ScanCoverage
+	if len(runs) > 0 {
+		cov = models.DecodeScanCoverage(runs[0].Coverage)
+	}
+	if len(cov.Surfaces) == 0 {
+		slices.Sort(bears)
+		return bears, nil
+	}
+	missed := cov.IntendedIncomplete()
 	var out []string
 	for _, surface := range bears {
 		if _, ok := missed[surface]; ok {

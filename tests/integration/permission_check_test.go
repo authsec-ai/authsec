@@ -13,8 +13,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/igaread"
@@ -76,6 +79,7 @@ func TestPermissionCheckSaysWhatWasCompared(t *testing.T) {
 		// What can't be compared is never "none".
 		{"PayrollRole", b1Payroll, "s3:NoSuchCall", igaread.PermissionUnsupported, "0/0 0/0"},
 		{"PayrollRole", "arn:aws:s3:::*", "s3:GetObject", igaread.PermissionUnsupported, "0/0 0/0"},
+		{"WideRole", "arn:aws:s3:::[redacted]", "s3:GetObject", igaread.PermissionUnsupported, "0/0 0/0"},
 	} {
 		b := check(c.who, c.arn, c.action)
 		n := func(k string) int { return int(num(b, "data", "counts", k)) }
@@ -94,6 +98,21 @@ func TestPermissionCheckSaysWhatWasCompared(t *testing.T) {
 	if st := digl(check("pat", b1Payroll, "s3:ListBucket"), "data", "statements"); len(st) != 1 || digs(st[0], "via") != "group" || digs(st[0], "group", "name") != "payops" {
 		t.Errorf("through the group: %s", contractJSON(st))
 	}
+	// An Allow by a wildcard doesn't make an unknown action known.
+	if b := check("WideRole", b1Payroll, "s3:NoSuchCall"); digs(b, "data", "outcome") != igaread.PermissionAllow ||
+		!slices.ContainsFunc(digl(b, "data", "limitations"), func(x any) bool { return digs(x, "code") == "action_unknown" }) {
+		t.Errorf("an action AWS doesn't list: %s", contractJSON(b["data"]))
+	}
+	// A statement on the bucket itself doesn't cover an object in it, and that is said, not left as a bare "none".
+	bucketOnly := func(b map[string]any) bool {
+		return slices.ContainsFunc(digl(b, "data", "limitations"), func(x any) bool { return digs(x, "code") == "bucket_not_objects" })
+	}
+	if b := check("PayrollRole", b1Payroll+"/salaries.csv", "s3:GetObject"); digs(b, "data", "outcome") != igaread.PermissionNoMatch || !bucketOnly(b) {
+		t.Errorf("an object of a bucket a policy names: %s", contractJSON(b["data"]))
+	}
+	if bucketOnly(check("PayrollRole", b1Payroll, "s3:GetObject")) || bucketOnly(check("PrefixRole", b1Payroll+"/salaries.csv", "s3:GetObject")) {
+		t.Error("a statement that covers what was asked was explained as one that doesn't")
+	}
 	if dig(check("PrefixRole", never, "s3:GetObject"), "data", "resource", "ref") != nil {
 		t.Error("a resource no policy names was given a reference")
 	}
@@ -106,8 +125,10 @@ func TestPermissionCheckSaysWhatWasCompared(t *testing.T) {
 		len(digl(b, "meta", "coverage")) == 0 {
 		t.Errorf("with policies unread: %s", contractJSON(b))
 	}
-	if b := check("HardDenied", b1Payroll, "s3:GetObject"); digs(b, "data", "outcome") != igaread.PermissionExplicitDeny {
-		t.Errorf("a deny that was read: %s", contractJSON(b["data"]))
+	// A deny read before is still listed, but whether it is still there isn't known.
+	if b := check("HardDenied", b1Payroll, "s3:GetObject"); digs(b, "data", "outcome") != igaread.PermissionPossibleDeny ||
+		digs(digl(b, "data", "statements")[0], "state") != "stale" || dig(digl(b, "data", "statements")[0], "certain") != false {
+		t.Errorf("a deny the last scan didn't confirm: %s", contractJSON(b["data"]))
 	}
 
 	for _, q := range []string{"", qs("resource", b1Payroll), qs("resource", b1Payroll, "action", "not an action"), qs("resource", b1Payroll, "action", "s3:GetObject", "holder", "x")} {
@@ -142,6 +163,42 @@ func TestPermissionCheckBoundary(t *testing.T) {
 	}
 }
 
+// A boundary that grants nothing is still a ceiling: one that only denies puts
+// every Allow outside it, and one whose document AWS wouldn't show leaves it
+// unknown. Neither reads as no boundary.
+func TestPermissionCheckBoundaryWithoutAllow(t *testing.T) {
+	l, a := b1Lab(t, "pcheck-bound")
+	readAll := a.managed("PCheckAll", s3aDoc("All", "s3:Get*", "*"))
+	hidden := s3aAWSManaged(a, "PCheckHidden", s3aDoc("Hidden", "s3:Get*", "*"))
+	denies := a.managed("PCheckOnlyDeny", `{"Version":"2012-10-17","Statement":[{"Sid":"NoOther","Effect":"Deny","Action":"s3:*","Resource":"arn:aws:s3:::b1-other"}]}`)
+	for i, u := range []struct{ name, boundary string }{{"only-denies", denies}, {"hidden-doc", hidden}} {
+		s3aUser(a, u.name, fmt.Sprintf("AIDAPCHECKBOUND%05d", i))
+		s3aEditUser(t, a, u.name, func(x *iamtypes.User) { x.PermissionsBoundary = s3aBoundary(u.boundary) })
+		a.iam.attachedUserPolicies[u.name] = []iamtypes.AttachedPolicy{{PolicyArn: aws.String(readAll), PolicyName: aws.String("PCheckAll")}}
+	}
+	a.iam.failPolicyVersion[hidden] = denied("iam:GetPolicyVersion")
+	l.scanAndProject(a)
+	for _, c := range []struct{ who, arn, outcome, allows string }{
+		{"only-denies", b1Payroll, igaread.PermissionIncomplete, "outside"}, // the hidden document leaves the account's policies partly read
+		{"only-denies", "arn:aws:s3:::b1-other", igaread.PermissionExplicitDeny, "outside"},
+		{"hidden-doc", b1Payroll, igaread.PermissionIncomplete, "unknown"},
+	} {
+		var id string
+		l.db.Raw(`SELECT id::text FROM iga_identity_accounts WHERE workspace_id = ? AND display_name = ?`, l.ws, c.who).Scan(&id)
+		code, b := l.api().get("/identities/" + id + "/permission-check" + qs("resource", c.arn, "action", "s3:GetObject"))
+		mustStatus(t, c.who, code, b, http.StatusOK)
+		contractCheck(t, c.who, b, contractPermissionCheck)
+		if digs(b, "data", "outcome") != c.outcome || digs(b, "data", "boundary", "allows") != c.allows {
+			t.Errorf("%s on %s: %s, boundary %v, want %s %s", c.who, c.arn, digs(b, "data", "outcome"), dig(b, "data", "boundary"), c.outcome, c.allows)
+		}
+		code, b = l.api().get("/identities/" + id + "/reach")
+		mustStatus(t, c.who+" reach", code, b, http.StatusOK)
+		if digs(digl(b, "data", "principals")[0], "boundary", "name") == "" {
+			t.Errorf("%s: the reach states no boundary: %s", c.who, contractJSON(dig(b, "data", "principals")))
+		}
+	}
+}
+
 // AS-492: why AWS denied a call is inferred from the policies on record. That
 // none of them allows it is said only when the last scan read them all; a
 // policy it wasn't let read may be the one that decides.
@@ -151,6 +208,9 @@ func TestDenialCauseNeedsEveryPolicyRead(t *testing.T) {
 	event := func(id, role, action string) uuid.UUID {
 		t.Helper()
 		arn, target := "arn:aws:iam::"+a.id+":role/"+role, b1Payroll+"/salaries.csv"
+		if action == "ListBucket" {
+			target = b1Payroll
+		}
 		body, _ := json.Marshal(map[string]any{"v": 3, "provider": "aws", "event_id": id, "event_source": "s3.amazonaws.com", "event_name": action,
 			"outcome": "denied", "session_issuer": arn, "session_name": "job", "resources": []string{target}, "target": target, "target_basis": "resources"})
 		var refs []uuid.UUID
@@ -187,7 +247,18 @@ func TestDenialCauseNeedsEveryPolicyRead(t *testing.T) {
 	want("every policy read", put, services.TrackingInferredFact, "no_allow_in_configured_policies")
 	want("a caller not in the inventory", get, services.TrackingUnavailable, "identity_not_inventoried")
 
+	// An IAM user holds its groups' policies too: payops lets pat list the bucket.
+	list := event("pcheck-list", "PayrollRole", "ListBucket")
+	want("a role in no group", list, services.TrackingInferredFact, "no_allow_in_configured_policies")
+	pat := "arn:aws:iam::" + a.id + ":user/pat"
+	p3exec(t, l.db, `UPDATE agent_evidence_event SET principal = ?, session_issuer = '', session_name = '', body = body - 'session_issuer' - 'session_name'
+	    || jsonb_build_object('principal', ?::text) WHERE workspace_id = ? AND id = ?`, pat, pat, l.ws, list)
+	want("allowed through a group", list, services.TrackingUnavailable, "configured_policies_allow")
+
 	a.iam.fail["GetAccountAuthorizationDetails:Role"] = denied("iam:GetAccountAuthorizationDetails")
 	l.scanAndProject(a)
 	want("roles not read", put, services.TrackingUnavailable, "policies_partly_read")
+	// With no scan that says what it read, nothing says the policies are all there.
+	p3exec(t, l.db, `UPDATE cloud_scan_run SET coverage = '{}' WHERE workspace_id = ?`, l.ws)
+	want("no coverage stated", put, services.TrackingUnavailable, "policies_partly_read")
 }

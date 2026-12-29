@@ -796,7 +796,7 @@ var (
 			contractReq("covers", contractEnum("all", "some")), contractReq("conditional", contractBool),
 		))),
 		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
-			contractReq("allows", contractEnum("inside", "partly", "outside"))))),
+			contractReq("allows", contractEnum("inside", "partly", "outside", "unknown"))))),
 		contractReq("target", contractNonEmpty),
 	)
 	contractReachResource = contractObj(
@@ -865,11 +865,12 @@ var contractPermissionCheck = contractDetail(
 			contractReq("policy", contractReachPolicy), contractReq("via", contractEnum("identity", "group", "boundary")),
 			contractReq("group", contractNullable(contractObj(contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty)))),
 			contractReq("matched_resource", contractObj(contractReq("arn", contractNonEmpty), contractReq("ref", contractRef("resource")))),
+			contractReq("state", contractEnum("current", "stale")),
 			contractReq("conditional", contractBool), contractReq("condition", contractAnyValue), contractReq("certain", contractBool),
 		))),
 		contractReq("statements_more", contractBool),
 		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
-			contractReq("allows", contractEnum("inside", "conditionally", "outside"))))),
+			contractReq("allows", contractEnum("inside", "conditionally", "outside", "unknown"))))),
 		contractReq("compared", contractInt), contractReq("complete", contractBool),
 		contractReq("unsupported", contractArr(contractResourcePoliciesLimitation)),
 		contractReq("limitations", contractArrMin(1, contractResourcePoliciesLimitation)),

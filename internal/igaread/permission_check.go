@@ -15,11 +15,13 @@ package igaread
 // It is a comparison of configured policies, never an access decision:
 //
 //	explicit_deny     an unconditional Deny it holds names this action and resource
-//	possible_deny     a Deny does, but its condition or policy variable isn't evaluated
+//	possible_deny     a Deny does, but it may not apply: a condition or policy variable
+//	                  isn't evaluated, or the last scan didn't confirm it is still there
 //	outside_boundary  an Allow does, but its permissions boundary allows no such action here
 //	allow             an Allow does, and no Deny that was read
 //	no_match          every statement was read and none names them
-//	incomplete        none names them (or its boundary doesn't), but some of its policies weren't read
+//	incomplete        none names them (or its boundary doesn't), but some of its policies
+//	                  weren't read; or an Allow does, and its boundary's document wasn't
 //	unsupported       the comparison can't be made (unsupported[] says why)
 //
 // A match stands whatever else wasn't read; "none" is said only when the
@@ -30,10 +32,12 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/awsactions"
 	"github.com/authsec-ai/authsec/internal/igagov"
 	"github.com/authsec-ai/authsec/models"
@@ -120,8 +124,11 @@ type PermissionCheckStatement struct {
 	Via       string                  `json:"via"` // identity | group | boundary
 	Group     *PermissionCheckGroup   `json:"group"`
 	Resource  PermissionCheckResource `json:"matched_resource"`
-	// Conditional: its Condition is stated, not evaluated. Certain: neither a
-	// condition nor a policy variable decides whether it applies.
+	// State: current, or stale when the last scan couldn't confirm the holder
+	// still has it. Conditional: its Condition is stated, not evaluated.
+	// Certain: it is current, and neither a condition nor a policy variable
+	// decides whether it applies.
+	State       string          `json:"state"`
 	Conditional bool            `json:"conditional"`
 	Condition   json.RawMessage `json:"condition"`
 	Certain     bool            `json:"certain"`
@@ -141,7 +148,8 @@ type PermissionCheckGroup struct {
 }
 
 // PermissionCheckBoundary is the identity's permissions boundary. Allows:
-// inside, outside, or conditionally when a condition or variable decides.
+// inside, outside, conditionally when a condition or variable decides, or
+// unknown when none of its statements was read.
 type PermissionCheckBoundary struct {
 	Policy ReachPolicyRef `json:"policy"`
 	Allows string         `json:"allows"`
@@ -219,7 +227,7 @@ func permissionCheckOf(q *Query, ident *idetailIdentityRow, arn, action string, 
 	v := &PermissionCheckView{Identity: ident.header(), Resource: PermissionCheckResource{ARN: arn}, Action: permissionActionOf(action),
 		Claim: PermissionCheckClaim, Statements: []PermissionCheckStatement{}, Complete: complete,
 		Unsupported: []ReachLimitation{}, Limitations: permissionCheckLimitations}
-	if !strings.HasPrefix(arn, "arn:") || isSelector(arn) || strings.Contains(arn, "${") {
+	if !strings.HasPrefix(arn, "arn:") || isSelector(arn) || strings.Contains(arn, "${") || strings.Contains(arn, agentruntime.Redacted) {
 		v.Unsupported = append(v.Unsupported, ReachLimitation{"not_an_exact_arn", "The resource isn't one exact ARN, so no statement can be compared with it."})
 	}
 	if ident.Lifecycle != models.IGALifecycleActive {
@@ -244,47 +252,8 @@ func permissionCheckOf(q *Query, ident *idetailIdentityRow, arn, action string, 
 	if err := reachLoadAccess(q, []*reachNode{n}); err != nil {
 		return nil, err
 	}
-	boundaryDenies, err := permissionBoundaryDenies(q, ident.ID)
-	if err != nil {
-		return nil, err
-	}
-	v.compare(n, boundaryDenies)
+	v.compare(n)
 	return v, nil
-}
-
-// permissionBoundaryDenies are the Deny statements of the identity's own
-// boundary: reachLoadAccess reads a boundary's Allows only.
-func permissionBoundaryDenies(q *Query, identity uuid.UUID) ([]*reachStmt, error) {
-	var out []*reachStmt
-	if err := q.DB().Raw(`SELECT DISTINCT e.id, a.holder_identity_account_id AS holder, e.effect, a.assignment_kind AS kind,
-	                             e.sid, e.statement_index AS "index", e.conditional, e.negated, e.native_rights,
-	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind
-	        FROM iga_policy_assignment a
-	        JOIN iga_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_id AND p.provider = 'aws'
-	        JOIN iga_entitlements e ON e.workspace_id = p.workspace_id AND e.policy_id = p.id AND e.lifecycle = 'active' AND e.effect = 'deny'
-	       WHERE a.workspace_id = ? AND a.holder_identity_account_id = ? AND a.state IN ? AND a.assignment_kind = ?`,
-		q.WS, identity, idetailEdgeStates(false), models.AssignmentBoundary).Scan(&out).Error; err != nil {
-		return nil, err
-	}
-	ids := map[uuid.UUID]bool{}
-	for _, s := range out {
-		ids[s.ID] = true
-	}
-	targets, err := reachTargets(q, ids)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range out {
-		s.actions, s.notActions, s.condition = StatementContent(s.NativeRights)
-		for _, t := range targets[s.ID] {
-			if t.Mode == models.TargetNotResource {
-				s.neg = append(s.neg, t)
-			} else {
-				s.pos = append(s.pos, t)
-			}
-		}
-	}
-	return out, nil
 }
 
 // permissionMatch is how a statement's resources match the ARN: the target
@@ -316,7 +285,7 @@ func permissionMatch(s *reachStmt, arn string) (reachTarget, string) {
 }
 
 // compare sets the matching statements, the counts, the boundary and the outcome.
-func (v *PermissionCheckView) compare(n *reachNode, boundaryDenies []*reachStmt) {
+func (v *PermissionCheckView) compare(n *reachNode) {
 	groups := map[uuid.UUID]*PermissionCheckGroup{}
 	for i, g := range n.groups {
 		groups[g] = &PermissionCheckGroup{Ref: n.Groups[i].Ref, Name: n.Groups[i].Name}
@@ -325,6 +294,7 @@ func (v *PermissionCheckView) compare(n *reachNode, boundaryDenies []*reachStmt)
 	seen := map[key]bool{}
 	counted := map[uuid.UUID]bool{}
 	var certain, uncertain []PermissionCheckStatement
+	var bucketOnly []string
 	add := func(s *reachStmt, via string) {
 		k := key{s.ID, s.Holder}
 		if seen[k] {
@@ -332,16 +302,22 @@ func (v *PermissionCheckView) compare(n *reachNode, boundaryDenies []*reachStmt)
 		}
 		seen[k] = true
 		v.Compared++
+		if !reachActionCovers(s, v.Action.IAM) {
+			return
+		}
 		t, basis := permissionMatch(s, v.Resource.ARN)
-		if basis == "" || !reachActionCovers(s, v.Action.IAM) {
+		if basis == "" {
+			if permissionNamesBucketOf(s, v.Resource.ARN) && !slices.Contains(bucketOnly, s.PolicyName) {
+				bucketOnly = append(bucketOnly, s.PolicyName)
+			}
 			return
 		}
 		ref := R(RefResource, t.ResourceID)
 		item := PermissionCheckStatement{Effect: s.Effect, Basis: basis, Via: via, Group: groups[s.Holder],
 			Statement: PermissionCheckStmtRef{Ref: R(RefStatement, s.ID), Sid: s.Sid, Index: StatementIndexOf(s.Index)},
 			Policy:    ReachPolicyRef{Ref: R(RefPolicy, s.PolicyID), Name: s.PolicyName, Kind: s.PolicyKind},
-			Resource:  PermissionCheckResource{ARN: t.Text, Ref: &ref}, Conditional: s.Conditional, Condition: s.condition,
-			Certain: !s.Conditional && basis != ResourceMatchPolicyVariable}
+			Resource:  PermissionCheckResource{ARN: t.Text, Ref: &ref}, State: s.State, Conditional: s.Conditional, Condition: s.condition,
+			Certain: s.State == StateCurrent && !s.Conditional && basis != ResourceMatchPolicyVariable}
 		if item.Group != nil {
 			item.Via = "group"
 		}
@@ -358,7 +334,7 @@ func (v *PermissionCheckView) compare(n *reachNode, boundaryDenies []*reachStmt)
 	for _, s := range n.denies {
 		add(s, "identity")
 	}
-	for _, s := range boundaryDenies {
+	for _, s := range n.boundaryDenies {
 		add(s, "boundary")
 	}
 	for _, s := range n.allows {
@@ -378,6 +354,36 @@ func (v *PermissionCheckView) compare(n *reachNode, boundaryDenies []*reachStmt)
 	}
 	v.Boundary = permissionBoundaryOf(n, v.Resource.ARN, v.Action.IAM)
 	v.decide()
+	if len(bucketOnly) > 0 {
+		v.Limitations = append(slices.Clone(v.Limitations), permissionBucketOnly(bucketOnly, v.Resource.ARN, v.Action.IAM))
+	}
+}
+
+// permissionBucketARN is the bucket an S3 object's ARN is in, "" for any other ARN.
+func permissionBucketARN(arn string) string {
+	if bucket, key, ok := strings.Cut(arn, "/"); ok && key != "" && strings.HasPrefix(bucket, "arn:aws:s3:::") {
+		return bucket
+	}
+	return ""
+}
+
+// permissionNamesBucketOf: the statement names the object's bucket itself.
+func permissionNamesBucketOf(s *reachStmt, arn string) bool {
+	bucket := permissionBucketARN(arn)
+	return bucket != "" && slices.ContainsFunc(s.pos, func(t reachTarget) bool { return t.Text == bucket })
+}
+
+// permissionBucketOnly explains why a policy that names the bucket, and is
+// listed for it elsewhere, doesn't decide a call on one of its objects: to IAM
+// a bucket and its objects are different resources.
+func permissionBucketOnly(policies []string, arn, action string) ReachLimitation {
+	bucket := permissionBucketARN(arn)
+	names, verb := strings.Join(policies, ", "), "names"
+	if len(policies) > 1 {
+		verb = "name"
+	}
+	return ReachLimitation{"bucket_not_objects", names + " " + verb + " the bucket itself for " + action +
+		", not the objects in it. To IAM those are different resources: an object is covered by " + bucket + "/*."}
 }
 
 func (v *PermissionCheckView) count(it PermissionCheckStatement) {
@@ -396,6 +402,10 @@ func permissionBoundaryOf(n *reachNode, arn, action string) *PermissionCheckBoun
 		return nil
 	}
 	b := &PermissionCheckBoundary{Policy: *n.Boundary, Allows: "outside"}
+	if n.boundaryUnread {
+		b.Allows = "unknown"
+		return b
+	}
 	for _, s := range n.boundary {
 		_, basis := permissionMatch(s, arn)
 		if basis == "" || !reachActionCovers(s, action) {
@@ -411,6 +421,11 @@ func permissionBoundaryOf(n *reachNode, arn, action string) *PermissionCheckBoun
 }
 
 func (v *PermissionCheckView) decide() {
+	// A name AWS lists no action for could be authorised under another.
+	unknown := ReachLimitation{"action_unknown", "The IAM action this call needs isn't known, so a statement naming it could be missed."}
+	if !v.Action.Known {
+		v.Limitations = append(slices.Clone(v.Limitations), unknown)
+	}
 	switch {
 	case v.Counts.Deny > v.Counts.DenyUncertain:
 		v.Outcome = PermissionExplicitDeny
@@ -421,12 +436,13 @@ func (v *PermissionCheckView) decide() {
 		if !v.Complete {
 			v.Outcome = PermissionIncomplete // the boundary's other statements may be the unread ones
 		}
+	case v.Counts.Allow > 0 && v.Boundary != nil && v.Boundary.Allows == "unknown":
+		v.Outcome = PermissionIncomplete
 	case v.Counts.Allow > 0:
 		v.Outcome = PermissionAllow
 	case !v.Action.Known:
-		// A name AWS lists no action for could be authorised under another.
 		v.Outcome = PermissionUnsupported
-		v.Unsupported = append(v.Unsupported, ReachLimitation{"action_unknown", "The IAM action this call needs isn't known, so a statement naming it could be missed."})
+		v.Unsupported = append(v.Unsupported, unknown)
 	case !v.Complete:
 		v.Outcome = PermissionIncomplete
 	default:
