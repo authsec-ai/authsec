@@ -350,6 +350,7 @@ type RemediationView struct {
 	ApplyRequested  *time.Time            `json:"apply_requested_at"`
 	AppliedAt       *time.Time            `json:"applied_at"`
 	ProvenAt        *time.Time            `json:"proven_at"`
+	Finding         *RemediationFinding   `json:"finding"` // the finding it answers, as it is now; null when there is none
 	CancelledAt     *time.Time            `json:"cancelled_at"`
 	Steps           []RemediationStepView `json:"steps,omitempty"`
 	// Progress: the steps' outcome (§5.4 item 8); with steps only.
@@ -569,7 +570,7 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 	if f.Limit <= 0 || f.Limit > MaxGovPage {
 		f.Limit = 50
 	}
-	var rows []remediationRow
+	out := []RemediationView{}
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		q := `SELECT ` + remediationCols + ` FROM agent_remediation WHERE workspace_id = ?`
 		args := []any{ws}
@@ -594,14 +595,17 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 		}
 		q += ` ORDER BY created_at DESC, id LIMIT ?`
 		args = append(args, f.Limit)
-		return tx.Raw(q, args...).Scan(&rows).Error
+		var rows []remediationRow
+		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, r := range rows {
+			out = append(out, r.view())
+		}
+		return setRemediationFindings(tx, ws, out)
 	})
 	if err != nil {
 		return nil, err
-	}
-	out := make([]RemediationView, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, r.view())
 	}
 	return out, nil
 }
@@ -618,7 +622,11 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 		if err != nil {
 			return err
 		}
-		v = r.view()
+		one := []RemediationView{r.view()}
+		if err := setRemediationFindings(tx, ws, one); err != nil {
+			return err
+		}
+		v = one[0]
 		steps, err := readRemediationSteps(tx, ws, id)
 		if err != nil {
 			return err

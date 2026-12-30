@@ -461,8 +461,19 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	if got := linked(); got != nil {
 		t.Errorf("the other key's rotation answers for this one: %v", got)
 	}
-	if own := rotation("AKIAEXPOSUREOLD0001"); linked() != own.String() {
+	own := rotation("AKIAEXPOSUREOLD0001")
+	if linked() != own.String() {
 		t.Errorf("its own rotation isn't linked: %v", linked())
+	}
+	// AS-507: a fix carries the finding of the key it replaced, never the other's.
+	fixes, err := services.NewRemediationService(db).List(context.Background(), w.ws, services.RemediationFilter{})
+	if err != nil || len(fixes) != 2 {
+		t.Fatalf("fixes: %d %v", len(fixes), err)
+	}
+	for _, f := range fixes {
+		if (f.Finding != nil) != (f.ID == own) {
+			t.Errorf("the finding of fix %s: %+v", f.ID, f.Finding)
+		}
 	}
 	if code, body := api.do("GET", "/exposures/"+byKind[services.ExposureOldAccessKey]["id"].(string), nil); code != 200 || remData(body)["after_fix"] != nil {
 		t.Errorf("a rotated key found again reads as a reversal: %d %v", code, remData(body)["after_fix"])
@@ -793,6 +804,24 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 	if e := detail(); e["after_fix"] != nil {
 		t.Fatalf("a scan from before the verification counts as found again: %v", e["after_fix"])
 	}
+	// AS-507: the fix, in the list and on its own, carries the finding it
+	// answers as it is now, so a list can't show only "verified".
+	finding := func(what, status string, seen time.Time) {
+		t.Helper()
+		_, one := api.do("GET", "/remediations/"+fix, nil)
+		_, all := api.do("GET", "/remediations?state=proven", nil)
+		list, _ := all["data"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("%s: %d verified fixes listed", what, len(list))
+		}
+		for _, r := range []map[string]any{remData(one), list[0].(map[string]any)} {
+			if f, _ := r["finding"].(map[string]any); f["id"] != id || f["status"] != status || f["last_seen_at"] != seen.Format(time.RFC3339) ||
+				f["connector_id"] != w.conn.String() || r["state"] != "proven" {
+				t.Errorf("%s: %v %v", what, r["state"], f)
+			}
+		}
+	}
+	finding("not scanned since", "open", start)
 
 	// A later scan finds guests on again.
 	pool.AllowUnauthenticated = true
@@ -806,6 +835,7 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 		}
 		return a
 	}
+	finding("found again", "open", again)
 	a := after()
 	set, _ := a["settings"].([]any)
 	if a["conclusion"] != services.ExposureAfterFixChanged || a["remediation_id"] != fix || a["observed_at"] != again.Format(time.RFC3339) || len(set) != 1 ||
@@ -866,6 +896,7 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 
 	// A scan in between that no longer found it is the closing record.
 	scan(false, again.Add(6*time.Hour))
+	finding("closed by a later scan", "fixed", again)
 	if e := detail(); e["status"] != "fixed" || e["after_fix"] != nil {
 		t.Fatalf("closed: %v %v", e["status"], e["after_fix"])
 	}
