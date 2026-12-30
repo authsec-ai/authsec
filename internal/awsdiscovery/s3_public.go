@@ -116,8 +116,10 @@ type BucketPublicPosture struct {
 	// PublicPolicyActions are the Allow actions of statements whose
 	// principal is "*" (or {"AWS": "*"}).
 	PublicPolicyActions []string `json:"public_policy_actions"`
-	EffectivePublic     bool     `json:"effective_public"`
-	PublicVia           []string `json:"public_via"`
+	// PublicStatements are those statements: which files, not only which actions.
+	PublicStatements []PublicStatement `json:"public_statements"`
+	EffectivePublic  bool              `json:"effective_public"`
+	PublicVia        []string          `json:"public_via"`
 	// Access is "write" when the public door allows writing or deleting,
 	// "read" otherwise ("" when not public).
 	Access     string   `json:"access"`
@@ -196,18 +198,8 @@ func CollectS3Public(ctx context.Context, partition, account, home string, clien
 			break
 		}
 		p := BucketPublicPosture{Name: bk.name, ARN: "arn:" + partition + ":s3:::" + bk.name, Region: bk.region, Account: inv.Account,
-			PublicPolicyActions: []string{}, PublicVia: []string{}, ReadErrors: []string{}}
-		if p.Region == "" {
-			out, err := hc.S3.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String(bk.name)})
-			if err != nil {
-				p.ReadErrors = append(p.ReadErrors, callCode("s3:GetBucketLocation", err))
-			} else {
-				p.Region = string(out.LocationConstraint)
-				if p.Region == "" {
-					p.Region = "us-east-1" // AWS reports us-east-1 as an empty constraint.
-				}
-			}
-		}
+			PublicPolicyActions: []string{}, PublicStatements: []PublicStatement{}, PublicVia: []string{}, ReadErrors: []string{}}
+		readBucketRegion(ctx, hc.S3, &p)
 		c := hc
 		if p.Region != "" && p.Region != home {
 			rc, ok := regional[p.Region]
@@ -230,6 +222,22 @@ func CollectS3Public(ctx context.Context, partition, account, home string, clien
 	}
 	cov.Items = len(inv.Buckets)
 	return inv
+}
+
+// readBucketRegion asks where the bucket is when its listing didn't say.
+func readBucketRegion(ctx context.Context, api S3PublicAPI, p *BucketPublicPosture) {
+	if p.Region != "" {
+		return
+	}
+	out, err := api.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: aws.String(p.Name)})
+	if err != nil {
+		p.ReadErrors = append(p.ReadErrors, callCode("s3:GetBucketLocation", err))
+		return
+	}
+	p.Region = string(out.LocationConstraint)
+	if p.Region == "" {
+		p.Region = "us-east-1" // AWS reports us-east-1 as an empty constraint.
+	}
 }
 
 func callCode(call string, err error) string {
@@ -342,32 +350,91 @@ func readBucketPosture(ctx context.Context, api S3PublicAPI, p *BucketPublicPost
 			p.ReadErrors = append(p.ReadErrors, callCode("s3:GetBucketPolicy", err))
 		} else {
 			p.PublicPolicyActions = PublicPolicyActions(aws.ToString(out.Policy))
+			p.PublicStatements = PublicPolicyStatements(aws.ToString(out.Policy))
 		}
 	}
 }
 
-// PublicPolicyActions lists the Allow actions of a bucket policy's
-// statements whose principal is everyone ("*" or {"AWS": "*"}), sorted.
+// PublicStatement is a bucket policy statement that allows everyone something.
+// Conditional: it has a condition, whose keys and values are not kept.
+type PublicStatement struct {
+	Sid          string   `json:"sid"`
+	Actions      []string `json:"actions"`
+	NotActions   []string `json:"not_actions,omitempty"`
+	Resources    []string `json:"resources"`
+	NotResources []string `json:"not_resources,omitempty"`
+	Conditional  bool     `json:"conditional"`
+}
+
+// What is kept of a policy's public statements.
+const (
+	maxPublicStatements     = 20
+	maxPublicStatementItems = 50
+	maxPublicStatementText  = 1100 // an S3 object ARN's longest form
+)
+
+// PublicPolicyStatements lists the Allow statements of a bucket policy whose
+// principal is everyone ("*" or {"AWS": "*"}), in the policy's order.
 // Conditions are not evaluated: S3's own policy status says whether the
-// policy is public; this only says what the public statements allow.
-func PublicPolicyActions(doc string) []string {
-	out := []string{}
+// policy is public; this only says what its public statements allow.
+func PublicPolicyStatements(doc string) []PublicStatement {
+	out := []PublicStatement{}
+	for _, s := range policyStatements(doc) {
+		if !strings.EqualFold(stringOf(s["Effect"]), "allow") || !principalIsEveryone(s["Principal"]) {
+			continue
+		}
+		cond, _ := s["Condition"].(map[string]any)
+		out = append(out, PublicStatement{Sid: clip(stringOf(s["Sid"]), maxPublicStatementText), Actions: statementItems(s["Action"]),
+			NotActions: statementItems(s["NotAction"]), Resources: statementItems(s["Resource"]), NotResources: statementItems(s["NotResource"]),
+			Conditional: len(cond) > 0})
+		if len(out) == maxPublicStatements {
+			break
+		}
+	}
+	return out
+}
+
+func policyStatements(doc string) []map[string]any {
 	var m struct {
 		Statement json.RawMessage `json:"Statement"`
 	}
 	if json.Unmarshal([]byte(doc), &m) != nil {
-		return out
+		return nil
 	}
 	var stmts []map[string]any
-	if json.Unmarshal(m.Statement, &stmts) != nil {
-		var one map[string]any
-		if json.Unmarshal(m.Statement, &one) != nil {
-			return out
-		}
-		stmts = []map[string]any{one}
+	if json.Unmarshal(m.Statement, &stmts) == nil {
+		return stmts
 	}
+	var one map[string]any
+	if json.Unmarshal(m.Statement, &one) != nil {
+		return nil
+	}
+	return []map[string]any{one}
+}
+
+func statementItems(v any) []string {
+	out := []string{}
+	for _, x := range stringsOf(v) {
+		if len(out) == maxPublicStatementItems {
+			break
+		}
+		out = append(out, clip(x, maxPublicStatementText))
+	}
+	return out
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
+// PublicPolicyActions lists the actions the policy's public statements allow, sorted.
+func PublicPolicyActions(doc string) []string {
+	out := []string{}
 	seen := map[string]bool{}
-	for _, s := range stmts {
+	for _, s := range policyStatements(doc) {
 		if !strings.EqualFold(stringOf(s["Effect"]), "allow") || !principalIsEveryone(s["Principal"]) {
 			continue
 		}

@@ -59,6 +59,25 @@ type expAWS struct {
 	guestRole   string
 	listDenied  bool
 	bucketWrite bool
+	// open-data's Block Public Access (nil: none is set) and its policy ("":
+	// everyone may read everything).
+	bucket *remediatetest.Bucket
+	policy string
+	// readFails is the code every read of one pool or bucket fails with.
+	readFails string
+}
+
+func (f *expAWS) set(change func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change()
+}
+
+func (f *expAWS) readErr() error {
+	if f.readFails == "" {
+		return nil
+	}
+	return expAPIErr{f.readFails}
 }
 
 func (f *expAWS) ListUserPools(context.Context, *cognitoidentityprovider.ListUserPoolsInput, ...func(*cognitoidentityprovider.Options)) (*cognitoidentityprovider.ListUserPoolsOutput, error) {
@@ -73,6 +92,9 @@ func (f *expAWS) ListUserPools(context.Context, *cognitoidentityprovider.ListUse
 func (f *expAWS) DescribeUserPool(context.Context, *cognitoidentityprovider.DescribeUserPoolInput, ...func(*cognitoidentityprovider.Options)) (*cognitoidentityprovider.DescribeUserPoolOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &cognitoidentityprovider.DescribeUserPoolOutput{UserPool: &cidptypes.UserPoolType{Id: aws.String("us-east-1_open"), Name: aws.String("customers"),
 		AdminCreateUserConfig: &cidptypes.AdminCreateUserConfigType{AllowAdminCreateUserOnly: !f.selfSignUp}, MfaConfiguration: cidptypes.UserPoolMfaTypeOff}}, nil
 }
@@ -89,6 +111,9 @@ func (f *expAWS) ListIdentityPools(context.Context, *cognitoidentity.ListIdentit
 func (f *expAWS) DescribeIdentityPool(context.Context, *cognitoidentity.DescribeIdentityPoolInput, ...func(*cognitoidentity.Options)) (*cognitoidentity.DescribeIdentityPoolOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &cognitoidentity.DescribeIdentityPoolOutput{IdentityPoolId: aws.String("us-east-1:guest"), IdentityPoolName: aws.String("app"),
 		AllowUnauthenticatedIdentities: f.guests,
 		CognitoIdentityProviders: []citypes.CognitoIdentityProvider{{ProviderName: aws.String("cognito-idp.us-east-1.amazonaws.com/us-east-1_open"),
@@ -108,19 +133,47 @@ func (f *expAWS) ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.
 func (f *expAWS) GetBucketLocation(context.Context, *s3.GetBucketLocationInput, ...func(*s3.Options)) (*s3.GetBucketLocationOutput, error) {
 	return &s3.GetBucketLocationOutput{}, nil
 }
-func (f *expAWS) GetPublicAccessBlock(context.Context, *s3.GetPublicAccessBlockInput, ...func(*s3.Options)) (*s3.GetPublicAccessBlockOutput, error) {
-	return nil, expAPIErr{"NoSuchPublicAccessBlockConfiguration"}
+func (f *expAWS) GetPublicAccessBlock(_ context.Context, in *s3.GetPublicAccessBlockInput, _ ...func(*s3.Options)) (*s3.GetPublicAccessBlockOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
+	if aws.ToString(in.Bucket) != "open-data" || f.bucket == nil || !f.bucket.Block.Configured {
+		return nil, expAPIErr{"NoSuchPublicAccessBlockConfiguration"}
+	}
+	b := f.bucket.Block
+	return &s3.GetPublicAccessBlockOutput{PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(b.BlockPublicAcls),
+		IgnorePublicAcls: aws.Bool(b.IgnorePublicAcls), BlockPublicPolicy: aws.Bool(b.BlockPublicPolicy), RestrictPublicBuckets: aws.Bool(b.RestrictPublicBuckets)}}, nil
 }
 func (f *expAWS) GetBucketPolicyStatus(_ context.Context, in *s3.GetBucketPolicyStatusInput, _ ...func(*s3.Options)) (*s3.GetBucketPolicyStatusOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	if aws.ToString(in.Bucket) != "open-data" {
 		return nil, expAPIErr{"NoSuchBucketPolicy"}
 	}
 	return &s3.GetBucketPolicyStatusOutput{PolicyStatus: &s3types.PolicyStatus{IsPublic: aws.Bool(true)}}, nil
 }
 func (f *expAWS) GetBucketAcl(context.Context, *s3.GetBucketAclInput, ...func(*s3.Options)) (*s3.GetBucketAclOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &s3.GetBucketAclOutput{}, nil
 }
 func (f *expAWS) GetBucketPolicy(context.Context, *s3.GetBucketPolicyInput, ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
+	if f.policy != "" {
+		return &s3.GetBucketPolicyOutput{Policy: aws.String(f.policy)}, nil
+	}
 	act := `"s3:GetObject"`
 	if f.bucketWrite {
 		act = `["s3:GetObject","s3:PutObject"]`
@@ -529,6 +582,8 @@ func (f expFakeAccess) Reader(context.Context, uuid.UUID, uuid.UUID) (awsremedia
 func expInstall(t *testing.T, db *gorm.DB, x *remediatetest.Exposure) {
 	t.Helper()
 	t.Cleanup(services.SetRemediationAccess(expFakeAccess{x: x}))
+	// Reassessments stay queued unless the test runs them.
+	t.Cleanup(services.SetExposureReassessKick(func(uuid.UUID, uuid.UUID) {}))
 	t.Cleanup(services.SetRemediationKick(func(ws, id uuid.UUID) {
 		if err := services.NewRemediationService(db).Execute(context.Background(), ws, id); err != nil {
 			t.Errorf("execute: %v", err)

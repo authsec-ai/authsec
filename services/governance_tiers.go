@@ -261,9 +261,10 @@ var govActions = map[string]GovAction{
 
 	// Exposures (track c6): scanning reads only; accepting a risk is a
 	// suppression (tier 3, a second person); reopening tightens.
-	"exposure.scan":   gt1,
-	"exposure.accept": gt3,
-	"exposure.reopen": gt1,
+	"exposure.scan":     gt1,
+	"exposure.reassess": gt1,
+	"exposure.accept":   gt3,
+	"exposure.reopen":   gt1,
 
 	// AWS event stream setup (track a4-console, §5.4 item 5): enable is
 	// idempotent; rotate is explicit (the old secret stops at once).
@@ -447,9 +448,10 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/leaked-keys/:id/rotate/apply":   GovActionRemediationApply,
 	"POST " + arV1 + "/leaked-keys/:id/delete-old-key": "remediation.old_key.delete",
 
-	"POST " + igaV1 + "/exposures/scan":       "exposure.scan",
-	"POST " + igaV1 + "/exposures/:id/accept": "exposure.accept",
-	"POST " + igaV1 + "/exposures/:id/reopen": "exposure.reopen",
+	"POST " + igaV1 + "/exposures/scan":         "exposure.scan",
+	"POST " + igaV1 + "/exposures/:id/reassess": "exposure.reassess",
+	"POST " + igaV1 + "/exposures/:id/accept":   "exposure.accept",
+	"POST " + igaV1 + "/exposures/:id/reopen":   "exposure.reopen",
 
 	"POST " + eventStreamV1 + "/enable": "agent_event_stream.enable",
 	"POST " + eventStreamV1 + "/rotate": "agent_event_stream.rotate",

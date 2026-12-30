@@ -257,6 +257,11 @@ func (ctl *RemediationController) Proof(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
+		// A person's check is kept as theirs; an automation's as AuthSec's own.
+		if actor, err := ctl.actor(c, ws); err == nil {
+			p, err := ctl.svc().Check(c.Request.Context(), ws, id, actor)
+			return p, nil, err
+		}
 		p, err := ctl.svc().Proof(c.Request.Context(), ws, id)
 		return p, nil, err
 	})
