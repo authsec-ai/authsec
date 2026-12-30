@@ -331,3 +331,13 @@ services/agent_tracking_work.go
 services/agent_case_actor.go
 services/agent_case_evidence_source.go
 services/agent_runtime_contain_times.go
+# A finding's stage, queue, history, incidents and reassessment (migration
+# 571): every statement in tenancy.InWorkspace / InWorkspaceRead, or on the
+# caller's workspace transaction.
+services/agent_remediation_check.go
+services/exposure_history.go
+services/exposure_incidents.go
+services/exposure_queue.go
+services/exposure_reading.go
+services/exposure_reassess.go
+services/exposure_resolution.go

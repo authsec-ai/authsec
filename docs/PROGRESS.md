@@ -14,6 +14,7 @@ Branch `fix/iga-finding-to-fix` from `authsec-staging` `6ef12c10`. Migration 571
 - One stage and one queue for a finding and its fix (AS-510, `resolveExposure`). `GET /exposures/:id/history` is built from the records, never from times that happen to match.
 - `GET /exposures/:id/incidents` (AS-511) and the public statements of a bucket policy (AS-512).
 - Not built: an owner per finding (ownership is off by decision, 2026-10-13), and a fix for a searched log group (AuthSec never reads or deletes log content).
+- #198 merged but its pipeline stopped at the tenant-scoping check: the new files weren't in `scripts/tenant-rls-files.txt`, and the check read only files git tracks, so it had passed before the commit. They are listed now, and the check counts untracked files too.
 
 ## 2026-12-29 — What the end-to-end review had left open (AS-497..AS-505)
 
