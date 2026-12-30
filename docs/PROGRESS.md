@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-30 — From a finding to its fix and back (AS-508..AS-512)
+
+Branch `fix/iga-finding-to-fix` from `authsec-staging` `6ef12c10`. Migration 571 (two tables, one column; expand only).
+
+- A finding's resource is read again by itself after its fix (AS-508, `services/exposure_reassess.go`). It starts when AWS shows the settings, not when the fix is verified: CloudTrail's record takes minutes, and for Cognito sign-up it may never come. The queue is the table, so a restart loses none; the exposure sweep runs what is left.
+- Two writers of one reading: the inventory keeps the newer (`last_seen_at`), and evaluations of a workspace run one at a time.
+- Every check of a fix is kept (AS-509). The proof of the first verification is still never overwritten.
+- One stage and one queue for a finding and its fix (AS-510, `resolveExposure`). `GET /exposures/:id/history` is built from the records, never from times that happen to match.
+- `GET /exposures/:id/incidents` (AS-511) and the public statements of a bucket policy (AS-512).
+- Not built: an owner per finding (ownership is off by decision, 2026-10-13), and a fix for a searched log group (AuthSec never reads or deletes log content).
+
 ## 2026-12-29 — What the end-to-end review had left open (AS-497..AS-505)
 
 Branch `fix/iga-remaining-limits` from `authsec-staging` `3f097bfa`. No migration, nothing removed from an answer.

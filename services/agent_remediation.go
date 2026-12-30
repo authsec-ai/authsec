@@ -183,14 +183,14 @@ var remediationVocabulary = []GovEventKind{
 func init() { GovEventVocabulary = append(GovEventVocabulary, remediationVocabulary...) }
 
 // RemediationSchemaHead is the migration remediation needs (341: steps in
-// flight and their reconcile).
-const RemediationSchemaHead = "341"
+// flight and their reconcile; 571: what each check of a fix found).
+const RemediationSchemaHead = "571"
 
 var remediationGate = &agentSchemaGate{head: RemediationSchemaHead, relations: []string{
-	"cloud_remediation_binding", "agent_remediation", "agent_remediation_step", "pending_change"},
+	"cloud_remediation_binding", "agent_remediation", "agent_remediation_step", "agent_remediation_check", "pending_change"},
 	columns: [][2]string{{"agent_remediation", "lease_until"}, {"agent_remediation_step", "intent"}, {"agent_remediation_step", "reconcile"}}}
 
-// RemediationStatus is whether remediation can run (migrations 230, 341).
+// RemediationStatus is whether remediation can run (migrations 230, 341, 571).
 func RemediationStatus(db *gorm.DB) (bool, string) { return remediationGate.status(db) }
 
 // RequireRemediation is nil while remediation can run, else the 503.
@@ -352,6 +352,8 @@ type RemediationView struct {
 	ProvenAt        *time.Time            `json:"proven_at"`
 	Finding         *RemediationFinding   `json:"finding"` // the finding it answers, as it is now; null when there is none
 	CancelledAt     *time.Time            `json:"cancelled_at"`
+	LastCheck       *RemediationCheck     `json:"last_check"`       // null: never checked, or before checks were kept
+	Checks          []RemediationCheck    `json:"checks,omitempty"` // newest first; GET /remediations/:id only
 	Steps           []RemediationStepView `json:"steps,omitempty"`
 	// Progress: the steps' outcome (§5.4 item 8); with steps only.
 	Progress *RemediationProgress `json:"progress,omitempty"`
@@ -599,8 +601,19 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
 			return err
 		}
+		ids := make([]uuid.UUID, 0, len(rows))
 		for _, r := range rows {
 			out = append(out, r.view())
+			ids = append(ids, r.ID)
+		}
+		checks, err := lastRemediationChecks(tx, ws, ids)
+		if err != nil {
+			return err
+		}
+		for i := range out {
+			if c, ok := checks[out[i].ID]; ok {
+				out[i].LastCheck = &c
+			}
 		}
 		return setRemediationFindings(tx, ws, out)
 	})
@@ -627,6 +640,12 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 			return err
 		}
 		v = one[0]
+		if v.Checks, err = readRemediationChecks(tx, ws, id); err != nil {
+			return err
+		}
+		if len(v.Checks) > 0 {
+			v.LastCheck = &v.Checks[0]
+		}
 		steps, err := readRemediationSteps(tx, ws, id)
 		if err != nil {
 			return err

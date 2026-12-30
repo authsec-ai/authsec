@@ -43,6 +43,9 @@ type RemediationStepProof struct {
 	Read    map[string]any `json:"read"`
 	Proven  bool           `json:"proven"`
 	Missing []string       `json:"missing"`
+	// Settings is what the read said of the step's end state: holds, differs,
+	// unreadable or not_applied ("" for a step AuthSec can't see the end of).
+	Settings string `json:"settings,omitempty"`
 	// Verification is a scoped check beyond the change event and the read
 	// (§7.1: Cognito sign-up off is verified only by a refused SignUp).
 	Verification map[string]any `json:"verification,omitempty"`
@@ -58,7 +61,10 @@ type RemediationProof struct {
 	Unverifiable  []string               `json:"cannot_verify"`
 	// Offered: steps held for an explicit action (a rotation's old-key
 	// deactivation and deletion, SecOps F1); they do not block the proof.
-	Offered   []string  `json:"offered"`
+	Offered []string `json:"offered"`
+	// Settings is every step's together: whether the fix's end state is in
+	// place now, whatever CloudTrail has recorded (AS-509).
+	Settings  string    `json:"settings,omitempty"`
 	CheckedAt time.Time `json:"checked_at"`
 }
 
@@ -85,6 +91,15 @@ type RemediationProof struct {
 // Proof evaluates (and records) a remediation's proof. A remediation that
 // is proven by it becomes proven.
 func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*RemediationProof, error) {
+	return s.proof(ctx, ws, id, nil)
+}
+
+// Check is Proof when a person asked for it: their check is kept as their own.
+func (s *RemediationService) Check(ctx context.Context, ws, id, actor uuid.UUID) (*RemediationProof, error) {
+	return s.proof(ctx, ws, id, &actor)
+}
+
+func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uuid.UUID) (*RemediationProof, error) {
 	// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
 	if err := RequireRemediation(s.db); err != nil {
 		return nil, err
@@ -159,6 +174,7 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		}
 		if r.Mode == RemediationModeWrite && row.State != "applied" && awsremediate.IsAWSOp(row.Op) {
 			why := "not applied yet (" + row.State + ")"
+			sp.Settings = CheckNotApplied
 			sp.Missing = append(sp.Missing, why)
 			out.Missing = append(out.Missing, fmt.Sprintf("step %d %s: %s", row.Seq, row.Op, why))
 			out.Steps = append(out.Steps, sp)
@@ -183,6 +199,7 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 				}
 			}
 			// (b) the end state.
+			sp.Settings = CheckUnreadable
 			if reader == nil {
 				sp.Missing = append(sp.Missing, "end state: the discovery role could not be used")
 			} else {
@@ -191,9 +208,11 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 				case err != nil:
 					sp.Missing = append(sp.Missing, "end state: the read failed")
 				case !ok:
+					sp.Settings = CheckDiffers
 					sp.Read = map[string]any{"ok": false, "observed": obs}
 					sp.Missing = append(sp.Missing, "end state: the read does not show the change")
 				default:
+					sp.Settings = CheckHolds
 					sp.Read = map[string]any{"ok": true, "observed": obs}
 				}
 			}
@@ -225,6 +244,10 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 			if err := s.authSecProof(ctx, ws, r, row, st, since, &sp); err != nil {
 				return nil, err
 			}
+			sp.Settings = CheckDiffers
+			if sp.Read["ok"] == true {
+				sp.Settings = CheckHolds
+			}
 		}
 		sp.Proven = len(sp.Missing) == 0
 		if sp.Proven && sp.Verification != nil && sp.Verification["state"] != "verified" {
@@ -247,8 +270,14 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 		out.Missing = append(out.Missing, m)
 	}
 	out.Proven = proven && counted > 0
+	out.Settings = checkSettings(out.Steps)
 	// Record it, and promote.
+	var again []uuid.UUID // findings whose resource is read again (AS-508)
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
+		fresh, err := recordRemediationCheck(tx, ws, out, by)
+		if err != nil {
+			return err
+		}
 		if out.Proven && (r.State == RemediationApplied || r.State == RemediationPRMerged || r.State == RemediationPrepared) {
 			res := tx.Exec(`UPDATE agent_remediation SET state = 'proven', proven_at = ?, proof = ?::jsonb, state_reason = '', updated_at = now()
 			    WHERE workspace_id = ? AND id = ? AND state = ?`, now, remJSON(out), ws, id, r.State)
@@ -261,14 +290,27 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 				// fix moved on): its record stands, once.
 				return tx.Raw(`SELECT state FROM agent_remediation WHERE workspace_id = ? AND id = ?`, ws, id).Scan(&out.State).Error
 			}
+			if again, err = queueFixReassessments(tx, ws, id, ReassessFixVerified); err != nil {
+				return err
+			}
 			return appendGovEvent(tx, ws, GovEventRemediationProven, models.GovActorSystem, "remediation", govEventRefs{},
 				map[string]any{"remediation_id": id, "kind": r.Kind, "target_ref": r.TargetRef, "steps": counted})
 		}
 		if r.State == RemediationProven && !out.Proven {
 			// Checked again and it no longer holds (the setting was changed
 			// back): the answer says so, and the record of what was verified
-			// at proven_at stays, or nothing could show it had been true.
-			return nil
+			// at proven_at stays, or nothing could show it had been true. This
+			// check is kept beside it (agent_remediation_check).
+			if out.Settings == CheckDiffers {
+				again, err = queueFixReassessments(tx, ws, id, ReassessFixChanged)
+			}
+			return err
+		}
+		if fresh && !out.Proven && out.Settings == CheckHolds {
+			// AWS shows the change; its record may take minutes, or never come.
+			if again, err = queueFixReassessments(tx, ws, id, ReassessFixApplied); err != nil {
+				return err
+			}
 		}
 		// A check that proved it since this one started keeps its record.
 		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ? AND (state <> ? OR ?)`,
@@ -277,6 +319,8 @@ func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*Reme
 	if err != nil {
 		return nil, err
 	}
+	// TENANT-EXEMPT: not a statement here: each reassessment opens its own workspace transactions.
+	startReassessments(s.db, ws, again)
 	return out, nil
 }
 

@@ -108,12 +108,12 @@ func init() {
 }
 
 // ExposuresSchemaHead is the migration exposures need.
-const ExposuresSchemaHead = "267"
+const ExposuresSchemaHead = "571"
 
 var exposuresGate = &agentSchemaGate{head: ExposuresSchemaHead, relations: []string{
 	"cloud_cognito_user_pool", "cloud_cognito_identity_pool", "cloud_cognito_identity_pool_role",
-	"cloud_s3_public_access", "exposure_scan_state", "exposure", "pending_change"},
-	columns: [][2]string{{"exposure", "remediation_id"}}}
+	"cloud_s3_public_access", "exposure_scan_state", "exposure", "exposure_reassessment", "pending_change"},
+	columns: [][2]string{{"exposure", "remediation_id"}, {"cloud_s3_public_access", "public_statements"}}}
 
 // ExposuresStatus is whether exposures can serve.
 func ExposuresStatus(db *gorm.DB) (bool, string) { return exposuresGate.status(db) }
@@ -189,8 +189,13 @@ type ExposureView struct {
 	FixHref string `json:"fix_href" gorm:"-"`
 	// AfterFix compares the verified fix with a later detection (GET
 	// /exposures/:id only; absent unless a scan found it again after that).
-	AfterFix    *ExposureAfterFix `json:"after_fix,omitempty" gorm:"-"`
-	WorkspaceID uuid.UUID         `json:"-" gorm:"column:workspace_id"`
+	AfterFix *ExposureAfterFix `json:"after_fix,omitempty" gorm:"-"`
+	// Resolution is where the finding and its fix stand together (AS-510).
+	Resolution *ExposureResolution `json:"resolution,omitempty" gorm:"-"`
+	// Reading is what the last reading of its resource showed, which can be
+	// later than the finding's evidence (GET /exposures/:id only).
+	Reading     *ExposureResourceReading `json:"reading,omitempty" gorm:"-"`
+	WorkspaceID uuid.UUID                `json:"-" gorm:"column:workspace_id"`
 }
 
 // ExposureConsolePath is an exposure's console page.
@@ -255,7 +260,46 @@ var (
 // ExposureFilter narrows GET /exposures.
 type ExposureFilter struct {
 	Kind, Account, Severity, Status string
-	Limit                           int
+	// Class is configuration or activity; Queue is where the work stands
+	// (ListExposureQueue).
+	Class, Queue string
+	Limit        int
+}
+
+// exposureOrder is the most severe first, then the most recent.
+const exposureOrder = ` ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, last_seen_at DESC, id`
+
+// where checks the filter and is its condition on exposure, but for the status
+// and the queue. It sets the default limit.
+func (f *ExposureFilter) where(ws uuid.UUID) (string, []any, error) {
+	if f.Kind != "" && !oneOf(f.Kind, ExposureKinds) {
+		return "", nil, GovBadParam("kind", "kind must be one of "+strings.Join(ExposureKinds, ", ")+".")
+	}
+	if f.Severity != "" && !oneOf(f.Severity, exposureSeverities) {
+		return "", nil, GovBadParam("severity", "severity must be one of critical, high, medium, low.")
+	}
+	if f.Account != "" && (len(f.Account) > 64 || strings.ContainsAny(f.Account, " %_")) {
+		return "", nil, GovBadParam("account", "account must be an AWS account id.")
+	}
+	if f.Limit <= 0 || f.Limit > MaxGovPage {
+		f.Limit = 100
+	}
+	q, args := `workspace_id = ?`, []any{ws}
+	for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}} {
+		if c.v != "" {
+			q += ` AND ` + c.col + ` = ?`
+			args = append(args, c.v)
+		}
+	}
+	if f.Class != "" {
+		kinds, ok := exposureClassKinds[f.Class]
+		if !ok {
+			return "", nil, GovBadParam("class", "class must be configuration or activity.")
+		}
+		q += ` AND kind IN ?`
+		args = append(args, kinds)
+	}
+	return q, args, nil
 }
 
 var exposureSeverities = []string{"critical", "high", "medium", "low"}
@@ -274,31 +318,16 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 	if err := RequireExposures(db); err != nil {
 		return nil, err
 	}
-	if f.Kind != "" && !oneOf(f.Kind, ExposureKinds) {
-		return nil, GovBadParam("kind", "kind must be one of "+strings.Join(ExposureKinds, ", ")+".")
-	}
-	if f.Severity != "" && !oneOf(f.Severity, exposureSeverities) {
-		return nil, GovBadParam("severity", "severity must be one of critical, high, medium, low.")
-	}
 	if f.Status != "" && f.Status != exposureStatusAll && !oneOf(f.Status, []string{ExposureOpen, ExposureFixed, ExposureAccepted, ExposureClosed}) {
 		return nil, GovBadParam("status", "status must be open, fixed, accepted, closed or all.")
 	}
-	if f.Account != "" && (len(f.Account) > 64 || strings.ContainsAny(f.Account, " %_")) {
-		return nil, GovBadParam("account", "account must be an AWS account id.")
-	}
-	if f.Limit <= 0 || f.Limit > MaxGovPage {
-		f.Limit = 100
+	where, args, err := f.where(ws)
+	if err != nil {
+		return nil, err
 	}
 	var out []ExposureView
-	err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
-		q := `SELECT ` + exposureCols + ` FROM exposure WHERE workspace_id = ?`
-		args := []any{ws}
-		for _, c := range []struct{ col, v string }{{"kind", f.Kind}, {"account_id", f.Account}, {"severity", f.Severity}} {
-			if c.v != "" {
-				q += ` AND ` + c.col + ` = ?`
-				args = append(args, c.v)
-			}
-		}
+	err = tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
+		q := `SELECT ` + exposureCols + ` FROM exposure WHERE ` + where
 		// DECISION PV-3: no status is the current attack surface (open and
 		// accepted), never a removed integration's; fixed, closed or all is
 		// history, kept until the purge.
@@ -314,11 +343,13 @@ func ListExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, f ExposureFil
 			q += ` AND status = ? AND ` + notPurgedConnectorSQL("exposure", "connector_id")
 			args = append(args, f.Status)
 		}
-		q += ` ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, last_seen_at DESC, id LIMIT ?`
+		q += exposureOrder + ` LIMIT ?`
 		args = append(args, f.Limit)
 		var err error
-		out, err = scanExposures(tx, q, args...)
-		return err
+		if out, err = scanExposures(tx, q, args...); err != nil {
+			return err
+		}
+		return setExposureResolutions(tx, ws, out)
 	})
 	return out, err
 }
@@ -334,8 +365,15 @@ func GetExposure(ctx context.Context, db *gorm.DB, ws, id uuid.UUID) (*ExposureV
 		if err != nil {
 			return err
 		}
-		out = v
-		out.AfterFix, err = readExposureAfterFix(tx, ws, v)
+		one := []ExposureView{*v}
+		if err := setExposureResolutions(tx, ws, one); err != nil {
+			return err
+		}
+		out = &one[0]
+		if out.AfterFix, err = readExposureAfterFix(tx, ws, out); err != nil {
+			return err
+		}
+		out.Reading, err = readExposureResourceNow(tx, ws, out)
 		return err
 	})
 	if err != nil {
@@ -410,6 +448,11 @@ func RefreshExposures(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.T
 	}
 	res := &ExposureRefreshResult{ByKind: map[string]int{}, Notes: []string{}}
 	err := tenancy.InWorkspace(ctx, db, ws, func(tx *gorm.DB) error {
+		// One evaluation of a workspace at a time: one that read the inventory
+		// before a newer reading was stored would reopen what that one closed.
+		if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, "exposures:"+ws.String()).Error; err != nil {
+			return err
+		}
 		found, evaluated, notes, err := evaluateExposures(tx, ws, now)
 		if err != nil {
 			return err
@@ -939,6 +982,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 		ACLPublicRead       bool `gorm:"column:acl_public_read"`
 		ACLPublicWrite      bool `gorm:"column:acl_public_write"`
 		PublicPolicyActions string
+		PublicStatements    string
 		PublicVia           string
 		Access              string
 		ReadErrors          string
@@ -951,7 +995,8 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 	}
 	if err := tx.Raw(`SELECT s.connector_id, s.account_id, s.region, s.bucket_name, s.bucket_arn, s.account_block::text AS account_block,
 	        s.bucket_block::text AS bucket_block, s.policy_public, s.acl_public_read, s.acl_public_write,
-	        s.public_policy_actions::text AS public_policy_actions, s.public_via::text AS public_via, s.access,
+	        s.public_policy_actions::text AS public_policy_actions, s.public_statements::text AS public_statements,
+	        s.public_via::text AS public_via, s.access,
 	        s.read_errors::text AS read_errors, `+jewel+` AS crown_jewel, s.last_seen_at
 	    FROM cloud_s3_public_access s
 	   WHERE s.workspace_id = ? AND (s.effective_public OR s.policy_public IS NULL OR s.read_errors <> '[]'::jsonb
@@ -1010,7 +1055,7 @@ func evaluatePublicS3(tx *gorm.DB, ws uuid.UUID) ([]exposureFinding, error) {
 				what, strings.Join(via, " and ")),
 			Evidence: map[string]any{"account_block": json.RawMessage(rawOr(b.AccountBlock, "{}")), "bucket_block": json.RawMessage(rawOr(b.BucketBlock, "{}")),
 				"policy_public": b.PolicyPublic, "acl_public_read": b.ACLPublicRead, "acl_public_write": b.ACLPublicWrite,
-				"public_policy_actions": nonNilStrings(actions), "public_via": nonNilStrings(via),
+				"public_policy_actions": nonNilStrings(actions), "public_statements": rawOr(b.PublicStatements, "[]"), "public_via": nonNilStrings(via),
 				"source": "s3:GetAccountPublicAccessBlock, GetBucketPublicAccessBlock, GetBucketPolicyStatus, GetBucketAcl"},
 			Reaches: reach,
 			Fix: map[string]any{"kind": "remediation", "remediation_kind": RemediationS3BlockPublic,

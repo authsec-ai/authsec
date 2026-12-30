@@ -152,7 +152,8 @@ func TestC6ExposureFixMode(t *testing.T) {
 
 func TestC6TierMap(t *testing.T) {
 	for route, action := range map[string]string{"POST /api/iga/v1/exposures/scan": "exposure.scan",
-		"POST /api/iga/v1/exposures/:id/accept": "exposure.accept", "POST /api/iga/v1/exposures/:id/reopen": "exposure.reopen"} {
+		"POST /api/iga/v1/exposures/:id/reassess": "exposure.reassess",
+		"POST /api/iga/v1/exposures/:id/accept":   "exposure.accept", "POST /api/iga/v1/exposures/:id/reopen": "exposure.reopen"} {
 		m, p, _ := strings.Cut(route, " ")
 		got, ok := GovRouteAction(m, p)
 		if !ok || got != action {
