@@ -227,9 +227,9 @@ type TrackingReplay struct {
 
 // trackingGates are the schema states a tracking read needs.
 type trackingGates struct {
-	paths, alerts, broker, decisions, work bool
-	began                                  *time.Time // when decisions could first be stored
-	beganErr                               error      // it could not be read: a state read then fails
+	paths, alerts, broker, decisions, work, owed bool
+	began                                        *time.Time // when decisions could first be stored
+	beganErr                                     error      // it could not be read: a state read then fails
 }
 
 func trackingGatesOf(db *gorm.DB) trackingGates {
@@ -244,6 +244,8 @@ func trackingGatesOf(db *gorm.DB) trackingGates {
 	g.decisions, _ = trackingDecisionGate.status(db)
 	// TENANT-EXEMPT: the 556 schema check reads the Postgres catalog only.
 	g.work, _ = agentTrackingWorkGate.status(db)
+	// TENANT-EXEMPT: the 572 schema check reads the Postgres catalog only.
+	g.owed, _ = pollPendingGate.status(db)
 	// TENANT-EXEMPT: platform state only (the schema version's record).
 	g.began, g.beganErr = trackingDecisionsBegan(db)
 	return g

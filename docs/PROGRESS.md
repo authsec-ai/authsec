@@ -4,6 +4,16 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-30 — Events a scan could not finish, and fixes that stop holding (AS-482, AS-207)
+
+Branch `fix/iga-poll-redelivery-and-fix-proof` from `authsec-staging` `81e720ef`. Migration 572 (one table, two columns, two wider checks; expand only).
+
+- The CloudTrail poll has a ledger like the stream's (AS-482): an event a consumer failed on is offered again until every consumer took it. An alert found this way is raised late, never twice: every consumer drops an event it has already handled. Older than seven days, an event is decided but raises no alert, as before.
+- A backfill reads its log files again instead: they hold data events, and events older than CloudTrail's own 90 days.
+- A verified fix that a check disproves is `proof_failed` until a check proves it again (AS-207). It is found when someone checks the fix or opens its proof, and for seven days after by the sweep. Nothing checks every verified fix on a schedule; the account scan is what finds the resource exposed again.
+- AuthSec still never repeats a fix or reopens its approval by itself.
+- Open: Cognito's refusal code for a SignUp on an admin-only pool is still taken from its documentation, not seen on AWS.
+
 ## 2026-12-30 — From a finding to its fix and back (AS-508..AS-512)
 
 Branch `fix/iga-finding-to-fix` from `authsec-staging` `6ef12c10`. Migration 571 (two tables, one column; expand only).

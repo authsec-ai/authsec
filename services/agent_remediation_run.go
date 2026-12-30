@@ -296,7 +296,7 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 		// step written before F1 to run by time ('waiting'): it is held.
 		if err := tx.Raw(`UPDATE agent_remediation SET lease_until = ?
 		    WHERE workspace_id = ? AND id = ? AND (lease_until IS NULL OR lease_until < ?)
-		      AND (state = 'applying' OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st
+		      AND (state = 'applying' OR (state IN ('applied', 'proven', 'proof_failed') AND EXISTS (SELECT 1 FROM agent_remediation_step st
 		            WHERE st.workspace_id = agent_remediation.workspace_id AND st.remediation_id = agent_remediation.id
 		              AND (st.state = 'waiting' OR (st.state = 'in_flight'
 		                AND NOT (agent_remediation.kind = 'rotate_iam_key' AND st.op IN ('deactivate_access_key', 'delete_access_key')))))))
@@ -325,7 +325,7 @@ func (s *RemediationService) Execute(ctx context.Context, ws, id uuid.UUID) erro
 			return tx.Exec(`UPDATE agent_remediation SET lease_until = NULL WHERE workspace_id = ? AND id = ?`, ws, id).Error
 		})
 	}()
-	deferredOnly := r.State == RemediationApplied || r.State == RemediationProven
+	deferredOnly := r.applied()
 
 	// Open the account only when an AWS step will run. A 'waiting' step
 	// never runs (DECISION F1-2), and a held one only on request.
@@ -630,7 +630,8 @@ func (s *RemediationService) Cancel(ctx context.Context, ws, id, actor uuid.UUID
 
 // RemediationSweep runs one workspace's due work: runs not finished (a
 // lapsed lease), deferred steps due, pull requests to sync, and the proof of
-// recent applied remediations (the change event arrives after the write).
+// recent applied remediations (the change event arrives after the write) and of
+// those that recently stopped holding (someone may set it right).
 func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID) error {
 	now := s.now().UTC()
 	type due struct {
@@ -641,8 +642,8 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		return tx.Raw(`SELECT id, state FROM agent_remediation r WHERE workspace_id = ?
 		    AND (state IN ('applying', 'pr_open')
-		      OR (state IN ('applied', 'pr_merged', 'prepared') AND updated_at > ?)
-		      OR (state IN ('applied', 'proven') AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
+		      OR (state IN ('applied', 'pr_merged', 'prepared', 'proof_failed') AND updated_at > ?)
+		      OR (state IN ('applied', 'proven', 'proof_failed') AND EXISTS (SELECT 1 FROM agent_remediation_step st WHERE st.workspace_id = r.workspace_id
 		            AND st.remediation_id = r.id AND (st.state = 'waiting' OR (st.state = 'in_flight'
 		              AND NOT (r.kind = 'rotate_iam_key' AND st.op IN ('deactivate_access_key', 'delete_access_key')))))))
 		    AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = r.workspace_id AND c.id = r.connector_id
@@ -658,7 +659,7 @@ func (s *RemediationService) RemediationSweep(ctx context.Context, ws uuid.UUID)
 			err = s.Execute(ctx, ws, r.ID)
 		case RemediationPROpen:
 			err = s.SyncPR(ctx, ws, r.ID)
-		case RemediationApplied, RemediationProven:
+		case RemediationApplied, RemediationProven, RemediationProofFailed:
 			// Execute refuses time-scheduled steps here (F1-2) and
 			// reconciles a step left in flight (L3; not the held old-key
 			// steps, which RunHeldStep reconciles).

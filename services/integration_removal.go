@@ -497,6 +497,9 @@ func archiveCollection(tx *gorm.DB, ws, id uuid.UUID, why string, now time.Time,
 			[]any{clipReason(why, 2000), now, ws, id}, &out.ScanRunsAbandoned},
 		{"source_heartbeat", `DELETE FROM source_heartbeat WHERE workspace_id = ? AND connector_id = ?`,
 			[]any{ws, id}, &out.HeartbeatsRemoved},
+		// No scan is left to offer them again.
+		{"agent_poll_pending_event", `DELETE FROM agent_poll_pending_event WHERE workspace_id = ? AND connector_id = ?`,
+			[]any{ws, id}, nil},
 		{"agent_alert_delivery", `UPDATE agent_alert_delivery d SET status = 'failed', last_error = ?, leased_until = NULL
 		                           FROM agent_alert a
 		                          WHERE d.workspace_id = ? AND d.status = 'pending' AND a.workspace_id = d.workspace_id

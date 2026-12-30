@@ -648,7 +648,8 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	}
 	var targets []agentAlertTarget
 	byIdentity := map[uuid.UUID]int{} // index in targets
-	var first error
+	// The events of a principal that could not be judged: the others are done.
+	var bad agentruntime.UnfinishedError
 	for _, gk := range order {
 		g := groups[gk]
 		var subj agentruntime.Subject
@@ -656,9 +657,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 			var err error
 			subj, err = r.Resolve(ctx, workspaceID, connectorID, g.a)
 			if err != nil {
-				if first == nil {
-					first = fmt.Errorf("agent alerts: resolve %s: %w", g.a.ARN, err)
-				}
+				bad.Add(fmt.Errorf("agent alerts: resolve %s: %w", g.a.ARN, err), g.events)
 				continue
 			}
 			if subj.IdentityID == uuid.Nil {
@@ -688,7 +687,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 	}
 	// TENANT-EXEMPT: no statement: without a database (unit tests) there is nothing to write.
 	if (len(targets) == 0 && len(orphans) == 0) || s.db == nil {
-		return first
+		return bad.OrNil()
 	}
 	var settings AgentAlertSettings
 	if err := tenancy.InWorkspaceRead(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
@@ -738,12 +737,12 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		return fmt.Errorf("agent alerts: chain: %w", err)
 	}
 	for _, t := range targets {
-		if err := s.processIdentity(ctx, workspaceID, t.subj, settings, t.events, env, t.own); err != nil && first == nil {
-			first = fmt.Errorf("agent alerts: identity %s: %w", t.subj.IdentityID, err)
+		if err := s.processIdentity(ctx, workspaceID, t.subj, settings, t.events, env, t.own); err != nil {
+			bad.Add(fmt.Errorf("agent alerts: identity %s: %w", t.subj.IdentityID, err), t.events)
 		}
 	}
 	s.trackingOrphans(ctx, workspaceID, connectorID, orphans, env, settings.DetectConfig()) // shadow; never fails the batch
-	return first
+	return bad.OrNil()
 }
 
 // agentAlertTarget is one principal's events in a batch.

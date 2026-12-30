@@ -861,17 +861,18 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 	}
 	// AS-507: the fix, in the list and on its own, carries the finding it
 	// answers as it is now, so a list can't show only "verified".
+	state := services.RemediationProven
 	finding := func(what, status string, seen time.Time) {
 		t.Helper()
 		_, one := api.do("GET", "/remediations/"+fix, nil)
-		_, all := api.do("GET", "/remediations?state=proven", nil)
+		_, all := api.do("GET", "/remediations?state="+state, nil)
 		list, _ := all["data"].([]any)
 		if len(list) != 1 {
-			t.Fatalf("%s: %d verified fixes listed", what, len(list))
+			t.Fatalf("%s: %d fixes listed as %s", what, len(list), state)
 		}
 		for _, r := range []map[string]any{remData(one), list[0].(map[string]any)} {
 			if f, _ := r["finding"].(map[string]any); f["id"] != id || f["status"] != status || f["last_seen_at"] != seen.Format(time.RFC3339) ||
-				f["connector_id"] != w.conn.String() || r["state"] != "proven" {
+				f["connector_id"] != w.conn.String() || r["state"] != state {
 				t.Errorf("%s: %v %v", what, r["state"], f)
 			}
 		}
@@ -913,9 +914,11 @@ func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
 
 	// Checked again, the fix no longer holds; what was verified stays recorded.
 	_, body = api.do("GET", "/remediations/"+fix+"/proof", nil)
-	if p := remData(body); p["proven"] == true {
+	if p := remData(body); p["proven"] == true || p["state"] != services.RemediationProofFailed {
 		t.Fatalf("still proven with guests on: %v", p)
 	}
+	state = services.RemediationProofFailed
+	finding("checked again", "open", again)
 	var proven bool
 	if err := db.Raw(`SELECT (proof->>'proven')::bool FROM agent_remediation WHERE workspace_id = ? AND id = ?`, w.ws, fix).Row().Scan(&proven); err != nil || !proven {
 		t.Fatalf("the verified record was overwritten: %v %v", proven, err)

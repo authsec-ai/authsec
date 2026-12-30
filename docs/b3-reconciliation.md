@@ -114,8 +114,8 @@ State order (`trackingStateSQL`):
 | 2 | Decision write failed after the alert committed, **before 556** (AS-427). A crash, a timeout on the delivery's own deadline or a lost connection. The redelivery is dropped as already seen. | evidence, no decision | **missing** (`processed_without_decision` while the marker or an alert citation exists, else `no_processing_record`) | **No.** The baseline before the event, the live findings, the provenance checks and the policy version of its time were not kept. Only a retrospective reading is possible. | AS-427 reproduction; query blocks 2 and 5 (`missing:lost_before_556_*`) |
 | 3 | Decision write failed **after 556** | evidence, work row | **pending**, then **failed** after 10 attempts, retried daily | **Yes**, automatically, from the captured inputs and marked `context.recovery` | `TestTrackingDecisionSurvivesAFailureAfterTheAlert`, `TestB3InterruptedWriteRedeliveredByThePollIsRecovered` |
 | 4 | Capture **and** decision write both failed: the savepoint was refused, the capture was over 30 KB even without features, or a panic | evidence, marker, no work row | **missing** `processed_without_decision`. The counter `agent_tracking_decisions_total{result="capture_failed"}` counts it. | No | `TestB3LateArrivalAndCaptureLoss`; query block 2 (`missing:processed_after_556`) |
-| 5 | **The alert sink never committed for a poll or backfill delivery.** It failed before its transaction (resolver, settings, detection context, provenance refresh, instance profiles, chain record) or inside it (statement error, deadline). The evidence sink had already stored the event. Nothing marks it seen, captures it or retries it: the scan only logs `agent-runtime dispatch` as a warning. Only the next poll's one-hour overlap (`TrailLateLookback`) offers it again. | evidence, no marker, no decision, **and live detection never ran on it** | **missing** `no_processing_record` | No | `TestB3AlertSinkFailureOnThePollLeavesEvidenceWithoutDecision`; query block 2 (`missing:never_offered`) |
-| 5b | The same failure on the **stream** | the ingest answers 503 and keeps the ids undispatched. EventBridge retries, and the retry decides the events. | transient, then recorded | Yes | same test |
+| 5 | **The alert sink never committed for a poll or backfill delivery** (AS-482, fixed by migration 572). It failed before its transaction (resolver, settings, detection context, provenance refresh, instance profiles, chain record) or inside it (statement error, deadline), after the evidence sink had stored the event. | evidence, no marker, no decision, until it is offered again | **pending** `offered_again` (**failed** from the tenth try, offered once a day). Before 572: **missing** `no_processing_record`, and live detection never ran on it. | **Yes**: the next scan reads it from CloudTrail again, whatever its age up to 90 days (`agent_poll_pending_event`); a backfill runs again (`agent_trail_backfill.retry_at`). Before 572: no. | `TestPollOffersAgainWhatAConsumerFailedOn`, `TestBackfillRunsAgainForWhatAConsumerFailedOn`; query block 2 (`pending:offered_again`, `missing:never_offered`) |
+| 5b | The same failure on the **stream** | the ingest answers 503 and keeps the ids undispatched. EventBridge retries, and the retry decides the events. | transient, then recorded | Yes | `TestB3AlertSinkFailureOnThePollLeavesEvidenceWithoutDecision` |
 | 5c | EventBridge gives up retrying (its retry policy expires) | as 5 | **missing** `no_processing_record` | No | query block 2 |
 | 6 | **The same event id from the poll and the stream**, in either order or at the same time | **no difference**: one evidence row with both paths, one marker, one decision. A per-identity advisory lock and `ON CONFLICT DO NOTHING` on the marker settle a race. | n/a | n/a | `TestB3OneEventByStreamAndPollIsOneRowAndOneDecision` |
 | 7 | Revisions and policy versions | **decision rows above events**. Distinct events are unchanged. | n/a | n/a | query block 1 |
@@ -123,7 +123,7 @@ State order (`trackingStateSQL`):
 | 9 | **Azure and Kubernetes events reach the alert sink** through the same dispatch and were decided under `provider = 'aws'` | **AWS decisions without AWS evidence**: the AWS decision count rises while the evidence count does not | mislabelled (a bug, **fixed here** for new rows) | n/a. Old rows are left as they are and query block 3 names them (`non_aws_event_stored_as_aws`). | `TestB3NonAWSEventsGetNoAWSDecision` |
 | 10 | Retention | The evidence purge runs first and the decision purge follows within an hour, so decisions briefly exceed evidence. Pinned evidence outlives its class. The alert "seen" marker is kept 8 days, after which an old loss reads `no_processing_record` unless an alert still cites the event. Alert retention removes those citations too. | **expired** | No | query blocks 2 and 3 (`evidence_purged_after_decision`) |
 | 11 | Time columns and late arrival. Evidence is dated by receipt, decisions by event time. A late event crosses days. On a replica, the decision commits after the evidence in its own transaction, and the recovery worker waits 2 minutes and then backs off. | a by-day or windowed difference **with no loss** | **pending** (`just_received`) inside the grace | n/a | `TestB3LateArrivalAndCaptureLoss`; the `cutoff` parameter |
-| 12 | The evidence sink failed while the alert sink succeeded (Dispatch carries on after a sink's error) | decision with `evidence_id` NULL. On the stream the retry stores the evidence. On the poll, beyond the overlap, the evidence is never stored. | decision without evidence (`evidence_never_stored`) | n/a | query block 3 |
+| 12 | The evidence sink failed while the alert sink succeeded (Dispatch carries on after a sink's error) | decision with `evidence_id` NULL. On the stream the retry stores the evidence. On the poll the next scan offers the event again until its evidence is stored too (572; before it, never beyond the overlap). | decision without evidence (`evidence_never_stored`) | n/a | query block 3 |
 | 13 | A redelivery more than 8 days later (trail backfill, after the marker expired) | the event is evaluated live again: the same interpretation writes nothing, a changed one writes a revision. **If its first decision had been lost, this writes a decision built from the inputs of the later time, and it is not marked as recovered.** | a risk, not a count difference | n/a | read from the code (section 6) |
 | 14 | Integration purge | deletes both the evidence and the decisions. The gaps report leaves out purging and purged connectors. | n/a | n/a | n/a |
 
@@ -183,8 +183,7 @@ Open question for the owner: `ServiceQuotaExceededException` is "a quota's answe
    - **`missing:processed_after_556`** (capture lost): read `agent_tracking_decisions_total{result="capture_failed"}` and the `[tracking] decision inputs not captured` log class for the same days.
      - Too large: fix the capture's cause. Most likely is the 30 KB limit for an event with large inputs. Next is a savepoint refused by a constraint.
    - **`missing:never_offered`** (mechanism 5): match the days to `agent-runtime dispatch` warnings in the scan logs.
-     - Fix: a durable ledger of poll and backfill dispatch, like `agent_event_seen.dispatched_at` on the stream. A delivery the alert sink did not finish is offered again by the next scan, whatever its age, under the same marker and capture rules.
-     - That touches live detection: it needs its own design, review and test plan. It is **not** built here.
+     - Since migration 572 such an event is offered again and reads `pending:offered_again`; a `missing:never_offered` row after it is new and needs its own cause. `agent_poll_pending_event.last_error` says why one is still owed.
    - **`failed:work` that never drains:** read `last_error` (block 6).
      - `capture_unreadable`: a capture version the build cannot read. That needs a code fix and then recovery.
      - An SQL state: fix the constraint or the schema it names.
@@ -249,7 +248,7 @@ Scratch database `b3rc__work` (`127.0.0.1:55250`, built by the flows harness wit
 |---|---|---|
 | `TestB3OneEventByStreamAndPollIsOneRowAndOneDecision` | mechanism 6: no divergence | pass |
 | `TestB3InterruptedWriteRedeliveredByThePollIsRecovered` | mechanism 3 across paths: pending, then recovered once, no new alert | pass |
-| `TestB3AlertSinkFailureOnThePollLeavesEvidenceWithoutDecision` | mechanisms 5 and 5b | pass |
+| `TestB3AlertSinkFailureOnThePollLeavesEvidenceWithoutDecision` | mechanism 5b, and what a failed dispatch leaves without the ledger | pass |
 | `TestB3LateArrivalAndCaptureLoss` | mechanisms 11 and 4 | pass |
 | `TestB3NonAWSEventsGetNoAWSDecision` | mechanism 9: fails before the fix, passes after | failed before the fix (3 decisions stored under `aws`); passes after it |
 | `TestB3DayErrorsAreThrottlesPlusOtherCodesPlusUnsplit` (unit) | errors = throttled + other + unsplit | RESULT_UNIT |
@@ -268,7 +267,7 @@ Checks: `go build ./...` and `go vet ./services/ ./tests/integration/` are clean
   1. Run the queries (section 8).
   2. Decide by section 5.
   3. Merge the guard with the next tracking change.
-  4. Design the poll dispatch ledger (mechanism 5) and the late-live mark (mechanism 13) only if block 6 shows post-fix gaps in those classes.
+  4. The poll dispatch ledger (mechanism 5) was built on 2026-12-30 (migration 572). Design the late-live mark (mechanism 13) only if block 6 shows post-fix gaps in that class.
 
 ## 11. Production result (2026-12-28, read replica, read-only)
 
@@ -322,8 +321,8 @@ buckets counting the first batch twice), not model errors other than throttles.
 
 **Decision (§5).** The post-fix interval reconciles exactly (25,500 = 25,500),
 and the model-error difference is fully explained by data written before the
-split. B3 closes with no new machinery. AS-482 and AS-483 stay open as risks
-that did not occur in this data.
+split. B3 closes with no new machinery. AS-482 and AS-483 were risks that did
+not occur in this data; AS-482 was fixed on 2026-12-30.
 
 **Repair.** The 102 original decisions cannot be recreated: their inputs were
 never captured (before 556), so only a retrospective reading is possible, which

@@ -178,30 +178,46 @@ func TestPublicBucketFindingClosesItselfAfterItsFix(t *testing.T) {
 		t.Fatalf("history %v, want in order %v", kinds, want)
 	}
 
-	// Undone in AWS, then checked by a person: the finding returns, and the
-	// check is theirs. What was verified stays.
+	// A bucket AuthSec cannot read disproves nothing (AS-207).
+	delete(e.x.Buckets, "open-data")
+	if p := e.get("/remediations/" + fix + "/proof"); p["proven"] == true || p["settings"] != services.CheckUnreadable || p["state"] != services.RemediationProven {
+		t.Fatalf("unreadable: %v", p)
+	}
+	e.x.Buckets["open-data"] = e.bucket
+
+	// Undone in AWS, then checked by a person: the fix is no longer verified,
+	// the finding returns, and the check is theirs. What was verified stays.
+	verifiedAt := e.get("/remediations/" + fix)["proven_at"]
+	fixed := e.bucket.Block
 	e.bucket.Block = awsremediate.BucketBlock{Bucket: "open-data", Region: "us-east-1"}
 	for range 2 {
-		if p := e.get("/remediations/" + fix + "/proof"); p["proven"] == true || p["settings"] != services.CheckDiffers {
+		if p := e.get("/remediations/" + fix + "/proof"); p["proven"] == true || p["settings"] != services.CheckDiffers || p["state"] != services.RemediationProofFailed {
 			t.Fatalf("still in place: %v", p)
 		}
 	}
 	r = e.at("undone", "open", services.StageReturned, services.QueueReturned)
 	f, _ := r["fix"].(map[string]any)
 	check, _ := f["last_check"].(map[string]any)
-	if f["state"] != "proven" || r["returned_at"] == nil || r["verified_at"] == nil || check["settings"] != services.CheckDiffers ||
+	if f["state"] != services.RemediationProofFailed || r["returned_at"] == nil || r["verified_at"] == nil || check["settings"] != services.CheckDiffers ||
 		check["checked_by"] != e.w.bystander.String() || check["count"] != float64(2) {
 		t.Fatalf("undone: %v", r)
 	}
 	one := e.get("/remediations/" + fix)
 	checks, _ := one["checks"].([]any)
 	finding, _ := one["finding"].(map[string]any)
-	if one["proven_at"] == nil || len(checks) < 2 || finding["stage"] != services.StageReturned || finding["queue"] != services.QueueReturned {
+	proof, _ := one["proof"].(map[string]any)
+	if one["proven_at"] != verifiedAt || proof["proven"] != true || !strings.Contains(fmt.Sprint(one["state_reason"]), "does not show the change") ||
+		len(checks) < 2 || finding["stage"] != services.StageReturned || finding["queue"] != services.QueueReturned {
 		t.Fatalf("the fix after it was undone: %v", one)
 	}
 	if kinds, _ = e.history(); !slices.Contains(kinds, services.HistoryFoundAgain) || !slices.Contains(kinds, services.HistoryFixChecked) {
 		t.Fatalf("history after it was undone: %v", kinds)
 	}
+	// Another workspace does not have this fix.
+	if code, _ := e.api.as(e.b.ws, e.b.requester, e.b.requesterM).do("GET", "/remediations/"+fix+"/proof", nil); code != 404 {
+		t.Fatalf("another workspace checks this fix: %d", code)
+	}
+	e.api.as(e.w.ws, e.w.bystander, e.w.bystanderM)
 
 	// The queues count it once, where it is worked.
 	code, body := e.api.do("GET", "/exposures?queue=returned&class=configuration", nil)
@@ -220,6 +236,22 @@ func TestPublicBucketFindingClosesItselfAfterItsFix(t *testing.T) {
 	for _, bad := range []string{"?queue=mine", "?queue=open&status=open", "?class=other"} {
 		if code, _ := e.api.do("GET", "/exposures"+bad, nil); code != 400 {
 			t.Errorf("%s: %d, want 400", bad, code)
+		}
+	}
+
+	// Put back in AWS: verified again, the bucket is read again and the finding
+	// closes. The first verification's date stays.
+	e.bucket.Block = fixed
+	if p := e.get("/remediations/" + fix + "/proof"); p["proven"] != true || p["state"] != services.RemediationProven {
+		t.Fatalf("put back: %v", p)
+	}
+	e.at("put back", "fixed", services.StageResolved, services.QueueResolved)
+	if one := e.get("/remediations/" + fix); one["state"] != services.RemediationProven || one["proven_at"] != verifiedAt || one["state_reason"] != "" {
+		t.Fatalf("the fix after it was put back: %v", one)
+	}
+	for _, ev := range []string{services.GovEventRemediationProven, services.GovEventRemediationProofFailed, services.GovEventRemediationProofRestored} {
+		if n := len(aiEvents(t, e.db, e.w.ws, ev)); n != 1 {
+			t.Errorf("%d %s events, want one", n, ev)
 		}
 	}
 }

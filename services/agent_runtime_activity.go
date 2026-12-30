@@ -386,13 +386,12 @@ func (s *AgentActivitySink) Process(ctx context.Context, workspaceID, connectorI
 		groups[a] = append(groups[a], e)
 	}
 	var rows []activityInsert
-	var first error
+	var written []agentruntime.Event // the events rows come from
+	var bad agentruntime.UnfinishedError
 	for _, a := range keys {
 		subj, err := r.Resolve(ctx, workspaceID, connectorID, a)
 		if err != nil {
-			if first == nil {
-				first = fmt.Errorf("agent activity: resolve %s: %w", a.ARN, err)
-			}
+			bad.Add(fmt.Errorf("agent activity: resolve %s: %w", a.ARN, err), groups[a])
 			continue
 		}
 		if subj.IdentityID == uuid.Nil || !AgentActivityLabels[subj.Label] {
@@ -417,19 +416,20 @@ func (s *AgentActivitySink) Process(ctx context.Context, workspaceID, connectorI
 			c, id := conn, identity
 			rows = append(rows, activityInsert{Activity: act, ConnectorID: &c, IdentityID: &id, WorkloadID: workload,
 				AttributedHow: a.How})
+			written = append(written, e)
 		}
 	}
 	if len(rows) == 0 {
-		return first
+		return bad.OrNil()
 	}
 	now := s.now().UTC()
 	if err := tenancy.InWorkspace(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
 		_, _, err := insertActivities(tx, workspaceID, rows, now)
 		return err
-	}); err != nil && first == nil {
-		first = fmt.Errorf("agent activity: write: %w", err)
+	}); err != nil {
+		bad.Add(fmt.Errorf("agent activity: write: %w", err), written)
 	}
-	return first
+	return bad.OrNil()
 }
 
 /* ------------------------------------------------------------------------- */

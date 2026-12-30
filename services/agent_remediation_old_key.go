@@ -349,7 +349,7 @@ func oldKeyStatusTx(tx *gorm.DB, ws, id uuid.UUID, now time.Time) (*OldKeyStatus
 
 	// Offers.
 	refuse := func(o *OldKeyOffer, code, msg string) { o.Refusals = append(o.Refusals, KeyStepRefusal{code, msg}) }
-	rotated := st.RotatedAt != nil && (r.State == RemediationApplied || r.State == RemediationProven)
+	rotated := st.RotatedAt != nil && r.applied()
 	for _, o := range []*OldKeyOffer{&st.Deactivate, &st.Delete} {
 		switch o.State {
 		case "applied", "skipped":
@@ -743,7 +743,7 @@ func (s *RemediationService) RunHeldStep(ctx context.Context, ws, id uuid.UUID, 
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		var ids []uuid.UUID
 		if err := tx.Raw(`UPDATE agent_remediation SET lease_until = ?
-		    WHERE workspace_id = ? AND id = ? AND state IN ('applied', 'proven') AND (lease_until IS NULL OR lease_until < ?)
+		    WHERE workspace_id = ? AND id = ? AND state IN ('applied', 'proven', 'proof_failed') AND (lease_until IS NULL OR lease_until < ?)
 		    RETURNING id`, now.Add(remediationLease), ws, id, now).Scan(&ids).Error; err != nil {
 			return err
 		}
@@ -920,7 +920,7 @@ func (s *RemediationService) runApprovedHeldSteps(ctx context.Context, ws uuid.U
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		return tx.Raw(`SELECT st.remediation_id, st.seq, COALESCE(st.after->>'approved_by', st.after->>'attempt_by') AS approved_by FROM agent_remediation_step st
 		    JOIN agent_remediation r ON r.workspace_id = st.workspace_id AND r.id = st.remediation_id
-		   WHERE st.workspace_id = ? AND r.kind = ? AND r.state IN ('applied', 'proven') AND (r.lease_until IS NULL OR r.lease_until < now())
+		   WHERE st.workspace_id = ? AND r.kind = ? AND r.state IN ('applied', 'proven', 'proof_failed') AND (r.lease_until IS NULL OR r.lease_until < now())
 		     AND ((st.op = ? AND st.state IN ('held', 'in_flight') AND (st.after->>'approved_change_id') IS NOT NULL)
 		       OR (st.op IN (?, ?) AND st.state = 'in_flight'))
 		   LIMIT 20`, ws, RemediationRotateIAMKey, awsremediate.OpDeleteAccessKey, awsremediate.OpDeleteAccessKey,

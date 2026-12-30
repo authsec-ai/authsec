@@ -114,9 +114,9 @@ func readExposureAfterFix(tx *gorm.DB, ws uuid.UUID, v *ExposureView) (*Exposure
 	// The exposure links the latest fix of its kind on its target, which may be
 	// a new one planned because it came back: the last VERIFIED one is compared.
 	if err := tx.Raw(`SELECT p.id, p.kind, p.proven_at, p.proof::text AS proof FROM agent_remediation l
-	        JOIN agent_remediation p ON p.workspace_id = l.workspace_id AND p.kind = l.kind AND p.target_ref = l.target_ref AND p.state = ?
+	        JOIN agent_remediation p ON p.workspace_id = l.workspace_id AND p.kind = l.kind AND p.target_ref = l.target_ref
 	       WHERE l.workspace_id = ? AND l.id = ? AND p.proven_at IS NOT NULL ORDER BY p.proven_at DESC, p.id LIMIT 1`,
-		RemediationProven, ws, *v.RemediationID).Scan(&fixes).Error; err != nil {
+		ws, *v.RemediationID).Scan(&fixes).Error; err != nil {
 		return nil, err
 	}
 	if len(fixes) == 0 || fixes[0].ProvenAt == nil || !v.LastSeenAt.After(*fixes[0].ProvenAt) {

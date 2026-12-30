@@ -66,6 +66,10 @@ type RemediationProof struct {
 	// place now, whatever CloudTrail has recorded (AS-509).
 	Settings  string    `json:"settings,omitempty"`
 	CheckedAt time.Time `json:"checked_at"`
+	// undone is what this check disproved: a setting that differs now, or what
+	// the fix stopped happening again. What it could not read or confirm is not
+	// in it.
+	undone []string
 }
 
 // F2 (review of PR #114 §2 "Stops and fixes"): what counts for a fix's
@@ -88,8 +92,9 @@ type RemediationProof struct {
 //     measured evidence skew (DECISION C7-1's allowance, at least the
 //     propagation grace). remediationCutoffTx.
 
-// Proof evaluates (and records) a remediation's proof. A remediation that
-// is proven by it becomes proven.
+// Proof evaluates (and records) a remediation's proof. A remediation that is
+// proven by it becomes proven; a proven one it disproves becomes proof_failed
+// (AS-207), and proven again once a check proves it again.
 func (s *RemediationService) Proof(ctx context.Context, ws, id uuid.UUID) (*RemediationProof, error) {
 	return s.proof(ctx, ws, id, nil)
 }
@@ -125,7 +130,7 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 	out := &RemediationProof{RemediationID: id, State: r.State, Steps: []RemediationStepProof{}, Missing: []string{}, Unverifiable: []string{},
 		Offered: []string{}, CheckedAt: now}
 	switch r.State {
-	case RemediationApplied, RemediationProven, RemediationPRMerged, RemediationPrepared, RemediationFailed:
+	case RemediationApplied, RemediationProven, RemediationProofFailed, RemediationPRMerged, RemediationPrepared, RemediationFailed:
 	default:
 		out.Missing = append(out.Missing, "not applied: the remediation is "+r.State)
 		return out, nil
@@ -231,6 +236,7 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 				case v["state"] == "failed":
 					sp.Verification = v
 					sp.Missing = append(sp.Missing, "verification: "+fmt.Sprint(v["reason"]))
+					out.undone = append(out.undone, fmt.Sprintf("step %d %s: verification: %v", row.Seq, row.Op, v["reason"]))
 				default:
 					sp.Verification = v
 				}
@@ -261,6 +267,9 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 			for _, m := range sp.Missing {
 				out.Missing = append(out.Missing, fmt.Sprintf("step %d %s: %s", row.Seq, row.Op, m))
 			}
+		}
+		if sp.Settings == CheckDiffers && !remOneTimeOps[row.Op] {
+			out.undone = append(out.undone, fmt.Sprintf("step %d %s: end state: the read does not show the change", row.Seq, row.Op))
 		}
 		counted++
 		out.Steps = append(out.Steps, sp)
@@ -297,12 +306,25 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 				map[string]any{"remediation_id": id, "kind": r.Kind, "target_ref": r.TargetRef, "steps": counted})
 		}
 		if r.State == RemediationProven && !out.Proven {
-			// Checked again and it no longer holds (the setting was changed
-			// back): the answer says so, and the record of what was verified
-			// at proven_at stays, or nothing could show it had been true. This
-			// check is kept beside it (agent_remediation_check).
-			if out.Settings == CheckDiffers {
+			// The record of what was verified at proven_at stays, or nothing
+			// could show it had been true; this check is kept beside it
+			// (agent_remediation_check).
+			demoted, err := s.proofChanged(tx, ws, r, out, RemediationProofFailed)
+			if err != nil {
+				return err
+			}
+			if demoted && out.Settings == CheckDiffers {
 				again, err = queueFixReassessments(tx, ws, id, ReassessFixChanged)
+			}
+			return err
+		}
+		if r.State == RemediationProofFailed {
+			if !out.Proven {
+				return nil
+			}
+			restored, err := s.proofChanged(tx, ws, r, out, RemediationProven)
+			if err == nil && restored {
+				again, err = queueFixReassessments(tx, ws, id, ReassessFixVerified)
 			}
 			return err
 		}
@@ -313,8 +335,8 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 			}
 		}
 		// A check that proved it since this one started keeps its record.
-		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ? AND (state <> ? OR ?)`,
-			remJSON(out), ws, id, RemediationProven, out.Proven).Error
+		return tx.Exec(`UPDATE agent_remediation SET proof = ?::jsonb WHERE workspace_id = ? AND id = ? AND (proven_at IS NULL OR ?)`,
+			remJSON(out), ws, id, out.Proven).Error
 	})
 	if err != nil {
 		return nil, err
@@ -322,6 +344,39 @@ func (s *RemediationService) proof(ctx context.Context, ws, id uuid.UUID, by *uu
 	// TENANT-EXEMPT: not a statement here: each reassessment opens its own workspace transactions.
 	startReassessments(s.db, ws, again)
 	return out, nil
+}
+
+// remOneTimeOps are steps whose end state is not a setting that must last: the
+// new key is itself replaced one day, and a deny policy counts by its
+// attachment, which is a step of its own.
+var remOneTimeOps = map[string]bool{awsremediate.OpRotateAccessKey: true, awsremediate.OpCreatePolicy: true,
+	RemOpProviderKeyCreate: true, RemOpProviderKeyRotate: true}
+
+// proofChanged moves a verified fix between proven and proof_failed after the
+// check out, and reports whether it did: not when the check disproves nothing
+// (it could not read or confirm something), nor when a later check has been
+// recorded since this one read AWS. The first proof and proven_at stay.
+func (s *RemediationService) proofChanged(tx *gorm.DB, ws uuid.UUID, r *remediationRow, out *RemediationProof, to string) (bool, error) {
+	event, reason := GovEventRemediationProofRestored, ""
+	if to == RemediationProofFailed {
+		if len(out.undone) == 0 {
+			return false, nil
+		}
+		event, reason = GovEventRemediationProofFailed, clipReason(strings.Join(out.undone, "; "), 2000)
+	}
+	res := tx.Exec(`UPDATE agent_remediation r SET state = ?, state_reason = ?, updated_at = now()
+	    WHERE r.workspace_id = ? AND r.id = ? AND r.state = ?
+	      AND NOT EXISTS (SELECT 1 FROM agent_remediation_check c WHERE c.workspace_id = r.workspace_id AND c.remediation_id = r.id AND c.checked_at > ?)`,
+		to, reason, ws, r.ID, r.State, out.CheckedAt)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return false, tx.Raw(`SELECT state FROM agent_remediation WHERE workspace_id = ? AND id = ?`, ws, r.ID).Scan(&out.State).Error
+	}
+	out.State = to
+	return true, appendGovEvent(tx, ws, event, models.GovActorSystem, "remediation", govEventRefs{},
+		map[string]any{"remediation_id": r.ID, "kind": r.Kind, "target_ref": r.TargetRef, "reason": reason})
 }
 
 // findChangeEvent looks the step's change event up in the evidence store:
@@ -370,9 +425,9 @@ func (s *RemediationService) findChangeEvent(ctx context.Context, ws uuid.UUID, 
 			match = "session"
 		case matched > 0:
 			match = "target_and_time"
-		case len(want) == 0:
-			// No typed fact names this op's target (create_policy):
-			// account and time only, after the request.
+		case len(want) == 0 || st.Op == awsremediate.OpCreatePolicy:
+			// No typed fact names this op's target (a new policy's name is
+			// kept since 2026-12-26 only): account and time, after the request.
 			match = "account_and_time"
 		default:
 			continue // names no target: not this fix's change
@@ -405,6 +460,10 @@ func remStepFacts(st awsremediate.Step) map[string]string {
 		out[agentruntime.FactPolicyARN] = v
 	}
 	switch st.Op {
+	case awsremediate.OpCreatePolicy:
+		if n, _ := st.After["name"].(string); n != "" {
+			out[agentruntime.FactPolicyName] = n
+		}
 	case awsremediate.OpCreatePolicyVersion, awsremediate.OpDeletePolicyVersion:
 		out[agentruntime.FactPolicyARN] = st.Target
 	case awsremediate.OpCognitoAdminOnlySignUp:

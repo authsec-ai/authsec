@@ -201,3 +201,39 @@ func TestDispatchRunsEverySinkOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// AS-482: a failed dispatch names what each sink left, once.
+func TestDispatchNamesWhatWasLeft(t *testing.T) {
+	ResetSinks()
+	defer ResetSinks()
+	events := []Event{{EventID: "1"}, {EventID: "2"}, {EventID: "3"}}
+	down := errors.New("down")
+	left := func(ids ...int) func([]Event) error {
+		return func(ev []Event) error {
+			var u UnfinishedError
+			for _, i := range ids {
+				u.Add(down, ev[i:i+1])
+			}
+			return u.OrNil()
+		}
+	}
+	check := func(want string, msg string) {
+		t.Helper()
+		err := Dispatch(context.Background(), uuid.New(), uuid.New(), events)
+		got := ""
+		for _, e := range Unfinished(err, events) {
+			got += e.EventID
+		}
+		if got != want || (msg == "") != (err == nil) || err != nil && (err.Error() != msg || !errors.Is(err, down)) {
+			t.Errorf("left %q, %v; want %q, %q", got, err, want, msg)
+		}
+	}
+	check("", "")
+	RegisterSink(sinkFunc{"a", left()})
+	check("", "")
+	RegisterSink(sinkFunc{"b", left(2)})
+	RegisterSink(sinkFunc{"c", left(0, 2)})
+	check("13", "sink b: down")
+	RegisterSink(sinkFunc{"d", func([]Event) error { return down }}) // names none: all of them
+	check("123", "sink b: down")
+}

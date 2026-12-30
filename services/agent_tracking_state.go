@@ -19,8 +19,8 @@ import (
 const (
 	// TrackingStateRecorded: a decision is stored.
 	TrackingStateRecorded = "recorded"
-	// TrackingStatePending: its inputs are captured (or it only just arrived)
-	// and the decision is on its way.
+	// TrackingStatePending: its inputs are captured, it only just arrived, or a
+	// consumer failed on it and it is offered again: the decision is on its way.
 	TrackingStatePending = "pending"
 	// TrackingStateFailed: writing it kept failing; still retried daily.
 	TrackingStateFailed = "failed"
@@ -39,6 +39,7 @@ const (
 	trackingReasonProcessed   = "processed_without_decision" // the alert pipeline handled it (its marker, or an alert citing it)
 	trackingReasonNoMarker    = "no_processing_record"       // nothing says it was handled; markers are kept eight days
 	trackingReasonJustArrived = "just_received"
+	trackingReasonOffered     = "offered_again" // a consumer failed on it: the next scan or backfill run offers it again (AS-482)
 	trackingReasonBefore      = "received_before_assessment"
 	trackingReasonProvider    = "provider_not_assessed"
 )
@@ -59,13 +60,29 @@ type TrackingDecisionState struct {
 const trackingUndecidedSQL = `(e.provider = 'aws' AND NOT EXISTS (SELECT 1 FROM agent_tracking_decision d
 	        WHERE d.workspace_id = e.workspace_id AND d.provider = e.provider AND d.event_id = e.event_id))`
 
+// trackingOwedSQL is, for an evidence row (alias e) the alert pipeline has not
+// judged, whether it will be offered again: its state and reason, else null.
+// Needs migration 572. An event tried ten times is offered once a day, as a
+// failed decision is.
+const trackingOwedSQL = `(SELECT CASE WHEN o.attempts >= 10 THEN 'failed|' ELSE 'pending|' END || '` + trackingReasonOffered + `'
+	        FROM (SELECT p.attempts FROM agent_poll_pending_event p WHERE p.workspace_id = e.workspace_id AND p.event_id = e.event_id
+	              UNION ALL
+	              SELECT b.attempts FROM agent_trail_backfill b WHERE b.workspace_id = e.workspace_id AND b.connector_id = e.connector_id
+	                 AND b.state IN ('queued', 'running') AND b.attempts > 0 AND e.source = 'trail_backfill'
+	                 AND e.event_time >= b.window_from AND e.event_time < b.window_to) o
+	       WHERE NOT EXISTS (SELECT 1 FROM agent_alert_event_seen s WHERE s.workspace_id = e.workspace_id AND s.event_id = left(e.event_id, 128))
+	       ORDER BY o.attempts LIMIT 1)`
+
 // trackingStateSQL classifies evidence rows (alias e), "state|reason".
 // Arguments: the time decisions began (null = unknown) twice, then now minus
-// trackingArrivalGrace. With work, agent_tracking_work must be joined as w.
-func trackingStateSQL(work bool) string {
+// trackingArrivalGrace. With g.work, agent_tracking_work must be joined as w.
+func trackingStateSQL(g trackingGates) string {
 	waiting := ""
-	if work {
+	if g.work {
 		waiting = ` WHEN w.event_id IS NOT NULL THEN w.state || '|' || w.last_error`
+	}
+	if g.owed {
+		waiting += ` WHEN ` + trackingOwedSQL + ` IS NOT NULL THEN ` + trackingOwedSQL
 	}
 	return `CASE WHEN e.provider <> 'aws' THEN 'unsupported|` + trackingReasonProvider + `'
 	             WHEN NOT ` + trackingUndecidedSQL + ` THEN 'recorded|'` + waiting + `
@@ -131,7 +148,7 @@ func trackingStatesOf(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID, g trackingGate
 		State string     `gorm:"column:state"`
 		Since *time.Time `gorm:"column:since"`
 	}
-	if err := tx.Raw(`SELECT e.id, `+trackingStateSQL(g.work)+` AS state, `+since+` AS since
+	if err := tx.Raw(`SELECT e.id, `+trackingStateSQL(g)+` AS state, `+since+` AS since
 	                    FROM agent_evidence_event e`+join+`
 	                   WHERE e.workspace_id = ? AND e.id = ANY(?)`,
 		g.began, g.began, now.Add(-trackingArrivalGrace), ws, uuidStrings(ids)).Scan(&rows).Error; err != nil {
@@ -202,9 +219,10 @@ type TrackingGapEvent struct {
 
 // TrackingGapProposal is what a repair would do. Nothing here is applied.
 type TrackingGapProposal struct {
-	// Action: recover (the worker decides it from its captured inputs) or
-	// retrospective_only (today's rules over the stored evidence, to be marked
-	// as a later reading and never as the decision of its time).
+	// Action: recover (the worker decides it from its captured inputs, or the
+	// next scan or backfill run offers it again) or retrospective_only (today's
+	// rules over the stored evidence, to be marked as a later reading and never
+	// as the decision of its time).
 	Action string `json:"action"`
 	// Candidate is what today's rules read from the stored evidence.
 	Candidate *TrackingGapCandidate `json:"candidate,omitempty"`
@@ -272,13 +290,13 @@ func (s *AgentEvidenceService) TrackingGaps(ctx context.Context, ws uuid.UUID, f
 	if g.beganErr != nil {
 		return nil, g.beganErr
 	}
-	work, began := g.work, g.began
+	began := g.began
 	out := &TrackingGapReport{Mode: "dry_run", PolicyVersion: TrackingPolicyVersion, AsOf: now.UTC(), From: from.UTC(), To: to.UTC(),
 		States: map[string]int64{}, Counts: []TrackingGapCount{}, ExcludedAtCollection: []TrackingExcluded{}, Events: []TrackingGapEvent{}}
 	out.DecisionsSince = began
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		join := ""
-		if work {
+		if g.work {
 			join = trackingWorkJoin
 			var err error
 			if out.Backlog, err = readTrackingBacklog(tx, ws); err != nil {
@@ -290,7 +308,7 @@ func (s *AgentEvidenceService) TrackingGaps(ctx context.Context, ws uuid.UUID, f
 		grace := now.Add(-trackingArrivalGrace)
 		// An alert citing an event proves it was processed; its evidence keeps
 		// at most fifty references, so this stays small.
-		if err := tx.Raw(`WITH st AS MATERIALIZED (SELECT e.provider, e.connector_id, e.event_id, e.received_at, `+trackingStateSQL(work)+` AS s`+base+`),
+		if err := tx.Raw(`WITH st AS MATERIALIZED (SELECT e.provider, e.connector_id, e.event_id, e.received_at, `+trackingStateSQL(g)+` AS s`+base+`),
 		        cited AS MATERIALIZED (SELECT DISTINCT ref->>'event_id' AS event_id FROM agent_alert a, jsonb_array_elements(
 		                CASE WHEN jsonb_typeof(a.evidence) = 'array' THEN a.evidence ELSE '[]'::jsonb END) ref WHERE a.workspace_id = ?)
 		        SELECT provider, connector_id, split_part(s, '|', 1) AS state,

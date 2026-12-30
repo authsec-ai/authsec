@@ -80,7 +80,7 @@ var agentCaseDeletedReasons = map[string]bool{models.RetiredUnsupported: true, m
 
 // agentCaseFinalFixStates are the fix states that run nothing more; applied
 // also needs every step settled (agentCaseUnsettledStepStates).
-var agentCaseFinalFixStates = map[string]bool{RemediationProven: true, RemediationPRMerged: true,
+var agentCaseFinalFixStates = map[string]bool{RemediationProven: true, RemediationProofFailed: true, RemediationPRMerged: true,
 	RemediationFailed: true, RemediationCancelled: true, RemediationApplied: true}
 
 // agentCaseUnsettledStepStates are the step states of an applied fix that
