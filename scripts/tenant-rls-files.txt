@@ -322,6 +322,7 @@ services/agent_tracking_features.go
 services/agent_tracking_privilege.go
 services/agent_tracking_secret_names.go
 services/agent_poll_exclusion.go
+services/agent_poll_pending.go
 # Durable decisions, typed evidence and stop times (migration 556): every
 # statement in tenancy.InWorkspace / InWorkspaceRead, or on the caller's
 # workspace transaction.

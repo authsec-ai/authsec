@@ -341,16 +341,17 @@ func Resolver() SubjectResolver {
 }
 
 // Dispatch hands events of one connector to every sink. A sink's error does
-// not stop the others; the first error is returned.
+// not stop the others; the first is returned, as an UnfinishedError naming the
+// events any sink left unprocessed.
 func Dispatch(ctx context.Context, workspaceID, connectorID uuid.UUID, events []Event) error {
 	if len(events) == 0 {
 		return nil
 	}
-	var first error
+	var bad UnfinishedError
 	for _, s := range Sinks() {
-		if err := s.Process(ctx, workspaceID, connectorID, events); err != nil && first == nil {
-			first = fmt.Errorf("sink %s: %w", s.Name(), err)
+		if err := s.Process(ctx, workspaceID, connectorID, events); err != nil {
+			bad.Add(fmt.Errorf("sink %s: %w", s.Name(), err), events)
 		}
 	}
-	return first
+	return bad.OrNil()
 }

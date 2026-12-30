@@ -696,7 +696,8 @@ func (s *AWSWorkloadScanner) scanCredentialProviders(
 // evidence (cloud_usage, services/agent_runtime_evidence.go) and handed to the
 // agent-runtime sinks (agentruntime.Dispatch). The Bedrock pass, the evidence
 // write and the dispatch never fail the scan or change its coverage: a
-// failure is logged and becomes a warning.
+// failure is logged and becomes a warning, and the events a sink could not take
+// are offered again by the next scan (agent_poll_pending.go).
 func (s *AWSWorkloadScanner) scanCloudTrail(
 	ctx context.Context, workspaceID uuid.UUID, snapshot *IAMSnapshot,
 	region string, trail *awsdiscovery.CloudTrailReader, out *WorkloadSnapshot,
@@ -803,6 +804,46 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 	}
 	out.Surfaces[key] = legacyTrailCoverage(general, err)
 
+	now := time.Now().UTC()
+	if s.trailClock != nil {
+		now = s.trailClock().UTC()
+	}
+	normalised := make([]agentruntime.Event, 0, len(records))
+	for _, rec := range records {
+		if !floor.IsZero() && rec.Event.EventTime.Before(floor) {
+			continue // before the history the operator chose to import
+		}
+		normalised = append(normalised, rec.Event)
+	}
+	// AS-370: EventBridge's own AssumeRole of THIS connector's recorded
+	// invoke role (exact ARN; ownEventBridgeInvocation) is left out here,
+	// before any sink: not stored, not evaluated, counted in
+	// agent_poll_exclusion. The stream drops it at the source. Nothing
+	// recorded, or a failed read: nothing is left out.
+	sourceRef := HeartbeatRef(snapshot.ConnectorID) + "/region/" + region
+	if s.db != nil && !out.pollOwnKnown {
+		own, oerr := loadOwnInvokeRoles(ctx, s.db, workspaceID, snapshot.ConnectorID)
+		if oerr != nil {
+			log.Printf("aws workload scan: poll exclusion: reading recorded invoke roles: %v; nothing is left out", oerr)
+		}
+		out.pollOwn, out.pollOwnKnown = own, true
+	}
+	if s.db != nil {
+		// What this read took from its backlog was never read before, so a
+		// left-out event there is new however old it is (AS-400).
+		normalised = excludeOwnPollInvocations(ctx, s.db, workspaceID, snapshot.ConnectorID, sourceRef, out.pollOwn,
+			normalised, pollBacklogFresh(general), now)
+	}
+	// What an earlier scan read and the consumers did not all take (AS-482).
+	ledger := pollPendingReady(s.db)
+	var owed []awsdiscovery.TrailEventRef
+	if ledger {
+		var oerr error
+		if owed, oerr = owedEvents(ctx, s.db, workspaceID, snapshot.ConnectorID, region, floor, now); oerr != nil {
+			warn("reading the events to process again: %v", oerr)
+		}
+	}
+
 	if evidenceOK {
 		// The reads overlap the previous ones by awsdiscovery.TrailLateLookback:
 		// events already counted are skipped by their id. A backlog read
@@ -836,6 +877,9 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 				Deltas: aggregateModelCalls(cgeneral, cbedrock, counting, modelCallResolverFrom(resolve)),
 				Root:   aggregateRootModelCalls(cgeneral, cbedrock, counting),
 			}
+			if ledger {
+				w.Owed = normalised
+			}
 			n, werr := store.Record(ctx, w)
 			if werr != nil {
 				warn("recording model-call evidence: %v", werr)
@@ -844,46 +888,11 @@ func (s *AWSWorkloadScanner) scanCloudTrail(
 		}
 	}
 
-	normalised := make([]agentruntime.Event, 0, len(records))
-	for _, rec := range records {
-		if !floor.IsZero() && rec.Event.EventTime.Before(floor) {
-			continue // before the history the operator chose to import
-		}
-		normalised = append(normalised, rec.Event)
-	}
-	// AS-370: EventBridge's own AssumeRole of THIS connector's recorded
-	// invoke role (exact ARN; ownEventBridgeInvocation) is left out here,
-	// before any sink: not stored, not evaluated, counted in
-	// agent_poll_exclusion. The stream drops it at the source. Nothing
-	// recorded, or a failed read: nothing is left out.
-	sourceRef := HeartbeatRef(snapshot.ConnectorID) + "/region/" + region
-	if s.db != nil && !out.pollOwnKnown {
-		own, oerr := loadOwnInvokeRoles(ctx, s.db, workspaceID, snapshot.ConnectorID)
-		if oerr != nil {
-			log.Printf("aws workload scan: poll exclusion: reading recorded invoke roles: %v; nothing is left out", oerr)
-		}
-		out.pollOwn, out.pollOwnKnown = own, true
-	}
-	if s.db != nil {
-		// What this read took from its backlog was never read before, so a
-		// left-out event there is new however old it is (AS-400).
-		normalised = excludeOwnPollInvocations(ctx, s.db, workspaceID, snapshot.ConnectorID, sourceRef, out.pollOwn,
-			normalised, pollBacklogFresh(general), time.Now().UTC())
-	}
-	// A sink that panics must not take the scan down with it (the dispatch is
-	// bonus evidence, never a reason to fail one).
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				warn("agent-runtime dispatch panicked: %v", r)
-			}
-		}()
-		dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryCloudTrailPoll,
-			Ref: sourceRef})
-		if derr := agentruntime.Dispatch(dctx, workspaceID, snapshot.ConnectorID, normalised); derr != nil {
-			warn("agent-runtime dispatch: %v", derr)
-		}
-	}()
+	// Bonus evidence: a consumer's failure never fails the scan. What it left
+	// is offered again by the next one.
+	dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryCloudTrailPoll, Ref: sourceRef})
+	offerTrailEvents(dctx, s.db, trail, trailOffer{ws: workspaceID, connector: snapshot.ConnectorID, events: normalised, owed: owed,
+		ledger: ledger, now: now}, warn)
 }
 
 // legacyTrailCoverage is the cloudtrail-events surface: the general pass.

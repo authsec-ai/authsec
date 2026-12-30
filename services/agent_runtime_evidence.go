@@ -810,6 +810,9 @@ type modelCallWrite struct {
 	// CurrentRegions are the connector's regions now; coverage recorded for
 	// any other region is dropped from the rows. Empty: nothing is dropped.
 	CurrentRegions []string
+	// Owed are the events the reads returned, to process once the marks have
+	// moved past them (agent_poll_pending.go). Empty without migration 572.
+	Owed []agentruntime.Event
 }
 
 type modelCallUsageRow struct {
@@ -1101,7 +1104,8 @@ func (st trailEvidenceStore) Record(ctx context.Context, w modelCallWrite) (int,
 					return err
 				}
 			}
-			return nil
+			// 5. What the marks moved past is owed to the consumers.
+			return oweEvents(tx, w.WorkspaceID, w.ConnectorID, w.Region, w.Owed, now)
 		})
 	})
 	if err != nil {

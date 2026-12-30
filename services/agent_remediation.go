@@ -78,9 +78,14 @@ const (
 	RemediationApplying         = "applying"
 	RemediationApplied          = "applied"
 	RemediationProven           = "proven"
-	RemediationFailed           = "failed"
-	RemediationPROpen           = "pr_open"
-	RemediationPRMerged         = "pr_merged"
+	// RemediationProofFailed: it was proven, and a later check found its
+	// settings changed or what it stopped happening again (AS-207). The first
+	// proof and proven_at stay. A check that proves it again returns it to
+	// proven; nothing is written to AWS either way.
+	RemediationProofFailed = "proof_failed"
+	RemediationFailed      = "failed"
+	RemediationPROpen      = "pr_open"
+	RemediationPRMerged    = "pr_merged"
 	// RemediationPRClosed: the pull request was closed unmerged; the
 	// decision is open again (apply opens a new one, or cancel).
 	RemediationPRClosed  = "pr_closed"
@@ -147,6 +152,8 @@ const (
 	GovEventRemediationOldKeyDeleteRequested = "remediation.old_key_delete_requested"
 	GovEventRemediationFailed                = "remediation.failed"
 	GovEventRemediationProven                = "remediation.proven"
+	GovEventRemediationProofFailed           = "remediation.proof_failed"
+	GovEventRemediationProofRestored         = "remediation.proof_restored"
 	GovEventRemediationCancelled             = "remediation.cancelled"
 	GovEventRemediationAskNeeded             = "remediation.ask_needed"
 	GovEventRemediationPROpened              = "remediation.pr_opened"
@@ -169,6 +176,8 @@ var remediationVocabulary = []GovEventKind{
 	{GovEventRemediationOldKeyDeleteRequested, GovCatRemediation, GovObjRemediation, "Deleting a rotation's old access key was requested; a second person must approve it (no break-glass)."},
 	{GovEventRemediationFailed, GovCatRemediation, GovObjRemediation, "A remediation step was refused or failed; the steps before it stay applied with their before-state."},
 	{GovEventRemediationProven, GovCatRemediation, GovObjRemediation, "A remediation is proven: every change event was received and a read shows the end state."},
+	{GovEventRemediationProofFailed, GovCatRemediation, GovObjRemediation, "A proven remediation no longer holds: a later check found its settings changed, or what it stopped happening again."},
+	{GovEventRemediationProofRestored, GovCatRemediation, GovObjRemediation, "A remediation that no longer held was checked again and holds."},
 	{GovEventRemediationCancelled, GovCatRemediation, GovObjRemediation, "A remediation was cancelled before it changed anything."},
 	{GovEventRemediationAskNeeded, GovCatRemediation, GovObjRemediation, "A person must act on a remediation (code owners, a provider console step, a closed pull request); an ask once W4 lands."},
 	{GovEventRemediationPROpened, GovCatRemediation, GovObjRemediation, "A remediation of a resource managed as code was opened as a pull request for its code owners."},
@@ -464,6 +473,11 @@ func rawOr(s, d string) json.RawMessage {
 	return json.RawMessage(s)
 }
 
+// applied: its writes were made, whether or not they still hold.
+func (r remediationRow) applied() bool {
+	return r.State == RemediationApplied || r.State == RemediationProven || r.State == RemediationProofFailed
+}
+
 func (r remediationRow) view() RemediationView {
 	v := RemediationView{ID: r.ID, Kind: r.Kind, TargetName: r.TargetName, TargetKind: r.TargetKind, ConnectorID: r.ConnectorID, AgentID: r.AgentID,
 		CaseID: r.CaseID, State: r.State, StateReason: r.StateReason, Mode: r.Mode, ModeReason: r.ModeReason, Reason: r.Reason,
@@ -551,7 +565,7 @@ func (s *RemediationService) WithClock(now func() time.Time) *RemediationService
 }
 
 // remediationEndedStates are the states a fix ends in.
-var remediationEndedStates = []string{"applied", "proven", "failed", "pr_merged", "pr_closed", "cancelled"}
+var remediationEndedStates = []string{"applied", "proven", "proof_failed", "failed", "pr_merged", "pr_closed", "cancelled"}
 
 // RemediationFilter narrows GET /remediations.
 type RemediationFilter struct {

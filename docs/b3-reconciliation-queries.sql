@@ -113,6 +113,8 @@ ROLLBACK;
 --      recorded                     a decision exists (any policy version)
 --      pending:work                 inputs captured, decision on its way
 --      pending:just_received        received < 5 min before cutoff
+--      pending:offered_again        a consumer failed on it: the next scan or backfill
+--                                   run offers it again (AS-482; needs migration 572)
 --      failed:work                  writing kept failing; retried daily
 --      unavailable:before_475       received before decisions could be stored
 --      missing:lost_before_556      after 475, before 556: decision lost after the
@@ -152,6 +154,9 @@ WITH p AS (
                        AND d.event_id = ev.event_id AND d.decided_at < p.cut) THEN 'recorded'
         WHEN w.state = 'pending' THEN 'pending:work'
         WHEN w.state = 'failed'  THEN 'failed:work'
+        WHEN s.event_id IS NULL AND (EXISTS (SELECT 1 FROM agent_poll_pending_event o WHERE o.workspace_id = ev.workspace_id AND o.event_id = ev.event_id)
+              OR ev.source = 'trail_backfill' AND EXISTS (SELECT 1 FROM agent_trail_backfill b WHERE b.workspace_id = ev.workspace_id
+                 AND b.state IN ('queued', 'running') AND b.attempts > 0 AND ev.event_time >= b.window_from AND ev.event_time < b.window_to)) THEN 'pending:offered_again'
         WHEN ev.received_at > p.cut - interval '5 minutes' THEN 'pending:just_received'
         WHEN p.m475 IS NULL OR ev.received_at < p.m475 THEN 'unavailable:before_475'
         WHEN p.m556 IS NULL OR ev.received_at < p.m556 THEN
@@ -229,6 +234,9 @@ WITH p AS (
 ), ranked AS (
     SELECT g.*, CASE
         WHEN work_state IS NOT NULL THEN work_state || ':work'
+        WHEN NOT marker AND (EXISTS (SELECT 1 FROM agent_poll_pending_event o WHERE o.workspace_id = g.workspace_id AND o.event_id = g.event_id)
+              OR g.source = 'trail_backfill' AND EXISTS (SELECT 1 FROM agent_trail_backfill b WHERE b.workspace_id = g.workspace_id
+                 AND b.state IN ('queued', 'running') AND b.attempts > 0 AND g.event_time >= b.window_from AND g.event_time < b.window_to)) THEN 'pending:offered_again'
         WHEN received_at > cut - interval '5 minutes' THEN 'pending:just_received'
         WHEN m475 IS NULL OR received_at < m475 THEN 'unavailable:before_475'
         WHEN m556 IS NULL OR received_at < m556 THEN 'missing:lost_before_556'

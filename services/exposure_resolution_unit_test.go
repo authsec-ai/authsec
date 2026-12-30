@@ -23,6 +23,9 @@ func TestResolveExposureStages(t *testing.T) {
 	key := fix(RemediationProven, at(1), at(2))
 	key.Kind = RemediationRotateIAMKey
 	verified := fix(RemediationProven, at(1), at(2))
+	undone := fix(RemediationProofFailed, at(1), at(2))
+	usedKey := fix(RemediationProofFailed, at(1), at(2))
+	usedKey.Kind = RemediationRotateIAMKey
 	read := func(outcome string, finished *time.Time) *ExposureReassessment {
 		return &ExposureReassessment{Outcome: outcome, FinishedAt: finished}
 	}
@@ -51,6 +54,12 @@ func TestResolveExposureStages(t *testing.T) {
 		"returned, a new fix is planned":     {finding(ExposureOpen, 5), exposureFixes{fix(RemediationDraft, nil, nil), verified}, nil, StagePlanned, false, true},
 		"returned, the new fix is cancelled": {finding(ExposureOpen, 5), exposureFixes{fix(RemediationCancelled, nil, nil), fix(RemediationCancelled, at(1), nil)}, nil, StageRequestEnded, false, false},
 		"key replaced, the old one works":    {finding(ExposureOpen, 5), exposureFixes{key}, nil, StageOldKeyActive, false, false},
+		"undone, nothing read since":         {finding(ExposureOpen, 0), exposureFixes{undone}, nil, StageFixUndone, true, false},
+		"undone, being read":                 {finding(ExposureOpen, 0), exposureFixes{undone}, read("", nil), StageReassessing, true, false},
+		"undone, exposed again":              {finding(ExposureOpen, 5), exposureFixes{undone}, read(ReassessPresent, at(5)), StageReturned, false, true},
+		"undone, a new fix is planned":       {finding(ExposureOpen, 5), exposureFixes{fix(RemediationDraft, nil, nil), undone}, nil, StagePlanned, false, true},
+		"undone, but the resource is safe":   {finding(ExposureFixed, 0), exposureFixes{undone}, nil, StageResolved, true, false},
+		"the replaced key was used again":    {finding(ExposureOpen, 5), exposureFixes{usedKey}, nil, StageOldKeyActive, false, false},
 		"accepted":                           {finding(ExposureAccepted, 0), exposureFixes{verified}, nil, StageAccepted, true, false},
 		"gone":                               {finding(ExposureFixed, 0), exposureFixes{verified}, nil, StageResolved, true, false},
 		"resource deleted":                   {finding(ExposureClosed, 0), nil, nil, StageClosed, false, false},

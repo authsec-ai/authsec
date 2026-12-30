@@ -284,6 +284,10 @@ type TrailBackfill struct {
 	UnitsDone   int        `json:"units_done" gorm:"column:units_done"`
 	ProgressRef string     `json:"progress_ref" gorm:"column:progress_ref"`
 	ProgressAt  *time.Time `json:"progress_at" gorm:"column:progress_at"`
+	// Attempts is how many runs could not get every event processed; RetryAt is
+	// when a queued one runs again (572).
+	Attempts int        `json:"attempts" gorm:"column:attempts"`
+	RetryAt  *time.Time `json:"retry_at" gorm:"column:retry_at"`
 	// Percent is units_done of units_total (100 when done); null while the
 	// total is unknown.
 	Percent *int `json:"percent" gorm:"-"`
@@ -296,13 +300,18 @@ const trailBackfillColumns = `id, workspace_id, connector_id, window_from, windo
 const trailBackfillProgressColumns = `, units_total, units_done, progress_ref, progress_at`
 
 // backfillColumns is the select list: with progress once 170/250/251
-// verified (AWSConnectStatus), without before (an older schema).
+// verified (AWSConnectStatus) and retries once 572 did, without before (an
+// older schema).
 func (s *TrailBackfillService) backfillColumns() string {
+	cols := trailBackfillColumns
 	// TENANT-EXEMPT: the 170/250/251 schema check reads the Postgres catalog only.
 	if ok, _ := AWSConnectStatus(s.db); ok {
-		return trailBackfillColumns + trailBackfillProgressColumns
+		cols += trailBackfillProgressColumns
 	}
-	return trailBackfillColumns
+	if pollPendingReady(s.db) { // TENANT-EXEMPT: catalog-only schema check
+		cols += ", attempts, retry_at"
+	}
+	return cols
 }
 
 // backfillPercent is the completion of a backfill: 100 when done, null
@@ -454,6 +463,26 @@ func (s *TrailBackfillService) ListFor(ctx context.Context, ws uuid.UUID, connec
 	return withPercent(out), err
 }
 
+// trailBackfillRetries is how long after each run that left events unprocessed
+// the next one starts. The run after the last of them ends the backfill failed.
+var trailBackfillRetries = []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour, 4 * time.Hour}
+
+// backfillDueSQL is the condition of a backfill to run at the time given twice:
+// queued and not waiting for a retry, or running with an expired lease.
+func backfillDueSQL(retries bool) string {
+	if !retries {
+		return `(state = 'queued' OR (state = 'running' AND leased_until < ?))`
+	}
+	return `((state = 'queued' AND COALESCE(retry_at <= ?, true)) OR (state = 'running' AND leased_until < ?))`
+}
+
+func backfillDueArgs(retries bool, now time.Time) []any {
+	if !retries {
+		return []any{now}
+	}
+	return []any{now, now}
+}
+
 // RunDue claims and runs due backfills (queued, or running with an expired
 // lease), at most max, and returns how many it ran.
 func (s *TrailBackfillService) RunDue(ctx context.Context, max int) (int, error) {
@@ -461,13 +490,14 @@ func (s *TrailBackfillService) RunDue(ctx context.Context, max int) (int, error)
 		WorkspaceID uuid.UUID
 		ID          uuid.UUID
 	}
+	retries := pollPendingReady(s.db) // TENANT-EXEMPT: catalog-only schema check
 	// TENANT-EXEMPT: the backfill worker runs across workspaces (no request tenant) and lists due backfill ids only; each is claimed, run and recorded in its own workspace_id-bound RLS transaction.
 	if err := s.db.WithContext(ctx).Raw(`SELECT workspace_id, id FROM agent_trail_backfill
-	                                    WHERE (state = 'queued' OR (state = 'running' AND leased_until < now()))
+	                                    WHERE `+backfillDueSQL(retries)+`
 	                                      -- never for a removed integration
 	                                      AND NOT EXISTS (SELECT 1 FROM cloud_connector c WHERE c.workspace_id = agent_trail_backfill.workspace_id
 	                                                        AND c.id = agent_trail_backfill.connector_id AND c.status = 'revoked')
-	                                    ORDER BY created_at LIMIT ?`, max).Scan(&due).Error; err != nil {
+	                                    ORDER BY created_at LIMIT ?`, append(backfillDueArgs(retries, s.now().UTC()), max)...).Scan(&due).Error; err != nil {
 		return 0, err
 	}
 	ran := 0
@@ -486,17 +516,20 @@ func (s *TrailBackfillService) RunDue(ctx context.Context, max int) (int, error)
 	return ran, nil
 }
 
-// Run claims one backfill and runs it to done or failed. false: another
-// worker holds it.
+// Run claims one backfill and runs it to done or failed, or queues it again
+// when its events could not all be processed. false: another worker holds it,
+// or its next run is not due.
 func (s *TrailBackfillService) Run(ctx context.Context, ws, id uuid.UUID) (bool, error) {
 	now := s.now().UTC()
+	retries := pollPendingReady(s.db) // TENANT-EXEMPT: catalog-only schema check
 	var b TrailBackfill
 	var account string
 	err := tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
 		var rows []TrailBackfill
 		if err := tx.Raw(`UPDATE agent_trail_backfill SET state = 'running', started_at = COALESCE(started_at, ?), leased_until = ?
-		                   WHERE workspace_id = ? AND id = ? AND (state = 'queued' OR (state = 'running' AND leased_until < ?))
-		                   RETURNING `+s.backfillColumns(), now, now.Add(trailBackfillLease), ws, id, now).Scan(&rows).Error; err != nil {
+		                   WHERE workspace_id = ? AND id = ? AND `+backfillDueSQL(retries)+`
+		                   RETURNING `+s.backfillColumns(), append([]any{now, now.Add(trailBackfillLease), ws, id},
+			backfillDueArgs(retries, now)...)...).Scan(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) == 0 {
@@ -513,36 +546,63 @@ func (s *TrailBackfillService) Run(ctx context.Context, ws, id uuid.UUID) (bool,
 	if err != nil || b.ID == uuid.Nil {
 		return false, err
 	}
-	stats, runErr := s.execute(ctx, ws, b, account)
-	state, msg := "done", ""
+	stats, left, runErr := s.execute(ctx, ws, b, account)
+	done := s.now().UTC()
+	state, msg, finished := "done", "", &done
+	var retryAt *time.Time
 	if runErr != nil {
 		state, msg = "failed", truncate(runErr.Error(), 2000)
+		if left > 0 && retries && b.Attempts < len(trailBackfillRetries) {
+			at := done.Add(trailBackfillRetries[b.Attempts])
+			state, finished, retryAt = "queued", nil, &at
+		}
 	}
 	err = tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return tx.Exec(`UPDATE agent_trail_backfill SET state = ?, objects_read = ?, events_read = ?, partial = ?, last_error = ?,
+		if err := tx.Exec(`UPDATE agent_trail_backfill SET state = ?, objects_read = ?, events_read = ?, partial = ?, last_error = ?,
 		                       finished_at = ?, leased_until = NULL
 		                 WHERE workspace_id = ? AND id = ?`, state, stats.Objects, stats.Events, stats.Partial, msg,
-			s.now().UTC(), ws, b.ID).Error
+			finished, ws, b.ID).Error; err != nil || !retries {
+			return err
+		}
+		return tx.Exec(`UPDATE agent_trail_backfill SET retry_at = ?, attempts = attempts + CASE WHEN ? THEN 1 ELSE 0 END
+		                 WHERE workspace_id = ? AND id = ?`, retryAt, left > 0, ws, b.ID).Error
 	})
 	return true, err
 }
 
-func (s *TrailBackfillService) execute(ctx context.Context, ws uuid.UUID, b TrailBackfill, account string) (TrailReadStats, error) {
+// execute reads the window's log files and hands their events on. left is how
+// many events were not processed when that is the only thing that went wrong:
+// a file that cannot be read ends the run, an event that cannot does not.
+func (s *TrailBackfillService) execute(ctx context.Context, ws uuid.UUID, b TrailBackfill, account string) (stats TrailReadStats, left int, err error) {
 	if account == "" {
-		return TrailReadStats{}, errors.New("the connector is gone or has no AWS account")
+		return stats, 0, errors.New("the connector is gone or has no AWS account")
 	}
 	if s.locate == nil {
-		return TrailReadStats{}, errors.New("no AWS credentials on this server (VAULT_ADDR/VAULT_TOKEN not configured)")
+		return stats, 0, errors.New("no AWS credentials on this server (VAULT_ADDR/VAULT_TOKEN not configured)")
 	}
 	api, loc, err := s.locate(ctx, ws, b.ConnectorID, account)
 	if err != nil {
-		return TrailReadStats{}, err
+		return stats, 0, err
 	}
 	dctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: agentruntime.DeliveryTrailBackfill,
 		Ref: HeartbeatRef(b.ConnectorID) + "/backfill"})
-	return ReadTrailWindowProgress(ctx, api, loc, nil, b.WindowFrom, b.WindowTo, TrailBackfillMaxObjects, func(events []agentruntime.Event) error {
-		return s.dispatch(dctx, ws, b.ConnectorID, events)
+	d := newDelivery(ws, b.ConnectorID, s.dispatch)
+	var failed error
+	stats, err = ReadTrailWindowProgress(ctx, api, loc, nil, b.WindowFrom, b.WindowTo, TrailBackfillMaxObjects, func(events []agentruntime.Event) error {
+		rest, derr := d.deliver(dctx, events)
+		if derr != nil && failed == nil {
+			failed = derr
+		}
+		left += len(rest)
+		return ctx.Err()
 	}, s.progressWriter(ctx, ws, b.ID))
+	if err != nil {
+		return stats, 0, err
+	}
+	if failed != nil {
+		err = fmt.Errorf("%d of %d events were not processed: %w", left, stats.Events, failed)
+	}
+	return stats, left, err
 }
 
 // trailProgressEvery bounds how often a running backfill writes progress.

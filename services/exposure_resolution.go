@@ -26,6 +26,7 @@ const (
 	StageFixFailed      = "fix_failed"
 	StageVerifying      = "verifying"               // applied; AWS or CloudTrail hasn't confirmed it yet
 	StageAwaitingRead   = "awaiting_reassessment"   // the fix is verified; the resource hasn't been read since
+	StageFixUndone      = "fix_not_holding"         // a later check found the verified fix undone; the resource hasn't been read since
 	StageReassessing    = "reassessing"             // it is being read now
 	StageReadIncomplete = "reassessment_incomplete" // it couldn't be read
 	StageStillExposed   = "still_exposed"           // read after the fix was applied, and still exposed
@@ -53,7 +54,7 @@ var exposureStageQueue = map[string]string{
 	StageOpen: QueueOpen, StageRequestEnded: QueueOpen,
 	StagePlanned: QueueInProgress, StageApproval: QueueInProgress, StageChangeOpen: QueueInProgress, StageApplying: QueueInProgress,
 	StageFixFailed: QueueInProgress,
-	StageVerifying: QueueVerification, StageAwaitingRead: QueueVerification, StageReassessing: QueueVerification,
+	StageVerifying: QueueVerification, StageAwaitingRead: QueueVerification, StageFixUndone: QueueVerification, StageReassessing: QueueVerification,
 	StageReadIncomplete: QueueVerification, StageOldKeyActive: QueueVerification,
 	StageStillExposed: QueueReturned, StageReturned: QueueReturned,
 	StageAccepted: QueueAccepted,
@@ -90,7 +91,7 @@ func (f *ExposureFixState) ended() bool {
 // write, or the verification of a change someone else made. Nil before that.
 func (f *ExposureFixState) changedAt() *time.Time {
 	switch f.State {
-	case RemediationApplied, RemediationPRMerged, RemediationProven:
+	case RemediationApplied, RemediationPRMerged, RemediationProven, RemediationProofFailed:
 		if f.AppliedAt != nil {
 			return f.AppliedAt
 		}
@@ -139,7 +140,7 @@ func (fs exposureFixes) lastVerified() *time.Time {
 	var last *time.Time
 	for i := range fs {
 		f := &fs[i]
-		if _, sets := exposureFixChanges[f.Kind]; sets && f.State == RemediationProven && f.ProvenAt != nil && (last == nil || f.ProvenAt.After(*last)) {
+		if _, sets := exposureFixChanges[f.Kind]; sets && f.ProvenAt != nil && (last == nil || f.ProvenAt.After(*last)) {
 			last = f.ProvenAt
 		}
 	}
@@ -194,12 +195,15 @@ func exposureStage(e *ExposureView, r *ExposureResolution) string {
 		return StageApplying
 	case RemediationApplied, RemediationPRMerged:
 		return stageAfterChange(e, r, StageVerifying)
-	case RemediationProven:
+	case RemediationProven, RemediationProofFailed:
 		if _, sets := exposureFixChanges[r.Fix.Kind]; !sets {
 			return StageOldKeyActive
 		}
 		if r.ReturnedAt != nil {
 			return StageReturned
+		}
+		if r.Fix.State == RemediationProofFailed {
+			return stageAfterChange(e, r, StageFixUndone)
 		}
 		return stageAfterChange(e, r, StageAwaitingRead)
 	}

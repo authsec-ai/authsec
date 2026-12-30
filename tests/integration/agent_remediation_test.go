@@ -686,11 +686,42 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 	if err != nil || !p.Proven {
 		t.Fatalf("rotation proof after the cutoff with coverage: %+v %v", p, err)
 	}
+	// The new key is replaced in its turn: this check cannot confirm the
+	// rotation, and disproves nothing.
+	fix := func() (row struct {
+		State, StateReason string
+		ProvenAt           *time.Time
+		Proven             bool
+	}) {
+		t.Helper()
+		db.Raw(`SELECT state, state_reason, proven_at, (proof->>'proven')::boolean AS proven FROM agent_remediation WHERE workspace_id = ? AND id = ?`,
+			w.ws, id).Scan(&row)
+		return row
+	}
+	verified, created := fix(), u.Keys
+	u.Keys = u.Keys[:1]
+	if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven || p.State != services.RemediationProven ||
+		fix().State != services.RemediationProven {
+		t.Fatalf("a replaced new key must not undo the rotation: %+v %v", p, err)
+	}
+	u.Keys = created
 	// A success signed by the key after the cutoff: the fix did not hold.
 	keyCall(3, deactivated.Add(10*time.Minute), "success")
-	if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven ||
-		!strings.Contains(strings.Join(p.Missing, ";"), "succeeded after the change") {
-		t.Fatalf("a success after the cutoff must fail the key's verification: %+v %v", p, err)
+	for range 2 {
+		now = now.Add(time.Minute)
+		if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven || p.State != services.RemediationProofFailed ||
+			!strings.Contains(strings.Join(p.Missing, ";"), "succeeded after the change") {
+			t.Fatalf("a success after the cutoff must fail the key's verification: %+v %v", p, err)
+		}
+	}
+	// AS-207: the fix is no longer called verified. What was verified, and
+	// when, stays; the change is one event, however often it is checked.
+	if f := fix(); f.State != services.RemediationProofFailed || !strings.Contains(f.StateReason, "succeeded after the change") ||
+		!f.Proven || f.ProvenAt == nil || !f.ProvenAt.Equal(*verified.ProvenAt) {
+		t.Fatalf("the fix after its key was used again: %+v, verified as %+v", f, verified)
+	}
+	if n := len(aiEvents(t, db, w.ws, services.GovEventRemediationProofFailed)); n != 1 {
+		t.Fatalf("%d %s events", n, services.GovEventRemediationProofFailed)
 	}
 	// No generated secret is in any row of the workspace.
 	var dump []string
