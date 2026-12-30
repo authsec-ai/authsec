@@ -30,7 +30,7 @@ func TestC2MergeByAgent(t *testing.T) {
 	lambda.Tools = append(lambda.Tools, AWSAgentTool{Kind: "gateway_target", Name: "t1"})
 	lambda.Models.Observed["m1"] = 2
 	alertA, caseA := uuid.New(), uuid.New()
-	lambda.alerts[alertA], lambda.cases[caseA] = true, true
+	lambda.alerts[alertA], lambda.cases[caseA] = true, AgentCaseTie{Basis: AgentCaseByRole}
 	t1 := time.Now().Add(-time.Hour)
 	lambda.bumpActivity(&t1)
 

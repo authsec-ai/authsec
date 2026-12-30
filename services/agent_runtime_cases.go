@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -353,6 +354,8 @@ type AgentCase struct {
 	// detections, with one class, severity and state; absent when a case has
 	// more than one identity.
 	RecurrenceKey string `json:"recurrence_key,omitempty" gorm:"-"`
+	// AgentLink is, in a list asked for one agent, what ties the case to it.
+	AgentLink *AgentCaseTie `json:"agent_link,omitempty" gorm:"-"`
 }
 
 // AgentCaseAlert is an alert of a case with its membership: how it joined
@@ -1250,14 +1253,6 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 		q += ` AND c.assignee_user_id = ?`
 		args = append(args, *f.Assignee)
 	}
-	if f.Agent != nil {
-		q += ` AND (EXISTS (SELECT 1 FROM agent_case_alert m WHERE m.workspace_id = c.workspace_id AND m.case_id = c.id
-		                      AND m.indicators && ?::text[])
-		            OR EXISTS (SELECT 1 FROM ` + agentCasePinCallerSQL + ` WHERE p.workspace_id = c.workspace_id AND p.case_id = c.id
-		                        AND (ci.id = ? OR EXISTS (SELECT 1 FROM cloud_workload w WHERE w.workspace_id = ci.workspace_id
-		                                                   AND w.identity_id = ci.id AND w.id = ?))))`
-		args = append(args, pq.StringArray{"identity:" + f.Agent.String(), "workload:" + f.Agent.String()}, *f.Agent, *f.Agent)
-	}
 	qWhere, qArgs := agentCaseQueryWhere(ws, f.Q)
 	q += qWhere
 	args = append(args, qArgs...)
@@ -1268,6 +1263,15 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 	out := &AgentCasePage{}
 	rows := []AgentCase{}
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
+		var links map[uuid.UUID]AgentCaseTie
+		if f.Agent != nil {
+			var err error
+			if links, err = readAgentCaseTies(tx, ws, *f.Agent, f.State == AgentCaseOpen); err != nil {
+				return err
+			}
+			q += ` AND c.id = ANY(?::uuid[])`
+			args = append(args, uuidStrings(slices.Collect(maps.Keys(links))))
+		}
 		// The class and the answers are computed, not stored, so counting,
 		// filtering or ordering by them reads every case the other filters match.
 		var known map[uuid.UUID]agentCaseActivity
@@ -1312,6 +1316,11 @@ func (s *AgentCaseService) Page(ctx context.Context, ws uuid.UUID, f AgentCaseFi
 				out.Next = encodeAgentCaseRankCursor(f.Order, last, agentCaseWorst(last), known[last.ID].evidenceRank())
 			default:
 				out.Next = encodeAgentAlertCursor(last.OpenedAt, last.ID)
+			}
+		}
+		for i := range rows {
+			if l, ok := links[rows[i].ID]; ok {
+				rows[i].AgentLink = &l
 			}
 		}
 		if err := setAgentCaseActivity(tx, ws, rows, known); err != nil {
