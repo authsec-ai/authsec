@@ -777,6 +777,12 @@ func (s *bfkSide) connectionTest(set ...any) bfkRow {
 		"session_name", "authsec-test-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8], "deadline_at", time.Now().Add(15 * time.Minute)}, set)
 }
 
+// pollPendingEvent is one CloudTrail event a scan read and still owes (572).
+func (s *bfkSide) pollPendingEvent(set ...any) bfkRow {
+	return bfkRowOf("agent_poll_pending_event", []any{"workspace_id", s.ws, "connector_id", s.conn, "region", "us-east-1",
+		"event_id", uuid.NewString(), "event_time", time.Now()}, set)
+}
+
 // managedResource is one resource AuthSec's own event-stream stack created
 // (451): kind, ARN and stack only.
 func (s *bfkSide) managedResource(set ...any) bfkRow {

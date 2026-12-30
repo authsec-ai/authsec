@@ -613,6 +613,11 @@ var bfkCases = []bfkCase{
 	{fk: "aws_connection_test_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
 		return w.A.connectionTest("connector_id", p.conn)
 	}},
+	// 572 (AS-482): an event the CloudTrail poll still owes names the connector
+	// whose scan read it.
+	{fk: "agent_poll_pending_event_connector_fkey", build: func(w *bfkWorld, p *bfkSide) bfkRow {
+		return w.A.pollPendingEvent("connector_id", p.conn)
+	}},
 	// 300 (a4-console): write recovery. Its only reference is the workspace
 	// anchor: the actor is text (a user id or an automation subject, kept
 	// after the user is gone, as bfkActor), and the operation names no row.
