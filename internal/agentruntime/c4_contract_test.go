@@ -196,6 +196,12 @@ func TestC4TypedFactsPerService(t *testing.T) {
 	if _, ok := e.RequestFacts[FactParameter]; ok {
 		t.Errorf("a lambda name read as an ssm parameter: %v", e.RequestFacts)
 	}
+	// How an s3 object call was signed.
+	e = parse(map[string]any{"eventSource": "s3.amazonaws.com", "eventName": "GetObject", "eventCategory": "Data",
+		"additionalEventData": map[string]any{"AuthenticationMethod": "QueryString", "bytesTransferredOut": 12}})
+	if e.RequestFacts[FactAuthMethod] != "QueryString" {
+		t.Errorf("s3 signing: %v", e.RequestFacts)
+	}
 	// Anonymous S3 caller.
 	e = parse(map[string]any{"eventSource": "s3.amazonaws.com", "eventName": "GetObject",
 		"userIdentity": map[string]any{"type": "AWSAccount", "principalId": "", "accountId": "anonymous"}})
