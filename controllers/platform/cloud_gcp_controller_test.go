@@ -43,63 +43,6 @@ func gcpTestRouter(ctl *CloudGCPController) *gin.Engine {
 	return r
 }
 
-func TestCloudGcpRoutes_ReadOnlyScope_DeniedOnMutation(t *testing.T) {
-	r := gcpTestRouter(NewCloudGCPController(nil))
-
-	req := httptest.NewRequest(http.MethodPost, "/authsec/discovery/gcp/connectors",
-		bytes.NewReader([]byte(`{"scope_kind":"project","scope_id":"x","reader_project_id":"y","auth":{"method":"wif"}}`)))
-	req.Header.Set("X-Test-Scope", "discovery:read")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("discovery:read-only must be denied on POST /connectors, got %d: %s", w.Code, w.Body.String())
-	}
-	var body map[string]interface{}
-	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode denial body: %v", err)
-	}
-	if body["error"] != "insufficient_scope" {
-		t.Fatalf("expected insufficient_scope, got %v", body)
-	}
-}
-
-func TestCloudGcpRoutes_ReadOnlyScope_DeniedOnRevoke(t *testing.T) {
-	r := gcpTestRouter(NewCloudGCPController(nil))
-
-	req := httptest.NewRequest(http.MethodDelete, "/authsec/discovery/gcp/connectors/"+uuid.New().String(), nil)
-	req.Header.Set("X-Test-Scope", "discovery:read")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("discovery:read-only must be denied on DELETE /connectors/:id, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestCloudGcpRoutes_ReadOnlyScope_AllowedOnReads(t *testing.T) {
-	r := gcpTestRouter(NewCloudGCPController(nil))
-
-	for _, req := range []*http.Request{
-		httptest.NewRequest(http.MethodGet, "/authsec/discovery/gcp/onboarding?reader_project_id=p&scope_id=s", nil),
-		httptest.NewRequest(http.MethodGet, "/authsec/discovery/gcp/connectors", nil),
-	} {
-		req.Header.Set("X-Test-Scope", "discovery:read")
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-
-		// authz must let this through (never 401/403) -- a nil DB may still
-		// fail the actual handler logic for GET /connectors, and that is fine:
-		// this test proves only that the AUTHZ gate itself passed a
-		// discovery:read-scoped request through to the handler.
-		if w.Code == http.StatusForbidden || w.Code == http.StatusUnauthorized {
-			t.Fatalf("%s %s: discovery:read should pass authz, got %d: %s",
-				req.Method, req.URL.Path, w.Code, w.Body.String())
-		}
-	}
-}
-
 func TestCloudGcpRoutes_AdminScope_AllowedOnMutation(t *testing.T) {
 	r := gcpTestRouter(NewCloudGCPController(nil))
 

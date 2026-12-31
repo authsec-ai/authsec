@@ -17,7 +17,7 @@ import (
 //	GET /agent-runtime/access-keys/:key?days=
 //	GET /agent-runtime/evidence/calls?access_key_id= | session_issuer=&session_name=, &from=&to=&cursor=&limit=
 //	GET /agent-runtime/guardduty-findings?access_key_id=&limit=
-//	GET /agent-runtime/indicators
+//	GET /agent-runtime/indicators?all=  (the platform feed and the workspace's entries, N1)
 //	GET /coverage/rules
 //
 // The workspace is the token's; another workspace's key, session or finding
@@ -143,13 +143,16 @@ func (ctl *AgentEvidenceController) ListGuardDutyFindings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": rows})
 }
 
-// ListIndicators handles GET /agent-runtime/indicators: the platform-wide
-// indicator feed R-INDICATOR matches, with each entry's staleness.
+// ListIndicators handles GET /agent-runtime/indicators: what R-INDICATOR
+// matches for this workspace -- the platform feed (scope "platform") and the
+// workspace's own live entries (scope "workspace"; ?all=true adds the ended
+// ones). N1-8.
 func (ctl *AgentEvidenceController) ListIndicators(c *gin.Context) {
-	if _, ok := policyWorkspace(c); !ok {
+	ws, ok := policyWorkspace(c)
+	if !ok {
 		return
 	}
-	rows, err := services.ListAgentIndicators(c.Request.Context(), ctl.db())
+	rows, err := ctl.indicators().List(c.Request.Context(), ws, c.Query("all") == "true")
 	if err != nil {
 		govErrorOut(c, err)
 		return
@@ -157,16 +160,24 @@ func (ctl *AgentEvidenceController) ListIndicators(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": rows})
 }
 
-// ListRuleCoverage handles GET /coverage/rules.
+// ListRuleCoverage handles GET /coverage/rules: each rule's coverage, and in
+// runs when each last ran and last matched. A run is known for
+// meta.runs_kept_hours.
 func (ctl *AgentEvidenceController) ListRuleCoverage(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	rows, err := services.RuleCoverageList(c.Request.Context(), ctl.db(), ws, time.Now().UTC())
+	now := time.Now().UTC()
+	rows, err := services.RuleCoverageList(c.Request.Context(), ctl.db(), ws, now)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows})
+	runs, err := services.RuleRuns(c.Request.Context(), ctl.db(), ws, now)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "runs": runs, "meta": gin.H{"runs_kept_hours": int(services.RuleRunsKept.Hours())}})
 }

@@ -488,7 +488,8 @@ func (pc *PermissionController) listPermissions(c *gin.Context, db *gorm.DB, wor
 	log.Printf("[ListPermissions] Querying with workspace_id: %s, resource: %s", workspaceID.String(), resource)
 
 	var perms []models.RBACPermission
-	query := db.Where("workspace_id = ?", workspaceID)
+	// The Playground's permissions show on the Playground only.
+	query := db.Where("workspace_id = ? AND resource NOT LIKE 'playground-%'", workspaceID)
 	if resource != "" {
 		query = query.Where("resource = ?", resource)
 	}

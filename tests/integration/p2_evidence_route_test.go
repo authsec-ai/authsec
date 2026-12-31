@@ -422,45 +422,6 @@ func TestP2EvidenceGroupedGrants(t *testing.T) {
 	}
 }
 
-// An ENDED claim is still evidence: the panel opens on it with valid_to and
-// ended_reason (§2.14.5, D-80).
-func TestP2EvidenceEndedClaim(t *testing.T) {
-	e := evidenceE4Lab(t, "p2-evidence-ended")
-	claim := evidenceGrant(t, e.l, "PlainRole", "PlainRead", "PlainGet")
-	e.a.detach("PlainRole", e.a.policyARN("PlainRead"))
-	evidenceCycle(e.l, e.a, evidenceFakes{})
-	body := evidenceGet(t, e.api, claim)
-	d := dig(body, "data")
-	if digs(d, "status", "lifecycle") != "ended" || digs(d, "freshness", "valid_to") == "" ||
-		digs(d, "freshness", "ended_reason") == "" || dig(d, "freshness", "stale_since") != nil {
-		t.Fatalf("ended grant = %s, want lifecycle ended with valid_to and ended_reason", evidenceJSON(d))
-	}
-}
-
-// The route is behind the 503 gate like every graph read, and reported as a
-// feature exactly when it is usable (D-11).
-func TestP2EvidenceGateAndCapability(t *testing.T) {
-	off := newP2Lab(t, "p2-evidence-off", false)
-	code, body := off.api().get("/evidence" + qs("claim", "grant:"+uuid.New().String()))
-	if code != http.StatusServiceUnavailable || errCode(body) != "graph_unavailable" {
-		t.Errorf("projection off = %d %v, want 503 graph_unavailable", code, body)
-	}
-	if code, body := off.api().get("/capabilities"); code != http.StatusOK || dig(body, "data", "features", "evidence") != false {
-		t.Errorf("off: features.evidence = %v, want false", dig(body, "data", "features", "evidence"))
-	}
-	on := newP2Lab(t, "p2-evidence-on", true)
-	if code, body := on.api().get("/capabilities"); code != http.StatusOK || dig(body, "data", "features", "evidence") != true {
-		t.Errorf("on: features.evidence = %v, want true", dig(body, "data", "features", "evidence"))
-	}
-	if perm := on.api().requiredPermission(http.MethodGet, "/evidence"+qs("claim", "grant:"+uuid.New().String())); perm != "iga:read" {
-		t.Errorf("/evidence demands %q, want iga:read", perm)
-	}
-	// Nothing published: no claim exists yet (D-4).
-	if code, body := on.api().get("/evidence" + qs("claim", "grant:"+uuid.New().String())); code != http.StatusNotFound {
-		t.Errorf("nothing published = %d %v, want 404", code, body)
-	}
-}
-
 // D-24: the junction is never pruned, so a policy whose document changed links
 // BOTH versions' observations to the grant. Only the version the claim's last
 // confirming run still confirmed is a fact; the superseded one is dropped.

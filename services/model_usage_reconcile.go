@@ -54,6 +54,8 @@ const (
 	reconcileSettle       = 5 * time.Minute
 	reconcileMaxEvidence  = 10
 	reconcileMaxWorkloads = 20
+	// usageAlertEvidenceMax: a usage alert cites its first minutes only.
+	usageAlertEvidenceMax = 50
 	// Reconciliation labels.
 	UsageObserved   = "observed"
 	UsageBypass     = "bypass"
@@ -373,8 +375,8 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 		if err := tx.Raw(`SELECT provider, observed_at AS minute, sum(queries) AS queries,
 		                         array_agg(DISTINCT holder_workload_id) FILTER (WHERE holder_workload_id IS NOT NULL)::text AS holders,
 		                         (array_agg(connector_id))[1] AS connector, (array_agg(id))[1:5]::text AS ids
-		                    FROM agent_dns_lookup
-		                   WHERE workspace_id = ? AND host_kind = 'provider' AND provider <> ''
+		                    FROM agent_dns_lookup l
+		                   WHERE workspace_id = ? AND host_kind = 'provider' AND provider <> '' AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = l.workspace_id AND k.id = l.connector_id AND k.status = 'revoked')
 		                     AND observed_at >= ? AND observed_at < ?
 		                   GROUP BY provider, observed_at`, ws, from.Add(-time.Minute), to.Add(time.Minute)).Scan(&dns).Error; err != nil {
 			return err
@@ -400,8 +402,8 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 		if err := tx.Raw(`SELECT provider, minute, sum(bytes_out) AS bytes,
 		                         array_agg(DISTINCT holder_workload_id) FILTER (WHERE holder_workload_id IS NOT NULL)::text AS holders,
 		                         (array_agg(connector_id))[1] AS connector, (array_agg(id))[1:5]::text AS ids
-		                    FROM agent_flow_summary
-		                   WHERE workspace_id = ? AND provider <> '' AND minute >= ? AND minute < ?
+		                    FROM agent_flow_summary f
+		                   WHERE workspace_id = ? AND provider <> '' AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = f.workspace_id AND k.id = f.connector_id AND k.status = 'revoked') AND minute >= ? AND minute < ?
 		                   GROUP BY provider, minute`, ws, from.Add(-time.Minute), to.Add(time.Minute)).Scan(&flows).Error; err != nil {
 			return err
 		}
@@ -550,8 +552,12 @@ func (s *UsageReconcileService) ReconcileWorkspace(ctx context.Context, ws uuid.
 				}
 			}
 		}
-		return tx.Exec(`DELETE FROM model_usage_reconciliation WHERE workspace_id = ? AND minute < ?`,
-			ws, now.Add(-usageMinuteRetention)).Error
+		// A record a case rests on outlives retention, as a cited call does.
+		expired := `DELETE FROM model_usage_reconciliation r WHERE r.workspace_id = ? AND r.minute < ?`
+		if ok, _ := AgentCasesStatus(tx); ok {
+			expired += ` AND NOT ` + usageCitedByCaseSQL
+		}
+		return tx.Exec(expired, ws, now.Add(-usageMinuteRetention)).Error
 	})
 	return res, err
 }
@@ -596,13 +602,18 @@ func raiseUsageAlert(tx *gorm.DB, ws uuid.UUID, km *usageKeyMinute, label string
 		}
 		identity = uuid.NewSHA1(ws, []byte("provider:"+km.provider))
 		dedupe = string(det) + "/" + km.provider
-		subjectLabel, subjectName = "ai_workload", "traffic to "+km.provider
 		if len(workloads) == 1 {
 			identity = workloads[0]
 			dedupe += "/" + workloads[0].String()
-			subjectName = "workload " + workloads[0].String() + " to " + km.provider
 		}
-		title = "Model provider reached around the gateway: " + subjectName
+		u := &usageSubject{provider: km.provider, workloads: workloads}
+		if err := readUsageSubjects(tx, ws, []*usageSubject{u}, true); err != nil {
+			return false, uuid.Nil, err
+		}
+		if e != nil {
+			u.lookups, u.flowBytes = e.lookups, e.bytes
+		}
+		subjectLabel, subjectName, title = "ai_workload", u.who(), u.title()
 		detail = "estate lookup or flow to the provider with no gateway call in the minute"
 		if km.keyRef != "" {
 			detail += " (key " + km.keyRef + " used)"
@@ -614,8 +625,8 @@ func raiseUsageAlert(tx *gorm.DB, ws uuid.UUID, km *usageKeyMinute, label string
 	if connector == uuid.Nil {
 		connector = identity
 	}
-	ref := AgentAlertEventRef{EventID: "usage:" + km.provider + ":" + km.keyRef + ":" + km.minute.Format(time.RFC3339),
-		Time: km.minute, Source: "usage_reconciliation", Name: label, Detail: truncate(detail, 300)}
+	ref := AgentAlertEventRef{EventID: usageEvidenceID(km.provider, truncate(km.keyRef, 200), km.minute),
+		Time: km.minute.UTC(), Source: AgentCaseEvidenceSourceUsage, Name: label, Detail: truncate(detail, 300)}
 	evRaw, err := json.Marshal(ref)
 	if err != nil {
 		return false, uuid.Nil, err
@@ -623,10 +634,10 @@ func raiseUsageAlert(tx *gorm.DB, ws uuid.UUID, km *usageKeyMinute, label string
 	var upd []uuid.UUID
 	if err := tx.Raw(`UPDATE agent_alert SET last_seen = GREATEST(last_seen, ?),
 	                        event_count = event_count + CASE WHEN ? > last_seen THEN 1 ELSE 0 END,
-	                        evidence = CASE WHEN ? > last_seen AND jsonb_array_length(evidence) < 50
+	                        evidence = CASE WHEN ? > last_seen AND jsonb_array_length(evidence) < ?
 	                                        THEN evidence || jsonb_build_array(?::jsonb) ELSE evidence END
 	                   WHERE workspace_id = ? AND dedupe_key = ? AND detection = ? AND state <> 'resolved'
-	                   RETURNING id`, km.minute, km.minute, km.minute, string(evRaw), ws, dedupe, string(det)).Scan(&upd).Error; err != nil {
+	                   RETURNING id`, km.minute, km.minute, km.minute, usageAlertEvidenceMax, string(evRaw), ws, dedupe, string(det)).Scan(&upd).Error; err != nil {
 		return false, uuid.Nil, err
 	}
 	if len(upd) > 0 {

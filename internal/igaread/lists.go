@@ -829,9 +829,10 @@ func listsRegionFacet(counts map[string]int64, _ *Accounts) []FacetValue {
 // chosen (or no filter) every account's notes stay, since an object with no
 // stated account may come from any of them. The resources list never narrows
 // by account (see listsResourceFilters): a reference's account is what its
-// ARN states, not who scanned it. A revoked account in scope adds
-// {account_id, surface: "*", state: "revoked"}: nothing of it is refreshed
-// any more (D-73, D-89).
+// ARN states, not who scanned it. A current account in scope whose access is
+// lost adds {account_id, surface: "*", state: "access_lost"}: nothing of it is
+// refreshed until access is restored. A removed account adds nothing (its
+// objects are not listed, REVIEW-pr124 P1 #7).
 func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]CoverageNote, error) {
 	var runs []struct {
 		ID          uuid.UUID
@@ -854,7 +855,9 @@ func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]Cov
 	decided := map[key]bool{}
 	notes := []CoverageNote{}
 	for _, run := range runs { // newest first
-		conn := accts.Connector(run.ConnectorID)
+		// A removed, purging or purged connector's runs are not current
+		// inventory: they raise no note (REVIEW-pr124 P1 #7).
+		conn := accts.CurrentConnector(run.ConnectorID)
 		if conn == nil || !inScope(conn.AccountID) {
 			continue
 		}
@@ -892,21 +895,19 @@ func listsCoverage(q *Query, accts *Accounts, list string, sc listsScope) ([]Cov
 				state = models.CloudCoverageStale
 			}
 			if affects := listsAffects(list, surface, sc); affects != "" {
-				notes = append(notes, CoverageNote{AccountID: conn.AccountID, Surface: surface, State: state, Affects: affects})
+				notes = append(notes, coverageNote(conn, surface, state, affects, cov))
 			}
 		}
 	}
-	seen := map[string]bool{}
-	for _, c := range accts.All() {
-		if seen[c.AccountID] || !inScope(c.AccountID) {
+	// The one account-wide note: a current account whose access is lost
+	// (its rows are its last reading). A removed account has no rows here and
+	// no note (REVIEW-pr124 P1 #7).
+	for _, c := range accts.Current() {
+		if !inScope(c.AccountID) {
 			continue
 		}
-		seen[c.AccountID] = true
-		// ConnectorForAccount prefers a live connector when the account was
-		// connected twice, so only a wholly revoked account is noted.
-		if live := accts.ConnectorForAccount(c.AccountID); live != nil && live.Status == models.CloudConnectorRevoked {
-			notes = append(notes, CoverageNote{AccountID: c.AccountID, Surface: "*",
-				State: models.CloudConnectorRevoked, Affects: listsRevokedAffects[list]})
+		if n := accts.StaleNote(c.ID, listsRevokedAffects[list]); n != nil {
+			notes = append(notes, *n)
 		}
 	}
 	sort.Slice(notes, func(i, j int) bool {
@@ -926,7 +927,8 @@ var listsClass = map[string]string{
 	listsRouteResources:  models.ObjectResource,
 }
 
-// listsRevokedAffects is what a revoked account's "*" note says, per list.
+// listsRevokedAffects is what an access-lost account's "*" note says, per
+// list.
 var listsRevokedAffects = map[string]string{
 	listsRouteWorkloads:  "all workloads of this account",
 	listsRouteIdentities: "all identities of this account",
@@ -1196,10 +1198,10 @@ var (
 
 var listsIdentities = listsSpec[listsIdentityScan]{
 	route:   listsRouteIdentities,
-	sorts:   []string{"name", "kind", "account", "last_confirmed"},
+	sorts:   []string{"name", "kind", "account", "last_confirmed", "origin"},
 	defSort: "name",
 	// region is accepted and never filters: IAM is global (D-75).
-	params:    map[string]bool{"kind": true, "used_by": true, "integration": true, "region": true},
+	params:    map[string]bool{"kind": true, "used_by": true, "attention": true, "integration": true, "region": true},
 	columns:   IdentityColumns,
 	from:      IdentityFrom,
 	countFrom: `iga_identity_accounts ia`,
@@ -1209,9 +1211,12 @@ var listsIdentities = listsSpec[listsIdentityScan]{
 		"kind":           listsJoin(listsOne(listsRank(IdentityKindRankSQL)), listsIdentityName, listsIdentityAccount),
 		"account":        listsJoin(listsIdentityAccount, listsIdentityName),
 		"last_confirmed": listsJoin(listsLastConfirmedKeys(), listsIdentityName, listsIdentityAccount),
+		"origin":         listsJoin(listsOne(listsRank(identityOriginRankSQL)), listsIdentityName, listsIdentityAccount),
 	},
 	facets: map[string]listsFacet{
 		"account": {expr: IdentityAccountSQL, finalize: listsAccountFacet},
+		"attention": {expr: `CASE WHEN ` + identityAttentionSQL + ` THEN '` + identityAttentionOpen + `' ELSE '' END`,
+			finalize: listsLabelled(map[string]string{identityAttentionOpen: "Open alerts or risks"})},
 		"kind": {expr: "ia.account_kind", finalize: listsLabelled(map[string]string{
 			models.CloudIdentityIAMRole:  "IAM role",
 			models.CloudIdentityIAMUser:  "IAM user",
@@ -1238,13 +1243,18 @@ var listsIdentities = listsSpec[listsIdentityScan]{
 		if err != nil {
 			return nil, err
 		}
-		out := make([]IdentityRow, 0, len(rows))
+		attention, err := identityAttention(q, rows)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]IdentityListRow, 0, len(rows))
 		for _, r := range rows {
 			used := Unknown()
 			if c, has := counts[r.ID]; ok && has {
 				used = c
 			}
-			out = append(out, r.Row(accts, used, StaleReasonOf(r.State, r.ID, reasons)))
+			out = append(out, IdentityListRow{IdentityRow: r.Row(accts, used, StaleReasonOf(r.State, r.ID, reasons)),
+				Attention: attention[r.ID]})
 		}
 		return out, nil
 	},
@@ -1290,6 +1300,13 @@ func listsIdentityFilters(p *ListParams, ws uuid.UUID) ([]listsFilter, listsScop
 		fs = append(fs, listsFilter{sql: `EXISTS (SELECT 1 FROM iga_relationship ur
 		      WHERE ur.workspace_id = ia.workspace_id AND ur.relationship_type IN ?
 		        AND ur.target_identity_account_id = ia.id AND ur.state IN ('current', 'stale'))`, args: []any{UsedByTypes}})
+	}
+	waits, perr := listsEnum(p, "attention", identityAttentionOpen)
+	if perr != nil {
+		return nil, sc, false, perr
+	}
+	if len(waits) > 0 {
+		fs = append(fs, listsFilter{facet: "attention", sql: identityAttentionSQL})
 	}
 	return fs, sc, false, nil
 }

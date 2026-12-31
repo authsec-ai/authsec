@@ -111,6 +111,13 @@ func TestC5MediumIsASuggestedLinkAcceptRejectIsolation(t *testing.T) {
 	if code != http.StatusOK || len(digl(body, "data")) == 0 || digs(body, "data", 0, "direction") != "from_case" {
 		t.Fatalf("the alert's own case: %d %v", code, body)
 	}
+	// Each side counts its own decisions apart: those that add an alert to
+	// the case, and those that move one of its alerts out.
+	code, body = arCall(t, api, http.MethodGet, "/cases/"+wdA.CaseID.String(), tokA, nil)
+	if code != http.StatusOK || num(body, "data", "pending_suggestions_from") != 1 || num(body, "data", "pending_suggestions") != 0 {
+		t.Fatalf("the alert's own case counts: %d from %v into %v", code, dig(body, "data", "pending_suggestions_from"),
+			dig(body, "data", "pending_suggestions"))
+	}
 
 	// Workspace B neither sees nor decides A's suggestions.
 	for _, call := range []struct{ method, path string }{
@@ -163,7 +170,7 @@ func TestC5MediumIsASuggestedLinkAcceptRejectIsolation(t *testing.T) {
 	for i := range digl(body, "data", "alerts") {
 		if digs(body, "data", "alerts", i, "id") == wdA.ID.String() {
 			found = true
-			if w := digs(body, "data", "alerts", i, "why"); !strings.Contains(w, "operator accepted") || !strings.Contains(w, "198.51.100.77") {
+			if w := digs(body, "data", "alerts", i, "why"); !strings.Contains(w, "a person accepted") || !strings.Contains(w, "198.51.100.77") {
 				t.Fatalf("why: %q", w)
 			}
 		}

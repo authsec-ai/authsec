@@ -459,6 +459,11 @@ func (d *AgentAlertDeliverer) DeliverDue(ctx context.Context) (int, error) {
 	if err := d.db.WithContext(ctx).Raw(`SELECT workspace_id, id FROM agent_alert_delivery
 	                                  WHERE channel = 'siem' AND status = 'pending' AND next_attempt_at <= now()
 	                                    AND (leased_until IS NULL OR leased_until < now())
+	                                    -- never an alert of a removed integration (the removal fails them)
+	                                    AND NOT EXISTS (SELECT 1 FROM agent_alert a JOIN cloud_connector c ON c.workspace_id = a.workspace_id
+	                                                      AND c.id = a.connector_id
+	                                                     WHERE a.workspace_id = agent_alert_delivery.workspace_id
+	                                                       AND a.id = agent_alert_delivery.alert_id AND c.status = 'revoked')
 	                                  ORDER BY next_attempt_at LIMIT ?`, agentAlertSIEMBatch).Scan(&due).Error; err != nil {
 		return 0, err
 	}

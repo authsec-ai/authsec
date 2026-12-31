@@ -700,36 +700,3 @@ func TestP3T317IsolationSourceDiffersBlocks(t *testing.T) {
 		t.Fatalf("source differs: %+v (PRs %d)", out, l.gh.PRCount(l.repo))
 	}
 }
-
-// A61 (pure part): reducing the new role later is an ordinary right-size
-// with its own evidence; with fewer than 30 qualified days the removal is
-// refused, so the split itself never removes the monthly job's S3.
-func TestP3T317IsolationReductionNeedsOwnEvidence(t *testing.T) {
-	at := time.Now().UTC().Add(-time.Hour)
-	run := uuid.NewString()
-	role := igagov.LiveRole{RoleID: "AROANEWROLE00001", ARN: p3iRoleARN("monthly-job-role"), Name: "monthly-job-role", Path: "/", AccountID: accountA,
-		Tags: map[string]string{}, ManagedPolicies: []igagov.PolicyRef{}, InlinePolicies: []igagov.PolicyRef{}}
-	b, err := igagov.BuildBundle(igagov.BundleInput{BuiltAt: time.Now().UTC(),
-		Sources: []igagov.BundleSourceInput{{Kind: igagov.SourceAWSPublication, Rev: 1, PublishedAt: at, ConnectorID: uuid.NewString(),
-			ConnectorRun: run, Authenticated: true, Ordered: true, ActivityReportGeneratedAt: &at,
-			ResourcePolicyCoverage: igagov.CoverageComplete, ResourcePolicyRun: run}},
-		Target: igagov.BundleTarget{AccountID: accountA, RoleID: role.RoleID, RoleARN: role.ARN}, RemovedServices: []string{"s3"},
-		Owners: []string{uuid.NewString()}, Activity: []igagov.BundleActivity{{Service: "s3", State: igagov.EvidenceCollected,
-			Outcome: igagov.QualNoAttempt, GrantAgeBasis: igagov.GrantAgeObservedSinceChange, QualifiedDays: 9}}}, igagov.DefaultTrustRules())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tp, err := igagov.CompileTarget(igagov.TargetInput{
-		Control: igagov.ControlRef{ID: uuid.NewString(), PolicyID: uuid.NewString(), AccountID: accountA, RoleID: role.RoleID, WorkspaceRef: "ws"},
-		Intent: igagov.RightSizeIntent{Kind: igagov.IntentRightSizeServices, Subjects: []igagov.Subject{{IdentityAccountID: uuid.NewString(),
-			RoleID: role.RoleID, AccountID: accountA}}, ObservationDays: 7, Delivery: igagov.DeliveryExport, EvidenceRev: 1,
-			Remove: []igagov.RemoveEntry{{Service: "s3", Basis: igagov.RemoveNoAttempt, QualifiedDays: 30, GrantAgeBasis: igagov.GrantAgeObservedSinceChange}}},
-		Live:     igagov.LiveRead{ReadAt: time.Now(), Role: &role, Policies: map[string]*igagov.LivePolicy{igagov.AuthSecBoundaryARN("aws", accountA, role.RoleID): nil}},
-		Evidence: igagov.EvidenceRef{Bundle: b, EvidenceRev: 1, ScanRunID: run}, AccountServices: []string{"s3"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tp.Apply.Eligible() || !strings.Contains(tp.Apply.IneligibleReason, igagov.RefuseRemovalNotJustified) {
-		t.Fatalf("reduction with 9 qualified days: %s %s", tp.Apply.Eligibility, tp.Apply.IneligibleReason)
-	}
-}

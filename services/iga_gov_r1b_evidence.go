@@ -101,6 +101,12 @@ func actionTrailRead(startedAt *time.Time, requestedAt time.Time, raw []byte) (i
 		switch {
 		case !ok || sc.State == models.CloudCoverageNotSelected:
 			read.Complete, read.Reason = false, "cloudtrail_region_not_read:"+r
+		case sc.State == "partial" && sc.TrailWindowWhole(read.From):
+			// Catching up on a backlog older than the window (AS-400): the
+			// window itself is whole; the count rule below still applies.
+			if sc.Count >= 10000 {
+				read.Complete, read.Reason = false, "cloudtrail_event_cap_hit:"+r
+			}
 		case sc.State == "partial" || sc.Count >= 10000:
 			read.Complete, read.Reason = false, "cloudtrail_event_cap_hit:"+r
 		case sc.State != models.CloudCoverageReached:

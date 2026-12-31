@@ -12,7 +12,7 @@ AuthSec writes to three distinct streams, served from two tables:
 |---|---|---|
 | **Auth logs** | `audit_events` (where `resource='authentication'`) | Login attempts, token issuances, OIDC callback events |
 | **Audit logs** | `audit_events` (where `resource<>'authentication'`) | Admin mutations: create/update/delete workspace config, roles, scopes, clients, bindings |
-| **M2M logs** | `auth_issuance_audit` | Machine-to-machine token issuances (client_credentials, native M2M grants) |
+| **M2M logs** | `auth_issuance_audit` | One row per native M2M (client_credentials) or XAA (jwt-bearer) issuance decision, written by the PDP gate (`evalPDP` → `policy.RecordAudit`) when `POLICY_ENGINE_MODE` is `shadow` or `enforce` |
 
 SPIRE audit events are **separate** — stored in `spire_audit_logs` and served by
 `SpireController`, not `LogsController`.
@@ -54,13 +54,13 @@ Silently returns if `config.AuditLogger == nil` (test environments / early boot)
 ## When you're building
 
 - **New log type?** Decide: is it an admin mutation (→ `auditAdminMutation` + `audit_events`)
-  or a token issuance (→ `auth_issuance_audit` + existing M2M logging in the grant handler)?
+  or a token issuance (→ `auth_issuance_audit`, written by `evalPDP` in the grant handler)?
   Don't create a third table without a strong reason.
 - **Filtering?** Add query params to `LogsController` + a corresponding filter param to
   the `LogsService` method. Don't add filtering logic in the controller itself.
 - **SPIRE audit?** That's in `SpireController` — separate DB table (`spire_audit_logs`),
   separate endpoint, not served by `LogsService`.
-- **Pagination** is zero-indexed pages with `page` (1-based) and `limit`. Always clamp
+- **Pagination** uses `page` (1-based) and `limit`. Always clamp
   with `clampPage` before passing to GORM.
 
 ## Related

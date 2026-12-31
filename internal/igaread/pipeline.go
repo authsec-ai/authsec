@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 	repositories "github.com/authsec-ai/authsec/repository"
 )
@@ -152,12 +153,13 @@ func (q *Query) Pipeline() (*PipelineView, error) {
 		view.CurrentPublishedAt = T(q.Rev.PublishedAt)
 	}
 
-	// EVERY AWS connector, with its status (D-92) -- a revoked one included
-	// and said to be revoked (D-89), never silently dropped: its results are
-	// still in the graph. "No integration" (§2.14.7) is no connector that is
-	// not revoked, which the console reads from these lines.
+	// Every CURRENT AWS connector, with its status (D-92): connected and
+	// access-lost ones. A removing, removed, purging or purged connector is
+	// not current inventory and has no line (REVIEW-pr124 P1 #7; it is on the
+	// Integrations page only). "No integration" (§2.14.7) is no line.
 	var connectors []models.CloudConnector
 	if err := tx.Where("workspace_id = ? AND provider = ?", q.WS, models.CloudProviderAWS).
+		Scopes(readscope.Connectors(readscope.CurrentInventory)).
 		Find(&connectors).Error; err != nil {
 		return nil, err
 	}

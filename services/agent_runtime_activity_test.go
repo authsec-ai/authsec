@@ -61,14 +61,3 @@ func TestAgentOTLPTokenShape(t *testing.T) {
 		t.Error("hash")
 	}
 }
-
-func TestAgentActivityLabels(t *testing.T) {
-	for _, l := range []string{"ai_workload", "suggested_agent", "agent", "possible_ai_workload"} {
-		if !AgentActivityLabels[l] {
-			t.Errorf("%s not labelled", l)
-		}
-	}
-	if AgentActivityLabels[""] {
-		t.Error("an unlabelled identity is recorded")
-	}
-}

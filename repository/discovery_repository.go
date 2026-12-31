@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/internal/k8sgraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
@@ -657,6 +658,10 @@ func (r *discoveryRepository) ListAgents(workspaceID uuid.UUID, f AgentFilter) (
 	if f.DiscoverySourceID != nil {
 		q = q.Where("discovery_source_id = ?", *f.DiscoverySourceID)
 	}
+	// Never an agent a removed or purged cloud integration reported
+	// (DECISION PV-2): its mirror row stays until the purge, but it is not
+	// current.
+	q = q.Where(readscope.RowTextSQL(readscope.CurrentInventory, "discovered_agents", "discovered_agents.metadata->>'connector_id'"))
 	if f.TenantID != "" {
 		q = q.Where("lower(metadata->>'tenant_id') = lower(?)", f.TenantID)
 	}

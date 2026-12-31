@@ -335,6 +335,9 @@ type agentRuntimeState struct {
 	openFindings map[uuid.UUID]int           // open findings, by identity
 	hints        map[uuid.UUID][]*arFinding  // open ai_config_hint findings, by identity
 	network      map[uuid.UUID][]*arFinding  // open ai_network_traffic findings, by identity
+	// overrides: an analyst's correction of the label (agent_label_override),
+	// by identity; only the identity's current incarnation's.
+	overrides map[uuid.UUID]*AILabelOverride
 
 	// now is the clock the evaluation window is read against; zero: the real
 	// clock.
@@ -513,6 +516,9 @@ func loadAgentRuntimeState(tx *gorm.DB, ws uuid.UUID, connector, identity *uuid.
 	for _, c := range counts {
 		st.openFindings[c.IdentityID] = c.N
 	}
+	if err := st.loadLabelOverrides(tx, ws); err != nil {
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -608,16 +614,24 @@ type AIWorkload struct {
 	// open ai_network_traffic findings (evidence of an AI workload).
 	ConfigHints    []AIFindingRef `json:"config_hints"`
 	NetworkTraffic []AIFindingRef `json:"network_traffic"`
+	// Assessment is why the label is what it is: the confidence, the
+	// reasons, the window and the human signals it read, and the analyst's
+	// override when there is one.
+	Assessment AILabelAssessment `json:"label_assessment"`
 
-	ident  *arIdentity
-	wls    []*arWorkload
-	usageR *arUsage
+	ident    *arIdentity
+	override *AILabelOverride
+	wls      []*arWorkload
+	usageR   *arUsage
 	// win is the evidence of the last AgentRuntimeWindowDays days: what the
 	// rule and the findings evaluate. Calls, Models, ... above stay the
 	// cumulative totals.
 	win agentruntime.ModelCallUsage
 	// others: another principal than a workload may assume the identity.
 	others bool
+	// humanRole: an IAM user, or a role a person signs in to (Identity
+	// Center, SAML): its calls may be a person's.
+	humanRole bool
 }
 
 // AILiveEvidence is the live model-call evidence not yet in the scan's exact
@@ -684,14 +698,34 @@ func isAIWorkload(u agentruntime.ModelCallUsage) bool {
 	return u.Calls > 0 || u.Denied > 0 || u.LiveCalls > 0 || u.LiveDenied > 0
 }
 
-// evidenced: model calls (scan or live), or network traffic attributed at
-// lookup time, show the identity uses a model; otherwise it rests on
-// configuration hints or on traffic attributed only by who holds the address
-// at scan time, and is a possible AI workload.
+// evidenced: the identity is an AI workload on evidence. An analyst's
+// override decides first. Otherwise model calls (scan or live) inside the
+// last AgentRuntimeWindowDays days, or network traffic attributed at lookup
+// time, show it uses a model -- unless every one of those calls looks like a
+// person's (humanOnly). Without that it rests on configuration hints, on
+// traffic attributed only by who holds the address at scan time, on calls
+// older than the window, or on a person's calls, and is a possible AI
+// workload (the assessment's reasons say which).
 func (ai *AIWorkload) evidenced() bool {
-	if ai.usageR != nil && isAIWorkload(ai.usageR.usage) {
+	if ai.override != nil {
+		return ai.override.Label == agentruntime.LabelAIWorkload
+	}
+	if ai.networkEvidenced() {
 		return true
 	}
+	return isAIWorkload(ai.win) && !ai.humanOnly()
+}
+
+// dormant: labelled a possible AI workload only because its model calls are
+// all older than the window (agentruntime.Subject.DormantAI).
+func (ai *AIWorkload) dormant() bool {
+	return ai.Label == agentruntime.LabelPossibleAIWorkload && ai.override == nil && ai.usageR != nil &&
+		isAIWorkload(ai.usageR.usage) && ai.signals().WindowCalls == 0
+}
+
+// networkEvidenced: an open ai_network_traffic finding attributed at lookup
+// time (it resolves once the traffic goes quiet, so it is time-bound too).
+func (ai *AIWorkload) networkEvidenced() bool {
 	for _, n := range ai.NetworkTraffic {
 		if networkAttributedAtLookup(n.Evidence) {
 			return true
@@ -723,9 +757,12 @@ func (st *agentRuntimeState) usageOf(id uuid.UUID) *arUsage {
 }
 
 // aiCandidate: the identity has model-call evidence, network traffic or
-// configuration hints.
+// configuration hints, or an analyst's label override (migration 390).
 func (st *agentRuntimeState) aiCandidate(id uuid.UUID) bool {
 	if u := st.usage[id]; u != nil && isAIWorkload(u.usage) {
+		return true
+	}
+	if st.overrides[id] != nil {
 		return true
 	}
 	return len(st.network[id]) > 0 || len(st.hints[id]) > 0
@@ -743,6 +780,9 @@ func (st *agentRuntimeState) aiWorkloads() []*AIWorkload {
 		ids[id] = true
 	}
 	for id := range st.network {
+		ids[id] = true
+	}
+	for id := range st.overrides {
 		ids[id] = true
 	}
 	for idID := range ids {
@@ -781,7 +821,9 @@ func (st *agentRuntimeState) buildAIWorkload(ident *arIdentity, u *arUsage) *AIW
 		NetworkTraffic: aiFindingRefs(st.network[ident.ID]),
 		ident:          ident, wls: wls, usageR: u,
 		win: u.windowed(st.clock()), others: st.others[ident.ID],
+		override: st.overrides[ident.ID],
 	}
+	ai.humanRole = ident.Kind == models.CloudIdentityIAMUser || isHumanSession(ident, st.saml[ident.ID])
 	for _, w := range wls {
 		ai.Workloads = append(ai.Workloads, AIWorkloadRef{CloudWorkloadID: w.ID, WorkloadID: w.GraphID,
 			Name: w.Name, RuntimeKind: w.RuntimeKind, NativeID: w.NativeID, Region: w.Region,
@@ -794,6 +836,7 @@ func (st *agentRuntimeState) buildAIWorkload(ident *arIdentity, u *arUsage) *AIW
 		}
 	}
 	ai.Label = st.label(ai)
+	ai.Assessment = ai.assess()
 	return ai
 }
 
@@ -829,9 +872,16 @@ func (ai *AIWorkload) single() *arWorkload {
 // Without model-call or network evidence it is a possible AI workload
 // (configuration hints): never a suggested agent, since names never decide a
 // suggestion.
+//
+// An analyst's "not an AI workload" comes right after a classified agent (a
+// person's statement about the workload, which it does not undo): the
+// identity then has no AI label anywhere but this list (LabelNotAIWorkload).
 func (st *agentRuntimeState) label(ai *AIWorkload) string {
 	if w := ai.sole(); w != nil && w.isAgent() {
 		return agentruntime.LabelAgent
+	}
+	if ai.override != nil && ai.override.Label == agentruntime.LabelNotAIWorkload {
+		return agentruntime.LabelNotAIWorkload
 	}
 	one := ai.single()
 	if one == nil {
@@ -912,7 +962,7 @@ type AIWorkloadFilter struct {
 // AIWorkloadLabels are the label filter's legal values.
 var AIWorkloadLabels = map[string]bool{
 	agentruntime.LabelAIWorkload: true, agentruntime.LabelSuggestedAgent: true, agentruntime.LabelAgent: true,
-	agentruntime.LabelPossibleAIWorkload: true,
+	agentruntime.LabelPossibleAIWorkload: true, agentruntime.LabelNotAIWorkload: true,
 }
 
 // DefaultAgentRuntimePage is a list page when no limit is given.
@@ -923,7 +973,7 @@ const DefaultAgentRuntimePage = 50
 // runs under row-level security for it.
 func (s *AgentRuntimeService) ListAIWorkloads(ctx context.Context, ws uuid.UUID, f AIWorkloadFilter) ([]*AIWorkload, *string, error) {
 	if f.Label != "" && !AIWorkloadLabels[f.Label] {
-		return nil, nil, GovBadParam("label", "label must be ai_workload, suggested_agent, agent or possible_ai_workload.")
+		return nil, nil, GovBadParam("label", "label must be ai_workload, suggested_agent, agent, possible_ai_workload or not_ai_workload.")
 	}
 	if f.Cursor != "" {
 		if _, err := uuid.Parse(f.Cursor); err != nil {
@@ -1047,7 +1097,14 @@ func subjectFromState(st *agentRuntimeState, ident *arIdentity) agentruntime.Sub
 		return sub
 	}
 	if st.aiCandidate(ident.ID) {
-		sub.Label = st.buildAIWorkload(ident, st.usageOf(ident.ID)).Label
+		ai := st.buildAIWorkload(ident, st.usageOf(ident.ID))
+		sub.Label = ai.Label
+		if sub.Label == agentruntime.LabelNotAIWorkload {
+			// An analyst said it is not one: no AI label for alerts,
+			// containment, activity or the graph.
+			sub.Label = ""
+		}
+		sub.DormantAI = ai.dormant()
 	}
 	return sub
 }

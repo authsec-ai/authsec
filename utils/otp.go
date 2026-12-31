@@ -51,9 +51,55 @@ func GenerateOTP() (string, error) {
 	return GenerateOTPFunc()
 }
 
+// CodeEmail is what an emailed one-time code is for. Each flow has its own
+// subject and wording: codes of different flows are stored apart and only
+// verify in their own flow, so they must never look alike in an inbox.
+type CodeEmail struct {
+	Subject string
+	// Action completes "Use this code to ...".
+	Action string
+}
+
+var (
+	// WorkspaceSignupCode: admin sign-up, creating a workspace.
+	WorkspaceSignupCode = CodeEmail{Subject: "Your AuthSec workspace sign-up code", Action: "finish creating your AuthSec workspace"}
+	// EndUserSignupCode: an end user creating an account in a workspace.
+	EndUserSignupCode = CodeEmail{Subject: "Your account sign-up code", Action: "finish creating your account"}
+	// AdminSignInCode: admin sign-in when no second factor is set up.
+	AdminSignInCode = CodeEmail{Subject: "Your AuthSec sign-in code", Action: "sign in to AuthSec"}
+	// AdminPasswordResetCode: admin forgot-password.
+	AdminPasswordResetCode = CodeEmail{Subject: "Your AuthSec password reset code", Action: "reset your AuthSec password"}
+)
+
+// codeEmailBody is the text of a code email: the code, what it is for and
+// how long it still runs (a resent code keeps its first expiry).
+func codeEmailBody(kind CodeEmail, otp string, expiresAt time.Time) string {
+	minutes := int((time.Until(expiresAt) + time.Minute - 1) / time.Minute)
+	if minutes < 1 {
+		minutes = 1
+	}
+	unit := "minutes"
+	if minutes == 1 {
+		unit = "minute"
+	}
+	return fmt.Sprintf(`
+Hello,
+
+Use this code to %s:
+
+    %s
+
+It expires in %d %s. Do not share it with anyone.
+
+If you did not ask for this code, ignore this email.
+
+AuthSec
+`, kind.Action, otp, minutes, unit)
+}
+
 // SendOTPEmailFunc is the function variable for sending OTP emails, allowing for mocking in tests
-var SendOTPEmailFunc = func(email, otp string) error {
-	log.Printf("SendOTPEmail: preparing OTP email for %s", email)
+var SendOTPEmailFunc = func(email, otp string, kind CodeEmail, expiresAt time.Time) error {
+	log.Printf("SendOTPEmail: preparing OTP email (%s) for %s", kind.Subject, email)
 	// Email configuration from environment variables
 	smtpHost := config.AppConfig.SMTPHost
 	smtpPort := config.AppConfig.SMTPPort
@@ -70,20 +116,7 @@ var SendOTPEmailFunc = func(email, otp string) error {
 
 	log.Printf("SendOTPEmail: using SMTP host=%s port=%s user=%s", smtpHost, smtpPort, smtpUser)
 
-	// Email content
-	subject := "Email Verification - Your OTP Code"
-	body := fmt.Sprintf(`
-Dear User,
-
-Your email verification OTP is: %s
-
-This OTP will expire in 10 minutes. Please do not share this code with anyone.
-
-If you didn't request this verification, please ignore this email.
-
-Best regards,
-Your App Team
-    `, otp)
+	subject, body := kind.Subject, codeEmailBody(kind, otp, expiresAt)
 
 	// SMTP authentication
 	auth := smtp.PlainAuth("", smtpUser, smtpPass, smtpHost)
@@ -107,9 +140,10 @@ Your App Team
 	return err
 }
 
-// SendOTPEmail sends OTP via email using the swappable function variable
-func SendOTPEmail(email, otp string) error {
-	return SendOTPEmailFunc(email, otp)
+// SendOTPEmail emails a one-time code of kind, valid until expiresAt, using the
+// swappable function variable.
+func SendOTPEmail(email, otp string, kind CodeEmail, expiresAt time.Time) error {
+	return SendOTPEmailFunc(email, otp, kind, expiresAt)
 }
 
 // Add this function to your utils/otp.go file alongside your existing SendOTPEmail function

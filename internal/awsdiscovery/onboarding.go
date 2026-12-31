@@ -47,8 +47,8 @@ var CloudFormationTemplate string
 // rather than assumed covered by SecurityAudit (see the template's header).
 //
 // Must match BOTH the Metadata.AuthSec.TemplateVersion and the TemplateVersion
-// output in the YAML; TestS2TemplateVersionDeclaredConsistently checks all
-// three.
+// output in the YAML; TestTemplateCallbackResource checks that the version
+// appears exactly three times.
 //
 // Bumped again for Quick Create (2026-09-24): ExternalId lost NoEcho, and the
 // optional CallbackTopicArn / Custom::AuthSecRegistration callback was added.
@@ -97,7 +97,49 @@ var CloudFormationTemplate string
 // an older version keep working: the exposure scan records Cognito and
 // public S3 not_collected ("discovery template update needed") and calls
 // nothing.
-const TemplateVersion = "2026-11-27"
+//
+// Bumped again (2026-12-01, SecOps review fix F4, StackStatusTemplateVersion):
+// StackStatusRead grants cloudformation:DescribeStacks, so the event stream
+// setup reads whether its stack exists. SecurityAudit already grants it, so
+// PermissionsVersion does not move: a stack on 2026-11-27 is not outdated,
+// and a denied read reads "unknown" with the update as its remedy.
+//
+// Bumped again (2026-12-17, AWS unified onboarding P1,
+// MonitoringReadsTemplateVersion): MonitoringReadiness grants the trail,
+// GuardDuty, organization, EventBridge, CloudWatch metric and stack-resource
+// reads the event stream's readiness needs. SecurityAudit grants most of
+// them, so PermissionsVersion does not move: a refused read is
+// insufficient_permissions with "update the discovery stack" as its action.
+//
+// Bumped again (2026-12-18, AWS unified onboarding): the registration carries
+// RequestId and RootStackId (parameters, default empty), and a request-bound
+// stack (callback and RequestId set) exposes AuthSec's answer Data as the
+// outputs TrailAction, GuardDutyAction, CreateTrail and
+// EnableGuardDutyDetector, which the integration stack hands to its
+// monitoring child. Role permissions are unchanged, so PermissionsVersion
+// does not move.
+//
+// Bumped again (2026-12-21, AS-335, SSMParameterInventoryTemplateVersion):
+// SsmParameterInventory names ssm:DescribeParameters for the SSM parameter
+// inventory (ssm_parameters.go), which had relied on SecurityAudit granting
+// it. NeverReadSecretValues still denies every GetParameter* call.
+// SecurityAudit is expected to grant it (unverified against a live policy),
+// so PermissionsVersion does not move: an older stack is not reported
+// outdated, and a refusal on one stays the ssm_parameters surface's denied
+// coverage state, with the update as its remedy.
+const TemplateVersion = "2026-12-21"
+
+// SSMParameterInventoryTemplateVersion is the oldest template version that
+// names ssm:DescribeParameters explicitly (SsmParameterInventory).
+const SSMParameterInventoryTemplateVersion = "2026-12-21"
+
+// MonitoringReadsTemplateVersion is the oldest template version that names
+// the monitoring readiness reads explicitly (MonitoringReadinessActions).
+const MonitoringReadsTemplateVersion = "2026-12-17"
+
+// StackStatusTemplateVersion is the oldest template version that names
+// cloudformation:DescribeStacks explicitly (StackStatusRead).
+const StackStatusTemplateVersion = "2026-12-01"
 
 // PermissionsVersion is the oldest template version that grants every
 // permission this build reads with: the last bump that changed the role's

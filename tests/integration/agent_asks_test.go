@@ -35,8 +35,10 @@ import (
 	"gorm.io/gorm"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/slackapp"
 	"github.com/authsec-ai/authsec/internal/tenancy"
+	"github.com/authsec-ai/authsec/models"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -328,6 +330,61 @@ func TestAgentAskDeciderPrecedenceDueAndRequester(t *testing.T) {
 	}
 	if code, _ := bHuman.do("POST", "/agent-runtime/asks", askBody("alert", alert.String())); code != 400 {
 		t.Fatal("B raised an ask about A's alert")
+	}
+}
+
+// GET /asks/recipient names whom the next ask about the same thing goes to, and
+// raises nothing.
+func TestAgentAskRecipient(t *testing.T) {
+	db := igaDB(t)
+	a, b := aiSeed(t, db, "askra"), aiSeed(t, db, "askrb")
+	askCleanup(t, db, a.ws, b.ws)
+	aiLink(t, db, a.ws)
+	api := newAskAPI(t, db)
+	human := api.as(a.ws, a.human, a.membership)
+	askGroup(t, db, a.ws, a.human, a.approver, "Account responders", "account", a.account)
+	alert := askAlert(t, db, a, "high")
+	path := "/agent-runtime/asks/recipient?about_kind=alert&about_id=" + alert.String()
+
+	code, out := human.do("GET", path, nil)
+	to := aiData(out)
+	if code != 200 || to["label"] != "Account responders" || to["people"] != float64(1) || len(to["then"].([]any)) != 2 {
+		t.Fatalf("recipient: %d %v", code, out)
+	}
+	if _, list := human.do("GET", "/agent-runtime/asks?state=all", nil); len(list["data"].([]any)) != 0 {
+		t.Fatalf("asking who receives it raised an ask: %v", list)
+	}
+	ask := askCreate(t, human, askBody("alert", alert.String()))
+	first := ask["path"].([]any)[int(ask["step"].(float64))].(map[string]any)
+	said, _ := time.Parse(time.RFC3339Nano, to["due_at"].(string))
+	due, _ := time.Parse(time.RFC3339Nano, ask["due_at"].(string))
+	if first["label"] != to["label"] || due.Sub(said) > time.Minute || due.Before(said) {
+		t.Fatalf("the ask went elsewhere: %v, said %v", ask, to)
+	}
+	if code, _ := api.as(b.ws, b.human, b.membership).do("GET", path, nil); code != 400 {
+		t.Fatalf("B asks about A's alert: %d", code)
+	}
+	if code, _ := human.do("GET", "/agent-runtime/asks/recipient?about_kind=gateway_call&about_id=x", nil); code != 400 {
+		t.Fatalf("a kind only AuthSec raises: %d", code)
+	}
+	for name, id := range map[string]string{"no id": "", "too long": strings.Repeat("k", 513)} {
+		if code, _ := human.do("GET", "/agent-runtime/asks/recipient?about_kind=key&about_id="+id, nil); code != 400 {
+			t.Fatalf("a key with %s: %d", name, code)
+		}
+	}
+
+	// An alert names the inventory's row of the workload; the group that holds
+	// its agent, known by the graph's row, still comes first.
+	fn := "arn:aws:lambda:us-east-1:" + a.account + ":function:asked"
+	cw := models.CloudWorkload{RuntimeKind: "lambda_function", Region: "us-east-1", NativeID: fn}
+	row := uuid.New()
+	arExec(t, db, `INSERT INTO cloud_workload (id, workspace_id, connector_id, identity_id, runtime_kind, native_id, name, region)
+		VALUES (?, ?, ?, ?, ?, ?, 'asked', ?)`, row, a.ws, a.conn, a.identity, cw.RuntimeKind, cw.NativeID, cw.Region)
+	arExec(t, db, `UPDATE iga_workload SET source_key = ? WHERE id = ?`, igagraph.WorkloadKey(cw, "aws", a.account), a.workload)
+	askGroup(t, db, a.ws, a.human, a.admin, "Agent responders", "agent", aiAgentOf(t, db, a.ws, "iga_workload", a.workload).String())
+	arExec(t, db, `UPDATE agent_alert SET workload_ids = ?::jsonb WHERE id = ?`, `["`+row.String()+`"]`, alert)
+	if code, out = human.do("GET", path, nil); code != 200 || aiData(out)["label"] != "Agent responders" {
+		t.Fatalf("the agent's group: %d %v", code, out)
 	}
 }
 

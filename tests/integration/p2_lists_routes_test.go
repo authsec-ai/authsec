@@ -104,20 +104,22 @@ func TestP2ListsRoutesPermissionsAndCrossWorkspace(t *testing.T) {
 			body: map[string]any{"operation_id": uuid.NewString(), "decision": "classified_agent",
 				"purpose": "", "reason": "cross-workspace probe", "expected_version": 0, "undoes_decision_id": nil}},
 
-		"GET /identities":                 {path: "/identities", perm: read, want: 200},
-		"GET /identities/:id":             {path: "/identities/" + id, perm: read, want: 404},
-		"GET /identities/:id/used-by":     {path: "/identities/" + id + "/used-by", perm: read, want: 404},
-		"GET /identities/:id/permissions": {path: "/identities/" + id + "/permissions", perm: read, want: 404},
-		"GET /identities/:id/changes":     {path: "/identities/" + id + "/changes", perm: read, want: 404},
-		"GET /identities/:id/reach":       {path: "/identities/" + id + "/reach", perm: read, want: 404},
+		"GET /identities":                      {path: "/identities", perm: read, want: 200},
+		"GET /identities/:id":                  {path: "/identities/" + id, perm: read, want: 404},
+		"GET /identities/:id/used-by":          {path: "/identities/" + id + "/used-by", perm: read, want: 404},
+		"GET /identities/:id/permissions":      {path: "/identities/" + id + "/permissions", perm: read, want: 404},
+		"GET /identities/:id/changes":          {path: "/identities/" + id + "/changes", perm: read, want: 404},
+		"GET /identities/:id/reach":            {path: "/identities/" + id + "/reach", perm: read, want: 404},
+		"GET /identities/:id/permission-check": {path: "/identities/" + id + "/permission-check?resource=arn:aws:s3:::x&action=s3:GetObject", perm: read, want: 404},
 
 		"GET /external-principals/:id":               {path: "/external-principals/" + f.principal.String(), perm: read, want: 404},
 		"GET /external-principals/:id/referenced-by": {path: "/external-principals/" + f.principal.String() + "/referenced-by", perm: read, want: 404},
 
-		"GET /resources":             {path: "/resources", perm: read, want: 200},
-		"GET /resources/:id":         {path: "/resources/" + res, perm: read, want: 404},
-		"GET /resources/:id/access":  {path: "/resources/" + res + "/access", perm: read, want: 404},
-		"GET /resources/:id/changes": {path: "/resources/" + res + "/changes", perm: read, want: 404},
+		"GET /resources":              {path: "/resources", perm: read, want: 200},
+		"GET /resources/:id":          {path: "/resources/" + res, perm: read, want: 404},
+		"GET /resources/:id/access":   {path: "/resources/" + res + "/access", perm: read, want: 404},
+		"GET /resources/:id/policies": {path: "/resources/" + res + "/policies", perm: read, want: 404},
+		"GET /resources/:id/changes":  {path: "/resources/" + res + "/changes", perm: read, want: 404},
 
 		// direction is required on /graph and /graph/expand (D-35), so the
 		// probes are otherwise well-formed: the foreign id is the only fault.

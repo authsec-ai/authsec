@@ -121,6 +121,7 @@ var a4Accepted = map[string]struct {
 	"agent_evidence_controller.go":         {4, "mixed"},  // coverage declare (second); backfill x2, collector ingest (async)
 	"agent_gateway_pdp_controller.go":      {1, "async"},
 	"agent_runtime_ingest_controller.go":   {1, "async"},
+	"aws_health_controller.go":             {1, "async"}, // Test connection: completed by the stream ingest (P3 health)
 	"agent_runtime_provider_controller.go": {2, "async"},
 	"cloud_aws_controller.go":              {2, "async"},
 	"cloud_gcp_controller.go":              {2, "async"},
@@ -128,6 +129,9 @@ var a4Accepted = map[string]struct {
 	"discovery_github_controller.go":       {2, "async"},
 	"exposure_controller.go":               {1, "async"}, // the scan's audit record only
 	"iga_controller.go":                    {3, "async"},
+	"agent_indicator_controller.go":        {1, "second"}, // indicator early expiry (N1)
+	"playground_mcp_controller.go":         {1, "async"},  // MCP notifications: the protocol answers a notification 202 with no body
+	"playground_sample_controller.go":      {1, "async"},  // the sample MCP servers' notifications, likewise
 }
 
 func TestA4EveryAcceptedAnswerIsClassified(t *testing.T) {

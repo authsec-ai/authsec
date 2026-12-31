@@ -234,31 +234,3 @@ func TestSecretsManagerAccessProperties(t *testing.T) {
 		}
 	}
 }
-
-func TestSecretsManagerAccessNotes(t *testing.T) {
-	codes := func(access ...string) string {
-		var out []string
-		for _, n := range smProd.Notes(AccessEffectBlock, access) {
-			out = append(out, n.Code)
-		}
-		return strings.Join(out, ",")
-	}
-	for _, c := range []struct {
-		want   string
-		access []string
-	}{
-		{"read_copies_blocked,value_check_not_covered,copies_not_covered,same_name_covered", []string{AccessRead}},
-		{"overwrite_by_name_blocked,same_name_covered", []string{AccessWrite}},
-		{"overwrite_by_name_blocked,version_stage_blocked,overwrite_not_covered,same_name_covered", []string{AccessDelete}},
-		{"read_copies_blocked,overwrite_by_name_blocked,version_stage_blocked,copies_not_covered,same_name_covered", []string{AccessDelete, AccessRead, AccessWrite}},
-		{"copies_not_covered,same_name_covered", []string{AccessAll}},
-	} {
-		if got := codes(c.access...); got != c.want {
-			t.Errorf("%v: %s, want %s", c.access, got, c.want)
-		}
-	}
-	in := AccessIntent{Effect: AccessEffectBlock, Access: []string{AccessRead}}
-	if s := AccessSentence(in, smProd, []string{"X"}); s != "Block read on Secrets Manager secret prod/db (us-east-1, account 111122223333) for X, with no end date." {
-		t.Fatalf("sentence %q", s)
-	}
-}

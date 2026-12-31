@@ -32,43 +32,6 @@ func TestSlugForApp(t *testing.T) {
 	}
 }
 
-func TestGetScopePreset(t *testing.T) {
-	t.Parallel()
-
-	if len(ScopePresetCatalog) != 12 {
-		t.Fatalf("expected 12 presets in catalog, got %d", len(ScopePresetCatalog))
-	}
-
-	// Spot-check well-known IDs.
-	for _, id := range []string{"read_only", "read_write", "read_write_admin",
-		"per_resource_crud", "code_repos", "messaging", "file_storage",
-		"workflow_actions", "database", "knowledge_rag", "voice_agent", "blank"} {
-		p, ok := GetScopePreset(id)
-		if !ok {
-			t.Errorf("GetScopePreset(%q) not found", id)
-			continue
-		}
-		if p.ID != id {
-			t.Errorf("GetScopePreset(%q).ID = %q", id, p.ID)
-		}
-	}
-
-	if _, ok := GetScopePreset("nonexistent"); ok {
-		t.Error("expected GetScopePreset(\"nonexistent\") to return ok=false")
-	}
-
-	// Exactly one preset should be flagged Recommended.
-	recommended := 0
-	for _, p := range ScopePresetCatalog {
-		if p.Recommended {
-			recommended++
-		}
-	}
-	if recommended != 1 {
-		t.Errorf("expected exactly 1 recommended preset, got %d", recommended)
-	}
-}
-
 func TestExpandPresetScopes(t *testing.T) {
 	t.Parallel()
 

@@ -157,7 +157,7 @@ func (ctl *IGAGovPolicyController) EditAccessPolicy(c *gin.Context) {
 			return nil, nil, err
 		}
 		return v, &audited{"access_policy_edit", "iga_gov_policy", id.String(), gin.H{"base_version_no": req.BaseVersionNo},
-			gin.H{"version_no": v.VersionNo, "effect": v.Effect, "access": v.Access, "ends_at": v.EndsAt}}, nil
+			gin.H{"name": v.Name, "version_no": v.VersionNo, "effect": v.Effect, "access": v.Access, "ends_at": v.EndsAt}}, nil
 	})
 }
 
@@ -176,7 +176,7 @@ func (ctl *IGAGovPolicyController) accessStep(c *gin.Context, action string,
 		if err != nil {
 			return nil, nil, err
 		}
-		return v, &audited{action, "iga_gov_policy", id.String(), nil, gin.H{"reason": req.Reason, "status": v.Status}}, nil
+		return v, &audited{action, "iga_gov_policy", id.String(), nil, gin.H{"name": v.Name, "reason": req.Reason, "status": v.Status}}, nil
 	})
 }
 
@@ -208,9 +208,15 @@ func (ctl *IGAGovPolicyController) DeleteAccessPolicy(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
+		// Read first: a deleted policy no longer opens, and its record names it.
+		v, err := ctl.access().Get(c.Request.Context(), ws, id)
+		if err != nil {
+			return nil, nil, err
+		}
 		if err := ctl.access().Delete(c.Request.Context(), ws, actor, id); err != nil {
 			return nil, nil, err
 		}
-		return gin.H{"id": id, "deleted": true}, &audited{"access_policy_delete", "iga_gov_policy", id.String(), nil, gin.H{"deleted": true}}, nil
+		return gin.H{"id": id, "deleted": true}, &audited{"access_policy_delete", "iga_gov_policy", id.String(), nil,
+			gin.H{"name": v.Name, "deleted": true}}, nil
 	})
 }

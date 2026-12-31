@@ -32,6 +32,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,9 +114,11 @@ func spireDo(t *testing.T, method, path string, body interface{}, o spireReq) *h
 	if o.token != "" {
 		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
-	// The SPIRE limiters key on X-Forwarded-For; one key per request keeps
-	// the tests independent of the budgets.
-	req.Header.Set("X-Forwarded-For", "10.9."+fmt.Sprint(time.Now().UnixNano()%250)+"."+fmt.Sprint(time.Now().UnixNano()%250))
+	// The SPIRE limiters key on c.ClientIP(), which reads a forwarding header
+	// only from TRUSTED_PROXIES (AS-034), so each request gets its own peer
+	// address: the tests stay independent of the budgets on any machine speed.
+	n := spireClient.Add(1)
+	req.RemoteAddr = fmt.Sprintf("10.9.%d.%d:40000", n/250%250, n%250+1)
 	for k, v := range o.headers {
 		req.Header.Set(k, v)
 	}
@@ -126,6 +129,9 @@ func spireDo(t *testing.T, method, path string, body interface{}, o spireReq) *h
 	r.ServeHTTP(w, req)
 	return w
 }
+
+// spireClient numbers the peer address spireDo gives each request.
+var spireClient atomic.Uint32
 
 func wantStatus(t *testing.T, w *httptest.ResponseRecorder, want int, what string) {
 	t.Helper()

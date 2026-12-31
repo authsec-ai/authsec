@@ -12,6 +12,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 baseline_file=scripts/tenant-exempt-baseline.txt
 
+# A new file counts before it is committed: the pipeline checks the commit, so
+# leaving it out here would pass on a workstation what fails there.
+go_files() { git ls-files -co --exclude-standard -- "$1"; }
+
 # Quarantine (AS-108): files merged from authsec-staging (IGA governance,
 # Slack, cloud evidence) before they were moved onto the scoped layer. Their
 # statements are counted apart, against their own baseline, which may only go
@@ -27,7 +31,7 @@ quarantine_baseline_file=scripts/tenant-exempt-quarantine-baseline.txt
 # use of a DB handle fails the check.
 rls_only=(internal/igaread internal/k8sread)
 for pkg in "${rls_only[@]}"; do
-  other=$(git ls-files "$pkg/*.go" | grep -v '_test\.go$' \
+  other=$(go_files "$pkg/*.go" | grep -v '_test\.go$' \
     | xargs grep -nE '(\br\.db\b|\bconfig\.(DB|GetDatabase)\b|\b(gorm|sql)\.Open\(|tenancy\.(Transaction|DB|DBContext|Exec|Query|QueryRow)(Context)?\()' \
     | grep -v 'tenancy\.RLSTransaction(' || true)
   if [[ -n "$other" ]]; then
@@ -74,7 +78,7 @@ if [[ -n "$rls_files" ]]; then
   fi
 fi
 
-hits=$(git ls-files '*.go' \
+hits=$(go_files '*.go' \
   | grep -v '_test\.go$' \
   | grep -v '^internal/tenancy/' \
   | grep -v '^tests/' \

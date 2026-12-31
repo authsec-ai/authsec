@@ -54,7 +54,16 @@ type ResourceDetailView struct {
 	RetiredReason  *string             `json:"retired_reason"`
 	Existence      string              `json:"existence"`
 	ResourcePolicy ResourcePolicyState `json:"resource_policy"`
-	Sources        []ResourceSource    `json:"sources"`
+	// ResourcePolicySupported is whether the scan behind resource_policy reads
+	// this type's own policy at all (ResourcePolicyTypes). Where it does not,
+	// read = false is a limit of this view, not a missing permission or a
+	// failed scan (AS-470).
+	ResourcePolicySupported bool `json:"resource_policy_supported"`
+	// ResourcePolicyCoverage says why resource_policy says what it says: per
+	// integration, the newest read of this reference and its outcome, cause
+	// and remedy (B2, AS-481; resource_policy_coverage.go).
+	ResourcePolicyCoverage ResourcePolicyCoverage `json:"resource_policy_coverage"`
+	Sources                []ResourceSource       `json:"sources"`
 }
 
 // ResourcePolicyState is resource_policy (§5.3, D-19): whether a bucket or key
@@ -160,6 +169,10 @@ func (r *Reader) ResourceDetail(ctx context.Context, rawID string, vals url.Valu
 		if err != nil {
 			return err
 		}
+		policyCov, err := ResourcePolicyCoverageOf(q, accts, rec.DisplayName)
+		if err != nil {
+			return err
+		}
 
 		out = Envelope{
 			Data: ResourceDetailView{
@@ -168,6 +181,9 @@ func (r *Reader) ResourceDetail(ctx context.Context, rawID string, vals url.Valu
 				Existence:      ResourceExistenceNotVerified,
 				ResourcePolicy: policy,
 				Sources:        sources,
+
+				ResourcePolicySupported: ResourcePolicyTypes[ResourceType(rec.DisplayName)],
+				ResourcePolicyCoverage:  policyCov,
 			},
 			Meta: ResourceDetailMeta{DetailMeta: NewDetailMeta(q), Coverage: cov},
 		}
@@ -237,8 +253,11 @@ var (
 // the resource_policies read of each connector that names it (D-93): the one
 // gap that explains resource_policy.read = false.
 func ResourceDetailCoverage(q *Query, accts *Accounts, rec *ResourceRecord) ([]CoverageNote, error) {
-	return resourceCoverage(q, accts, rec.ID, resourceDetailIdentityAffects,
-		ResourcePolicyTypes[ResourceType(rec.DisplayName)])
+	text := ""
+	if resourcePolicyReadable(rec.DisplayName) {
+		text = rec.DisplayName
+	}
+	return resourceCoverage(q, accts, rec.ID, resourceDetailIdentityAffects, text)
 }
 
 // ResourceAccessCoverage is meta.coverage on GET /resources/:id/access: the
@@ -246,12 +265,13 @@ func ResourceDetailCoverage(q *Query, accts *Accounts, rec *ResourceRecord) ([]C
 // resource_policies: Access lists identity-policy grants only, and a bucket
 // policy's own grants are not projected (resource_policy_not_projected).
 func ResourceAccessCoverage(q *Query, accts *Accounts, rec *ResourceRecord) ([]CoverageNote, error) {
-	return resourceCoverage(q, accts, rec.ID, resourceAccessIdentityAffects, false)
+	return resourceCoverage(q, accts, rec.ID, resourceAccessIdentityAffects, "")
 }
 
 // resourceCoverage is the resources list's notes (listsCoverage over every
 // connector's resource partitions, unnarrowed), plus the identity surfaces
-// with their affects, plus -- when policy is set -- resource_policies.
+// with their affects, plus -- when policyText names a bucket or key exactly
+// -- resource_policies.
 //
 // The list's notes stay unnarrowed on a detail: a reference's account is what
 // its ARN states, not who scanned it, and any connector's unread policies may
@@ -273,17 +293,25 @@ func ResourceAccessCoverage(q *Query, accts *Accounts, rec *ResourceRecord) ([]C
 // in the run its partition was built from) tried to read it; an ended one's
 // run no longer named it and its resource_policies gap is about other
 // resources. names_it is that support, per partition.
-func resourceCoverage(q *Query, accts *Accounts, resourceID uuid.UUID, identity map[string]string, policy bool) ([]CoverageNote, error) {
+//
+// And narrower still where the run recorded THIS reference's own read (570,
+// B2): the account's surface is about every bucket and key the run read, so
+// when this one's read was answered or skipped by design, the run's refusal
+// of others is not this resource's gap. Only a failed read of it keeps the
+// note. A run before 570 recorded no read: its note stays, as before.
+func resourceCoverage(q *Query, accts *Accounts, resourceID uuid.UUID, identity map[string]string, policyText string) ([]CoverageNote, error) {
+	policy := policyText != ""
 	notes, err := listsCoverage(q, accts, listsRouteResources, listsScope{})
 	if err != nil {
 		return nil, err
 	}
 	var runs []struct {
+		ID          uuid.UUID
 		ConnectorID uuid.UUID
 		Coverage    json.RawMessage
 		NamesIt     bool
 	}
-	if err := q.DB().Raw(`SELECT sr.connector_id, sr.coverage,
+	if err := q.DB().Raw(`SELECT sr.id, sr.connector_id, sr.coverage,
 	                             EXISTS (SELECT 1 FROM iga_object_support s
 	                                      WHERE s.workspace_id = ps.workspace_id AND s.resource_id = ?
 	                                        AND s.connector_id = ps.connector_id AND s.partition_key = ps.partition_key
@@ -294,6 +322,19 @@ func resourceCoverage(q *Query, accts *Accounts, resourceID uuid.UUID, identity 
 	                       ORDER BY sr.published_at DESC NULLS LAST, sr.requested_at DESC, sr.id`,
 		resourceID, []string{StateCurrent, StateStale}, q.WS, models.ObjectResource).Scan(&runs).Error; err != nil {
 		return nil, err
+	}
+	var own map[uuid.UUID]string
+	if policy {
+		ids := make([]uuid.UUID, 0, len(runs))
+		for _, run := range runs {
+			if run.NamesIt {
+				ids = append(ids, run.ID)
+			}
+		}
+		var err error
+		if own, err = resourcePolicyRunOutcomes(q, policyText, ids); err != nil {
+			return nil, err
+		}
 	}
 	affects := map[string]string{}
 	for s, a := range identity {
@@ -333,7 +374,11 @@ func resourceCoverage(q *Query, accts *Accounts, resourceID uuid.UUID, identity 
 			case models.CloudCoverageNotSelected:
 				state = models.CloudCoverageStale
 			}
-			notes = append(notes, CoverageNote{AccountID: conn.AccountID, Surface: surface, State: state, Affects: affects[surface]})
+			if outcome, read := own[run.ID]; surface == models.SurfaceResourcePolicies && read &&
+				outcome != models.PolicyReadFailed {
+				continue // this reference's own read was answered or skipped: the gap is others'
+			}
+			notes = append(notes, coverageNote(conn, surface, state, affects[surface], cov))
 		}
 	}
 	sort.SliceStable(notes, func(i, j int) bool {
@@ -556,7 +601,7 @@ func ResourceSourcesOf(q *Query, accts *Accounts, resourceID uuid.UUID) ([]Resou
 	}
 	if err := q.DB().Raw(`SELECT s.id, s.connector_id, s.state, s.first_seen_at, s.last_confirmed_at, s.ended_reason
 	                        FROM iga_object_support s
-	                       WHERE s.workspace_id = ? AND s.resource_id = ?
+	                       WHERE s.workspace_id = ? AND s.resource_id = ? AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY s.connector_id, s.first_seen_at, s.id`,
 		q.WS, resourceID).Scan(&rows).Error; err != nil {
 		return nil, err

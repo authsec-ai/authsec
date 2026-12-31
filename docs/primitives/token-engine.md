@@ -21,13 +21,13 @@ A bearer token belongs to exactly **one family**, decided by its JWT header `kid
 | **Singleton** | `singleton.go` | `InitNativeKeys(kv)` at boot; `NativeKeys()` accessor. Keyset is process-wide. |
 | **Issuer** | `issuer.go` | `NativeIssuer` — the **only** thing native grant handlers call to mint. `Issue(ctx, NativeClaims, inTx...)` signs + inserts the authoritative `native_tokens` row; `inTx` hooks run in the **same transaction** (e.g. XAA replay-guard insert → issuance is atomic). `IssueIDJAG(ctx, IDJAGClaims)` mints the 5-min ID-JAG (`typ=oauth-id-jag+jwt`, token-type `urn:ietf:params:oauth:token-type:id-jag`) — signed but **not** stored (tracked via `id_jag_replay_cache` on redemption). |
 | **Store / revocation** | `store.go` | `LookupNativeToken`, `IsRevoked(iss,kind,jti)`, `RevokeAccessToken(...)`. `revoked_tokens` is the **source of truth** for native revocation. |
-| **Grant seam** | `grant_handler.go` | `GrantHandler` interface (`Handle(c *gin.Context)`) — per-grant orchestration on `/oauth/token`. Authenticate / validate / gate / resolve-scopes stays **in the handler**; only minting goes through `NativeIssuer`. |
+| **Grant seam** | `grant_handler.go` | `GrantHandler` interface (`Handle(c *gin.Context)`) — declared, but nothing implements it: the grants are `OAuthASController` methods (`tokenClientCredentialsGrant`, …). Authenticate / validate / gate / resolve-scopes stays **in the handler**; only minting goes through `NativeIssuer`. |
 
 ## Native access-token claims (`NativeIssuer.Issue`)
 
 `iss` (canonical `OAuthBaseURL`), `sub`, `aud` (= `resource_servers.resource_uri`), `scope`,
 `client_id` (authenticating client), `jti`, `iat`, `exp`, **`tf`** (token family),
-optional **`act`** (`{client_id, spiffe_id}` — the actor for XAA/workload), optional
+optional **`act`** (`{client_id}` — the actor; set only for XAA; `spiffe_id` is supported but no grant sets it), optional
 `source_grant_jti` / `source_grant_iss` (XAA provenance). Native tokens are **short-lived,
 non-refreshable**: an `auth_code` token is renewed by redeeming Hydra's refresh token, which
 mints a new one. Its row (only the row, never the JWT) links to that refresh token:
@@ -36,14 +36,15 @@ mints a new one. Its row (only the row, never the JWT) links to that refresh tok
 
 ## JWKS
 
-`/oauth/jwks` publishes a **union**: native (`PublicJWKS()`) + Hydra + SPIFFE. Validators
-pick the path by `kid`. SPIRE also exposes its own discovery + `jwks.json` for JWT-SVID
+`/oauth/jwks` publishes a **union**: Hydra + native (`PublicJWKS()`, when `XAA_NATIVE_SEALER`
+is on). The SPIFFE key is not in it. Validators pick the path by `kid`. SPIRE also exposes its own discovery + `jwks.json` for JWT-SVID
 federation (see `primitives/spire.md`).
 
 ## When you're building
 
-- **Minting a new native token type / grant?** Add a `GrantHandler`, do all the auth/scope
-  work there, call `NativeIssuer.Issue` to mint. Never sign tokens elsewhere.
+- **Minting a new native token type / grant?** Add a grant handler method on
+  `OAuthASController`, do all the auth/scope work there, call `NativeIssuer.Issue` to mint.
+  Never sign tokens elsewhere.
 - **New native token family?** It needs a `models.TokenFamily` value, the `tf` claim, and the
   classifier already routes it by `kid`.
 - **Anything that must be atomic with minting** (replay guard, usage marking) → pass an `inTx`

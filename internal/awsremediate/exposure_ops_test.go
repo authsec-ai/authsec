@@ -96,10 +96,18 @@ func TestC6IdentityPoolFixes(t *testing.T) {
 	}
 	cfg, _ = x.DescribeIdentityPoolConfig(context.Background(), p.ARN)
 	st := awsremediate.SetRolesStep(*cfg, map[string]string{"authenticated": auth})
-	if ok, err := c6Run(t, x.Session("s2"), st); err != nil || !ok {
-		t.Fatalf("set roles: %v %v", ok, err)
+	// F3 (DECISION F3-3): setting a pool's roles is a prepared change; the
+	// engine refuses it, and the role holds neither SetIdentityPoolRoles
+	// nor iam:PassRole.
+	if _, err := c6Run(t, x.Session("s2"), st); awsremediate.CodeOf(err) != awsremediate.CodePreparedOnly {
+		t.Fatalf("set roles: %v", err)
 	}
-	if !reflect.DeepEqual(p.Roles, map[string]string{"authenticated": auth}) {
+	admin := x.RoleARN("Admin")
+	w := remediatetest.ExposureWriter{Writer: remediatetest.Writer{A: x.Account, Session: "s3"}, X: x}
+	if err := w.SetIdentityPoolRoles(context.Background(), cfg, map[string]string{"unauthenticated": admin}); err == nil {
+		t.Fatal("the role handed an admin role to guests")
+	}
+	if !reflect.DeepEqual(p.Roles, map[string]string{"authenticated": auth, "unauthenticated": guest}) {
 		t.Errorf("roles %v", p.Roles)
 	}
 	prep := awsremediate.Prepare(st)

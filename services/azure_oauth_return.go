@@ -24,8 +24,9 @@ import (
    So Start records the origin the onboarding was started from -- the browser's
    Origin header on POST /azure/oauth/start, which page script cannot set --
    and the callback returns there. It is accepted only when it is one of THIS
-   workspace's own UI origins that AuthSec serves: the configured UI origin or
-   the workspace's own domain under the workspace domain suffix. Verified
+   workspace's own UI origins that AuthSec serves: the configured UI origin,
+   the IGA console's origin (IGA_UI_ORIGIN, SecOps review fix F4) or the
+   workspace's own domain under the workspace domain suffix. Verified
    custom domains are not accepted: the callback carries the onboarding
    session id, and only hosts AuthSec serves may receive it. The workspace is the token's, never the request's.
    Anything else -- another workspace's domain, a look-alike host, plain http
@@ -46,6 +47,11 @@ func (s *AzureOnboardingService) azureReturnOrigin(workspaceID uuid.UUID, origin
 		if cfg, ok := parseUIOrigin(config.AppConfig.UIOrigin); ok && sameOrigin(cfg, u) {
 			return originString(u)
 		}
+	}
+	// The IGA console's own origin (IGA_UI_ORIGIN): served by AuthSec for
+	// every workspace; an onboarding started there returns there (F4).
+	if config.IsConsoleOrigin(originString(u)) {
+		return originString(u)
 	}
 	for _, d := range s.workspaceUIHosts(workspaceID) {
 		if host == d {

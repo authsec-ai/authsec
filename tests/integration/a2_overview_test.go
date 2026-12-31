@@ -62,6 +62,20 @@ var contractA2CoverageSources = contractObj(
 				contractReq("region", contractNonEmpty), contractReq("expected", contractBool),
 				contractReq("sources", contractArrMin(3, contractA2CoverageSource)),
 			))),
+			// What the scheduled poll left out (AS-401): null before
+			// migration 535, an object (zeros included) after it.
+			contractReq("excluded_own_eventbridge_invocations", contractNullable(contractObj(
+				contractReq("reason", contractEnum("own_eventbridge_invocation")),
+				contractReq("total_count", contractInt),
+				contractReq("last_excluded_at", contractNullable(contractTime)),
+				contractReq("last_event_at", contractNullable(contractTime)),
+				contractReq("regions", contractArr(contractObj(
+					contractReq("region", contractNonEmpty), contractReq("total_count", contractInt),
+					contractReq("last_run_seen", contractInt), contractReq("last_run_at", contractTime),
+					contractReq("last_excluded_at", contractNullable(contractTime)),
+					contractReq("last_event_at", contractNullable(contractTime)),
+				))),
+			))),
 		))),
 		contractReq("truncated", contractBool), contractReq("note", contractNonEmpty),
 	)),
@@ -95,19 +109,25 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 	contractReq("cases", contractA2Part(
 		contractReq("open", contractInt), contractReq("by_severity", contractA2Counts),
 		contractReq("by_confidence", contractA2Counts), contractReq("matrix", contractMap(contractA2Counts)),
-		contractReq("truncated", contractBool),
+		contractReq("unassigned", contractInt), contractReq("truncated", contractBool),
+		contractReq("by_assignee", contractArr(contractObj(
+			contractReq("user_id", contractNullable(contractNonEmpty)), contractReq("open", contractInt),
+			contractReq("high", contractInt), contractReq("oldest_opened_at", contractTime),
+		))),
 	)),
 	contractReq("stops", contractA2Part(
 		contractReq("inconclusive", contractInt), contractReq("by_proof_state", contractA2Counts),
 		contractReq("items", contractArr(contractObj(
 			contractReq("id", contractNonEmpty), contractReq("level", contractNonEmpty), contractReq("state", contractNonEmpty),
 			contractReq("proof_state", contractEnum("unproven", "cannot_verify")), contractReq("identity_id", contractNonEmpty),
-			contractReq("target", contractStr), contractReq("created_at", contractTime),
+			contractReq("identity_arn", contractStr), contractReq("target", contractStr), contractReq("created_at", contractTime),
 		))),
 	)),
 	contractReq("approvals", contractA2Part(
 		contractReq("pending", contractInt), contractReq("by_kind", contractA2Counts),
 		contractReq("oldest_requested_at", contractNullable(contractTime)), contractReq("overdue_reviews", contractInt),
+		contractReq("for_you", contractNullable(contractObj(contractReq("decide", contractInt), contractReq("reviews_overdue", contractInt),
+			contractReq("yours", contractInt), contractReq("others", contractInt), contractReq("no_approver", contractInt)))),
 		contractReq("route", contractConst("/api/iga/v1/approvals")),
 	)),
 	contractReq("exposures", contractA2Part(
@@ -115,7 +135,7 @@ var contractA2Overview = contractObj(contractReq("data", contractObj(
 		contractReq("open", contractInt), contractReq("open_by_severity", contractA2Counts),
 	)),
 	contractReq("sources", contractA2Part(
-		contractReq("silent", contractInt), contractReq("by_state", contractA2Counts),
+		contractReq("silent", contractInt), contractReq("silent_guardduty", contractInt), contractReq("by_state", contractA2Counts),
 		contractReq("items", contractArr(contractObj(
 			contractReq("source", contractNonEmpty), contractReq("connector_id", contractNullable(contractNonEmpty)),
 			contractReq("account_id", contractStr), contractReq("source_ref", contractNonEmpty),
@@ -204,9 +224,12 @@ func TestA2CoverageSourcesThroughIngestAndStreamOff(t *testing.T) {
 		t.Fatalf("rules before delivery: %v", st)
 	}
 
-	// A CloudTrail call and a GuardDuty finding through the stream.
+	// A CloudTrail call and a GuardDuty finding through the stream. The call
+	// is a read the stream's selection does not forward, so the stack
+	// forwards every management event (DECISION N2-2) and the rules reading
+	// calls outside the selection are available.
 	if code, out := c4Post(t, eng, a.secret, c4Envelope(c4Rec("a2-ct-"+uuid.NewString()[:8], now.Add(-2*time.Minute),
-		"s3.amazonaws.com", "ListBuckets", c4Leaked(), nil))); code != http.StatusAccepted {
+		"s3.amazonaws.com", "ListBuckets", c4Leaked(), map[string]any{"readOnly": true}))); code != http.StatusAccepted {
 		t.Fatalf("CloudTrail event: %d %s", code, out)
 	}
 	if code, out := c4Post(t, eng, a.secret, c4GuardDuty("a2-gd-"+uuid.NewString()[:8], c4Account, c4LeakedKey, now.Add(-time.Minute), 5)); code != http.StatusAccepted {
@@ -329,7 +352,7 @@ func a2Seed(t *testing.T, db *gorm.DB, g *p3Gov, base int) []uuid.UUID {
 		VALUES (?, ?, ?, ?, 'agent', 'D5', 'high', 'refused calls', ?, now(), now())`, alert, g.ws, g.conn, identity, "a2:"+alert.String())
 	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by) VALUES (?, ?, ?, 'a2 high', 'high', 'system')`, high, g.ws, base+1)
 	p3exec(t, db, `INSERT INTO agent_case_alert (workspace_id, case_id, alert_id, added_by, join_strength) VALUES (?, ?, ?, 'system', 'medium')`, g.ws, high, alert)
-	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by) VALUES (?, ?, ?, 'a2 low', 'low', 'system')`, low, g.ws, base+2)
+	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by, assignee_user_id) VALUES (?, ?, ?, 'a2 low', 'low', 'system', ?)`, low, g.ws, base+2, g.author)
 	p3exec(t, db, `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by, state, outcome, closed_at, closed_by)
 		VALUES (?, ?, ?, 'a2 closed', 'high', 'system', 'closed', 'benign', now(), ?)`, closed, g.ws, base+3, g.author)
 
@@ -409,10 +432,16 @@ func TestA2OverviewPartsAndIsolation(t *testing.T) {
 	contractCheck(t, "overview", body, contractA2Overview)
 	d := dig(body, "data").(map[string]any)
 	// Cases: two open; high has a medium join, low has none (strong).
-	if num(d, "cases", "open") != 2 || num(d, "cases", "by_severity", "high") != 1 || num(d, "cases", "by_severity", "low") != 1 ||
+	if num(d, "cases", "open") != 2 || num(d, "cases", "unassigned") != 1 || num(d, "cases", "by_severity", "high") != 1 || num(d, "cases", "by_severity", "low") != 1 ||
 		num(d, "cases", "by_confidence", "medium") != 1 || num(d, "cases", "by_confidence", "strong") != 1 ||
 		num(d, "cases", "matrix", "high", "medium") != 1 || dig(d, "cases", "truncated") != false {
 		t.Errorf("cases: %s", a2JSON(d["cases"]))
+	}
+	// Who has them: nobody's first, then per person, together every open case.
+	load, _ := dig(d, "cases", "by_assignee").([]any)
+	if len(load) != 2 || dig(load[0], "user_id") != nil || num(load[0], "open") != 1 || dig(load[1], "user_id") == nil ||
+		num(load[1], "open") != 1 || num(load[0], "high")+num(load[1], "high") != 1 {
+		t.Errorf("cases by assignee: %s", a2JSON(load))
 	}
 	// Stops: unproven and cannot_verify, not proven, not released.
 	items, _ := dig(d, "stops", "items").([]any)

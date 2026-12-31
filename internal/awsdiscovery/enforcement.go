@@ -43,10 +43,22 @@ const EnforcementTemplateVersion = "2026-10-07"
 //go:embed authsec-aws-enforcement-role-v2.yaml
 var EnforcementCloudFormationTemplateV2 string
 
-// EnforcementTemplateVersionV2 identifies enforcement template v2. Must match
-// the v2 template's Metadata.AuthSec.TemplateVersion, its TemplateVersion
-// output and its registration resource's property.
-const EnforcementTemplateVersionV2 = "2026-10-13"
+// EnforcementTemplateVersionV2 identifies the enforcement template v2 this
+// build issues. Must match the v2 template's Metadata.AuthSec.TemplateVersion,
+// its TemplateVersion output and its registration resource's property.
+//
+// 2026-12-18 (AWS unified onboarding): the R2 permission set unchanged, plus
+// two denies -- ProtectAuthSecManagedRoles (roles tagged
+// authsec:managed-by=authsec, outside /authsec/split/: the event stream's
+// invoke, StackSet and region-planner roles) and ProtectAuthSecStreamRoles
+// (role/AuthSecStream* by name) -- and the RequestId / RootStackId
+// registration properties of the AuthSec integration stack.
+const EnforcementTemplateVersionV2 = "2026-12-18"
+
+// EnforcementTemplateVersionV2Initial is the first v2 (2026-10-13): the same
+// grants as EnforcementTemplateVersionV2 without the 2026-12-18 denies. Its
+// bindings stay v2 (IsEnforcementTemplateV2) and keep every R2 feature.
+const EnforcementTemplateVersionV2Initial = "2026-10-13"
 
 // enforcementTemplateFileV1 and enforcementTemplateFileV2 are the published
 // object names of the two templates.
@@ -57,7 +69,9 @@ const (
 
 // IsEnforcementTemplateV2 reports whether a binding's template_version is
 // template v2 (the R2 permission set).
-func IsEnforcementTemplateV2(v string) bool { return v == EnforcementTemplateVersionV2 }
+func IsEnforcementTemplateV2(v string) bool {
+	return v == EnforcementTemplateVersionV2 || v == EnforcementTemplateVersionV2Initial
+}
 
 // KnownEnforcementTemplateVersion reports whether a callback's TemplateVersion
 // is one this build issued (v1 or v2). A stack from an unknown version is
@@ -65,7 +79,7 @@ func IsEnforcementTemplateV2(v string) bool { return v == EnforcementTemplateVer
 // template_version is what an operator reads to know which permission set a
 // stack holds.
 func KnownEnforcementTemplateVersion(v string) bool {
-	return v == EnforcementTemplateVersion || v == EnforcementTemplateVersionV2
+	return v == EnforcementTemplateVersion || IsEnforcementTemplateV2(v)
 }
 
 // The enforcement callback resource, as the template declares it.
@@ -111,6 +125,10 @@ type EnforcementRegistrationProperties struct {
 	ExternalID      string `json:"ExternalId"`
 	AccountID       string `json:"AccountId"`
 	TemplateVersion string `json:"TemplateVersion"`
+	// RequestID and RootStackID: set by the unified onboarding's parent
+	// (contract §B.6); empty on a standalone enforcement stack.
+	RequestID   string `json:"RequestId"`
+	RootStackID string `json:"RootStackId"`
 }
 
 // EnforcementCFNRequest is a custom-resource request for the enforcement
@@ -204,8 +222,9 @@ func (c CallbackConfig) EnforcementTemplateURLForVersion(v string) string {
 		return ""
 	case v == EnforcementTemplateVersion:
 		return c.EnforcementTemplateURLFor()
-	case v == EnforcementTemplateVersionV2:
-		return c.TemplateBaseURL + "/aws/enforcement/" + EnforcementTemplateVersionV2 + "/" + enforcementTemplateFileV2
+	case IsEnforcementTemplateV2(v):
+		// Each version's object stays published at its own key.
+		return c.TemplateBaseURL + "/aws/enforcement/" + v + "/" + enforcementTemplateFileV2
 	default:
 		return ""
 	}
@@ -242,7 +261,8 @@ func EnforcementQuickCreateURLForVersion(version, region, templateURL, stackName
 	switch version {
 	case EnforcementTemplateVersion:
 		return EnforcementQuickCreateURL(region, templateURL, stackName, params)
-	case EnforcementTemplateVersionV2:
+	case EnforcementTemplateVersionV2, EnforcementTemplateVersionV2Initial:
+		// The embedded v2 declares a superset of the initial v2's parameters.
 		enforcementV2ParamsOnce.Do(func() {
 			enforcementV2DeclaredParams, enforcementV2NoEchoParams = scanTemplateParameters(EnforcementCloudFormationTemplateV2)
 		})

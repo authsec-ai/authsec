@@ -34,6 +34,9 @@ func RegisterIGAGraphReadRoutes(g gin.IRoutes, ctl *IGAGraphReadController, requ
 	// C3: what the identity (or an access key's identity) reaches, by
 	// configured path, with action classes and classification.
 	g.GET("/identities/:id/reach", read, ctl.GetIdentityReach)
+	// AS-486: what its configured policies say about one action on one exact
+	// resource (?resource=<ARN>&action=<svc:Name>), patterns included.
+	g.GET("/identities/:id/permission-check", read, ctl.GetIdentityPermissionCheck)
 
 	g.GET("/external-principals/:id", read, ctl.GetExternalPrincipal)
 	g.GET("/external-principals/:id/referenced-by", read, ctl.GetExternalPrincipalReferencedBy)
@@ -41,6 +44,9 @@ func RegisterIGAGraphReadRoutes(g gin.IRoutes, ctl *IGAGraphReadController, requ
 	g.GET("/resources", read, ctl.ListResources)
 	g.GET("/resources/:id", read, ctl.GetResource)
 	g.GET("/resources/:id/access", read, ctl.GetResourceAccess)
+	// B1 (AS-485): the statements that could affect the resource, direct and
+	// by pattern, with their holders.
+	g.GET("/resources/:id/policies", read, ctl.GetResourcePolicies)
 	g.GET("/resources/:id/changes", read, ctl.GetResourceChanges)
 
 	g.GET("/graph", read, ctl.GetGraph)

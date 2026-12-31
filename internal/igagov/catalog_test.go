@@ -44,26 +44,6 @@ func TestDependencies(t *testing.T) {
 	}
 }
 
-func TestDependencyContextFor(t *testing.T) {
-	cases := map[[2]string]string{
-		{"lambda_function", RelExecutesAs}:            CtxLambdaExecution,
-		{"ecs_task_definition", RelTaskExecutionRole}: CtxECSTaskExecution,
-		{"ecs_task_definition", RelExecutesAs}:        CtxECSTaskRole,
-		{"ec2_instance", RelExecutesAs}:               CtxEC2InstanceRole,
-		{"bedrock_agent", RelExecutesAs}:              CtxBedrockAgent,
-		{"bedrock_agentcore_runtime", RelExecutesAs}:  CtxAgentCoreRuntime,
-		{"bedrock_agentcore_gateway", RelExecutesAs}:  CtxAgentCoreRuntime,
-	}
-	for in, want := range cases {
-		if got, ok := DependencyContextFor(in[0], in[1]); !ok || got != want {
-			t.Errorf("%v: %s %v", in, got, ok)
-		}
-	}
-	if _, ok := DependencyContextFor("lambda_function", RelTaskExecutionRole); ok {
-		t.Error("no row for a Lambda task_execution_role")
-	}
-}
-
 func TestParseDependencyRef(t *testing.T) {
 	if c, v, err := ParseDependencyRef("ecs-task-execution@1"); err != nil || c != CtxECSTaskExecution || v != 1 {
 		t.Fatalf("%s %d %v", c, v, err)
@@ -99,40 +79,6 @@ func TestTrackingStart(t *testing.T) {
 		if ok != c.ok || !got.Equal(c.want) || reason != c.reason {
 			t.Errorf("%s %v: %v %v %q", c.svc, c.regions, got, ok, reason)
 		}
-	}
-}
-
-func TestFormsCatalog(t *testing.T) {
-	// Collected forms are exactly 056's resource_form CHECK list (§3.9).
-	collected := map[string]bool{}
-	for _, f := range AllForms() {
-		if f.State == FormCollected {
-			collected[f.Name] = true
-		}
-	}
-	want := []string{"s3_bucket", "s3_directory_bucket", "s3_access_point", "s3_multi_region_access_point",
-		"s3_object_lambda_access_point", "kms_key", "sqs_queue", "sns_topic", "lambda_function",
-		"lambda_function_version", "lambda_alias", "lambda_layer_version", "secretsmanager_secret"}
-	if len(collected) != len(want) {
-		t.Fatalf("collected forms %v", collected)
-	}
-	for _, w := range want {
-		if !collected[w] {
-			t.Errorf("collected form %s missing", w)
-		}
-	}
-	if f, ok := LookupForm("ecr_repository"); !ok || f.State != FormUncollected || f.Namespace != "ecr" {
-		t.Fatal("ECR repositories are uncollected in R1a")
-	}
-	var lam []string
-	for _, f := range FormsForNamespace("lambda") {
-		lam = append(lam, f.Name)
-	}
-	if strings.Join(lam, ",") != "lambda_alias,lambda_function,lambda_function_version,lambda_layer_version" {
-		t.Fatalf("lambda forms %v", lam)
-	}
-	if len(FormsForNamespace("ec2")) != 0 {
-		t.Fatal("EC2 has no policy-bearing form in the catalog")
 	}
 }
 

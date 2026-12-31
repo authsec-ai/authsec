@@ -36,6 +36,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/k8sread"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -59,9 +60,17 @@ const (
 	connScopeOrganisation = "organisation"
 	connScopeMachine      = "machine"
 
-	connConnected       = "connected"
-	connAuthFailed      = "authentication_failed"
-	connRevoked         = "revoked"
+	connConnected  = "connected"
+	connAuthFailed = "authentication_failed"
+	connRevoked    = "revoked"
+	// connRemoved is a cloud connector the operator removed and whose data
+	// is not yet purged (DECISION PV-1): it is listed only so it can be
+	// purged, with nothing it read (no scan, coverage, graph or access).
+	// connRemoving is the same while the removal's archive has not committed
+	// (models.CloudConnector.RemovalState "removing": a repeat removal or the
+	// removal worker finishes it). The states are RemovalState's.
+	connRemoved         = models.CloudConnectorRemoved
+	connRemoving        = models.CloudConnectorRemoving
 	connNotVerified     = "not_verified"
 	connScanNever       = "never_run"
 	connScanQueued      = "queued"
@@ -153,6 +162,28 @@ type Connection struct {
 	// Capabilities is what the provider can do, whoever asks. Authorisation is
 	// the server's, per route.
 	Capabilities ConnectionCapabilities `json:"capabilities"`
+	// Monitoring is when AuthSec started watching an AWS account and the
+	// past activity the operator chose to import (attrs.monitoring_since,
+	// history_days, history_from). Absent for other providers and for an AWS
+	// connector connected before the start was recorded.
+	Monitoring *ConnectionMonitoring `json:"monitoring,omitempty"`
+	// PurgeAvailable is true on a removed AWS connector whose collected data
+	// can still be purged, or a purging one whose purge can be resumed (POST
+	// /authsec/discovery/aws/connectors/:id/purge). Compatibility:
+	// Lifecycle.Capabilities.Purge says the same.
+	PurgeAvailable bool `json:"purge_available"`
+	// Lifecycle is an AWS connection's lifecycle and capabilities, computed
+	// once (internal/integrationlifecycle; wt/CONTRACT-lifecycle.md). The
+	// console renders it; absent for other providers.
+	Lifecycle *integrationlifecycle.Lifecycle `json:"lifecycle,omitempty"`
+}
+
+// ConnectionMonitoring is an AWS connection's monitoring start. HistoryDays
+// 0 is "no history imported"; HistoryFrom is the earliest event read.
+type ConnectionMonitoring struct {
+	Since       any  `json:"since"`
+	HistoryDays *int `json:"history_days"`
+	HistoryFrom any  `json:"history_from"`
 }
 
 // ConnectionCondition is "can AuthSec reach it".
@@ -160,6 +191,17 @@ type ConnectionCondition struct {
 	State      string  `json:"state"`
 	ReasonCode *string `json:"reason_code"`
 	VerifiedAt any     `json:"verified_at"`
+	// Since and ErrorCode are set only while access is lost (AWS,
+	// connections_access.go): when the first run of the unbroken streak of
+	// runs that lost access ended, and the AWS error code that run recorded
+	// (null when it recorded none). Null otherwise.
+	Since     any     `json:"since"`
+	ErrorCode *string `json:"error_code"`
+	// RemovedAt and PurgedAt are when the integration was removed and its
+	// collected data purged (AWS; migration 370). Null when not, or when the
+	// removal predates 370.
+	RemovedAt any `json:"removed_at"`
+	PurgedAt  any `json:"purged_at"`
 }
 
 // ConnectionScan is "the most recent attempt to read it".
@@ -185,6 +227,9 @@ type ConnectionCoverage struct {
 type ConnectionGap struct {
 	Surface string `json:"surface"`
 	State   string `json:"state"`
+	// ErrorCode is the code the provider answered the failed read with, when
+	// the scan recorded one (AS-470): "denied" alone also covers a time-out.
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // ConnectionGraph is "is what was read in a numbered publication".
@@ -208,6 +253,8 @@ type ConnectionCapabilities struct {
 	EditScope bool `json:"edit_scope"`
 	Revoke    bool `json:"revoke"`
 	Rules     bool `json:"rules"`
+	// Purge is a removed AWS connector's only action.
+	Purge bool `json:"purge"`
 }
 
 // connCapabilities are fixed per provider (SPEC-console-revamp "Actions by
@@ -252,11 +299,15 @@ func (r *Reader) ListConnections(ctx context.Context) (any, error) {
 		if err != nil {
 			return err
 		}
+		nodes, err := connReporting(q, now, models.DiscoverySourceK8sNode, connK8sNode)
+		if err != nil {
+			return err
+		}
 		machines, err := connMachines(q, now)
 		if err != nil {
 			return err
 		}
-		out.Connections = append(append(append(append(out.Connections, cloud...), k8s...), machines...), gh...)
+		out.Connections = append(append(append(append(append(out.Connections, cloud...), k8s...), nodes...), machines...), gh...)
 		return nil
 	})
 	if err != nil {
@@ -302,6 +353,10 @@ func reasonOf(code string) *string {
 //	                             unclassified
 //	status active, never verified (verified_at null) -> not_verified
 //	status active, verified   -> connected
+//
+// AWS, before all but revoked: the newest scans could not assume the role
+// or were denied everywhere -> lost, with since and the error code
+// (connections_access.go). Lost retires nothing.
 func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	var connectors []models.CloudConnector
 	if err := q.DB().Where("workspace_id = ? AND provider IN ?", q.WS,
@@ -359,6 +414,14 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 	for _, p := range pubs {
 		pubOf[p.ConnectorID] = &Revision{Rev: p.Rev, PublishedAt: p.PublishedAt}
 	}
+	lost, err := connAccessLost(q)
+	if err != nil {
+		return nil, err
+	}
+	finished, err := connLastFinished(q, runs)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make([]Connection, 0, len(connectors))
 	for i := range connectors {
@@ -368,7 +431,17 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 		if c.Provider == models.CloudProviderAzure && c.ScopeKind == models.CloudScopeSubscription {
 			continue
 		}
+		// A purged connector has no row; a removed one is listed only as
+		// removing / removed / purging (DECISION PV-1), with its lifecycle.
+		c.DeriveRemovalState()
+		if c.RemovalState != "" {
+			out = append(out, connRemovedCloud(c))
+			continue
+		}
 		cov := models.DecodeScanCoverage(c.Coverage)
+		if last, ok := finished[c.ID]; ok {
+			cov = last
+		}
 		conn := Connection{
 			ID:        c.ID.String(),
 			NativeID:  c.ScopeID,
@@ -389,6 +462,18 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 			conn.Scan = connAWSScan(run)
 			conn.Graph = connAWSGraph(c, run, pubOf[c.ID])
 			conn.Discovery = connAWSDiscovery(run, cov)
+			conn.Connection.RemovedAt, conn.Connection.PurgedAt = TS(c.RevokedAt), TS(c.PurgedAt)
+			l := c.Lifecycle(lost[c.ID] != nil)
+			conn.Lifecycle = &l
+			if attrs.MonitoringSince != nil {
+				conn.Monitoring = &ConnectionMonitoring{Since: TS(attrs.MonitoringSince), HistoryDays: attrs.HistoryDays,
+					HistoryFrom: TS(attrs.HistoryFrom)}
+			}
+			if l := lost[c.ID]; l != nil && c.Status != models.CloudConnectorRevoked {
+				reason := l.Reason
+				conn.Connection.State, conn.Connection.ReasonCode = connLost, &reason
+				conn.Connection.Since, conn.Connection.ErrorCode = T(l.Since), l.ErrorCode
+			}
 		case models.CloudProviderAzure:
 			// The scope id is the lowercased tenant id: what the unified
 			// inventory gives every row of the tenant as scope.id
@@ -414,6 +499,46 @@ func connCloud(q *Query, now time.Time) ([]Connection, error) {
 		out = append(out, conn)
 	}
 	return out, nil
+}
+
+// connRemovedCloud is a removed (revoked, not purged) cloud connector as the
+// Integrations page shows it (DECISION PV-1): its identity, when it was
+// removed (state "removing" until the removal's archive commits, then
+// "removed"), and purge -- AWS only -- as its one action. Nothing it read is
+// current any more, so scan, coverage, graph and discovery say nothing
+// (never_run, unknown, not_applicable, not ready) and no access state,
+// scope summary or monitoring window is given.
+func connRemovedCloud(c *models.CloudConnector) Connection {
+	conn := Connection{
+		ID: c.ID.String(), NativeID: c.ScopeID, ScopeID: c.ScopeID, CreatedAt: T(c.CreatedAt),
+		Connection: ConnectionCondition{State: connRemoved, VerifiedAt: TS(c.VerifiedAt), RemovedAt: TS(c.RevokedAt)},
+		Scan:       ConnectionScan{State: connScanNever},
+		Coverage:   ConnectionCoverage{State: connCovUnknown, Gaps: []ConnectionGap{}},
+		Graph:      ConnectionGraph{State: connGraphNA},
+	}
+	switch c.RemovalState {
+	case models.CloudConnectorRemoving:
+		conn.Connection.State = connRemoving
+	case models.CloudConnectorPurging:
+		conn.Connection.State, conn.Connection.PurgedAt = models.CloudConnectorPurging, TS(c.PurgedAt)
+	}
+	switch c.Provider {
+	case models.CloudProviderAWS:
+		conn.Provider, conn.ScopeKind = ConnProviderAWS, connScopeAccount
+		conn.Name = nameOr(c.AWSAttrs().DisplayName, c.ScopeID)
+		l := c.Lifecycle(false)
+		conn.Lifecycle = &l
+		conn.PurgeAvailable = l.PurgeAvailable()
+		conn.Capabilities = ConnectionCapabilities{Purge: conn.PurgeAvailable}
+	case models.CloudProviderAzure:
+		conn.Provider, conn.ScopeKind, conn.ScopeID = ConnProviderAzure, connScopeTenant, strings.ToLower(c.ScopeID)
+		conn.Name = nameOr(c.AzureTenantAttrs().TenantDisplayName, c.ScopeID)
+	default:
+		conn.Provider, conn.ScopeID = ConnProviderGCP, ""
+		conn.ScopeKind, _ = connGCPScope(c.ScopeKind)
+		conn.Name = nameOr(c.GCPAttrs().DisplayName, c.ScopeID)
+	}
+	return conn
 }
 
 func nameOr(name, fallback string) string {
@@ -473,6 +598,51 @@ func connGCPScope(kind string) (scopeKind, summary string) {
 	}
 }
 
+// connLastFinished is, for each connector whose latest run has not published,
+// the coverage of its newest run that has: what coverage and discovery describe
+// until the later run publishes. The connector's own report can't be used
+// meanwhile. A scan writes it as it goes, and its first part files "complete"
+// before the permission and workload parts have read anything (FinalizeCoverage),
+// so a connection with a known gap read "complete" in the middle of every scan.
+//
+// Where nothing was ever published, a live run gives an empty report (nothing is
+// known yet) and a failed one keeps its own, which says what was refused.
+func connLastFinished(q *Query, runs map[uuid.UUID]*pipelineRun) (map[uuid.UUID]models.ScanCoverage, error) {
+	out := map[uuid.UUID]models.ScanCoverage{}
+	var ids []uuid.UUID
+	for id, run := range runs {
+		if run.Status == models.CloudScanRunPublished {
+			continue
+		}
+		ids = append(ids, id)
+		if run.Live() {
+			out[id] = models.ScanCoverage{}
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		ConnectorID uuid.UUID
+		Coverage    json.RawMessage
+	}
+	if err := q.DB().Raw(`
+		SELECT c.id AS connector_id, r.coverage
+		  FROM cloud_connector c
+		 CROSS JOIN LATERAL (
+		        SELECT l.coverage FROM cloud_scan_run l
+		         WHERE l.workspace_id = c.workspace_id AND l.connector_id = c.id AND l.status = ?
+		         ORDER BY l.requested_at DESC, l.id DESC
+		         LIMIT 1) r
+		 WHERE c.workspace_id = ? AND c.id IN ?`, models.CloudScanRunPublished, q.WS, ids).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.ConnectorID] = models.DecodeScanCoverage(r.Coverage)
+	}
+	return out, nil
+}
+
 // connCloudCoverage is the connector's per-surface coverage as one state and
 // the surfaces not fully read, with the graph lists' own reading of a
 // surface (listsCoverage): reached, unsupported and not_selected are not
@@ -508,7 +678,7 @@ func connCloudCoverage(cov models.ScanCoverage, deselected []string) ConnectionC
 		default:
 			attempted++
 		}
-		out.Gaps = append(out.Gaps, ConnectionGap{Surface: surface, State: s.State})
+		out.Gaps = append(out.Gaps, ConnectionGap{Surface: surface, State: s.State, ErrorCode: s.ErrorCode})
 	}
 	sort.Slice(out.Gaps, func(i, j int) bool { return out.Gaps[i].Surface < out.Gaps[j].Surface })
 	// "denied" is a refusal and only a refusal: a scan that reached nothing
@@ -570,8 +740,8 @@ func connAWSScan(run *pipelineRun) ConnectionScan {
 //	not_published otherwise (never published, or first publication pending)
 //
 // rev and published_at are that newest publication of the connector's own
-// runs. A revoked connector keeps its earlier results in the graph, so it is
-// published when it ever was.
+// runs. A removed connector's objects are retired (D-89), but the revisions
+// that published them stand, so it reads published when it ever was.
 func connAWSGraph(c *models.CloudConnector, run *pipelineRun, pub *Revision) ConnectionGraph {
 	g := ConnectionGraph{State: connGraphNone}
 	if pub != nil {
@@ -600,8 +770,7 @@ func connAWSGraph(c *models.CloudConnector, run *pipelineRun, pub *Revision) Con
 // journey"): ready when the latest scan finished, as_of its published_at. The
 // Published rule is graph.state's. While a later scan is queued, running or
 // failed, the inventory of the last finished scan still stands, so it is read
-// from the connector's coverage (written with that scan) instead of reporting
-// not ready.
+// from that scan's coverage (connLastFinished) instead of reporting not ready.
 func connAWSDiscovery(run *pipelineRun, cov models.ScanCoverage) ConnectionDiscovery {
 	if run != nil && run.Status == models.CloudScanRunPublished && run.PublishedAt != nil {
 		return ConnectionDiscovery{Ready: true, AsOf: TS(run.PublishedAt)}
@@ -731,9 +900,16 @@ const machineReportSeconds int64 = 60
 // connMachines lists the workspace's machines: authsec-cli daemons, each a
 // discovery source of kind vm_sensor named after its host.
 func connMachines(q *Query, now time.Time) ([]Connection, error) {
+	return connReporting(q, now, models.DiscoverySourceVMSensor, connMachine)
+}
+
+// connReporting lists the workspace's sources of one kind that report on
+// their own (no scan, no sweep), each with the agents it has reported.
+func connReporting(q *Query, now time.Time, kind string,
+	build func(*models.DiscoverySource, int64, time.Time) Connection) ([]Connection, error) {
 	var sources []models.DiscoverySource
 	if err := q.DB().Select("id, display_name, enabled, cluster_name, last_heartbeat_at, created_at").
-		Where("workspace_id = ? AND kind = ?", q.WS, models.DiscoverySourceVMSensor).
+		Where("workspace_id = ? AND kind = ?", q.WS, kind).
 		Order("created_at, id").Find(&sources).Error; err != nil {
 		return nil, err
 	}
@@ -758,7 +934,7 @@ func connMachines(q *Query, now time.Time) ([]Connection, error) {
 	}
 	out := make([]Connection, 0, len(sources))
 	for i := range sources {
-		out = append(out, connMachine(&sources[i], agents[sources[i].ID], now))
+		out = append(out, build(&sources[i], agents[sources[i].ID], now))
 	}
 	return out, nil
 }
@@ -788,6 +964,21 @@ func connMachine(s *models.DiscoverySource, agents int64, now time.Time) Connect
 		conn.Discovery = ConnectionDiscovery{Ready: true, AsOf: T(*s.LastHeartbeatAt)}
 	}
 	conn.Scan = scan
+	return conn
+}
+
+// connK8sNode is a cluster's node-process DaemonSet (k8s_node) as a
+// connection: a Kubernetes connection of its own, beside the webhook's, built
+// as a machine is. Every node reads its processes on its own and reports, so
+// its last heartbeat is its "scan"; it has no sweep, no coverage and no graph
+// publication. Revoke removes the source, as for the webhook.
+func connK8sNode(s *models.DiscoverySource, agents int64, now time.Time) Connection {
+	conn := connMachine(s, agents, now)
+	cluster := nameOr(s.ClusterName, s.DisplayName)
+	conn.Provider, conn.ScopeKind = ConnProviderK8s, connScopeCluster
+	conn.NativeID, conn.ScopeID = cluster, cluster
+	conn.Scan.ReportsEverySeconds = nil // the DaemonSet's interval is its own setting
+	conn.Capabilities = connCapabilities[ConnProviderK8s]
 	return conn
 }
 

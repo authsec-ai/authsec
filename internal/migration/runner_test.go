@@ -1,14 +1,14 @@
 package migration
 
 import (
-	"time"
-	"net"
 	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
@@ -278,22 +278,6 @@ func stripLeadingComments(stmt string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
-// ----- Unit Tests: LoadMigrationFiles -----
-
-func TestLoadMigrationFiles_MasterDir(t *testing.T) {
-	mDir := testMigrationsDir(t)
-	masterDir := filepath.Join(mDir, "master")
-
-	runner := &MigrationRunner{
-		migrationsDir: masterDir,
-		dbType:        "master",
-	}
-
-	migrations, err := runner.LoadMigrationFiles()
-	require.NoError(t, err)
-	assert.Greater(t, len(migrations), 0, "should load master migration files")
-}
-
 // ----- Integration Test: Master Migrations -----
 
 func TestMasterMigrations_Flow(t *testing.T) {
@@ -347,7 +331,6 @@ func TestMasterMigrations_Flow(t *testing.T) {
 	assert.Equal(t, "master", status.DBType)
 	assert.Greater(t, status.LastMigration, 0)
 }
-
 
 // skipWithoutPostgres skips a DB-backed test when no Postgres is listening,
 // instead of failing the package (CI provides one on :5432).

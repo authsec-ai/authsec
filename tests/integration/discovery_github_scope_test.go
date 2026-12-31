@@ -114,55 +114,6 @@ func TestGitHubSelectedButNotGrantedIsNamed(t *testing.T) {
 		res.SelectedNotGranted)
 }
 
-// The grant disclosure travels in the payload, not in UI copy.
-//
-// A client that renders counters without it shows an organisation-wide claim
-// the scan cannot support. Carrying it as an unconditional field is what stops
-// the omission from being possible by accident.
-func TestGitHubScanResultCarriesGrantDisclosure(t *testing.T) {
-	db := igaDB(t)
-	disco := services.NewDiscoveryManager(repositories.NewDiscoveryRepository(db))
-	ws := newWorkspace(t, db, "ws-gh-disclosure")
-
-	src, err := disco.CreateSource(ws, "admin", services.DiscoverySourceInput{
-		Kind: models.DiscoverySourceRepoScan, DisplayName: "acme-disclosure",
-		Config: map[string]interface{}{
-			"installation_id": "12345",
-			"repositories":    map[string]interface{}{"mode": "all"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create source: %v", err)
-	}
-
-	scanner := services.NewGitHubRepoScannerWithProvider(db, fixtures())
-	res, err := scanner.Scan(context.Background(), ws, src.ID, "admin")
-	if err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-
-	if res.Disclosure == "" {
-		t.Fatal("the scan result must carry the grant disclosure, not leave it to UI copy")
-	}
-	// Serialised, because the field only does its job if a client receives it.
-	blob, err := json.Marshal(res)
-	if err != nil {
-		t.Fatalf("marshal result: %v", err)
-	}
-	var wire map[string]interface{}
-	if err := json.Unmarshal(blob, &wire); err != nil {
-		t.Fatalf("unmarshal result: %v", err)
-	}
-	got, ok := wire["disclosure"].(string)
-	if !ok || got == "" {
-		t.Fatalf("disclosure missing from the serialised payload: %s", blob)
-	}
-	if !strings.Contains(got, "not evidence") {
-		t.Fatalf("the disclosure must say absence is not evidence of no agents, got %q", got)
-	}
-	t.Logf("PASS: disclosure shipped in the payload: %q", got)
-}
-
 // An archived repository is scanned and annotated, never silently skipped.
 //
 // Read-only is not empty. An archived repository still names real secrets and

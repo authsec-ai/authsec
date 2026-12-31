@@ -25,3 +25,12 @@ func (ctl *IGAGraphReadController) GetResourceAccess(c *gin.Context) {
 		return g.Reader.ResourceAccess(g.C.Request.Context(), g.C.Param("id"), g.C.Request.URL.Query())
 	})
 }
+
+// GetResourcePolicies handles GET /api/iga/v1/resources/:id/policies (B1,
+// AS-485): which statements could affect the resource, directly or through a
+// pattern, paged by statement.
+func (ctl *IGAGraphReadController) GetResourcePolicies(c *gin.Context) {
+	ctl.serve(c, func(g graphCall) (any, error) {
+		return g.Reader.ResourcePolicies(g.C.Request.Context(), g.C.Param("id"), g.C.Request.URL.Query())
+	})
+}

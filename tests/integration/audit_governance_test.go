@@ -447,6 +447,133 @@ func TestAuditOperatorViewIsolation(t *testing.T) {
 	}
 }
 
+// Every record is one kind: a person's, a sign-in's or AuthSec's own job's.
+func TestAuditEventsByKind(t *testing.T) {
+	e := agSetup(t)
+	w := e.gov("ag-kinds")
+	now := time.Now().UTC()
+	person := w.author.String()
+	want := map[string][]string{
+		services.AuditKindPeople:    {"case.close", "access_request_approved", "policy_create"},
+		services.AuditKindSignIns:   {"admin_login_success", "admin_login_failure", "old_login"},
+		services.AuditKindAutomated: {"scan.scheduled", "case.close_by_job"},
+	}
+	e.event(w.ws, person, "case.close", "POST", "", now)
+	e.event(w.ws, person, "access_request_approved", "POST", "", now)
+	e.event(w.ws, person, "policy_create", "POST", "", now)
+	e.event(w.ws, person, "admin_login_success", "", "", now)
+	e.event(w.ws, "", "admin_login_failure", "", "", now) // nobody AuthSec could tell: a sign-in, never a job
+	e.event(w.ws, "", "scan.scheduled", "", "", now)
+	e.event(w.ws, "system:auto_close", "case.close_by_job", "", "", now)
+	// A sign-in whose class was never worked out is told by its resource.
+	old := &monitoring.AuditEvent{WorkspaceID: w.ws.String(), UserID: person, Action: "old_login", Resource: "authentication",
+		RecordClass: monitoring.AuditClassDefault, Timestamp: now}
+	if err := e.log.Write(old); err != nil {
+		t.Fatal(err)
+	}
+	token := e.api.token(w.ws, w.author, w.authorMember, "governance:read")
+	from := "&from=" + now.Add(-time.Minute).Format(time.RFC3339)
+	list := func(query string) map[string]bool {
+		t.Helper()
+		code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?limit=200"+from+query, token, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", query, code, body)
+		}
+		got := map[string]bool{}
+		for _, r := range body["data"].([]any) {
+			got[r.(map[string]any)["action"].(string)] = true
+		}
+		return got
+	}
+	all := list("")
+	for kind, actions := range want {
+		got := list("&kind=" + kind)
+		for _, a := range actions {
+			if !got[a] || !all[a] {
+				t.Errorf("kind %s lacks %q: %v", kind, a, got)
+			}
+			delete(got, a)
+		}
+		for _, other := range want {
+			for _, a := range other {
+				if got[a] {
+					t.Errorf("kind %s also holds %q", kind, a)
+				}
+			}
+		}
+	}
+	// Decisions are the part of what people did that settled something: never a
+	// change on its own, and never a job's closing.
+	if got := list("&kind=" + services.AuditKindDecisions); !got["case.close"] || !got["access_request_approved"] || got["policy_create"] || got["case.close_by_job"] || got["admin_login_success"] {
+		t.Errorf("kind decisions: %v", got)
+	}
+	// A record names its incident by number: its own, or the one it belongs to;
+	// another workspace's is not named.
+	mine, theirs := uuid.New(), uuid.New()
+	other := e.gov("ag-kinds-other")
+	const openCase = `INSERT INTO agent_case (id, workspace_id, number, title, severity, opened_by) VALUES (?, ?, ?, 'x', 'high', 'system')`
+	p3exec(t, e.db, openCase, mine, w.ws, 7)
+	p3exec(t, e.db, openCase, theirs, other.ws, 8)
+	for action, rec := range map[string][3]string{
+		"on.case":     {"agent_case", mine.String(), `{}`},
+		"in.case":     {"agent_containment", uuid.NewString(), `{"case_id": "` + mine.String() + `"}`},
+		"from.case":   {"agent_containment", uuid.NewString(), `{"from_kind": "case", "from_id": "` + mine.String() + `"}`},
+		"other.case":  {"agent_case", theirs.String(), `{}`},
+		"absent.case": {"agent_case", "not-an-id", `{"case_id": 7}`},
+	} {
+		if err := e.log.Write(&monitoring.AuditEvent{WorkspaceID: w.ws.String(), UserID: person, Action: action,
+			Resource: rec[0], ResourceID: rec[1], NewValues: &rec[2], Timestamp: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, page := e.call(http.MethodGet, "/api/iga/v1/audit/events?limit=5", token, nil)
+	for _, r := range page["data"].([]any) {
+		rec := r.(map[string]any)
+		want := map[string]any{"on.case": 7.0, "in.case": 7.0, "from.case": 7.0}[rec["action"].(string)]
+		if rec["case_number"] != want {
+			t.Errorf("%v names incident %v, want %v", rec["action"], rec["case_number"], want)
+		}
+	}
+	// A record names the fix or finding it is about by the reference it holds:
+	// two approvals at one moment name their own, a request about anything else
+	// names nothing, and another workspace's is not named.
+	fixA, fixB, fixTheirs, finding := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for id, ws := range map[uuid.UUID]uuid.UUID{fixA: w.ws, fixB: w.ws, fixTheirs: other.ws} {
+		p3exec(t, e.db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, mode, reason, requested_by)
+			VALUES (?, ?, 'remove_grant', 'aws', 'iam_role', ?, 'write', 'x', ?)`, id, ws, "role-"+id.String(), uuid.New())
+	}
+	p3exec(t, e.db, `INSERT INTO exposure (id, workspace_id, kind, severity, resource_type, resource_ref, resource_name, title, why, remediation_id, fingerprint)
+		VALUES (?, ?, 'public_s3_bucket', 'high', 's3_bucket', ?, 'acme-exports', 'x', 'x', ?, ?)`, finding, w.ws, "role-"+fixA.String(), fixA, finding.String())
+	for action, rec := range map[string][3]string{
+		"approve.a":     {"pending_change", uuid.NewString(), `{"kind": "remediation.apply", "target_ref": "agent_remediation:` + fixA.String() + `"}`},
+		"approve.b":     {"pending_change", uuid.NewString(), `{"kind": "remediation.apply", "target_ref": "agent_remediation:` + fixB.String() + `:old_key"}`},
+		"approve.other": {"pending_change", uuid.NewString(), `{"target_ref": "agent_remediation:` + fixTheirs.String() + `"}`},
+		"approve.rule":  {"pending_change", uuid.NewString(), `{"target_ref": "agent_alert_suppression"}`},
+		"accept.risk":   {"exposure", finding.String(), `{}`},
+	} {
+		if err := e.log.Write(&monitoring.AuditEvent{WorkspaceID: w.ws.String(), UserID: person, Action: action,
+			Resource: rec[0], ResourceID: rec[1], NewValues: &rec[2], Timestamp: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, page = e.call(http.MethodGet, "/api/iga/v1/audit/events?limit=5", token, nil)
+	for _, r := range page["data"].([]any) {
+		action := digs(r, "action")
+		if got, want := digs(r, "fix", "id"), map[string]string{"approve.a": fixA.String(), "approve.b": fixB.String()}[action]; got != want {
+			t.Errorf("%s names fix %q, want %q", action, got, want)
+		}
+		if action == "approve.a" && (digs(r, "fix", "target_name") != "acme-exports" || digs(r, "fix", "exposure_id") != finding.String() || digs(r, "fix", "kind") != "remove_grant") {
+			t.Errorf("the fix: %v", dig(r, "fix"))
+		}
+		if got := digs(r, "exposure", "resource_name"); (got == "acme-exports") != (action == "accept.risk") {
+			t.Errorf("%s names finding %q", action, got)
+		}
+	}
+	if code, body := e.call(http.MethodGet, "/api/iga/v1/audit/events?kind=anything", token, nil); code != http.StatusBadRequest || p3ErrCode(body) == "" {
+		t.Fatalf("unknown kind: %d %v", code, body)
+	}
+}
+
 func TestOperatorSuspendBlocksNextRequest(t *testing.T) {
 	e := agSetup(t)
 	raw, err := sql.Open("postgres", os.Getenv("IGA_TEST_DSN"))

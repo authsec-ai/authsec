@@ -21,9 +21,13 @@ type TenantMapping struct {
 
 // LoginResponse represents the response for login operations
 type LoginResponse struct {
-	WorkspaceID      string   `json:"workspace_id"`
-	WorkspaceDomain     string   `json:"workspace_domain,omitempty"`
-	Email            string   `json:"email"`
+	WorkspaceID     string `json:"workspace_id"`
+	WorkspaceDomain string `json:"workspace_domain,omitempty"`
+	Email           string `json:"email"`
+	// UserID is the signing-in person's id (the resolved account, AS-250).
+	UserID string `json:"user_id,omitempty"`
+	// MembershipID is set by an accepted invitation.
+	MembershipID     string   `json:"membership_id,omitempty"`
 	FirstLogin       bool     `json:"first_login"`
 	OTPRequired      bool     `json:"otp_required"`
 	WebAuthnRequired bool     `json:"webauthn_required,omitempty"`
@@ -99,7 +103,7 @@ type AdminUser struct {
 	ClientID                   *uuid.UUID      `json:"client_id,omitempty" gorm:"column:client_id"`
 	WorkspaceID                *uuid.UUID      `json:"workspace_id,omitempty" gorm:"column:workspace_id"`
 	ProjectID                  *uuid.UUID      `json:"project_id,omitempty" gorm:"column:project_id"`
-	WorkspaceDomain               string          `json:"workspace_domain,omitempty" gorm:"column:workspace_domain"`
+	WorkspaceDomain            string          `json:"workspace_domain,omitempty" gorm:"column:workspace_domain"`
 	Provider                   string          `json:"provider,omitempty" gorm:"column:provider;default:'local'"`
 	ProviderID                 string          `json:"provider_id,omitempty" gorm:"column:provider_id"`
 	ProviderData               json.RawMessage `json:"provider_data,omitempty" gorm:"column:provider_data;type:jsonb"`
@@ -177,10 +181,10 @@ type SAMLLoginInput struct {
 
 // UpdateUserRequest represents the request payload for updating user profile
 type UpdateUserRequest struct {
-	Name         *string `json:"name,omitempty"`
-	Username     *string `json:"username,omitempty"`
-	Email        *string `json:"email,omitempty"`
-	AvatarURL    *string `json:"avatar_url,omitempty"`
+	Name            *string `json:"name,omitempty"`
+	Username        *string `json:"username,omitempty"`
+	Email           *string `json:"email,omitempty"`
+	AvatarURL       *string `json:"avatar_url,omitempty"`
 	WorkspaceDomain *string `json:"workspace_domain,omitempty"`
 }
 

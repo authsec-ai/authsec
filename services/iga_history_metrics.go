@@ -157,7 +157,8 @@ func socTimeToFirstAction(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWind
 	var secs []nullableSecs
 	if err := tx.Raw(`SELECT EXTRACT(EPOCH FROM (LEAST(`+ack+`, `+res+`, `+assign+`, `+contain+`) - a.created_at))::float8 AS secs
 	                    FROM agent_alert a
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
+	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
 		return err
 	}
@@ -198,7 +199,8 @@ func socTimeToContain(tx *gorm.DB, ws uuid.UUID, w MetricWindow, m *MetricResult
 	                          WHERE c.workspace_id = a.workspace_id AND c.identity_id = a.identity_id
 	                            AND c.contained_at IS NOT NULL AND c.created_at >= a.created_at
 	                            AND `+coveringLevelSQL+`) cov ON true
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
+	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -230,6 +232,7 @@ func socUnprovenStops(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, 
 	                    FROM agent_containment c
 	                   WHERE c.workspace_id = ? AND c.created_at >= ? AND c.created_at < ?
 	                     AND c.state IN ('contained', 'partially_contained') AND `+unproven+`
+	                     AND `+notRemovedConnectorSQL("c", "connector_id")+`
 	                   LIMIT ?`, now, ws, w.From, w.To, metricRowCap).Scan(&raw).Error; err != nil {
 		return err
 	}
@@ -252,7 +255,8 @@ func socTimeToResolve(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, 
 	}
 	var secs []nullableSecs
 	if err := tx.Raw(`SELECT EXTRACT(EPOCH FROM (`+res+` - a.created_at))::float8 AS secs FROM agent_alert a
-	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ?
+	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
+	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
 	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
 		return err
 	}
@@ -275,12 +279,16 @@ func socOutcomeMix(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, m *
 		Outcome string
 		N       int64
 	}
+	// A person's classifications only: a case the system closed (its
+	// integration removed, or every identity in it deleted: closed_by NULL)
+	// is no outcome, as an alert resolved not_recorded is none.
 	q := `SELECT outcome::text AS outcome, count(*) AS n FROM agent_case
-	       WHERE workspace_id = ? AND closed_at >= ? AND closed_at < ? AND COALESCE(outcome::text, '') <> ''
+	       WHERE workspace_id = ? AND closed_at >= ? AND closed_at < ?
+	         AND COALESCE(outcome::text, '') NOT IN ('', 'integration_removed', 'subject_deleted')
 	       GROUP BY 1`
 	if !v.caseOutcome {
 		q = `SELECT outcome::text AS outcome, count(*) AS n FROM agent_alert
-		      WHERE workspace_id = ? AND resolved_at >= ? AND resolved_at < ? AND COALESCE(outcome::text, '') NOT IN ('', 'not_recorded')
+		      WHERE workspace_id = ? AND resolved_at >= ? AND resolved_at < ? AND COALESCE(outcome::text, '') NOT IN ('', 'not_recorded', 'integration_removed')
 		      GROUP BY 1`
 	}
 	if err := tx.Raw(q, ws, w.From, w.To).Scan(&rows).Error; err != nil {
@@ -303,6 +311,7 @@ func socSuccessAfterRefusal(tx *gorm.DB, ws uuid.UUID, w MetricWindow, m *Metric
 	if err := tx.Raw(`SELECT count(*) FROM (
 	                    SELECT DISTINCT d.identity_id, d.action FROM agent_activity_event d
 	                     WHERE d.workspace_id = ? AND d.outcome = 'denied' AND d.occurred_at >= ? AND d.occurred_at < ?
+	                       AND `+notPurgedConnectorSQL("d", "connector_id")+`
 	                       AND d.identity_id IS NOT NULL AND d.action <> ''
 	                       AND EXISTS (SELECT 1 FROM agent_activity_event s
 	                                    WHERE s.workspace_id = d.workspace_id AND s.identity_id = d.identity_id

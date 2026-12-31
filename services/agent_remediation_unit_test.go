@@ -1,6 +1,11 @@
 package services
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsremediate"
+)
 
 func TestRemediationDetectIaC(t *testing.T) {
 	cases := []struct {
@@ -38,5 +43,20 @@ func TestRemediationExternalIDDomains(t *testing.T) {
 	enf, _ := MintEnforcementExternalID(ws)
 	if VerifyRemediationExternalID(ws, enf) == nil {
 		t.Fatal("an enforcement ExternalId verifies as a remediation one")
+	}
+}
+
+// AS-207: a new policy's change event is matched by the policy's name.
+func TestCreatePolicyEventNamesItsPolicy(t *testing.T) {
+	want := remStepFacts(awsremediate.Step{Op: awsremediate.OpCreatePolicy, After: map[string]any{"name": "ReadLicenses"}})
+	for _, c := range []struct {
+		recorded string
+		matched  int
+		differs  bool
+	}{{"ReadLicenses", 1, false}, {"SomeoneElses", 0, true}, {"", 0, false}} {
+		matched, differs := remFactsMatch(want, map[string]string{agentruntime.FactPolicyName: c.recorded})
+		if matched != c.matched || differs != c.differs {
+			t.Errorf("%q: matched %d, another policy's %v; want %d, %v", c.recorded, matched, differs, c.matched, c.differs)
+		}
 	}
 }

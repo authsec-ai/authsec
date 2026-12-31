@@ -141,16 +141,31 @@ func (m *legacyMembership) Members(
 		return MembershipSnapshot{}, fmt.Errorf("%w: %v", ErrMembershipUnavailable, err)
 	}
 
+	// A person whose membership of this workspace is suspended or removed is
+	// not active here, whatever their account says (AS-252): they drop out
+	// of assignees and approvers. No membership row: the account decides.
+	statuses, err := m.users.GetMembershipStatuses(database.WithWorkspace(ctx, workspaceID))
+	if err != nil {
+		if ok {
+			return cached, nil
+		}
+		return MembershipSnapshot{}, fmt.Errorf("%w: %v", ErrMembershipUnavailable, err)
+	}
+
 	snapshot := MembershipSnapshot{SnapshotAt: now, Members: make([]Member, 0, len(rows))}
 	for _, u := range rows {
 		if u == nil {
 			continue
 		}
+		active := u.Active
+		if st, has := statuses[u.ID]; has && st != "active" {
+			active = false
+		}
 		snapshot.Members = append(snapshot.Members, Member{
 			SubjectID:   u.ID,
 			Email:       u.Email,
 			DisplayName: u.Name,
-			Active:      u.Active,
+			Active:      active,
 		})
 	}
 

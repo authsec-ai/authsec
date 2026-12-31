@@ -148,8 +148,9 @@ func TestAgentRuntimePossibleAIWorkloadFromConfigHints(t *testing.T) {
 		t.Fatalf("%d suggestions from names", n)
 	}
 
-	// Detections do not apply to a possible AI workload (§5.7): names are not
-	// evidence of model use.
+	// A possible AI workload is alerted on as any principal (D1 runs for
+	// every principal, DECISION N1-5), never as an AI subject: names are not
+	// evidence of model use (§5.7).
 	agentruntime.ResetSinks()
 	t.Cleanup(agentruntime.ResetSinks)
 	agentruntime.SetResolver(services.NewAgentRuntimeResolver(db))
@@ -161,10 +162,15 @@ func TestAgentRuntimePossibleAIWorkloadFromConfigHints(t *testing.T) {
 	if err := agentruntime.Dispatch(ctx, a.g.ws, a.g.conn, []agentruntime.Event{read}); err != nil {
 		t.Fatal(err)
 	}
-	var titles []string
-	db.Raw(`SELECT title FROM agent_alert WHERE workspace_id = ?`, a.g.ws).Scan(&titles)
-	if len(titles) != 0 {
-		t.Fatalf("a possible AI workload raised alerts: %v", titles)
+	var alerts []struct {
+		Detection    string
+		SubjectLabel string
+		SubjectAI    bool
+	}
+	db.Raw(`SELECT detection, subject_label, subject_ai FROM agent_alert WHERE workspace_id = ?`, a.g.ws).Scan(&alerts)
+	if len(alerts) != 1 || alerts[0].Detection != "D1" || alerts[0].SubjectAI ||
+		alerts[0].SubjectLabel != services.AgentAlertLabelIdentity {
+		t.Fatalf("a possible AI workload's secret read raised %+v, want one D1 on a non-AI subject", alerts)
 	}
 
 	// Workspace B: nothing of A's before its own inference, its own after.

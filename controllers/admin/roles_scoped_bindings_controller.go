@@ -739,7 +739,9 @@ func (rc *RolesScopedBindingsController) listRoles(c *gin.Context, db *gorm.DB, 
 	// Debug: Log the query parameters
 	log.Printf("[ListRoles] Querying with workspace_id: %s", workspaceID.String())
 
-	roleQuery := freshDB.Where("workspace_id = ?", workspaceID)
+	roleQuery := freshDB.Where("workspace_id = ?", workspaceID).
+		// The Playground's roles show on the Playground only.
+		Where(services.NotPlaygroundRoleSQL)
 	if roleFilter != "" {
 		if _, err := uuid.Parse(roleFilter); err == nil {
 			roleQuery = roleQuery.Where("id = ?", roleFilter)
@@ -1129,7 +1131,9 @@ func (rc *RolesScopedBindingsController) listRoleBindings(c *gin.Context, db *go
 			(role_bindings.scope_type = 'resource_server' AND role_bindings.scope_id = rs.id)
 			OR COALESCE(roles.name, role_bindings.role_name, '') LIKE ('rs-' || rs.id::text || ':%')
 		)`).
-		Where("role_bindings.workspace_id = ?", workspaceID)
+		Where("role_bindings.workspace_id = ?", workspaceID).
+		// The Playground's people and apps show on the Playground only.
+		Where("users.is_sandbox IS NOT TRUE AND rs.is_sandbox IS NOT TRUE")
 
 	if userIDFilter != "" {
 		if uid, err := uuid.Parse(userIDFilter); err == nil {

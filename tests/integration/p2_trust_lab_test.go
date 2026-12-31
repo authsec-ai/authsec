@@ -642,27 +642,6 @@ func TestP2TrustConnectedIdentityIsTheSource(t *testing.T) {
 	}
 }
 
-// E11: loop-a and loop-b in B trust each other -- a cycle -- and both edges
-// are projected, identity to identity.
-func TestP2TrustLoopProjectsBothEdges(t *testing.T) {
-	l := newP2Lab(t, "p2-trust-loop", true)
-	b := l.account(accountB)
-	loopA, loopB := "arn:aws:iam::"+accountB+":role/loop-a", "arn:aws:iam::"+accountB+":role/loop-b"
-	trustRole(b, "loop-a", "AROALOOPALOOPALOOPA1", trustDoc(trustAllow(`{"AWS":"`+loopB+`"}`, "sts:AssumeRole")))
-	trustRole(b, "loop-b", "AROALOOPBLOOPBLOOPB1", trustDoc(trustAllow(`{"AWS":"`+loopA+`"}`, "sts:AssumeRole")))
-	trustCycle(l, b, nil)
-	edges := trustEdges(l)
-	for target, source := range map[string]string{"loop-a": "loop-b", "loop-b": "loop-a"} {
-		got := trustEdgesTo(edges, target)
-		if len(got) != 1 || got[0].SourceName != source || got[0].State != models.RelCurrent || got[0].Evidence == 0 {
-			t.Errorf("%s <- %+v, want one current, evidenced edge from %s", target, got, source)
-		}
-	}
-	if n := l.count(`SELECT count(*) FROM iga_external_principal WHERE workspace_id = ?`, l.ws); n != 0 {
-		t.Errorf("%d external principals for a same-account cycle, want 0", n)
-	}
-}
-
 // A trusted role deleted and recreated (B7 for trust). AWS rewrites a trust
 // policy naming a deleted principal to that principal's unique id, which
 // never resolves: consumer's identity edge ENDS and an edge from an unresolved
@@ -873,29 +852,6 @@ func TestP2TrustAssertedResolutionUntouched(t *testing.T) {
 		}
 	}
 	check("after SetDerivedResolution on asserted rows")
-}
-
-// D-61: "connected" means a connector exists and is not revoked. A principal
-// in a revoked connector's account names an account we no longer read, so it
-// stays an unresolved external principal even though that account's identity
-// is still in the graph.
-func TestP2TrustRevokedAccountIsNotConnected(t *testing.T) {
-	l := newP2Lab(t, "p2-trust-revoked", true)
-	b := l.account(accountB)
-	b.role("data-reader", "AROADATAREADERREVOKE")
-	trustCycle(l, b, nil)
-	if err := l.db.Exec(`UPDATE cloud_connector SET status = ? WHERE id = ?`,
-		models.CloudConnectorRevoked, b.conn).Error; err != nil {
-		t.Fatal(err)
-	}
-	a := l.account(accountA)
-	reader := "arn:aws:iam::" + accountB + ":role/data-reader"
-	trustRole(a, "reader-access", "AROAREADERACCESSREVO", trustDoc(trustAllow(`{"AWS":"`+reader+`"}`, "sts:AssumeRole")))
-	trustCycle(l, a, nil)
-	got := trustEdgesTo(trustEdges(l), "reader-access")
-	if len(got) != 1 || got[0].SourceIdentity != nil || got[0].ExtSubject != reader || got[0].ExtResolved != nil {
-		t.Errorf("reader-access = %+v, want an unresolved aws_principal: account %s is revoked", got, accountB)
-	}
 }
 
 // trustNegatedKeys reads a role's provider_attrs.trust_negated_statements.

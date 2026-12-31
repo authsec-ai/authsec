@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsarn "github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -19,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // Resource-based policies: the half of "can this identity really do this"
@@ -43,6 +45,7 @@ import (
 // S3PolicyAPI is the slice of S3 this package uses.
 type S3PolicyAPI interface {
 	GetBucketPolicy(ctx context.Context, in *s3.GetBucketPolicyInput, opts ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error)
+	ListBuckets(ctx context.Context, in *s3.ListBucketsInput, opts ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
 }
 
 // KMSPolicyAPI is the slice of KMS this package uses.
@@ -78,6 +81,14 @@ type ResourcePolicy struct {
 	Statements  []PolicyStatement
 	HasDeny     bool
 	ParseFailed bool
+	// Absent is AWS's answer that the resource has no policy (S3's
+	// NoSuchBucketPolicy, or a success with no document); Missing that the
+	// resource itself does not exist (S3's NoSuchBucket, KMS's
+	// NotFoundException -- a KMS key always has its default policy). Both
+	// are clean answers, never a failed read, and kept apart so a coverage
+	// reader can say which (B2, AS-481). Neither carries a Document.
+	Absent  bool
+	Missing bool
 }
 
 // resourcePolicyFrom parses a raw policy document (or its absence) into a
@@ -87,13 +98,19 @@ type ResourcePolicy struct {
 // say "s3:GetBucketPolicy AccessDenied" rather than a bare message.
 func resourcePolicyFrom(call, doc string, readErr error) (ResourcePolicy, error) {
 	if readErr != nil {
+		if isMissingResource(readErr) {
+			return ResourcePolicy{Missing: true}, nil
+		}
 		if isNoSuchPolicy(readErr) {
 			// No resource policy at all is a real, common, and CLEAN answer --
 			// most buckets and keys rely on identity-based policies alone. It
 			// is not the same as a denied read, which learns nothing.
-			return ResourcePolicy{}, nil
+			return ResourcePolicy{Absent: true}, nil
 		}
 		return ResourcePolicy{}, withCallName(call, readErr)
+	}
+	if doc == "" {
+		return ResourcePolicy{Absent: true}, nil
 	}
 	stmts, _, err := ParsePolicyDocument(doc)
 	if err != nil {
@@ -111,7 +128,9 @@ func resourcePolicyFrom(call, doc string, readErr error) (ResourcePolicy, error)
 
 // isNoSuchPolicy reports whether AWS refused the read because there is no
 // policy to return, as opposed to a real denial. Both services use a
-// distinct "not found" error for this rather than an empty success.
+// distinct "not found" error for this rather than an empty success. A bucket
+// that doesn't exist has no policy either: a statement may name one that was
+// deleted or never made, and that is not a policy AuthSec failed to read.
 //
 // S3 does not model NoSuchBucketPolicy as a generated exception type the way
 // KMS models NotFoundException, so it is matched on error code, same fallback
@@ -123,17 +142,58 @@ func isNoSuchPolicy(err error) bool {
 	}
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.ErrorCode() == "NoSuchBucketPolicy"
+		return apiErr.ErrorCode() == "NoSuchBucketPolicy" || apiErr.ErrorCode() == "NoSuchBucket"
 	}
 	return false
 }
+
+// isMissingResource reports whether AWS answered that the resource itself does
+// not exist: S3's NoSuchBucket, KMS's NotFoundException (GetKeyPolicy names
+// the default policy every key has, so "not found" is the key).
+func isMissingResource(err error) bool {
+	var kmsNotFound *kmstypes.NotFoundException
+	if errors.As(err, &kmsNotFound) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorCode() == "NoSuchBucket" || apiErr.ErrorCode() == "NotFoundException"
+	}
+	return false
+}
+
+// Reads reports whether the reader has a client for a resource kind
+// ("s3_bucket", "kms_key"). Without one BucketPolicy and KeyPolicy answer an
+// empty policy, which a caller recording outcomes must not take for "no
+// policy".
+func (r *ResourcePolicyReader) Reads(kind string) bool {
+	switch kind {
+	case "s3_bucket":
+		return r != nil && r.s3 != nil
+	case "kms_key":
+		return r != nil && r.kms != nil
+	}
+	return false
+}
+
+// ErrOtherAccountsBucket means S3 refused the policy of a bucket this account
+// doesn't own. S3 gives a bucket's policy only to its owner's identities, so no
+// permission granted here would read it.
+var ErrOtherAccountsBucket = errors.New("the bucket belongs to another AWS account")
 
 // BucketPolicy reads one S3 bucket's resource policy.
 func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName string) (ResourcePolicy, error) {
 	if r.s3 == nil || bucketName == "" {
 		return ResourcePolicy{}, nil
 	}
-	out, err := r.s3.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucketName)})
+	in := &s3.GetBucketPolicyInput{Bucket: aws.String(bucketName)}
+	out, err := r.s3.GetBucketPolicy(ctx, in)
+	if region := bucketRegionOf(err); region != "" {
+		out, err = r.s3.GetBucketPolicy(ctx, in, func(o *s3.Options) { o.Region = region })
+	}
+	if r.refusedByOtherAccount(ctx, bucketName, err) {
+		return ResourcePolicy{}, ErrOtherAccountsBucket
+	}
 	var doc string
 	if out != nil {
 		doc = aws.ToString(out.Policy)
@@ -141,14 +201,59 @@ func (r *ResourcePolicyReader) BucketPolicy(ctx context.Context, bucketName stri
 	return resourcePolicyFrom("s3:GetBucketPolicy", doc, err)
 }
 
-// KeyPolicy reads one KMS key's policy. keyID accepts either a bare key id or
-// a full key ARN, both of which GetKeyPolicy accepts directly.
+// refusedByOtherAccount reports whether a refused read was of another account's
+// bucket. A bucket's ARN names no account and S3 answers AccessDenied either
+// way, so the account's own bucket list decides: the exact name sorts first
+// among those it prefixes, so one page is enough. A list that can't be read
+// decides nothing, and the refusal stands.
+func (r *ResourcePolicyReader) refusedByOtherAccount(ctx context.Context, bucketName string, err error) bool {
+	switch AWSErrorCode(err) {
+	case "AccessDenied", "MethodNotAllowed":
+	default:
+		return false
+	}
+	out, lerr := r.s3.ListBuckets(ctx, &s3.ListBucketsInput{Prefix: aws.String(bucketName)})
+	if lerr != nil || out == nil {
+		return false
+	}
+	for _, b := range out.Buckets {
+		if aws.ToString(b.Name) == bucketName {
+			return false
+		}
+	}
+	return true
+}
+
+// bucketRegionOf is the region S3 names when it refuses a request because the
+// bucket lives in another one: a bucket's ARN carries no region, and S3
+// answers for a bucket only there. Any other error names none.
+func bucketRegionOf(err error) string {
+	var apiErr smithy.APIError
+	var resp *smithyhttp.ResponseError
+	if !errors.As(err, &apiErr) || !errors.As(err, &resp) || resp.Response == nil {
+		return ""
+	}
+	switch apiErr.ErrorCode() {
+	case "PermanentRedirect", "AuthorizationHeaderMalformed":
+		return resp.Response.Header.Get("x-amz-bucket-region")
+	}
+	return ""
+}
+
+// KeyPolicy reads one KMS key's policy, in the region its ARN names: KMS
+// answers "not found" for a key of another region, which would read as a key
+// without a policy. keyID accepts either a bare key id or a full key ARN,
+// both of which GetKeyPolicy accepts directly.
 func (r *ResourcePolicyReader) KeyPolicy(ctx context.Context, keyID string) (ResourcePolicy, error) {
 	if r.kms == nil || keyID == "" {
 		return ResourcePolicy{}, nil
 	}
 	out, err := r.kms.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{
 		KeyId: aws.String(keyID), PolicyName: aws.String("default"),
+	}, func(o *kms.Options) {
+		if a, perr := awsarn.Parse(keyID); perr == nil && a.Region != "" {
+			o.Region = a.Region
+		}
 	})
 	var doc string
 	if out != nil {

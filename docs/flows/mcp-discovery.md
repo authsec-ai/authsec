@@ -17,9 +17,11 @@ Response built by `OAuthASService.ASMetadata(baseURL)` (`services/oauth_as_servi
 Key fields:
 - `issuer`, `authorization_endpoint`, `token_endpoint`, `registration_endpoint`
 - `introspection_endpoint`, `revocation_endpoint`, `jwks_uri`
-- `grant_types_supported` — includes `client_credentials` when `XAA_M2M=true`
+- `grant_types_supported` — includes `client_credentials` when `XAA_M2M=true` (jwt-bearer,
+  ciba and token-exchange follow `XAA_REDEMPTION`, `XAA_CIBA`, `XAA_ISSUANCE`)
 - `code_challenge_methods_supported: ["S256"]`
-- `client_auth_supported: ["client_secret_basic", "private_key_jwt"]` (M2M capable clients)
+- `token_endpoint_auth_methods_supported: ["none", "client_secret_basic"]`, plus `private_key_jwt`
+  when `XAA_M2M=true`
 
 ## Dynamic Client Registration (RFC 7591)
 
@@ -41,24 +43,24 @@ Handler: `OAuthASController.Register`.
 
 Processing:
 1. Validate fields (redirect URIs, grant types, response types).
-2. Generate `client_id` (UUID), `client_secret` if confidential.
-3. Insert `mcp_oauth_clients` row.
-4. Sync to Hydra via `hydraAdminCreateClient` → set `sync_status='active'` on success,
-   `'sync_error'` on failure (reconciler retries).
+2. Generate `client_id` (UUID). No secret: `OAuthASService.RegisterDCRClient` always registers a
+   public client (`token_endpoint_auth_method="none"`, PKCE only; cannot use M2M grants).
+3. Create the Hydra client via `hydraAdminCreateClient`; a Hydra failure fails the request.
+4. Insert `mcp_oauth_clients` row. If that fails, the Hydra client is deleted (or the row is
+   marked `pending_delete` for the reconciler).
 5. Return RFC 7591 client information response with `registration_access_token` (for
    RFC 7592 management).
 
-`token_endpoint_auth_method`:
-- `"none"` — public client (PKCE only; cannot use M2M grants).
-- `"client_secret_basic"` — secret stored hashed in `oauth_client_secrets`.
-- `"private_key_jwt"` — public keys stored in `oauth_client_jwks`.
+Confidential clients (`client_secret_basic`, secret hashed in `oauth_client_secrets`;
+`private_key_jwt`, public keys in `oauth_client_jwks`) are created by admin paths
+(`services/service_account_service.go`, `/authsec/agents`), not DCR.
 
 ## RFC 7592 Client Management
 
 ```
-GET    /oauth/register/:client_id        — GetRegistration
-PUT    /oauth/register/:client_id        — UpdateRegistration
-DELETE /oauth/register/:client_id        — DeleteRegistration
+GET    /oauth/register/:client_id        — RFC7592Get
+PUT    /oauth/register/:client_id        — RFC7592Put
+DELETE /oauth/register/:client_id        — RFC7592Delete
 ```
 
 All require the `registration_access_token` returned at registration. Deletes set
@@ -67,7 +69,7 @@ All require the `registration_access_token` returned at registration. Deletes se
 ## Resource Server SDK Policy
 
 ```
-GET /resource-servers/:id/sdk-policy
+GET /authsec/resource-servers/:id/sdk-policy
 ```
 
 Returns machine-readable policy for the SDK to configure itself:
@@ -78,10 +80,11 @@ Returns machine-readable policy for the SDK to configure itself:
 ## Client → RS binding (first contact)
 
 After registration, a client's first authorize request for a given RS triggers
-the first-contact gate (`resource_server_client_registrations` insert with
-`status='access_pending'`). Admin approval upgrades it to `approved`.
+the first-contact gate (a `resource_server_client_registrations` row). The first bind adopts
+the RS's workspace as the client's home and is `approved`; a bind to another workspace's RS
+is parked as `status='pending_approval'` until an admin approves it.
 
-For DCR clients, `EnsureHydraClientHasRSScopes` JIT-widens the Hydra-side scope
+For DCR clients, `EnsureHydraClientHasAuthorizeScopes` JIT-widens the Hydra-side scope
 registration so Hydra doesn't reject the authorize request for unknown scopes.
 
 ## Stale client cleanup
@@ -92,8 +95,8 @@ deletes them from Hydra on the next tick.
 
 ## When you're building
 
-- **New registration field?** Add to `mcp_oauth_clients` schema + `Register`/`GetRegistration`/
-  `UpdateRegistration` handlers. Mirror in `hydraClient` struct if Hydra needs it.
+- **New registration field?** Add to `mcp_oauth_clients` schema + `Register`/`RFC7592Get`/
+  `RFC7592Put` handlers. Mirror in `hydraClient` struct if Hydra needs it.
 - **New discovery field?** Edit `OAuthASService.ASMetadata`.
 - **Conditional grant types** (like `client_credentials` for M2M): gated by `config.AppConfig.XAAm2m`
   flag in `m2mGrantTypes()`.

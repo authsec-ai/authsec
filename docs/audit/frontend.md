@@ -2,7 +2,7 @@
 
 # AuthSec Admin UI — Read-only Audit (Authsec-ui @ multitenacyV2 = 2f4a852)
 
-Scope: `/home/sauron/k1/authsec/Authsec-ui` compared against the Go backend `/home/sauron/k1/authsec/merger/authsec` (e25d76f).
+Scope: `Authsec-ui` compared against the Go backend `authsec` (e25d76f).
 Nothing was modified. No npm commands were run. Severity: P0 = security or tenant leak, P1 = core flow broken, P2 = feature broken, P3 = minor.
 
 Method for API health: a Go AST extractor (scratchpad `routex/`) resolved every Gin `Group`/`GET|POST|...` call in

@@ -40,11 +40,13 @@ func TestEventStreamGuardDutyRule(t *testing.T) {
 	if enforcetest.Dig(tgt, "DeadLetterConfig") == nil {
 		t.Error("GuardDuty deliveries need the dead-letter queue too")
 	}
-	// The invoke role trusts both rules (and nothing else).
+	// The invoke role trusts the three rules (selection, forward-all,
+	// GuardDuty) and nothing else.
 	src := enforcetest.Dig(tpl, "Resources", "AuthSecEventInvokeRole", "Properties", "AssumeRolePolicyDocument",
 		"Statement", 0, "Condition", "StringEquals", "aws:SourceArn")
 	arns, _ := src.([]any)
-	if len(arns) != 2 || !strings.Contains(enforcetest.Dig(arns[1], "Fn::Sub").(string), "rule/AuthSecGuardDuty-") {
+	if len(arns) != 3 || !strings.Contains(enforcetest.Dig(arns[1], "Fn::Sub").(string), "rule/AuthSecAgentRuntimeAll-") ||
+		!strings.Contains(enforcetest.Dig(arns[2], "Fn::Sub").(string), "rule/AuthSecGuardDuty-") {
 		t.Errorf("invoke role trust: %v", src)
 	}
 	if strings.Contains(awsdiscovery.AgentEventStreamTemplate, "within about a minute") {
@@ -144,6 +146,41 @@ func TestEventStreamStackSetTemplate(t *testing.T) {
 	// The execution role grants no wildcard action except on the stack
 	// instances themselves, and never iam:* or AdministratorAccess.
 	exe := enforcetest.Dig(tpl, "Resources", "AuthSecStackSetExecutionRole", "Properties")
+	// The execution role creates every event rule the member template has, by
+	// exact name: the selection rule, the forward-all rule (AS-356; its first
+	// deployment rolled back on events:DescribeRule) and the GuardDuty rule.
+	{
+		member, err := enforcetest.ParseTemplate(awsdiscovery.AgentEventStreamTemplate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var allowed []string
+		for _, st := range enforcetest.Dig(exe, "Policies", 0, "PolicyDocument", "Statement").([]any) {
+			if sid, _ := enforcetest.Dig(st, "Sid").(string); sid != "Rules" {
+				continue
+			}
+			for _, r := range enforcetest.Dig(st, "Resource").([]any) {
+				if sub, ok := enforcetest.Dig(r, "Fn::Sub").(string); ok {
+					allowed = append(allowed, sub)
+				}
+			}
+		}
+		for name, res := range member["Resources"].(map[string]any) {
+			if enforcetest.Dig(res, "Type") != "AWS::Events::Rule" {
+				continue
+			}
+			ruleName, _ := enforcetest.Dig(res, "Properties", "Name", "Fn::Sub").(string)
+			ok := false
+			for _, a := range allowed {
+				if strings.HasSuffix(a, ":rule/"+ruleName) {
+					ok = true
+				}
+			}
+			if !ok {
+				t.Errorf("member rule %s (%s) is not in the execution role's Rules statement %v", name, ruleName, allowed)
+			}
+		}
+	}
 	if enforcetest.Dig(exe, "ManagedPolicyArns") != nil {
 		t.Error("execution role must carry no managed policy")
 	}

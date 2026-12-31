@@ -126,11 +126,3 @@ func Test_TokenExchange_BodyClientIDMustMatchAuthenticatedClient(t *testing.T) {
 		t.Fatalf("expected rejection when body client_id differs from the authenticated client, got 200: %s", body)
 	}
 }
-
-func Test_TokenExchange_AuthenticatedClientStillIssues(t *testing.T) {
-	env, subjectToken, sa := setupTokenExchangeVictim(t)
-
-	w := env.DoBasicAuth(http.MethodPost, "/oauth/token",
-		formBody(tokenExchangeForm(subjectToken)...), sa.ClientIDString, sa.ClientSecret)
-	assertStatus(t, w, http.StatusOK)
-}

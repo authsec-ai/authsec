@@ -125,6 +125,7 @@ type r2Outcome struct {
 const (
 	R2ReasonRoleGone          = "role_gone"
 	R2ReasonOwnedElsewhere    = "artifact_owned_elsewhere"
+	R2ReasonStillAttached     = "artifact_still_attached"
 	R2ReasonDocumentChanged   = "document_changed"
 	R2ReasonAttachedElsewhere = "artifact_attached_elsewhere"
 	R2ReasonDetached          = "detached_outside_authsec"
@@ -287,8 +288,11 @@ func (r r2Row) converge(ctx context.Context, run *PolicyJobRun, present bool) (*
 		roleOK := live.Role != nil && live.Role.RoleID == r.RoleID
 		if live.Policy != nil && !live.Ours {
 			if !present {
-				// Nothing of this row's is there to remove.
+				// Not provably this row's, so it is left as it is.
 				out.Drift, out.Done = R2ReasonOwnedElsewhere, true
+				if live.Attached {
+					out.Drift = R2ReasonStillAttached // and the role still has it
+				}
 				return out, nil
 			}
 			out.Fail, out.FailDetail = R2ReasonOwnedElsewhere, r.PolicyARN+" exists and is not this row's policy"

@@ -231,6 +231,9 @@ func TestIngestIsIdempotent(t *testing.T) {
 	}
 	after1 := count(t, db, `SELECT count(*) FROM iga_object_support WHERE workspace_id = ?`, ws)
 
+	// The same reading from the next sweep, which starts later (K-1 refuses a replay).
+	at := nextTick()
+	snap.SweepStartedAt, snap.ObservedAt = at.Format(time.RFC3339), at.Format(time.RFC3339)
 	if _, err := mgr.Ingest(ws, snap); err != nil {
 		t.Fatalf("second: %v", err)
 	}

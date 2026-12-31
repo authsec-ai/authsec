@@ -20,10 +20,16 @@ func WorkspaceUserHoldsPermission(db *gorm.DB, ws, user uuid.UUID, resource, act
 	                  AND rp.role_id IN (
 	                        SELECT role_id FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $4 AND status = 'active'
 	                        UNION
-	                        SELECT role_id FROM role_bindings WHERE workspace_id = $1 AND user_id = $4 AND (expires_at IS NULL OR expires_at > now()))`,
+	                        SELECT role_id FROM role_bindings WHERE workspace_id = $1 AND user_id = $4 AND (expires_at IS NULL OR expires_at > now())
+	                          AND NOT EXISTS (SELECT 1 FROM workspace_memberships xm
+	                                           WHERE xm.workspace_id = $1 AND xm.user_id = $4 AND xm.status <> 'active'))`,
 		resource, action, user).Scan(&n).Error
 	return n > 0, err
 }
+
+// A suspended or removed member (a membership row that is not active) holds
+// nothing through a role binding either (AS-252): otherwise they would still
+// count as an approver and block break-glass for the one real approver.
 
 // WorkspaceUsersHoldingPermission lists the active members (and live role-binding
 // holders) of ws who hold resource:action now, as WorkspaceUserHoldsPermission
@@ -41,6 +47,8 @@ func WorkspaceUsersHoldingPermission(db *gorm.DB, ws uuid.UUID, resource, action
 	          JOIN role_permissions rp ON rp.role_id = b.role_id
 	          JOIN permissions p ON p.id = rp.permission_id
 	         WHERE b.workspace_id = $1 AND (b.expires_at IS NULL OR b.expires_at > now())
+	           AND NOT EXISTS (SELECT 1 FROM workspace_memberships xm
+	                            WHERE xm.workspace_id = $1 AND xm.user_id = b.user_id AND xm.status <> 'active')
 	           AND p.resource IN ($2, '*') AND p.action IN ($3, '*') AND (p.workspace_id IS NULL OR p.workspace_id = $1)) x
 	  WHERE u IS NOT NULL`, resource, action).Scan(&ids).Error
 	return ids, err

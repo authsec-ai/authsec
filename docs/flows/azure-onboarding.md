@@ -234,7 +234,8 @@ step are involved.
 
 ## What is stored
 
-Nothing secret. `cloud_connector.auth_ref` is the handle `azure-app:<client id>`.
+Nothing secret in Postgres (a customer's own app keeps its client secret in
+Vault; see "Your own app"). `cloud_connector.auth_ref` is the handle `azure-app:<client id>`.
 
 | Row | scope_kind | scope_id | parent_scope_id | attrs |
 |---|---|---|---|---|
@@ -637,7 +638,7 @@ All routes are under `/authsec/discovery`, require authentication, and need
 | GET | `/azure/oauth/status` | read | Is the option configured |
 | POST | `/azure/oauth/start` | admin | `{tenant?, login_hint?}` returns `{authorize_url, state}` |
 | GET | `/azure/oauth/session?session_id=` | read | Preview tenant and subscriptions, with `can_assign_reader` |
-| POST | `/azure/oauth/connect` | admin | `{session_id, subscription_ids?}`: the onboarding itself |
+| POST | `/azure/oauth/connect` | admin | `{session_id, subscription_ids?}`: the onboarding itself. Without `subscription_ids`, every visible subscription; with `[]`, none, only the directory |
 | POST | `/azure/connect-custom` | admin | `{tenant_id, client_id, client_secret}`: onboarding with the customer's own app (see "Your own app") |
 | GET | `/azure/connectors` | read | Tenant and subscription rows |
 | GET | `/azure/connectors/:id` | read | One row |
@@ -655,6 +656,7 @@ All routes are under `/authsec/discovery`, require authentication, and need
 | GET | `/azure/evidence?object_id=` | read | How AuthSec knows: the API, run and coverage behind an Entra object and each grant it holds |
 | GET | `/azure/graph/summary` | read | The Azure rows of the IGA graph, by kind and state |
 | GET | `/azure/graph/blast-radius?object_id=` | read | Every live grant an Entra object reaches: its own, its groups' (nested) and those of identities it can become |
+| GET | `/azure/graph/neighbourhood?ref=` | read | One access-graph node and everything one hop from it. `ref` is `<type>:<id>`: `object:`, `identity:`, `resource:`, `workload:`, `external:` or `scope:` |
 
 The callback is `GET /api/v1/auth/azure/callback`, unauthenticated, on the root
 engine.

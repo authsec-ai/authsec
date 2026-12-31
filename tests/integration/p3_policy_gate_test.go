@@ -226,6 +226,10 @@ func TestP3T302CapabilitiesPolicyBlock(t *testing.T) {
 	if err := verified.Verify(db); err != nil {
 		t.Fatal(err)
 	}
+	// Policy is always on (2784c819 removed IGA_POLICY); before its schema
+	// verifies, the gate is misconfigured with the reason every route's 503 carries.
+	unverified := services.NewPolicyGate(true, graphOn)
+	_, unverifiedReason, _ := unverified.Status()
 	features := []string{"findings", "proposals", "export", "iac", "enforcement", "slack"}
 	for _, tc := range []struct {
 		name   string
@@ -233,7 +237,7 @@ func TestP3T302CapabilitiesPolicyBlock(t *testing.T) {
 		state  string
 		reason any
 	}{
-		{"off", services.NewPolicyGate(false, graphOn), services.PolicyOff, "policy is off"},
+		{"unverified", unverified, services.PolicyMisconfigured, unverifiedReason},
 		{"on", verified, services.PolicyOn, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,10 +276,10 @@ func TestP3T302CapabilitiesPolicyBlock(t *testing.T) {
 				if r == "" {
 					t.Errorf("policy.%s is false with no reason", f)
 				}
-				if tc.state == services.PolicyOff && r != "policy is off" {
-					t.Errorf("off: reasons.%s = %q, want the gate's reason", f, r)
+				if tc.state != services.PolicyOn && r != tc.reason {
+					t.Errorf("%s: reasons.%s = %q, want the gate's reason", tc.name, f, r)
 				}
-				if tc.state == services.PolicyOn && r == "policy is off" {
+				if tc.state == services.PolicyOn && r == unverifiedReason {
 					t.Errorf("on: reasons.%s still the gate's reason", f)
 				}
 			}

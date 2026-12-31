@@ -1160,7 +1160,7 @@ func loadSupports(q *Query, column string, ids []uuid.UUID) (map[uuid.UUID][]evS
 	if err := q.DB().Raw(`SELECT s.id, s.`+column+` AS node_id, s.connector_id, s.partition_key, s.state,
 	                             s.first_seen_at, s.last_confirmed_run_id, s.last_confirmed_at, s.ended_reason
 	                        FROM iga_object_support s
-	                       WHERE s.workspace_id = ? AND s.`+column+` IN ?
+	                       WHERE s.workspace_id = ? AND s.`+column+` IN ? AND `+CurrentSourceSQL("s")+`
 	                       ORDER BY s.connector_id, s.id`, q.WS, uniqueIDs(ids)).Scan(&rows).Error; err != nil {
 		return nil, err
 	}

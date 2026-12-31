@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
@@ -26,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // AWS onboarding: connect a customer's AWS account read-only, prove the
@@ -78,6 +81,10 @@ var ErrExternalIDUnreadable = errors.New("AuthSec could not read the external ID
 // went away — the controller answers that itself) and from AWS refusing the
 // assume (ErrNotAssumable): this is "AWS never answered", a 504, not a 400.
 var ErrAWSProbeTimeout = errors.New("the AWS connection probe timed out before AWS answered")
+
+// ErrAWSInvalidHistory: the onboarding body's history is not a known mode
+// (caller input: 400).
+var ErrAWSInvalidHistory = errors.New("invalid history")
 
 // AWSOnboardingService owns the policy around connecting an AWS account:
 // validation, proving the connection, where the ExternalId is stored, and the
@@ -204,6 +211,16 @@ type AWSOnboardInput struct {
 	ExternalID  string   `json:"external_id"`
 	Regions     []string `json:"regions"`
 	DisplayName string   `json:"display_name"`
+	// HistoryDays is how much past activity to import when AuthSec starts
+	// (or restarts) watching the account: 0 (none: start now), 1, 7, 30 or
+	// 90 (what CloudTrail keeps; the default). Imported activity builds
+	// baselines and raises historical alerts (context: no case, no Slack or
+	// SIEM). Ignored on a re-onboard of a connector that is still being
+	// watched (nothing restarts; AWSMonitoringNoticeFor says so).
+	HistoryDays *int `json:"history_days"`
+	// History is the earlier two-value form, still accepted: "import" is 90
+	// days, "none" is 0. A request naming both must agree.
+	History string `json:"history"`
 	// StackTemplateVersion is the template version the customer's stack
 	// itself reported (the registration custom resource's TemplateVersion
 	// property, Quick Create callback). Never bound from a request body.
@@ -214,6 +231,45 @@ type AWSOnboardInput struct {
 	// missing or malformed value is recorded as unknown, which every gate
 	// reads as older (awsdiscovery.GrantsResourcePolicyCollection).
 	StackTemplateVersion *string `json:"-"`
+	// StackID is the ARN of the stack that reported the role (Quick Create
+	// callback); never bound from a request body.
+	StackID string `json:"-"`
+
+	// The AWS unified onboarding (wt/CONTRACT-aws-unified.md §A.7, §B.3);
+	// never bound from a request body.
+	//
+	// PreferredID is the id a NEW connector is inserted with (the request's
+	// reserved connector id); an update keeps the existing row's id.
+	PreferredID uuid.UUID `json:"-"`
+	// RefuseExisting refuses an account that already has a connector in the
+	// workspace (any lifecycle state) with 409 account_already_connected,
+	// checked before AWS is called and again under the row's lock, so the
+	// reserved id can never silently change.
+	RefuseExisting bool `json:"-"`
+	// AfterWrite runs inside the transaction that wrote the connector (the
+	// event secret's promotion); an error rolls the connector back.
+	AfterWrite func(tx *gorm.DB, stored *models.CloudConnector) error `json:"-"`
+	// BeforeWrite runs once the role is proven and before anything is
+	// written (the unified flow's reconnect guard, P3): config opens a
+	// session with the role being onboarded in a region. An error refuses
+	// the connection.
+	BeforeWrite func(ctx context.Context, accountID string, config func(region string) (aws.Config, error)) error `json:"-"`
+}
+
+// AWSOnbCodeAccountAlreadyConnected: the unified onboarding refuses an
+// account the workspace already has a connector for (contract §B.8).
+const AWSOnbCodeAccountAlreadyConnected = "account_already_connected"
+
+// The detail names the workspace's OWN connector of the account (the row was
+// read in this workspace), never another workspace's; none when unknown.
+func accountAlreadyConnectedErr(id uuid.UUID) *GovError {
+	var detail map[string]any
+	if id != uuid.Nil {
+		detail = map[string]any{"connector_id": id}
+	}
+	return govErr(http.StatusConflict, AWSOnbCodeAccountAlreadyConnected,
+		"This AWS account is already connected to this workspace; use Complete setup on its integration instead.",
+		detail)
 }
 
 // Onboard proves the connection and records it. Reports whether the connector
@@ -228,29 +284,59 @@ type AWSOnboardInput struct {
 func (s *AWSOnboardingService) Onboard(
 	ctx context.Context, workspaceID uuid.UUID, in AWSOnboardInput, actor string,
 ) (*models.CloudConnector, bool, error) {
+	c, t, err := s.OnboardWithTransition(ctx, workspaceID, in, actor)
+	return c, t == AWSTransitionConnected, err
+}
+
+// Lifecycle transitions of a connect (wt/CONTRACT-lifecycle.md §4).
+const (
+	// AWSTransitionConnected: no row existed (never connected, or its purge
+	// completed): a NEW connector with the default schedule.
+	AWSTransitionConnected = "connected"
+	// AWSTransitionUpdated: a connected (or access-lost) connector was
+	// updated in place: same id, history and schedule kept.
+	AWSTransitionUpdated = "updated"
+	// AWSTransitionReconnected: a removed connector was reconnected on the
+	// same id (explicit recovery): monitoring restarts, the schedule is on
+	// again, what the removal closed stays closed.
+	AWSTransitionReconnected = "reconnected"
+)
+
+// OnboardWithTransition is Onboard answering which lifecycle transition the
+// connect made. A connector being removed or purged is refused (409
+// integration_removing / purge_incomplete) and never reactivated; the check
+// is made again under the row's lock, so a purge starting concurrently
+// (which takes the same lock) and this connect are serialised.
+func (s *AWSOnboardingService) OnboardWithTransition(
+	ctx context.Context, workspaceID uuid.UUID, in AWSOnboardInput, actor string,
+) (*models.CloudConnector, string, error) {
 
 	if s.vault == nil {
-		return nil, false, errors.New("secrets store not configured; the external id cannot be stored")
+		return nil, "", errors.New("secrets store not configured; the external id cannot be stored")
 	}
 
 	roleARN := strings.TrimSpace(in.RoleARN)
 	externalID := strings.TrimSpace(in.ExternalID)
 
 	if err := VerifyExternalIDBinding(workspaceID, externalID); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	partition, arnAccount, err := awsdiscovery.ParseRoleARN(roleARN)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	regions, err := normalizeRegions(in.Regions)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
+	}
+	historyDays, err := ResolveAWSHistoryDays(in.HistoryDays, in.History)
+	if err != nil {
+		return nil, "", err
 	}
 
 	sessionName, err := onboardingSessionName()
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, awsOnboardingTimeout)
@@ -268,38 +354,64 @@ func (s *AWSOnboardingService) Onboard(
 		// answered in time. Name it explicitly: the controller's generic
 		// 400 fall-through must never claim a timeout was bad input.
 		if probeCtx.Err() == context.DeadlineExceeded {
-			return nil, false, fmt.Errorf("%w: %v", ErrAWSProbeTimeout, err)
+			return nil, "", fmt.Errorf("%w: %v", ErrAWSProbeTimeout, err)
 		}
-		return nil, false, err
+		return nil, "", err
 	}
 
 	// The account the session landed in must be the account the ARN names. These
 	// cannot differ in any normal case; if they ever do, something is wrong
 	// enough that recording it as a working connection would be the wrong answer.
 	if identity.AccountID != arnAccount {
-		return nil, false, fmt.Errorf(
+		return nil, "", fmt.Errorf(
 			"the role resolved to account %s but its ARN names %s; refusing to onboard",
 			identity.AccountID, arnAccount)
 	}
 
-	// Whether the connector already exists decides whether a later failure may
-	// roll the stored secret back. Read it BEFORE the write, because after the
-	// upsert there is no way to tell.
+	// The row of the same account, read before the write: its lifecycle
+	// decides whether this is a connect, an update or a reconnect, and a
+	// connector being removed or purged is refused before anything is
+	// written (checked again under the lock below).
 	existing, err := s.repo.GetByScope(workspaceID, models.CloudProviderAWS, identity.AccountID)
 	if err != nil && !errors.Is(err, repositories.ErrCloudConnectorNotFound) {
-		return nil, false, err
+		return nil, "", err
 	}
-	isNewAccount := existing == nil
+	if existing != nil {
+		if in.RefuseExisting {
+			return nil, "", accountAlreadyConnectedErr(existing.ID)
+		}
+		if ge := LifecycleRefusal(existing.Lifecycle(false), integrationlifecycle.ActionReconnect, existing.ID); ge != nil {
+			return nil, "", ge
+		}
+	}
+	if in.BeforeWrite != nil {
+		config := func(region string) (aws.Config, error) {
+			provider, ok := s.verifier.(awsdiscovery.ConfigProvider)
+			if !ok {
+				return aws.Config{}, errors.New("this AWS verifier cannot produce a session config")
+			}
+			return provider.Config(ctx, awsdiscovery.AssumeRequest{RoleARN: roleARN, ExternalID: externalID, Region: region,
+				SessionName: sessionName})
+		}
+		if err := in.BeforeWrite(ctx, identity.AccountID, config); err != nil {
+			return nil, "", err
+		}
+	}
 
-	// Deterministic path, keyed by account rather than by connector id. Two
-	// consequences, both wanted: re-onboarding the same account overwrites its
-	// ExternalId instead of leaving an orphaned entry behind, and the path can be
-	// derived from the connector row without a second lookup.
-	secretPath := awsExternalIDPath(workspaceID, identity.AccountID)
+	// A path of its own for every write (review of PR #124, P0 #6): the
+	// ExternalId of THIS connection lives where no earlier connection's
+	// cleanup (a removal's owed deletion, a purge reading the account's
+	// paths) can reach it, and an older secret is never overwritten in place.
+	// The account-keyed path of earlier releases is still read (auth_ref) and
+	// deleted when the connection moves off it.
+	secretPath, err := newAWSExternalIDPath(workspaceID, identity.AccountID)
+	if err != nil {
+		return nil, "", err
+	}
 	if err := s.vault.WriteSecret(secretPath, map[string]interface{}{
 		"external_id": externalID,
 	}); err != nil {
-		return nil, false, fmt.Errorf("failed to store the external id: %w", err)
+		return nil, "", fmt.Errorf("failed to store the external id: %w", err)
 	}
 
 	now := time.Now()
@@ -328,37 +440,244 @@ func (s *AWSOnboardingService) Onboard(
 		Regions:         regions,
 		CallerARN:       identity.ARN,
 		TemplateVersion: recordedTemplateVersion(in.StackTemplateVersion),
+		StackID:         in.StackID,
 	}
 	if in.StackTemplateVersion != nil {
 		attrs.TemplateVersionSource = models.AWSTemplateVersionFromStack
 	}
-	if err := connector.SetAWSAttrs(attrs); err != nil {
-		return nil, false, err
+
+	// The write, under the row's lock: the lifecycle is read again, so a
+	// purge or removal that started after the read above wins and this
+	// connect is refused.
+	var (
+		stored     *models.CloudConnector
+		transition string
+		oldRef     string
+	)
+	write := func(repo repositories.CloudConnectorRepository, cur *models.CloudConnector) error {
+		if cur != nil {
+			if in.RefuseExisting {
+				return accountAlreadyConnectedErr(cur.ID)
+			}
+			if ge := LifecycleRefusal(cur.Lifecycle(false), integrationlifecycle.ActionReconnect, cur.ID); ge != nil {
+				return ge
+			}
+			oldRef = cur.AuthRef
+		}
+		if cur == nil && in.PreferredID != uuid.Nil {
+			connector.ID = in.PreferredID
+		}
+		carryAWSMonitoringAttrs(&attrs, cur, roleARN, historyDays, now)
+		if err := connector.SetAWSAttrs(attrs); err != nil {
+			return err
+		}
+		var created bool
+		var err error
+		stored, created, err = repo.Upsert(connector)
+		if errors.Is(err, repositories.ErrCloudConnectorNotReconnectable) {
+			return govErr(http.StatusConflict, IntegrationCodePurgeIncomplete,
+				"The account's earlier integration is being removed or purged; it cannot be reconnected until that finishes.", nil)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to record the connector: %w", err)
+		}
+		if in.RefuseExisting && !created {
+			return accountAlreadyConnectedErr(stored.ID)
+		}
+		switch {
+		case created:
+			transition = AWSTransitionConnected
+		case cur != nil && cur.Lifecycle(false).State == integrationlifecycle.Removed:
+			transition = AWSTransitionReconnected
+		default:
+			transition = AWSTransitionUpdated
+		}
+		return nil
+	}
+	if s.db != nil {
+		err = tenancy.InWorkspace(ctx, s.db, workspaceID, func(tx *gorm.DB) error {
+			var rows []models.CloudConnector
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("workspace_id = ? AND provider = ? AND scope_id = ?", workspaceID, models.CloudProviderAWS, identity.AccountID).
+				Find(&rows).Error; err != nil {
+				return err
+			}
+			var cur *models.CloudConnector
+			if len(rows) > 0 {
+				rows[0].DeriveRemovalState()
+				cur = &rows[0]
+			}
+			if err := write(repositories.NewCloudConnectorRepository(tx), cur); err != nil {
+				return err
+			}
+			if in.AfterWrite != nil {
+				return in.AfterWrite(tx, stored)
+			}
+			return nil
+		})
+	} else {
+		err = write(s.repo, existing)
+	}
+	if err != nil {
+		// The secret was written at a path of its own: nothing else names it,
+		// so it is always safe to delete.
+		_ = secretDestroy(s.vault, secretPath)
+		return nil, "", err
 	}
 
-	stored, created, err := s.repo.Upsert(connector)
-	if err != nil {
-		// Roll the secret back only when this account was not already connected.
-		// Deleting it on a re-onboard would strand a working connector with a
-		// dangling auth_ref — a worse outcome than the leftover entry, and one
-		// that only shows up at the next scan.
-		if isNewAccount {
-			_ = s.vault.DeleteSecret(secretPath)
-		}
-		return nil, false, fmt.Errorf("failed to record the connector: %w", err)
+	// The ExternalId this connection used before (an older path) is
+	// destroyed now, and stays owed to the removal worker if that fails.
+	if oldRef != "" && oldRef != secretPath && s.db != nil {
+		retireSecretPath(ctx, s.db, workspaceID, stored.ID, oldRef, secretKindDiscovery, s.vault)
 	}
-	if created {
-		// SecOps C1 (DECISION C1-7): a NEW connector is scanned daily from
-		// the start. A reconnected one keeps whatever schedule it had (a
-		// revoke turned it off, and it stays off). Not fatal: the connection
-		// is proven and recorded; the console can turn scans on.
-		if s.db != nil {
+	if s.db != nil {
+		switch transition {
+		case AWSTransitionConnected:
+			// SecOps C1 (DECISION C1-7): a NEW connector is scanned on the
+			// default schedule from the start. Not fatal: the connection is
+			// proven and recorded; the console can turn scans on.
 			if _, _, serr := EnableDefaultScanSchedule(ctx, s.db, workspaceID, stored.ID, actor); serr != nil {
 				log.Printf("[aws-sched] could not enable the default schedule of new connector=%s: %v", stored.ID, serr)
 			}
+		case AWSTransitionReconnected:
+			// A removed connector reconnected: its schedule (turned off by the
+			// removal) is on again.
+			if _, serr := ReEnableScanSchedule(ctx, s.db, workspaceID, stored.ID, actor); serr != nil {
+				log.Printf("[aws-sched] could not re-enable the schedule of reconnected connector=%s: %v", stored.ID, serr)
+			}
 		}
 	}
-	return stored, created, nil
+	return stored, transition, nil
+}
+
+// carryAWSMonitoringAttrs fills the attrs Onboard writes with what must
+// survive a re-onboard (the upsert replaces the whole attrs document):
+//   - RoleARNHistory: every discovery role the connector has used, so
+//     AuthSec's own earlier role is still recognised as its own after a
+//     reconnect onto a new role;
+//   - MonitoringSince, HistoryDays and HistoryFrom: kept while the connector
+//     is being watched (the choice in the request is then not applied);
+//     restarted (now, and the days asked for) for a new connector and for
+//     one that was removed or purged, whose activity since the removal is
+//     history.
+func carryAWSMonitoringAttrs(attrs *models.AWSConnectorAttrs, existing *models.CloudConnector, roleARN string, historyDays int, now time.Time) {
+	seen := map[string]bool{}
+	add := func(arn string) {
+		arn = strings.TrimSpace(arn)
+		if arn != "" && !seen[strings.ToLower(arn)] {
+			seen[strings.ToLower(arn)] = true
+			attrs.RoleARNHistory = append(attrs.RoleARNHistory, arn)
+		}
+	}
+	restart := true
+	if existing != nil {
+		prev := existing.AWSAttrs()
+		// The trails a stack made outlive any role change (their buckets are
+		// retained): always carried.
+		attrs.EventStreamTrails = prev.EventStreamTrails
+		// So do Complete setup's stacks and what AuthSec found reused (P3).
+		attrs.ComponentStacks, attrs.ReusedMonitoring = prev.ComponentStacks, prev.ReusedMonitoring
+		for _, a := range prev.RoleARNHistory {
+			add(a)
+		}
+		add(prev.RoleARN)
+		// The same role again (a manual reconnect onto the Quick Create role):
+		// the stack that made it is still the one to name.
+		if attrs.StackID == "" && strings.EqualFold(prev.RoleARN, roleARN) {
+			attrs.StackID = prev.StackID
+		}
+		watched := existing.RevokedAt == nil && existing.PurgedAt == nil && existing.Status != models.CloudConnectorRevoked
+		if watched {
+			restart = false
+			attrs.MonitoringSince, attrs.HistoryDays, attrs.HistoryFrom = prev.MonitoringSince, prev.HistoryDays, prev.HistoryFrom
+		}
+	}
+	add(roleARN)
+	sort.Strings(attrs.RoleARNHistory)
+	if restart {
+		// Microseconds: what verified_at keeps once Postgres has it, so the
+		// notice can tell a restart by the two being equal.
+		t := now.UTC().Truncate(time.Microsecond)
+		from := t.Add(-time.Duration(historyDays) * 24 * time.Hour)
+		days := historyDays
+		attrs.MonitoringSince, attrs.HistoryDays, attrs.HistoryFrom = &t, &days, &from
+	}
+}
+
+// ResolveAWSHistoryDays is the history choice of an onboarding request:
+// history_days when given (one of models.AWSHistoryDayChoices), else the
+// legacy history string ("import" is 90 days, "none" 0), else the default
+// (90). A request naming both must agree. A bad value is
+// ErrAWSInvalidHistory (caller input: 400).
+func ResolveAWSHistoryDays(days *int, legacy string) (int, error) {
+	legacy = strings.ToLower(strings.TrimSpace(legacy))
+	fromLegacy := -1
+	switch legacy {
+	case "":
+	case "import":
+		fromLegacy = models.AWSHistoryDaysDefault
+	case "none":
+		fromLegacy = 0
+	default:
+		return 0, fmt.Errorf(`%w: history must be "import" or "none" (or use history_days)`, ErrAWSInvalidHistory)
+	}
+	switch {
+	case days != nil && !models.ValidAWSHistoryDays(*days):
+		return 0, fmt.Errorf("%w: history_days must be 0, 1, 7, 30 or 90", ErrAWSInvalidHistory)
+	case days != nil && fromLegacy >= 0 && *days != fromLegacy:
+		return 0, fmt.Errorf("%w: history and history_days disagree; send history_days only", ErrAWSInvalidHistory)
+	case days != nil:
+		return *days, nil
+	case fromLegacy >= 0:
+		return fromLegacy, nil
+	}
+	return models.AWSHistoryDaysDefault, nil
+}
+
+// AWSMonitoringNotice is what onboarding tells the console about history:
+// whether this call (re)started monitoring, from when, and from when the
+// CloudTrail reads take past activity.
+type AWSMonitoringNotice struct {
+	Restarted       bool       `json:"restarted"`
+	Reconnected     bool       `json:"reconnected"`
+	MonitoringSince *time.Time `json:"monitoring_since"`
+	HistoryDays     *int       `json:"history_days"`
+	HistoryFrom     *time.Time `json:"history_from"`
+	Message         string     `json:"message"`
+}
+
+// AWSMonitoringNoticeFor reads the notice off a connector Onboard just
+// recorded: Onboard stamps verified_at and, on a (re)start, monitoring_since
+// with the same instant. Nil when the connector has no recorded monitoring
+// start (connected before it was recorded and never removed since).
+func AWSMonitoringNoticeFor(c *models.CloudConnector, created bool) *AWSMonitoringNotice {
+	if c == nil {
+		return nil
+	}
+	a := c.AWSAttrs()
+	if a.MonitoringSince == nil || c.VerifiedAt == nil {
+		return nil
+	}
+	n := &AWSMonitoringNotice{Reconnected: !created, MonitoringSince: a.MonitoringSince, HistoryDays: a.HistoryDays,
+		HistoryFrom: a.HistoryFrom}
+	if d := a.MonitoringSince.Sub(c.VerifiedAt.UTC()); d > time.Millisecond || d < -time.Millisecond {
+		n.Reconnected = false
+		n.Message = "Monitoring continues from " + a.MonitoringSince.UTC().Format(time.RFC3339) + ". The choice of past " +
+			"activity applies only when monitoring starts: to choose again, remove the integration and connect it again."
+		return n
+	}
+	n.Restarted = true
+	if a.HistoryDays == nil || *a.HistoryDays == 0 {
+		n.Message = "Monitoring starts now. Earlier CloudTrail activity is not read."
+	} else {
+		n.Message = fmt.Sprintf("The first scan imports up to %d day(s) of past CloudTrail activity as history: it builds "+
+			"baselines and inventory evidence, and an alert on activity before now is marked historical (no case, no Slack "+
+			"or SIEM). Only activity after you connect opens incidents.", *a.HistoryDays)
+	}
+	if !created {
+		n.Message = "This account was connected before and was removed. Monitoring restarts now. " + n.Message
+	}
+	return n
 }
 
 // VerifyConnector re-proves an existing connection and records the verdict on
@@ -450,8 +769,9 @@ func (s *AWSOnboardingService) ConfigForConnector(
 }
 
 // RevokeConnector revokes a connector and purges its stored ExternalId. The
-// connector row and everything it discovered stay in place for audit -- see
-// CloudConnectorRepository.Revoke for why this is not a delete.
+// connector row and everything it discovered stay in place -- see
+// CloudConnectorRepository.Revoke for why this is not a delete; the removal
+// route then archives that data out of the screens (ArchiveAWSIntegration).
 //
 // The row goes first. A purge that fails leaves an unreferenced secret, which
 // is untidy; a revoke that fails after the purge would leave a connector that
@@ -461,8 +781,12 @@ func (s *AWSOnboardingService) RevokeConnector(workspaceID, id uuid.UUID) error 
 	if err != nil {
 		return err
 	}
-	if authRef != "" && s.vault != nil {
-		_ = s.vault.DeleteSecret(authRef)
+	// Destroyed now; a failure (or no store) stays owed to the removal
+	// worker and the purge (integration_secret_deletion), never forgotten.
+	if authRef != "" && s.db != nil {
+		retireSecretPath(context.Background(), s.db, workspaceID, id, authRef, secretKindDiscovery, s.SecretStore())
+	} else if authRef != "" && s.vault != nil {
+		_ = secretDestroy(s.vault, authRef)
 	}
 	// Turn its automatic-rescan schedule off. Re-onboarding the same account
 	// reactivates this same connector row, and an old schedule must not
@@ -474,6 +798,15 @@ func (s *AWSOnboardingService) RevokeConnector(workspaceID, id uuid.UUID) error 
 		}
 	}
 	return nil
+}
+
+// SecretStore is the service's secrets store as a SecretDeleter, for the
+// removal's archive (nil when the service has none).
+func (s *AWSOnboardingService) SecretStore() SecretDeleter {
+	if s.vault == nil {
+		return nil
+	}
+	return s.vault
 }
 
 // Connectors lists the workspace's AWS connectors.
@@ -866,7 +1199,20 @@ func (s *AWSOnboardingService) RecordStackTemplateVersion(
 	return updated, nil
 }
 
-// awsExternalIDPath is where a workspace's ExternalId for one account lives.
+// newAWSExternalIDPath is a fresh Vault path for one connection's
+// ExternalId: the account's path of earlier releases (awsExternalIDPath)
+// plus a random generation, so no other connection's cleanup can name it.
+func newAWSExternalIDPath(workspaceID uuid.UUID, accountID string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return awsExternalIDPath(workspaceID, accountID) + "/g-" + hex.EncodeToString(b[:]), nil
+}
+
+// awsExternalIDPath is where a workspace's ExternalId for one account lived
+// before connection-bound paths (newAWSExternalIDPath); still read through
+// auth_ref, and deleted by removal and purge.
 func awsExternalIDPath(workspaceID uuid.UUID, accountID string) string {
 	return fmt.Sprintf("kv/data/secret/workspaces/%s/cloud-discovery/aws/%s",
 		workspaceID.String(), accountID)

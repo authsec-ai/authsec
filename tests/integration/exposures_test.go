@@ -59,6 +59,25 @@ type expAWS struct {
 	guestRole   string
 	listDenied  bool
 	bucketWrite bool
+	// open-data's Block Public Access (nil: none is set) and its policy ("":
+	// everyone may read everything).
+	bucket *remediatetest.Bucket
+	policy string
+	// readFails is the code every read of one pool or bucket fails with.
+	readFails string
+}
+
+func (f *expAWS) set(change func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change()
+}
+
+func (f *expAWS) readErr() error {
+	if f.readFails == "" {
+		return nil
+	}
+	return expAPIErr{f.readFails}
 }
 
 func (f *expAWS) ListUserPools(context.Context, *cognitoidentityprovider.ListUserPoolsInput, ...func(*cognitoidentityprovider.Options)) (*cognitoidentityprovider.ListUserPoolsOutput, error) {
@@ -73,6 +92,9 @@ func (f *expAWS) ListUserPools(context.Context, *cognitoidentityprovider.ListUse
 func (f *expAWS) DescribeUserPool(context.Context, *cognitoidentityprovider.DescribeUserPoolInput, ...func(*cognitoidentityprovider.Options)) (*cognitoidentityprovider.DescribeUserPoolOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &cognitoidentityprovider.DescribeUserPoolOutput{UserPool: &cidptypes.UserPoolType{Id: aws.String("us-east-1_open"), Name: aws.String("customers"),
 		AdminCreateUserConfig: &cidptypes.AdminCreateUserConfigType{AllowAdminCreateUserOnly: !f.selfSignUp}, MfaConfiguration: cidptypes.UserPoolMfaTypeOff}}, nil
 }
@@ -89,6 +111,9 @@ func (f *expAWS) ListIdentityPools(context.Context, *cognitoidentity.ListIdentit
 func (f *expAWS) DescribeIdentityPool(context.Context, *cognitoidentity.DescribeIdentityPoolInput, ...func(*cognitoidentity.Options)) (*cognitoidentity.DescribeIdentityPoolOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &cognitoidentity.DescribeIdentityPoolOutput{IdentityPoolId: aws.String("us-east-1:guest"), IdentityPoolName: aws.String("app"),
 		AllowUnauthenticatedIdentities: f.guests,
 		CognitoIdentityProviders: []citypes.CognitoIdentityProvider{{ProviderName: aws.String("cognito-idp.us-east-1.amazonaws.com/us-east-1_open"),
@@ -108,19 +133,47 @@ func (f *expAWS) ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.
 func (f *expAWS) GetBucketLocation(context.Context, *s3.GetBucketLocationInput, ...func(*s3.Options)) (*s3.GetBucketLocationOutput, error) {
 	return &s3.GetBucketLocationOutput{}, nil
 }
-func (f *expAWS) GetPublicAccessBlock(context.Context, *s3.GetPublicAccessBlockInput, ...func(*s3.Options)) (*s3.GetPublicAccessBlockOutput, error) {
-	return nil, expAPIErr{"NoSuchPublicAccessBlockConfiguration"}
+func (f *expAWS) GetPublicAccessBlock(_ context.Context, in *s3.GetPublicAccessBlockInput, _ ...func(*s3.Options)) (*s3.GetPublicAccessBlockOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
+	if aws.ToString(in.Bucket) != "open-data" || f.bucket == nil || !f.bucket.Block.Configured {
+		return nil, expAPIErr{"NoSuchPublicAccessBlockConfiguration"}
+	}
+	b := f.bucket.Block
+	return &s3.GetPublicAccessBlockOutput{PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(b.BlockPublicAcls),
+		IgnorePublicAcls: aws.Bool(b.IgnorePublicAcls), BlockPublicPolicy: aws.Bool(b.BlockPublicPolicy), RestrictPublicBuckets: aws.Bool(b.RestrictPublicBuckets)}}, nil
 }
 func (f *expAWS) GetBucketPolicyStatus(_ context.Context, in *s3.GetBucketPolicyStatusInput, _ ...func(*s3.Options)) (*s3.GetBucketPolicyStatusOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	if aws.ToString(in.Bucket) != "open-data" {
 		return nil, expAPIErr{"NoSuchBucketPolicy"}
 	}
 	return &s3.GetBucketPolicyStatusOutput{PolicyStatus: &s3types.PolicyStatus{IsPublic: aws.Bool(true)}}, nil
 }
 func (f *expAWS) GetBucketAcl(context.Context, *s3.GetBucketAclInput, ...func(*s3.Options)) (*s3.GetBucketAclOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
 	return &s3.GetBucketAclOutput{}, nil
 }
 func (f *expAWS) GetBucketPolicy(context.Context, *s3.GetBucketPolicyInput, ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(); err != nil {
+		return nil, err
+	}
+	if f.policy != "" {
+		return &s3.GetBucketPolicyOutput{Policy: aws.String(f.policy)}, nil
+	}
 	act := `"s3:GetObject"`
 	if f.bucketWrite {
 		act = `["s3:GetObject","s3:PutObject"]`
@@ -265,6 +318,14 @@ func TestExposuresScanEvaluateAcceptAndIsolation(t *testing.T) {
 	if unauth["severity"] != "critical" || signup["severity"] != "critical" {
 		t.Errorf("a role writing a crown jewel: unauth %v, signup %v", unauth["severity"], signup["severity"])
 	}
+	// AS-441: a sweep three hours on reads nothing from AWS, so each exposure
+	// was still last confirmed by the scan.
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, now.Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for kind, e := range expByKind(expList(t, api, "")) {
+		expSeen(t, kind, e, now, now)
+	}
 	reaches, _ := unauth["reaches"].(map[string]any)
 	if jw, _ := reaches["crown_jewels"].([]any); len(jw) != 1 || !strings.Contains(fmt.Sprint(jw), jewel) ||
 		reaches["statement"] != "configured path, not proven access" {
@@ -360,7 +421,7 @@ func TestExposuresScanEvaluateAcceptAndIsolation(t *testing.T) {
 	if _, err := services.ScanExposures(context.Background(), db, w.ws, w.conn, now.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	byKind = expByKind(expList(t, api, ""))
+	byKind = expByKind(expList(t, api, "?status=all"))
 	if byKind[services.ExposureCognitoUnauth]["status"] != "fixed" || byKind[services.ExposureCognitoSelfSign]["status"] != "fixed" ||
 		byKind[services.ExposurePublicS3]["status"] != "open" {
 		t.Fatalf("after the fix: %v", byKind)
@@ -389,8 +450,11 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	// A fresh key on the same user is not an exposure.
 	arExec(t, db, `INSERT INTO cloud_secret (workspace_id, connector_id, identity_id, kind, native_id, created_at, last_used_at, status)
 		VALUES (?, ?, ?, 'access_key', 'AKIAEXPOSURENEW0001', now(), now(), 'active')`, w.ws, w.conn, w.userIdentity)
+	read, searched := time.Now().UTC().Add(-3*time.Hour), time.Now().UTC().Add(-26*time.Hour)
+	arExec(t, db, `UPDATE cloud_secret SET last_seen_at = ? WHERE workspace_id = ?`, read, w.ws)
 	// C4's alerts, through the source interface.
-	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws, lg: "arn:aws:logs:us-east-1:" + w.account + ":log-group:/app/prod:*"}))
+	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws, at: searched,
+		lg: "arn:aws:logs:us-east-1:" + w.account + ":log-group:/app/prod:*"}))
 
 	res, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC())
 	if err != nil {
@@ -410,7 +474,7 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	}
 	lg := byKind[services.ExposureLogSearched]
 	why, _ := lg["why"].(string)
-	if !strings.Contains(why, "does not claim a secret is in the log group") || strings.Contains(strings.ToLower(lg["title"].(string)), "exposed") {
+	if !strings.Contains(why, "can't say whether a secret was there to find") || !strings.HasPrefix(why, "intruder searched") || strings.Contains(strings.ToLower(lg["title"].(string)), "exposed") {
 		t.Errorf("claim boundary: %v / %v", lg["title"], why)
 	}
 	if ev, _ := lg["evidence"].(map[string]any); ev["label"] != "observed attacker interest" {
@@ -419,19 +483,79 @@ func TestExposuresOldKeyOnCrownJewelPathAndLogSearch(t *testing.T) {
 	if strings.Contains(fmt.Sprint(lg), "AKIA-PATTERN") {
 		t.Error("a search pattern reached the exposure")
 	}
+	// AS-441: the key was last confirmed when it was read, the log group when
+	// it was last searched; a row an older release stamped is put right.
+	arExec(t, db, `UPDATE exposure SET first_seen_at = now(), last_seen_at = now() WHERE workspace_id = ? AND kind = ?`, w.ws, services.ExposureLogSearched)
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	byKind = expByKind(expList(t, api, ""))
+	expSeen(t, "old key", byKind[services.ExposureOldAccessKey], read, read)
+	expSeen(t, "log group", byKind[services.ExposureLogSearched], searched.Add(-time.Hour), searched)
+	// The user's other key was rotated: that fix isn't this key's, and a link
+	// an older release made to it is taken back. This key's own rotation is,
+	// and finding a key whose rotation was verified again is no reversal.
+	rotation := func(key string) uuid.UUID {
+		id := uuid.New()
+		arExec(t, db, `INSERT INTO agent_remediation (id, workspace_id, kind, target_provider, target_kind, target_ref, target_detail, mode, reason, requested_by, state, proven_at)
+			VALUES (?, ?, 'rotate_iam_key', 'aws', 'iam_user', ?, jsonb_build_object('access_key_id', ?::text), 'write', 'x', ?, 'proven', now() - interval '9 days')`,
+			id, w.ws, byKind[services.ExposureOldAccessKey]["fix"].(map[string]any)["target"].(map[string]any)["ref"], key, uuid.New())
+		return id
+	}
+	linked := func() any {
+		t.Helper()
+		if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		return expByKind(expList(t, api, ""))[services.ExposureOldAccessKey]["remediation_id"]
+	}
+	otherKey := rotation("AKIAEXPOSURENEW0001")
+	arExec(t, db, `UPDATE exposure SET remediation_id = ? WHERE workspace_id = ? AND kind = ?`, otherKey, w.ws, services.ExposureOldAccessKey)
+	if got := linked(); got != nil {
+		t.Errorf("the other key's rotation answers for this one: %v", got)
+	}
+	own := rotation("AKIAEXPOSUREOLD0001")
+	if linked() != own.String() {
+		t.Errorf("its own rotation isn't linked: %v", linked())
+	}
+	// AS-507: a fix carries the finding of the key it replaced, never the other's.
+	fixes, err := services.NewRemediationService(db).List(context.Background(), w.ws, services.RemediationFilter{})
+	if err != nil || len(fixes) != 2 {
+		t.Fatalf("fixes: %d %v", len(fixes), err)
+	}
+	for _, f := range fixes {
+		if (f.Finding != nil) != (f.ID == own) {
+			t.Errorf("the finding of fix %s: %+v", f.ID, f.Finding)
+		}
+	}
+	if code, body := api.do("GET", "/exposures/"+byKind[services.ExposureOldAccessKey]["id"].(string), nil); code != 200 || remData(body)["after_fix"] != nil {
+		t.Errorf("a rotated key found again reads as a reversal: %d %v", code, remData(body)["after_fix"])
+	}
 	// The source stops reporting: the exposure is fixed (no longer observed).
 	t.Cleanup(services.SetLogSecretSearchSource(expLogSource{ws: w.ws}))
 	if _, err := services.RefreshExposures(context.Background(), db, w.ws, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if e := expByKind(expList(t, api, ""))[services.ExposureLogSearched]; e["status"] != "fixed" {
+	if e := expByKind(expList(t, api, "?status=all"))[services.ExposureLogSearched]; e["status"] != "fixed" {
 		t.Errorf("log search %v", e)
+	}
+}
+
+// expSeen checks an exposure's first and last sighting to the second.
+func expSeen(t *testing.T, what string, e map[string]any, first, last time.Time) {
+	t.Helper()
+	for field, want := range map[string]time.Time{"first_seen_at": first, "last_seen_at": last} {
+		raw, _ := e[field].(string)
+		if got, err := time.Parse(time.RFC3339Nano, raw); err != nil || got.Sub(want).Abs() > time.Second {
+			t.Errorf("%s %s = %q, want %s", what, field, raw, want.Format(time.RFC3339))
+		}
 	}
 }
 
 type expLogSource struct {
 	ws uuid.UUID
 	lg string
+	at time.Time // the last search
 }
 
 func (expLogSource) Name() string                      { return "test" }
@@ -440,10 +564,9 @@ func (s expLogSource) Observations(_ *gorm.DB, ws uuid.UUID, _ time.Time) ([]ser
 	if ws != s.ws || s.lg == "" {
 		return nil, nil
 	}
-	now := time.Now().UTC()
 	return []services.LogSecretSearchObservation{{AlertID: uuid.New(), LogGroupARN: s.lg, AccountID: "x", Region: "us-east-1",
 		Principal: "arn:aws:iam::x:user/intruder", Searches: 3, Outcome: "succeeded", QueryClasses: []string{"credential_like"},
-		FirstSeen: now.Add(-time.Hour), LastSeen: now}}, nil
+		FirstSeen: s.at.Add(-time.Hour), LastSeen: s.at}}, nil
 }
 
 // expFakeAccess is the remediation access over the exposure fake.
@@ -459,6 +582,8 @@ func (f expFakeAccess) Reader(context.Context, uuid.UUID, uuid.UUID) (awsremedia
 func expInstall(t *testing.T, db *gorm.DB, x *remediatetest.Exposure) {
 	t.Helper()
 	t.Cleanup(services.SetRemediationAccess(expFakeAccess{x: x}))
+	// Reassessments stay queued unless the test runs them.
+	t.Cleanup(services.SetExposureReassessKick(func(uuid.UUID, uuid.UUID) {}))
 	t.Cleanup(services.SetRemediationKick(func(ws, id uuid.UUID) {
 		if err := services.NewRemediationService(db).Execute(context.Background(), ws, id); err != nil {
 			t.Errorf("execute: %v", err)
@@ -551,14 +676,40 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	if p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "inconclusive") {
 		t.Fatalf("sign-up off without a refused SignUp must be inconclusive: %v", p)
 	}
-	// A refused SignUp on the pool after the change verifies it.
-	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash, body)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'cognito-idp.amazonaws.com', 'SignUp', 'error', ?, ?::jsonb)`,
-		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 7), `{"request_facts":{"user_pool_id":"us-east-1_open"}}`)
+	// F2: only a SignUp dated after the change plus the measured skew, and
+	// refused because sign-up is off, verifies it. A refusal dated BEFORE the
+	// change (delivered now, the late-arriving case) and a SignUp refused for
+	// another reason after the cutoff do not.
+	var applied time.Time
+	if err := db.Raw(`SELECT applied_at FROM agent_remediation_step WHERE workspace_id = ? AND remediation_id = ?`, w.ws, id).Row().Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	signUp := func(n int, at time.Time, outcome, code string) {
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
+			    event_name, outcome, error_code, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, 'cognito-idp.amazonaws.com', 'SignUp', ?, ?, ?, ?::jsonb, 2)`,
+			w.ws, uuid.NewString(), w.conn, at, w.account, outcome, code, fmt.Sprintf("%064x", n), `{"facts":{"user_pool_id":"us-east-1_open"}}`)
+	}
+	signUp(7, applied.Add(-2*time.Minute), "error", "NotAuthorizedException")
+	signUp(9, applied.Add(time.Minute), "error", "NotAuthorizedException") // inside the propagation allowance
+	signUp(10, applied.Add(10*time.Minute), "error", "InvalidPasswordException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("a SignUp refusal from before the change, inside the allowance, or for another reason verified it: %v", p)
+	}
+	// In scope and after the cutoff, but the latest SignUp before the change
+	// was already refused (failing before): not proof.
+	signUp(11, applied.Add(10*time.Minute), "error", "NotAuthorizedException")
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "failing before") {
+		t.Fatalf("a refusal after a SignUp already refused before the change verified it: %v", p)
+	}
+	// A SignUp that succeeded before the change, delivered only now: it does
+	// not fail the fix, and the refusal after the cutoff now proves it.
+	signUp(12, applied.Add(-time.Minute), "success", "")
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
-		t.Fatalf("a refused SignUp must verify it: %v", p)
+		t.Fatalf("a SignUp refused for sign-up being off after the cutoff must verify it: %v", p)
 	}
 
 	// S3 Block Public Access: written and proven by the event and the read.
@@ -575,6 +726,34 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	_, body = api.do("GET", "/remediations/"+sid+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
 		t.Fatalf("s3 proof %v", p)
+	}
+
+	// F3 (DECISION F3-3): changing an identity pool's roles is a prepared
+	// change on every stack (it needs iam:PassRole); turning guests off is
+	// a write.
+	ipool := x.AddIdentityPool("us-east-1", "us-east-1:2222", true, map[string]string{
+		"authenticated": x.RoleARN("Auth"), "unauthenticated": x.RoleARN("Guest")})
+	arExec(t, db, `INSERT INTO cloud_cognito_identity_pool (workspace_id, connector_id, account_id, region, pool_id, arn, name, allow_unauthenticated)
+		VALUES (?, ?, ?, 'us-east-1', 'us-east-1:2222', ?, 'pool', true)`, w.ws, w.conn, w.account, ipool.ARN)
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoSetRoles,
+		"reason": "guests get a wide role", "target": map[string]any{"provider": "aws", "ref": ipool.ARN,
+			"detail": map[string]any{"roles": map[string]any{"authenticated": x.RoleARN("Auth")}}}})
+	if code != 200 || remData(body)["mode"] != "prepared" || remData(body)["mode_reason"] != services.RemReasonGrantingWrite {
+		t.Fatalf("set roles: %d %v", code, body)
+	}
+	if code, body := api.as(w.ws, w.requester, w.requesterM).do("POST", "/remediations/"+remData(body)["id"].(string)+"/apply", nil); code != 409 {
+		t.Fatalf("apply a prepared role change: %d %v", code, body)
+	}
+	if x.Count("cognito-identity:SetIdentityPoolRoles") != 0 || x.Count("iam:PassRole") != 0 || len(ipool.Roles) != 2 {
+		t.Fatal("AuthSec changed an identity pool's roles")
+	}
+	code, body = api.as(w.ws, w.bystander, w.bystanderM).do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth,
+		"reason": "guests", "target": map[string]any{"provider": "aws", "ref": ipool.ARN}})
+	if code != 200 || remData(body)["mode"] != "write" {
+		t.Fatalf("guests off: %d %v", code, body)
+	}
+	if got := expApply(t, api, db, w, remData(body)["id"].(string)); got["state"] != "applied" || ipool.AllowUnauthenticated {
+		t.Fatalf("guests off apply %v", got["state"])
 	}
 
 	// IAM user deletion: prepared only; a second person approves; AuthSec
@@ -600,7 +779,8 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 	// A person runs the prepared change: the user is gone and DeleteUser is recorded.
 	delete(x.Users, "bot-expf")
 	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, account_id, event_source,
-		    event_name, outcome, raw_hash) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?)`,
+		    event_name, outcome, raw_hash, body, record_version) VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, now(), ?, 'iam.amazonaws.com', 'DeleteUser', 'success', ?,
+		    '{"facts":{"user_name":"bot-expf"}}'::jsonb, 2)`,
 		w.ws, uuid.NewString(), w.conn, w.account, fmt.Sprintf("%064x", 8))
 	_, body = api.do("GET", "/remediations/"+did+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
@@ -613,5 +793,190 @@ func TestExposureFixesCognitoS3AndPreparedUserDeletion(t *testing.T) {
 		if strings.Contains(dump, s) {
 			t.Fatal("a secret value is in a remediation row")
 		}
+	}
+}
+
+// P0-01: guests turned off, read back and verified, then found on again by a
+// later scan. The exposure says what each read saw and when, keeps the
+// verified record, and lists the recorded change; it never names a cause the
+// evidence doesn't.
+func TestExposureFoundAgainAfterItsVerifiedFix(t *testing.T) {
+	db := igaDB(t)
+	w, b := remSeed(t, db, "expr", true), remSeed(t, db, "exprb", true)
+	expCleanup(t, db, w.ws)
+	expConnectorTemplate(t, db, w, awsdiscovery.TemplateVersion)
+	arExec(t, db, `UPDATE cloud_remediation_binding SET template_version = ? WHERE workspace_id = ?`, awsdiscovery.ExposureFixTemplateVersion, w.ws)
+	x, err := remediatetest.NewExposure(w.account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expInstall(t, db, x)
+	pool := x.AddIdentityPool("us-east-1", "us-east-1:guest", true, map[string]string{"unauthenticated": w.roleARN})
+	seen := &expAWS{account: w.account, guests: true, authRole: w.roleARN, guestRole: w.roleARN}
+	t.Cleanup(services.SetExposureScanClients(expClients{byConn: map[uuid.UUID]*expAWS{w.conn: seen}}))
+	scan := func(guests bool, at time.Time) {
+		t.Helper()
+		seen.mu.Lock()
+		seen.guests = guests
+		seen.mu.Unlock()
+		if _, err := services.ScanExposures(context.Background(), db, w.ws, w.conn, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := newExpAPI(t, db)
+	api.as(w.ws, w.bystander, w.bystanderM)
+	start := time.Now().UTC().Truncate(time.Second)
+	scan(true, start)
+	id := expByKind(expList(t, api, ""))[services.ExposureCognitoUnauth]["id"].(string)
+	detail := func() map[string]any {
+		t.Helper()
+		code, body := api.do("GET", "/exposures/"+id, nil)
+		if code != 200 {
+			t.Fatalf("exposure: %d %v", code, body)
+		}
+		return remData(body)
+	}
+
+	code, body := api.do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth, "reason": "guests",
+		"target": map[string]any{"provider": "aws", "ref": pool.ARN}})
+	if code != 200 {
+		t.Fatalf("plan: %d %v", code, body)
+	}
+	fix := remData(body)["id"].(string)
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, start); err != nil { // links the fix
+		t.Fatal(err)
+	}
+	if got := expApply(t, api, db, w, fix); got["state"] != "applied" || pool.AllowUnauthenticated {
+		t.Fatalf("apply: %v", got["state"])
+	}
+	expFeedTrail(t, db, w, x)
+	_, body = api.as(w.ws, w.bystander, w.bystanderM).do("GET", "/remediations/"+fix+"/proof", nil)
+	if p := remData(body); p["proven"] != true {
+		t.Fatalf("not verified: %v", p)
+	}
+	// Still listed from the earlier scan: nothing was read since, so nothing
+	// says it came back.
+	if e := detail(); e["after_fix"] != nil {
+		t.Fatalf("a scan from before the verification counts as found again: %v", e["after_fix"])
+	}
+	// AS-507: the fix, in the list and on its own, carries the finding it
+	// answers as it is now, so a list can't show only "verified".
+	state := services.RemediationProven
+	finding := func(what, status string, seen time.Time) {
+		t.Helper()
+		_, one := api.do("GET", "/remediations/"+fix, nil)
+		_, all := api.do("GET", "/remediations?state="+state, nil)
+		list, _ := all["data"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("%s: %d fixes listed as %s", what, len(list), state)
+		}
+		for _, r := range []map[string]any{remData(one), list[0].(map[string]any)} {
+			if f, _ := r["finding"].(map[string]any); f["id"] != id || f["status"] != status || f["last_seen_at"] != seen.Format(time.RFC3339) ||
+				f["connector_id"] != w.conn.String() || r["state"] != state {
+				t.Errorf("%s: %v %v", what, r["state"], f)
+			}
+		}
+	}
+	finding("not scanned since", "open", start)
+
+	// A later scan finds guests on again.
+	pool.AllowUnauthenticated = true
+	again := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	scan(true, again)
+	after := func() map[string]any {
+		t.Helper()
+		a, _ := detail()["after_fix"].(map[string]any)
+		if a == nil {
+			t.Fatalf("found again after its verified fix, and nothing says so")
+		}
+		return a
+	}
+	finding("found again", "open", again)
+	a := after()
+	set, _ := a["settings"].([]any)
+	if a["conclusion"] != services.ExposureAfterFixChanged || a["remediation_id"] != fix || a["observed_at"] != again.Format(time.RFC3339) || len(set) != 1 ||
+		fmt.Sprint(set[0]) != "map[observed:true setting:allow_unauthenticated verified:false]" || a["closed_at"] != nil ||
+		a["changes_state"] != services.ExposureChangesUnavailable {
+		t.Fatalf("after the fix: %v", a)
+	}
+	// "None recorded" needs CloudTrail read for all of the time between the two reads.
+	arExec(t, db, `INSERT INTO cloud_trail_cursor (workspace_id, connector_id, region, stream, window_from, covered_from, read_to)
+		VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?)`, w.ws, w.conn, start.Add(-time.Hour), start.Add(-time.Hour), again.Add(24*time.Hour))
+	if a := after(); a["changes_state"] != services.ExposureChangesNone {
+		t.Fatalf("with CloudTrail read throughout: %v", a["changes_state"])
+	}
+	// A later scan's reading isn't the one this finding rests on.
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = false, last_seen_at = ? WHERE workspace_id = ?`, again.Add(time.Hour), w.ws)
+	if a := after(); a["conclusion"] != services.ExposureAfterFixNotComparable {
+		t.Fatalf("compared with a reading of another time: %v", a)
+	}
+	arExec(t, db, `UPDATE cloud_cognito_identity_pool SET allow_unauthenticated = true, last_seen_at = ? WHERE workspace_id = ?`, again, w.ws)
+
+	// Checked again, the fix no longer holds; what was verified stays recorded.
+	_, body = api.do("GET", "/remediations/"+fix+"/proof", nil)
+	if p := remData(body); p["proven"] == true || p["state"] != services.RemediationProofFailed {
+		t.Fatalf("still proven with guests on: %v", p)
+	}
+	state = services.RemediationProofFailed
+	finding("checked again", "open", again)
+	var proven bool
+	if err := db.Raw(`SELECT (proof->>'proven')::bool FROM agent_remediation WHERE workspace_id = ? AND id = ?`, w.ws, fix).Row().Scan(&proven); err != nil || !proven {
+		t.Fatalf("the verified record was overwritten: %v %v", proven, err)
+	}
+	if a := after(); a["conclusion"] != services.ExposureAfterFixChanged {
+		t.Fatalf("after checking again: %v", a)
+	}
+
+	// A recorded change to this pool is evidence; one to another pool, a
+	// refused one and one from before the verification are not.
+	change := func(n int, at time.Time, outcome, poolID string) {
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, ?, ?, 'cognito-identity.amazonaws.com', 'UpdateIdentityPool', ?, ?, ?::jsonb, 2)`,
+			w.ws, uuid.NewString(), w.conn, at, "arn:aws:iam::"+w.account+":role/deploy", "arn:aws:sts::"+w.account+":assumed-role/deploy/run-7", w.account,
+			outcome, fmt.Sprintf("%064x", n), fmt.Sprintf(`{"facts":{"identity_pool_id":%q}}`, poolID))
+	}
+	change(901, again.Add(-time.Hour), "success", "us-east-1:other")
+	change(902, again.Add(-time.Hour), "denied", "us-east-1:guest")
+	change(903, start.Add(-time.Hour), "success", "us-east-1:guest")
+	change(905, again.Add(time.Minute), "success", "us-east-1:guest") // after the scan that found it
+	for i := 0; i < 6; i++ {                                          // another pool's never hide this one's
+		change(910+i, again.Add(-time.Minute), "success", "us-east-1:other")
+	}
+	if a := after(); a["changes_state"] != services.ExposureChangesNone {
+		t.Fatalf("a change that isn't this pool's, or isn't since: %v", a["changes"])
+	}
+	change(904, again.Add(-30*time.Minute), "success", "us-east-1:guest")
+	a = after()
+	if ch, _ := a["changes"].([]any); a["changes_state"] != services.ExposureChangesRecorded || len(ch) != 1 || !strings.Contains(fmt.Sprint(ch[0]), "assumed-role/deploy") {
+		t.Fatalf("the recorded change: %v", a)
+	}
+
+	// A scan in between that no longer found it is the closing record.
+	scan(false, again.Add(6*time.Hour))
+	finding("closed by a later scan", "fixed", again)
+	if e := detail(); e["status"] != "fixed" || e["after_fix"] != nil {
+		t.Fatalf("closed: %v %v", e["status"], e["after_fix"])
+	}
+	scan(true, again.Add(12*time.Hour))
+	if a := after(); a["closed_at"] == nil || a["conclusion"] != services.ExposureAfterFixChanged {
+		t.Fatalf("found again after a scan closed it: %v", a)
+	}
+
+	// A new fix planned for it takes the link; the verified one is still compared.
+	code, body = api.do("POST", "/remediations", map[string]any{"kind": services.RemediationCognitoUnauth, "reason": "guests again",
+		"target": map[string]any{"provider": "aws", "ref": pool.ARN}})
+	if code != 200 {
+		t.Fatalf("second plan: %d %v", code, body)
+	}
+	if _, err := services.RefreshExposures(context.Background(), db, w.ws, again.Add(13*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e := detail(); e["remediation_id"] != remData(body)["id"] || after()["remediation_id"] != fix {
+		t.Fatalf("with a second fix planned: linked %v, compared %v", e["remediation_id"], e["after_fix"])
+	}
+
+	if code, _ := api.as(b.ws, b.bystander, b.bystanderM).do("GET", "/exposures/"+id, nil); code != 404 {
+		t.Fatalf("B reads A's exposure: %d", code)
 	}
 }

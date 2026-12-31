@@ -16,10 +16,14 @@ import (
 // Exposures (SPEC-authsec-iga-backend.md §6.3; SecOps batch 3, track c6).
 // On /api/iga/v1, behind auth, with the §5.2 envelope and the tier guard:
 //
-//	GET  /exposures?kind=&account=&severity=&status=&limit=  iga:read
+//	GET  /exposures?class=&kind=&account=&severity=&status=&limit=  iga:read
+//	GET  /exposures?queue=&class=&kind=&account=&severity=&limit=   iga:read (one queue; meta counts every queue)
 //	GET  /exposures/cognito                                  iga:read (user and identity pools, the roles they hand out and to whom)
 //	GET  /exposures/scans                                    iga:read (each connector's last exposure scan and its coverage)
-//	GET  /exposures/:id                                      iga:read
+//	GET  /exposures/:id                                      iga:read (with where it and its fix stand)
+//	GET  /exposures/:id/incidents                            iga:read (the incidents that cite a call on its resource)
+//	GET  /exposures/:id/history                              iga:read (what happened to it, newest first)
+//	POST /exposures/:id/reassess                             iga:admin, tier 1 (read its resource again now)
 //	POST /exposures/scan {connector_id}                      iga:admin, tier 1 (scan now through the discovery role)
 //	POST /exposures/:id/accept {reason, until?}              governance:author, tier 3 (a second person approves)
 //	POST /exposures/:id/reopen {reason?}                     governance:author, tier 1
@@ -64,6 +68,9 @@ func RegisterExposureRoutes(g gin.IRoutes, ctl *ExposureController, require func
 	g.GET("/exposures/scans", read, ctl.Scans)
 	g.POST("/exposures/scan", admin, ctl.Scan)
 	g.GET("/exposures/:id", read, ctl.Get)
+	g.GET("/exposures/:id/incidents", read, ctl.Incidents)
+	g.GET("/exposures/:id/history", read, ctl.History)
+	g.POST("/exposures/:id/reassess", admin, ctl.Reassess)
 	g.POST("/exposures/:id/accept", author, ctl.Accept)
 	g.POST("/exposures/:id/reopen", author, ctl.Reopen)
 }
@@ -83,16 +90,25 @@ func (ctl *ExposureController) actor(c *gin.Context, ws uuid.UUID) (uuid.UUID, e
 // List handles GET /exposures.
 func (ctl *ExposureController) List(c *gin.Context) {
 	arCall(c, func(ws uuid.UUID) (any, any, error) {
-		if err := arOnlyParams(c, "kind", "account", "severity", "status", "limit"); err != nil {
+		if err := arOnlyParams(c, "class", "queue", "kind", "account", "severity", "status", "limit"); err != nil {
 			return nil, nil, err
 		}
 		limit, err := limitParam(c)
 		if err != nil {
 			return nil, nil, err
 		}
+		f := services.ExposureFilter{Class: c.Query("class"), Queue: c.Query("queue"), Kind: c.Query("kind"), Account: c.Query("account"),
+			Severity: c.Query("severity"), Status: c.Query("status"), Limit: limit}
+		if f.Queue != "" {
+			// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
+			page, err := services.ListExposureQueue(c.Request.Context(), ctl.db(), ws, f)
+			if err != nil {
+				return nil, nil, err
+			}
+			return page.Rows, page.Meta, nil
+		}
 		// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
-		rows, err := services.ListExposures(c.Request.Context(), ctl.db(), ws, services.ExposureFilter{Kind: c.Query("kind"),
-			Account: c.Query("account"), Severity: c.Query("severity"), Status: c.Query("status"), Limit: limit})
+		rows, err := services.ListExposures(c.Request.Context(), ctl.db(), ws, f)
 		return rows, nil, err
 	})
 }
@@ -107,6 +123,53 @@ func (ctl *ExposureController) Get(c *gin.Context) {
 		// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
 		v, err := services.GetExposure(c.Request.Context(), ctl.db(), ws, id)
 		return v, nil, err
+	})
+}
+
+// Incidents handles GET /exposures/:id/incidents.
+func (ctl *ExposureController) Incidents(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := aidPathID(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
+		v, err := services.GetExposureIncidents(c.Request.Context(), ctl.db(), ws, id)
+		return v, nil, err
+	})
+}
+
+// History handles GET /exposures/:id/history.
+func (ctl *ExposureController) History(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := aidPathID(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
+		v, err := services.GetExposureHistory(c.Request.Context(), ctl.db(), ws, id)
+		return v, nil, err
+	})
+}
+
+// Reassess handles POST /exposures/:id/reassess.
+func (ctl *ExposureController) Reassess(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := aidPathID(c, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		actor, err := ctl.actor(c, ws)
+		if err != nil {
+			return nil, nil, err
+		}
+		// TENANT-EXEMPT: not a statement: the service runs its statements in a workspace transaction under row-level security.
+		v, err := services.RequestExposureReassessment(c.Request.Context(), ctl.db(), ws, id, actor)
+		if err != nil {
+			return nil, nil, err
+		}
+		auditAdminMutation(c, ws.String(), "exposure.reassess", "exposure", id.String(), http.StatusOK, nil, map[string]any{"status": v.Status})
+		return v, nil, nil
 	})
 }
 

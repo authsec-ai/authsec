@@ -2,7 +2,7 @@
 
 # AuthSec schema tenancy audit (read-only)
 
-Repo: `/home/sauron/k1/authsec/merger/authsec` @ `multitenacyV2` (HEAD e25d76f). Audited on 2026-10-06. Nothing was modified.
+Repo: `authsec` @ `multitenacyV2` (HEAD e25d76f). Audited on 2026-10-06. Nothing was modified.
 Method: a Python parser over every `CREATE TABLE`, `ALTER TABLE` and `CREATE [UNIQUE] INDEX` in `migrations/master/*.sql`, `migrations/contract/*.sql` and `migrations/deltas/*.sql` (scratch files `parse.py` and `schema.json` sit next to this report). The parser output was then checked by hand against the source. In this report, `001:` means `migrations/master/001_bootstrap.sql:`.
 
 ## 0. Key numbers
@@ -287,7 +287,7 @@ Tables in the original 001 (e9ccb83) that are now gone or renamed:
 
 **`tenant_id` today:** there are no `tenant_id` columns. The mechanical rename caught an *external* tenant: `sync_configurations.entra_workspace_id` (001:1320) was `entra_tenant_id` at e9ccb83 and holds the **Azure/Entra directory tenant ID**. The Go field is `EntraWorkspaceID` with the JSON tag `entra_tenant_id` (`models/sync_config.go:36`). It is not an AuthSec workspace. Comments about "Azure tenant" in `cloud_connector` (001:6029, 010:16,57) also refer to the cloud provider's tenant.
 
-**mt-plugin** (`/home/sauron/k1/authsec/merger/mt-plugin/migrations/tenant/`): `000_tenant_template.sql` plus 001-018, about 10.1k lines, 131 `CREATE TABLE` statements, about 326 `tenant_id` mentions in the template. Its tables (clients, projects, hydra_* (Hydra's own tables per tenant), m2m_*, agents, workloads, workload_entries, attestation_policies, voice_*, tenant_databases, tenant_certificate_authorities, …) are the pre-merge per-tenant schema. `migrations/master/` is empty. `permissions/tenant/200-202` seeds RBAC, including `create_tenant_from_template`.
+**mt-plugin** (`mt-plugin/migrations/tenant/`): `000_tenant_template.sql` plus 001-018, about 10.1k lines, 131 `CREATE TABLE` statements, about 326 `tenant_id` mentions in the template. Its tables (clients, projects, hydra_* (Hydra's own tables per tenant), m2m_*, agents, workloads, workload_entries, attestation_policies, voice_*, tenant_databases, tenant_certificate_authorities, …) are the pre-merge per-tenant schema. `migrations/master/` is empty. `permissions/tenant/200-202` seeds RBAC, including `create_tenant_from_template`.
 
 **Restore vs rebuild:**
 * *Already in place, rename only:* the shared-DB tenant key. `workspace_id` is literally the old `tenant_id`, and `workspaces` absorbed `tenants`. Bringing back a "tenant" concept above workspace (org → workspaces) would be **new**: there is no org/tenant parent table, and `workspaces.owner_user_id` has no FK.

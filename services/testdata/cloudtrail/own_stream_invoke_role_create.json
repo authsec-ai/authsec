@@ -1,0 +1,52 @@
+{
+  "eventVersion": "1.11",
+  "userIdentity": {
+    "type": "AssumedRole",
+    "principalId": "AROAEXAMPLEORGACCESS1:admin-session",
+    "arn": "arn:aws:sts::210987654321:assumed-role/OrganizationAccountAccessRole/admin-session",
+    "accountId": "210987654321",
+    "accessKeyId": "ASIAEXAMPLEKEY000001",
+    "sessionContext": {
+      "sessionIssuer": {
+        "type": "Role",
+        "principalId": "AROAEXAMPLEORGACCESS1",
+        "arn": "arn:aws:iam::210987654321:role/OrganizationAccountAccessRole",
+        "accountId": "210987654321",
+        "userName": "OrganizationAccountAccessRole"
+      },
+      "attributes": {"creationDate": "2026-12-16T11:40:02Z", "mfaAuthenticated": "false"}
+    },
+    "invokedBy": "cloudformation.amazonaws.com"
+  },
+  "eventTime": "2026-12-16T11:47:18Z",
+  "eventSource": "iam.amazonaws.com",
+  "eventName": "CreateRole",
+  "awsRegion": "us-east-1",
+  "sourceIPAddress": "cloudformation.amazonaws.com",
+  "userAgent": "cloudformation.amazonaws.com",
+  "requestParameters": {
+    "roleName": "AuthSec-EventStream-3c2f4e87-AuthSecEventInvokeRole-bF5doi589GxS",
+    "description": "Lets the AuthSec event rule invoke the AuthSec API destination, and nothing else.",
+    "assumeRolePolicyDocument": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Condition\":{\"StringEquals\":{\"aws:SourceAccount\":\"210987654321\",\"aws:SourceArn\":[\"arn:aws:events:us-east-1:210987654321:rule/AuthSecAgentRuntime-3c2f4e87-0000-4000-8000-000000000001\",\"arn:aws:events:us-east-1:210987654321:rule/AuthSecGuardDuty-3c2f4e87-0000-4000-8000-000000000001\"]}},\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"events.amazonaws.com\"}}]}",
+    "tags": [
+      {"key": "authsec:managed-by", "value": "authsec"},
+      {"key": "authsec:connector", "value": "3c2f4e87-0000-4000-8000-000000000001"}
+    ]
+  },
+  "responseElements": {
+    "role": {
+      "path": "/",
+      "roleName": "AuthSec-EventStream-3c2f4e87-AuthSecEventInvokeRole-bF5doi589GxS",
+      "roleId": "AROAEXAMPLEINVOKE0001",
+      "arn": "arn:aws:iam::210987654321:role/AuthSec-EventStream-3c2f4e87-AuthSecEventInvokeRole-bF5doi589GxS",
+      "createDate": "Dec 16, 2026, 11:47:18 AM"
+    }
+  },
+  "requestID": "0b1c2d3e-0000-4000-8000-000000000001",
+  "eventID": "04ce3d92-0000-4000-8000-000000000001",
+  "readOnly": false,
+  "eventType": "AwsApiCall",
+  "managementEvent": true,
+  "recipientAccountId": "210987654321",
+  "eventCategory": "Management"
+}

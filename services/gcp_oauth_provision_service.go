@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/gcp"
 	"github.com/authsec-ai/authsec/models"
 	"github.com/google/uuid"
@@ -150,6 +151,9 @@ type googleOAuthState struct {
 	WorkspaceID  string `json:"workspace_id"`
 	CodeVerifier string `json:"code_verifier"`
 	CreatedBy    string `json:"created_by"`
+	// ReturnOrigin is the IGA console's origin when the flow was started
+	// there (F4); "" returns to the configured UI origin as before.
+	ReturnOrigin string `json:"return_origin,omitempty"`
 }
 
 // googleOAuthSession is Stage B's Redis payload. AccessToken is the only
@@ -204,6 +208,14 @@ func (s *GCPOAuthProvisionService) Available(ctx context.Context) bool {
 // input -- the human has not chosen a project yet at this point (see
 // googleOAuthState's doc comment).
 func (s *GCPOAuthProvisionService) Start(ctx context.Context, workspaceID uuid.UUID, actor string) (authorizeURL, state string, err error) {
+	return s.StartFrom(ctx, workspaceID, actor, "")
+}
+
+// StartFrom is Start for a flow started from origin (the browser's Origin
+// header). The callback returns to origin only when it is the IGA console's
+// origin (IGA_UI_ORIGIN, SecOps review fix F4); otherwise to the configured
+// UI origin, as before.
+func (s *GCPOAuthProvisionService) StartFrom(ctx context.Context, workspaceID uuid.UUID, actor, origin string) (authorizeURL, state string, err error) {
 	if !s.Available(ctx) {
 		return "", "", ErrGoogleOAuthUnavailable
 	}
@@ -222,6 +234,7 @@ func (s *GCPOAuthProvisionService) Start(ctx context.Context, workspaceID uuid.U
 		WorkspaceID:  workspaceID.String(),
 		CodeVerifier: verifier,
 		CreatedBy:    actor,
+		ReturnOrigin: consoleReturnOrigin(origin),
 	})
 	if err != nil {
 		return "", "", err
@@ -242,18 +255,34 @@ func (s *GCPOAuthProvisionService) Start(ctx context.Context, workspaceID uuid.U
 // workspace data: exactly the minimum an unauthenticated,
 // provider-redirected endpoint should do.
 func (s *GCPOAuthProvisionService) HandleCallback(ctx context.Context, code, state string) (sessionID string, err error) {
+	sessionID, _, err = s.HandleCallbackFrom(ctx, code, state)
+	return sessionID, err
+}
+
+// HandleCallbackFrom is HandleCallback that also returns the origin to send
+// the browser back to ("" = the configured UI origin), known once the state
+// is read.
+func (s *GCPOAuthProvisionService) HandleCallbackFrom(ctx context.Context, code, state string) (sessionID, returnOrigin string, err error) {
 	if s.redis == nil {
-		return "", ErrGoogleOAuthUnavailable
+		return "", "", ErrGoogleOAuthUnavailable
 	}
 
 	raw, err := s.redis.GetDel(ctx, gcpOAuthStateKey(state)).Result()
 	if err != nil {
-		return "", ErrGoogleOAuthStateInvalid
+		return "", "", ErrGoogleOAuthStateInvalid
 	}
 	var st googleOAuthState
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
-		return "", ErrGoogleOAuthStateInvalid
+		return "", "", ErrGoogleOAuthStateInvalid
 	}
+	// Re-checked: the console origin may have changed since Start.
+	returnOrigin = consoleReturnOrigin(st.ReturnOrigin)
+	sessionID, err = s.exchangeAndStore(ctx, code, st)
+	return sessionID, returnOrigin, err
+}
+
+// exchangeAndStore exchanges the code and writes Stage B.
+func (s *GCPOAuthProvisionService) exchangeAndStore(ctx context.Context, code string, st googleOAuthState) (sessionID string, err error) {
 
 	accessToken, idToken, err := gcp.ExchangeGoogleCode(ctx, s.clientID, s.clientSecret, s.redirectURI, code, st.CodeVerifier)
 	if err != nil {
@@ -783,4 +812,13 @@ func reloadAttrsOrKeep(db *gorm.DB, workspaceID, id uuid.UUID, fallback []byte) 
 // sensitive.
 func provisionStepFailed(step string) {
 	log.Printf("[gcp] provisioning failed at step %s", step)
+}
+
+// consoleReturnOrigin is origin normalised when it is the IGA console's
+// origin (IGA_UI_ORIGIN), else "".
+func consoleReturnOrigin(origin string) string {
+	if config.IsConsoleOrigin(origin) {
+		return config.NormalizeOrigin(origin)
+	}
+	return ""
 }

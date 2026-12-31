@@ -54,6 +54,34 @@ func (WorkspaceMemberDirectory) ActiveMembers(db *gorm.DB, ws uuid.UUID, userIDs
 	return out, nil
 }
 
+// PeopleNamed returns whom a record of this workspace names, by user id, for
+// display only: anyone who holds or held a membership here, whatever became of
+// it (ActiveMembers drops a person who has left), and, as a fallback, the
+// workspace's creator when they have no membership row. A name comes as it is
+// stored, which may be blank. It is not a test of who may act: that is
+// ActiveMembers.
+func (WorkspaceMemberDirectory) PeopleNamed(db *gorm.DB, ws uuid.UUID, userIDs []uuid.UUID) (map[uuid.UUID]WorkspaceMember, error) {
+	out := map[uuid.UUID]WorkspaceMember{}
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	var rows []WorkspaceMember
+	if err := db.Raw(`
+	SELECT u.id AS user_id, u.email, COALESCE(u.name, '') AS name
+	  FROM users u
+	  JOIN workspaces w ON w.id = ?
+	 WHERE u.id IN ? AND u.deleted_at IS NULL
+	   AND ((u.id = w.owner_user_id AND u.workspace_id = w.id)
+	        OR EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.workspace_id = w.id AND m.user_id = u.id))`,
+		ws, userIDs).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.UserID] = r
+	}
+	return out, nil
+}
+
 // MembersByEmail resolves emails (case-insensitive, trimmed) to active
 // members. An email that names no active member, or more than one (DECISION:
 // ambiguous is unmatched, never a guess), is absent from the result.

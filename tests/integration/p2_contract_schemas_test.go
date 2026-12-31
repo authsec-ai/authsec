@@ -29,7 +29,12 @@ var (
 	contractMechanism     = contractEnum("sts_assume_role", "oidc_federation", "saml_federation", "eks_pod_identity") // D-43
 	contractExternalKind  = contractEnum("aws_account", "aws_principal", "aws_service", "oidc", "saml", "k8s_service_account")
 	contractClassifyValue = contractEnum("provider_native_agent", "classified_agent", "unclassified")
-	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "revoked")
+	contractSurfaceState  = contractEnum("reached", "partial", "denied", "throttled", "not_selected", "unsupported", "not_configured", "unknown", "stale", "constrained", "access_lost")
+	// B2 (AS-481): why a policy or surface is not known, and what can help.
+	contractPolicyCause = contractEnum("unsupported", "excluded_by_view", "disabled", "outside_selected_region",
+		"collector_permission_denied", "viewer_permission_denied", "missing_resource", "confirmed_no_policy",
+		"incomplete_scan", "unreadable_document", "processing_error", "unknown")
+	contractRemedy = contractEnum("retry", "grant_permission", "setup_change", "none")
 
 	// account is {id, label, connected} (§2.14.14); where the object may have
 	// no stated account the field is contractNullable(contractAccount).
@@ -53,6 +58,12 @@ var (
 		contractReq("surface", contractNonEmpty),
 		contractReq("state", contractSurfaceState),
 		contractReq("affects", contractNonEmpty),
+		contractOpt("integration", contractNonEmpty),
+		contractOpt("api", contractNonEmpty),
+		contractOpt("error_code", contractNonEmpty),
+		contractOpt("scanned_at", contractTime),
+		contractOpt("cause", contractPolicyCause),
+		contractOpt("remedy", contractRemedy),
 	)
 
 	// stale_reason (D-74), present on stale rows only.
@@ -62,6 +73,21 @@ var (
 		contractReq("state", contractSurfaceState),
 		contractReq("since", contractNullable(contractTime)),
 	))
+
+	// Inventory state and freshness (wt/CONTRACT-lifecycle.md §7.3).
+	contractInventoryState = contractEnum("no_accounts", "waiting_first_scan", "discovering", "ready", "incomplete")
+	contractIncomplete     = contractArr(contractObj(
+		contractReq("integration", contractNonEmpty),
+		contractReq("account_id", contractNonEmpty),
+		contractReq("label", contractNonEmpty),
+		contractReq("reason", contractEnum("waiting_first_scan", "discovering", "scan_incomplete", "access_lost")),
+		contractReq("as_of", contractNullable(contractTime)),
+	))
+	contractProviderInventory = contractObj(
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+	)
 
 	// A facet chip (§5.2): value, label, count.
 	contractFacetValue = contractObj(
@@ -96,6 +122,17 @@ var contractTotalsRule = contractFunc(func(path string, v any, errs *[]string) {
 	}
 })
 
+// contractFreshness is the inventory state every graph meta carries
+// (wt/CONTRACT-lifecycle.md §7.3).
+func contractFreshness() []contractField {
+	return []contractField{
+		contractReq("inventory_state", contractInventoryState),
+		contractReq("as_of", contractNullable(contractTime)),
+		contractOpt("incomplete_accounts", contractIncomplete),
+		contractReq("inventory", contractMap(contractProviderInventory)),
+	}
+}
+
 // contractListMeta is the §5.2 list envelope's meta, plus a route's own
 // fields (D-27 kind/history_begins, D-77 the tab's subject).
 func contractListMeta(extra ...contractField) contractShape {
@@ -111,6 +148,7 @@ func contractListMeta(extra ...contractField) contractShape {
 		contractOpt("facets", contractMap(contractNullable(contractArr(contractFacetValue)))),
 		contractReq("coverage", contractArr(contractCoverageNote)),
 	)
+	base = contractExtend(base, contractFreshness()...)
 	return contractAll(contractExtend(base, extra...), contractTotalsRule)
 }
 
@@ -123,7 +161,7 @@ func contractDetailMeta(extra ...contractField) contractShape {
 		contractReq("published_at", contractNullable(contractTime)),
 		contractReq("graph_state", contractGraphState),
 		contractReq("capabilities", contractMap(contractBool)),
-	), extra...)
+	), append(contractFreshness(), extra...)...)
 }
 
 // contractList / contractDetail are the two §5.2 envelopes.
@@ -529,11 +567,25 @@ var contractIdentityRow = contractObj(
 	contractReq("account", contractAccount), // never unknown for a collected identity
 	contractReq("region", contractConst("global")),
 	contractReq("used_by_count", contractExact),
+	contractReq("tagged_as_authsec", contractBool), // additive: a role AuthSec made carries its tag
 	contractReq("lifecycle", contractLifecycle),
 	contractOpt("retired_reason", contractNonEmpty),
 	contractReq("state", contractNodeState),
 	contractOpt("stale_reason", contractStaleReason),
 	contractReq("last_confirmed_at", contractNullable(contractTime)),
+)
+
+// GET /identities rows: the identity, and what waits on it (AS-464); null when
+// it was not read.
+var contractIdentityListRow = contractExtend(contractIdentityRow,
+	contractReq("attention", contractNullable(contractObj(
+		contractReq("identity_id", contractNullable(contractNonEmpty)),
+		contractReq("open_alerts", contractObj(
+			contractReq("count", contractInt),
+			contractReq("highest_severity", contractNullable(contractEnum("high", "medium", "low"))),
+		)),
+		contractReq("open_findings", contractInt),
+	))),
 )
 
 // GET /identities/:id: the list fields plus continuity, immutable_key,
@@ -744,7 +796,7 @@ var (
 			contractReq("covers", contractEnum("all", "some")), contractReq("conditional", contractBool),
 		))),
 		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
-			contractReq("allows", contractEnum("inside", "partly", "outside"))))),
+			contractReq("allows", contractEnum("inside", "partly", "outside", "unknown"))))),
 		contractReq("target", contractNonEmpty),
 	)
 	contractReachResource = contractObj(
@@ -793,6 +845,37 @@ var (
 		),
 		contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
 	)
+)
+
+// GET /identities/:id/permission-check (AS-486): what the identity's configured
+// policies say about one action on one exact resource.
+var contractPermissionCheck = contractDetail(
+	contractObj(
+		contractReq("identity", contractIdentitySubject),
+		contractReq("resource", contractObj(contractReq("arn", contractNonEmpty), contractReq("ref", contractNullable(contractRef("resource"))))),
+		contractReq("action", contractObj(contractReq("asked", contractNonEmpty), contractReq("iam", contractNonEmpty), contractReq("known", contractBool))),
+		contractReq("claim", contractConst("configured_policy_match")),
+		contractReq("outcome", contractEnum("explicit_deny", "possible_deny", "outside_boundary", "allow", "no_match", "incomplete", "unsupported")),
+		contractReq("counts", contractObj(contractReq("allow", contractInt), contractReq("allow_uncertain", contractInt),
+			contractReq("deny", contractInt), contractReq("deny_uncertain", contractInt))),
+		contractReq("statements", contractArr(contractObj(
+			contractReq("effect", contractEnum("allow", "deny")), contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+			contractReq("statement", contractObj(contractReq("ref", contractRef("statement")), contractReq("sid", contractStr),
+				contractReq("index", contractNullable(contractInt)))),
+			contractReq("policy", contractReachPolicy), contractReq("via", contractEnum("identity", "group", "boundary")),
+			contractReq("group", contractNullable(contractObj(contractReq("ref", contractRef("identity")), contractReq("name", contractNonEmpty)))),
+			contractReq("matched_resource", contractObj(contractReq("arn", contractNonEmpty), contractReq("ref", contractRef("resource")))),
+			contractReq("state", contractEnum("current", "stale")),
+			contractReq("conditional", contractBool), contractReq("condition", contractAnyValue), contractReq("certain", contractBool),
+		))),
+		contractReq("statements_more", contractBool),
+		contractReq("boundary", contractNullable(contractObj(contractReq("policy", contractReachPolicy),
+			contractReq("allows", contractEnum("inside", "conditionally", "outside", "unknown"))))),
+		contractReq("compared", contractInt), contractReq("complete", contractBool),
+		contractReq("unsupported", contractArr(contractResourcePoliciesLimitation)),
+		contractReq("limitations", contractArrMin(1, contractResourcePoliciesLimitation)),
+	),
+	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
 )
 
 /* ---------------------------- external principals -------------------------- */
@@ -872,6 +955,29 @@ var contractResourceDetail = contractDetail(
 			contractReq("read", contractBool),
 			contractReq("has_deny", contractNullable(contractBool)),
 		)),
+		contractReq("resource_policy_supported", contractBool),
+		contractReq("resource_policy_coverage", contractObj(
+			contractReq("cause", contractNullable(contractPolicyCause)),
+			contractReq("remedy", contractRemedy),
+			contractReq("reads", contractArr(contractObj(
+				contractReq("integration", contractRef("cloud_connector")),
+				contractReq("account_id", contractAccountID),
+				contractReq("attempted", contractBool),
+				contractReq("outcome", contractEnum("read", "failed", "skipped")),
+				contractReq("cause", contractNullable(contractPolicyCause)),
+				contractReq("api", contractNonEmpty),
+				contractReq("error_code", contractNullable(contractNonEmpty)),
+				contractReq("denied_by", contractNullable(contractNonEmpty)),
+				contractReq("remedy", contractRemedy),
+				contractReq("collected_at", contractTime),
+				contractReq("scan_run", contractRunRef),
+				contractReq("last_reliable", contractNullable(contractObj(
+					contractReq("cause", contractNullable(contractPolicyCause)),
+					contractReq("collected_at", contractTime),
+					contractReq("scan_run", contractRunRef),
+				))),
+			))),
+		)),
 		contractReq("sources", contractArrMin(1, contractSource)),
 	),
 	contractDetailMeta(contractReq("coverage", contractArr(contractCoverageNote))),
@@ -919,12 +1025,117 @@ var contractResourceAccess = contractObj(
 	contractReq("meta", contractListMeta()),
 )
 
+// GET /resources/:id/policies (B1, AS-485): the statements that could
+// affect the resource, direct and by pattern, paged by statement.
+var contractResourcePoliciesLimitation = contractObj(contractReq("code", contractNonEmpty), contractReq("text", contractNonEmpty))
+
+var contractResourcePolicies = contractObj(
+	contractReq("data", contractObj(
+		contractReq("resource", contractObj(
+			contractReq("ref", contractRef("resource")),
+			contractReq("text", contractNonEmpty),
+			contractReq("kind", contractResourceKind),
+			contractReq("type", contractNonEmpty),
+			contractReq("service", contractNullable(contractNonEmpty)),
+			contractReq("account", contractNullable(contractAccount)),
+			contractReq("region", contractNullable(contractNonEmpty)),
+			contractReq("lifecycle", contractLifecycle),
+			contractReq("state", contractNodeState),
+			contractReq("last_confirmed_at", contractNullable(contractTime)),
+			contractReq("patterns_matched", contractBool),
+		)),
+		contractReq("claim", contractConst("could_affect")),
+		contractReq("claim_text", contractNonEmpty),
+		contractReq("statements", contractArr(contractObj(
+			contractReq("category", contractEnum("allow", "deny", "exclusion")),
+			contractReq("effect", contractEnum("allow", "deny")),
+			contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+			contractReq("statement", contractObj(
+				contractReq("ref", contractRef("statement")),
+				contractReq("sid", contractStr),
+				contractReq("index", contractNullable(contractInt)),
+				contractReq("actions", contractArr(contractNonEmpty)),
+				contractReq("not_actions", contractArr(contractNonEmpty)),
+				contractReq("conditional", contractBool),
+				contractReq("negated", contractBool),
+				contractReq("lifecycle", contractLifecycle),
+			)),
+			contractReq("policy", contractObj(
+				contractReq("ref", contractRef("policy")),
+				contractReq("name", contractNonEmpty),
+				contractReq("kind", contractPolicyKind),
+				contractReq("lifecycle", contractLifecycle),
+			)),
+			contractReq("action_scope", contractObj(
+				contractReq("mode", contractEnum("actions", "not_actions")),
+				contractReq("service", contractStr),
+				contractReq("applies", contractBool),
+				contractReq("actions", contractArr(contractReachAction)),
+			)),
+			contractReq("matches", contractArrMin(1, contractObj(
+				contractReq("expression", contractNonEmpty),
+				contractReq("mode", contractEnum("resource", "not_resource")),
+				contractReq("basis", contractEnum("exact", "pattern", "policy_variable")),
+				contractReq("implicit", contractBool),
+				contractReq("target", contractRef("resource")),
+				contractReq("state", contractNodeState),
+			))),
+			contractReq("exclusions", contractObj(
+				contractReq("not_resource", contractArr(contractObj(
+					contractReq("expression", contractNonEmpty),
+					contractReq("excludes_this", contractBool),
+				))),
+				contractReq("not_action", contractArr(contractNonEmpty)),
+			)),
+			contractReq("conditions", contractObj(
+				contractReq("conditional", contractBool),
+				contractReq("condition", contractAnyValue),
+				contractReq("evaluated", contractConst(false)),
+			)),
+			contractReq("freshness", contractObj(
+				contractReq("state", contractNodeState),
+				contractReq("last_confirmed_at", contractNullable(contractTime)),
+			)),
+			contractReq("applies_to", contractConst("holders_only")),
+			contractReq("holders", contractArr(contractObj(
+				contractReq("ref", contractRef("identity")),
+				contractReq("name", contractNonEmpty),
+				contractReq("kind", contractIdentityKind),
+				contractReq("arn", contractStr),
+				contractReq("account", contractNullable(contractAccount)),
+				contractReq("assignments", contractArrMin(1, contractEnum("attached", "inline", "boundary"))),
+				contractReq("state", contractEdgeState),
+				contractReq("cross_account", contractBool),
+			))),
+			contractReq("holders_more", contractBool),
+			contractReq("holders_total", contractExact),
+			contractReq("limitations", contractArr(contractNonEmpty)),
+		))),
+		contractReq("summary", contractObj(
+			contractReq("statements", contractObj(
+				contractReq("total", contractExact), contractReq("allow", contractExact), contractReq("deny", contractExact),
+				contractReq("exclusion", contractExact), contractReq("exact", contractExact), contractReq("pattern", contractExact),
+			)),
+			contractReq("matches", contractExact),
+			contractReq("not_applicable", contractExact),
+			contractReq("holders", contractObj(
+				contractReq("total", contractExact), contractReq("allow", contractExact), contractReq("deny", contractExact),
+			)),
+		)),
+		contractReq("truncated", contractNullable(contractObj(contractReq("bound_by", contractEnum("selectors", "statements"))))),
+		contractReq("unsupported", contractArr(contractResourcePoliciesLimitation)),
+		contractReq("limitations", contractArrMin(1, contractResourcePoliciesLimitation)),
+	)),
+	contractReq("meta", contractListMeta()),
+)
+
 /* ------------------------------ agent runtime ------------------------------ */
 
 // An AWS identity's or workload's agent-runtime picture (agent_runtime.go),
 // additive and optional on graph nodes and on the identity and workload
 // details: present only when there is something to say.
 var contractAgentRuntime = contractObj(
+	contractOpt("identity_id", contractNonEmpty), // the alerts list's identity_id filter
 	contractReq("label", contractNullable(contractEnum("possible_ai_workload", "ai_workload", "suggested_agent", "agent"))),
 	contractReq("model_calls", contractNullable(contractObj(
 		contractReq("calls", contractInt),
@@ -1195,6 +1406,8 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 		contractReq("resources", contractBool), contractReq("graph", contractBool),
 		contractReq("evidence", contractBool), contractReq("changes", contractBool),
 		contractReq("classification", contractBool), contractReq("coverage", contractBool),
+		contractReq("resource_policies", contractBool), // B1 (AS-485)
+		contractReq("permission_check", contractBool),  // AS-486
 	)),
 	contractReq("schema_head", contractNullable(contractNonEmpty)),
 	// Phase 3 (SPEC-iga-phase3-policy.md §4.3, T3.02).
@@ -1212,6 +1425,15 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	contractOpt("capabilities", contractArr(contractCapabilityScope)),
 	// Remediation (SPEC-secops-backend-upgrade.md W8, migration 230).
 	contractOpt("remediation", contractRemediationCapabilities),
+	// SecOps F1: the access-key workflows (310).
+	contractOpt("leaked_keys", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("delete_second_person", contractEnumBool(true)),
+		contractReq("delete_break_glass", contractEnumBool(false)), contractReq("key_reactivation", contractEnum("refused")),
+		contractReq("start_from", contractArrMin(3, contractNonEmpty)), contractReq("steps", contractArrMin(5, contractNonEmpty)),
+		contractReq("routes", contractFunc(contractNonEmptyStringMap)), contractReq("planned_rotation", contractFunc(contractNonEmptyStringMap)),
+		contractReq("switch_confirmed_when", contractNonEmpty), contractReq("delete_offered_when", contractNonEmpty),
+	)),
 	// Asks (SPEC-secops-backend-upgrade.md W4, migration 220).
 	contractOpt("agent_asks", contractAgentSchemaCapabilities),
 	// SecOps C4 (SPEC-authsec-iga-backend §5.2): each detection rule's
@@ -1224,6 +1446,18 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 	// SecOps C1 Connect (170, 250, 251): per-region stream delivery,
 	// GuardDuty findings, backfill progress, Quick Create availability.
 	contractOpt("aws_connect", contractAWSConnectCapabilities),
+	// AWS unified onboarding (AS-275..AS-282, migrations 450/452) and the
+	// integration health with its connection test (AS-290..AS-292, 455).
+	contractOpt("aws_unified_onboarding", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("template_version", contractNonEmpty),
+		contractReq("enforcement", contractAgentSchemaCapabilities),
+		contractReq("remediation", contractAgentSchemaCapabilities),
+	)),
+	contractOpt("aws_health", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("connection_test", contractAgentSchemaCapabilities),
+	)),
 	// SecOps C2: the AWS agent list (/agent-identities?provider=aws).
 	contractOpt("agent_inventory", contractObj(
 		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
@@ -1249,6 +1483,13 @@ var contractCapabilities = contractObj(contractReq("data", contractObj(
 			// L3 (DECISION L3-1): an unknown outcome is never run again.
 			contractReq("outcome_unknown", contractEnum("operation_outcome_unknown")),
 			contractReq("rerun_after", contractArrMin(1, contractInt)), contractReq("never_rerun", contractNonEmpty),
+			// N4: the reservation model (POST /operations, ?mine=1, 403
+			// operation_not_yours, deadlines and the reconcile states).
+			contractReq("reserve", contractNonEmpty), contractReq("list", contractNonEmpty),
+			contractReq("not_yours", contractEnum("operation_not_yours")),
+			contractReq("deadline_seconds", contractObj(contractReq("default", contractInt), contractReq("min", contractInt),
+				contractReq("max", contractInt))),
+			contractReq("states", contractArrMin(1, contractNonEmpty)),
 			contractReq("routes", contractNonEmpty), contractReq("not_covered", contractArrMin(1, contractNonEmpty)),
 		)),
 		contractReq("pending_answers", contractAnyValue),
@@ -1330,6 +1571,8 @@ var contractCaseCorrelationCapabilities = contractObj(
 	contractReq("weak", contractEnum("related_link")),
 	contractReq("split_rule", contractEnum("success_after_attempts")),
 	contractReq("one_per_attacker", contractBool),
+	contractReq("confidences", contractArrMin(4, contractEnum("operator", "medium", "unrecorded", "strong"))),
+	contractReq("medium_across_credentials", contractBool), contractReq("split_by", contractEnum("evidence_result")),
 	contractReq("timeline_route", contractNonEmpty), contractReq("reach_route", contractNonEmpty),
 	contractReq("reach_claim", contractEnum("configured_path")),
 	contractReq("export_format", contractEnum("authsec.agent_case.v2")),
@@ -1389,6 +1632,11 @@ var contractCapabilityScope = contractObj(
 // each provider's writer really does (a sentence per provider).
 var contractRemediationCapabilities = contractObj(
 	contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+	// SecOps F1: a rotation's old key is never handled by time.
+	contractOpt("old_key", contractObj(
+		contractReq("available", contractBool), contractReq("reason", contractNullable(contractNonEmpty)),
+		contractReq("timers", contractEnumBool(false)), contractReq("deactivate", contractEnum("explicit")),
+		contractReq("delete", contractEnum("explicit_second_person")), contractReq("key_reactivation", contractEnum("refused")))),
 	contractReq("kinds", contractArrMin(1, contractNonEmpty)),
 	contractReq("writers", contractFunc(func(path string, v any, errs *[]string) {
 		m, ok := v.(map[string]any)
@@ -1527,6 +1775,8 @@ var contractCoverageSurface = contractObj(
 	contractReq("run", contractRunRef),
 	contractReq("ref", contractCoverageRef),
 	contractReq("fix", contractNullable(contractNonEmpty)),
+	contractReq("cause", contractNullable(contractPolicyCause)),
+	contractReq("remedy", contractNullable(contractRemedy)),
 	contractReq("items", contractNullable(contractArr(contractObj(
 		contractReq("policy", contractNonEmpty), contractReq("version", contractStr), contractReq("error", contractNonEmpty))))),
 	contractReq("truncated", contractBool),
@@ -1562,4 +1812,27 @@ func contractRevisionStale(requested, current int64) contractShape {
 		contractReq("requested_rev", contractConst(requested)),
 		contractReq("current_rev", contractConst(current)),
 		contractReq("current_published_at", contractTime))
+}
+
+// contractEnumBool pins a boolean to one value.
+func contractEnumBool(want bool) contractShape {
+	return contractFunc(func(path string, v any, errs *[]string) {
+		if b, ok := v.(bool); !ok || b != want {
+			*errs = append(*errs, path+": want "+map[bool]string{true: "true", false: "false"}[want])
+		}
+	})
+}
+
+// contractNonEmptyStringMap: a non-empty object of non-empty strings.
+func contractNonEmptyStringMap(path string, v any, errs *[]string) {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		*errs = append(*errs, path+": want a non-empty object of strings")
+		return
+	}
+	for k, x := range m {
+		if s, ok := x.(string); !ok || s == "" {
+			*errs = append(*errs, path+"."+k+": want a non-empty string")
+		}
+	}
 }

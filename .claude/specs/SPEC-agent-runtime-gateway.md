@@ -1,11 +1,17 @@
 # SPEC: Agent runtime gateway — live control of MCP tool calls and model calls
 
-> **Status: revision 1, built 2026-11-05 on `feat/agent-runtime-gateway`**
-> (Ritam). Not reviewed. Follows [SPEC-agent-runtime-visibility.md](SPEC-agent-runtime-visibility.md):
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the decision point (`POST /authsec/pdp/access/v1/evaluation(s)`, `/authsec/pdp/v1/decisions`, `GET /authsec/pdp/v1/policy-hints`), the §8 admin routes, migration 156 and the gateway binary (`cmd/agent-gateway`).
+> - **Built later** ([SPEC-secops-backend-upgrade.md](SPEC-secops-backend-upgrade.md) W6): argument bounds with holds a person decides, provider keys kept in AuthSec's Vault, agent keys issued by AuthSec (`controllers/platform/agent_gateway_w6_controller.go:35`).
+> - **Not demonstrated:** no customer deployment is recorded here. A registered gateway is not evidence of traffic; only logged or uploaded decisions are.
+>
+> Revision 1, 2026-11-05 (Ritam). Follows [SPEC-agent-runtime-visibility.md](SPEC-agent-runtime-visibility.md):
 > its revision 1 §5.7 ("Live control": MCP gateway, LLM gateway, AuthZEN PDP)
 > was deferred by revision 2 §2; this spec builds it with one binding change —
 > **the gateway runs in the customer's environment**, so provider keys and MCP
-> server credentials never reach AuthSec (revision 1 put them in Vault).
+> server credentials never reach AuthSec (revision 1 put them in Vault). W6
+> makes AuthSec-held provider keys an option.
 >
 > Related: the R3 runtime controls for AgentCore (`internal/igagov/r3.go`,
 > migration 062, `/authsec/runtime/*`) stay as they are. This spec borrows R3's
@@ -31,7 +37,7 @@ model, with a time window and a rate) in AuthSec and see every decision.
 | # | Requirement |
 |---|---|
 | G1 | Decide each MCP `tools/call` and each model call (provider, model) per agent, deterministically, from the workspace's tool policies |
-| G2 | Enforce at a gateway in the customer's environment; AuthSec never holds model-provider keys or MCP server credentials, and never sees prompt, completion or tool-argument text |
+| G2 | Enforce at a gateway in the customer's environment; AuthSec never holds MCP server credentials, holds model-provider keys only when an admin stores them for gateways (W6), and never sees prompt, completion or tool-argument text |
 | G3 | Standard wire format between PEP and PDP: AuthZEN Authorization API 1.0 so third-party gateways can call AuthSec |
 | G4 | Detect MCP tool-definition changes (rug pull) and refuse calls to a changed tool until re-approved |
 | G5 | Every decision recorded per workspace, append-only, metadata only (agent, tool/model, decision, reason, policy, latency, argument digest, token usage) |
@@ -39,7 +45,7 @@ model, with a time window and a rate) in AuthSec and see every decision.
 | G7 | A defined behaviour when AuthSec is unreachable (fail mode) |
 | G8 | Tenant isolation: the gateway credential alone decides workspace and gateway; nothing in a body does |
 
-No human approval (visibility spec §8 Q6, decided): decisions are allow or deny, never hold.
+No human approval of policy decisions (visibility spec §8 Q6, decided): a PDP decision is allow or deny. A call outside a policy's argument bounds is held for a person (`/authsec/pdp/v1/holds`, W6).
 
 ## 2. Scope
 

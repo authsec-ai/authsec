@@ -173,6 +173,9 @@ func (m *actuationManager) EnableActuation(workspaceID, sourceID uuid.UUID) (str
 		return "", errors.New("actuation can only be enabled on a self-registered connector: " +
 			"there must be an agent in the cluster to act")
 	}
+	if err := refuseNodeActuation(&src); err != nil {
+		return "", err
+	}
 
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
@@ -203,6 +206,9 @@ func (m *actuationManager) RequestActuation(workspaceID, sourceID uuid.UUID) err
 	if !src.SelfRegistered {
 		return errors.New("actuation can only be enabled on a self-registered connector: " +
 			"there must be an agent in the cluster to act")
+	}
+	if err := refuseNodeActuation(&src); err != nil {
+		return err
 	}
 	now := time.Now()
 	return m.db.Model(&models.DiscoverySource{}).
@@ -755,6 +761,13 @@ func EnforceQuarantine(db *gorm.DB, workspaceID uuid.UUID, agent *models.Discove
 			"nowhere to enforce it"
 	}
 
+	if agent.Source == models.DiscoverySourceK8sNode {
+		// The node-process connector only reads; nothing behind it applies
+		// instructions (refuseNodeActuation).
+		return false, "this agent was seen running by the cluster's node-process connector, " +
+			"which does not enforce: quarantine the workload's agent from the webhook connector"
+	}
+
 	kind := models.InstructionQuarantine
 	if release {
 		kind = models.InstructionUnquarantine
@@ -1138,4 +1151,17 @@ func k8sCoordinatesForActuation(raw json.RawMessage) (namespace, kind, name, con
 	}
 	return md.Kubernetes.Namespace, md.Kubernetes.WorkloadKind,
 		md.Kubernetes.WorkloadName, md.Kubernetes.ContainerName
+}
+
+// ErrNodeSourceNoActuation: a k8s_node connector (the node-process DaemonSet)
+// only reads and reports; nothing behind it polls instructions, so actuation
+// turned on there would queue work nobody applies.
+var ErrNodeSourceNoActuation = errors.New("the node-process connector (k8s_node) does not act: " +
+	"turn enforcement on for the cluster's webhook connector")
+
+func refuseNodeActuation(src *models.DiscoverySource) error {
+	if src.Kind == models.DiscoverySourceK8sNode {
+		return ErrNodeSourceNoActuation
+	}
+	return nil
 }

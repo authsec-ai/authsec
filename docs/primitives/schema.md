@@ -75,8 +75,9 @@ is no version of this that is safe as a single step.
 ## Before you touch a deployed database
 
 Production PostgreSQL runs in the `database-prod` namespace on the K3s cluster.
-Create and verify the backup on `k3s-master` before deploying any schema-changing
-backend image:
+The Jenkins backend deploy takes and checks a `pg_dump` on the PostgreSQL volume before
+every rollout (`Jenkinsfile`, stage `Back up the database`). For a manual backup, run this
+on the production K3s node:
 
 ```bash
 mkdir -p /root/backups
@@ -94,7 +95,8 @@ never create a restore-test database inside the production cluster.
 
 ## Table domains
 
-90 tables, grouped by domain:
+The authorization product's tables, grouped by domain. Bootstrap creates about 370 tables
+in all; IGA, agent-runtime and other subsystem tables are not listed here.
 
 ### Core identity & workspace
 | Table | Purpose |
@@ -131,7 +133,7 @@ never create a restore-test database inside the production cluster.
 | `oauth_scopes` | OAuth scope values registered per workspace + RS |
 | `oauth_scope_permissions` | Permission → scope M2M |
 | `role_bindings` | Subject (user / group / service_account) → role for workspace + RS |
-| `role_assignment_requests` | Pending role assignment requests (approve-with-role flow) |
+| `role_assignment_requests` | Legacy role assignment requests; no code path writes it (approve-with-role uses `access_requests`) |
 | `scope_catalog_entries` | Preset/catalog scope definitions |
 | `mcp_tool_scope_map` | Tool → scope mapping for MCP tools |
 | `mcp_tools` | MCP tool definitions per RS |
@@ -139,7 +141,7 @@ never create a restore-test database inside the production cluster.
 ### Native token engine
 | Table | Purpose |
 |---|---|
-| `native_tokens` | Metadata-only registry for native access tokens (no raw token stored). Authoritative for introspection. `token_family` CHECK IN ('xaa','m2m','ciba'). No FK on workspace_id/resource_server_id (append-only audit). |
+| `native_tokens` | Metadata-only registry for native access tokens (no raw token stored). Authoritative for introspection. `token_family` CHECK IN ('xaa','m2m','ciba','auth_code'). No FK on workspace_id/resource_server_id (append-only audit). |
 | `id_jag_replay_cache` | One-shot redemption guard for ID-JAG assertions, keyed per `(iss, jti)`. |
 | `revoked_tokens` | Revocation source of truth (if `revoked_tokens` and `native_tokens.revoked_at` disagree, `revoked_tokens` wins). |
 
@@ -171,7 +173,7 @@ never create a restore-test database inside the production cluster.
 | Table | Purpose |
 |---|---|
 | `spire_workloads` | Registered SPIFFE workloads |
-| `workload_entries` | SPIRE workload entries (selectors, TTL, SpireEntryID) |
+| `spire_workload_entries` | SPIRE workload entries (selectors, parent_id, TTL), workspace-owned (migration 120) |
 | `spire_oidc_tokens` | JWT-SVID metadata for revocation tracking |
 | `spire_audit_logs` | SPIRE-specific audit events |
 | `spire_policies` / `spire_policy_rules` / `_actions` / `_conditions` / `_resources` / `_subjects` | SPIRE policy engine |
@@ -181,14 +183,14 @@ never create a restore-test database inside the production cluster.
 ### Service accounts
 | Table | Purpose |
 |---|---|
-| `service_accounts` | Machine identities (name, workspace_id, resource_server_id, external_subject, owner, contact) |
+| `service_accounts` | Machine identities (name, workspace_id, status, oauth_client_id, spiffe_id, external_subject, owner_email, owner_team) |
 
 ### SCIM
 | Table | Purpose |
 |---|---|
 | `scim_connections` | SCIM 2.0 provisioning connections |
 | `scim_events` | SCIM event log |
-| `sync_configurations` / `sync_runs` | SCIM sync state |
+| `sync_configurations` / `sync_runs` | AD/Entra directory sync state (not SCIM) |
 
 ### Auth methods
 | Table | Purpose |
@@ -211,7 +213,7 @@ never create a restore-test database inside the production cluster.
 | Table | Purpose |
 |---|---|
 | `audit_events` | Authentication + admin mutation events |
-| `auth_issuance_audit` | M2M token issuance records |
+| `auth_issuance_audit` | PDP decision records for native M2M / XAA issuance |
 | `agent_action_audit_log` / `agent_action_decisions` / `agent_action_requests` / `agent_guard_settings` | Agent Shield audit |
 
 ### Misc / internal
@@ -229,11 +231,10 @@ never create a restore-test database inside the production cluster.
    same final schema.
 3. Test both paths: upgrade an existing database with the numbered migration and
    initialize a fresh scratch database from bootstrap.
-4. Back up production as described above.
-5. Deploy the immutable backend image through the K3s procedure in
-   `../../.claude/specs/SPEC-deployment-k3s.md`. The migration runner applies
-   and records the change on startup.
-6. Verify the backend rollout, health endpoint, and the new successful row in
+4. Merge through a pull request to `authsec-staging`. Jenkins backs up the database,
+   deploys the commit's image and verifies it (`.claude/specs/SPEC-deployment-k3s.md`).
+   The migration runner applies and records the change on startup.
+5. Verify the backend rollout, health endpoint, and the new successful row in
    `migration_logs` before deploying any dependent UI change.
 
 Production is never reinitialized for a schema change. Do not execute ad-hoc DDL

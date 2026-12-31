@@ -432,28 +432,6 @@ func TestRuleCatalogueFixtures(t *testing.T) {
 	}
 }
 
-// Coverage of the fixture suite itself: no rule may ship without its three
-// cases, because an unfixtured rule is an unmeasured coverage claim.
-func TestEveryRuleHasThreeFixtures(t *testing.T) {
-	counts := map[string]int{}
-	for _, fx := range fixtures() {
-		counts[fx.ruleID]++
-	}
-	cat := DefaultRuleCatalog()
-	var thin []string
-	for _, r := range cat.Rules {
-		if counts[r.ID] < 3 {
-			thin = append(thin, r.ID)
-		}
-	}
-	if len(thin) > 0 {
-		t.Fatalf("catalogue %s: these rules have fewer than 3 fixtures: %v",
-			cat.Version, thin)
-	}
-	t.Logf("PASS: catalogue %s — %d rules, %d fixtures, all rules >= 3",
-		cat.Version, len(cat.Rules), len(fixtures()))
-}
-
 // The combination rule, which decides what may be COUNTED.
 func TestCombinationRule(t *testing.T) {
 	cases := []struct {

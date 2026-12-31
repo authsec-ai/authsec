@@ -1,6 +1,7 @@
 # AuthSec — Phase 0 Audit
 
-> **Status after Phases 1–6 (2026-10-06):** every P0 in this audit is fixed or contained; partials are listed in [`ISSUES.md`](ISSUES.md) with commit ids. The tenancy model is in [`adr/0001-tenancy-model.md`](adr/0001-tenancy-model.md); progress and remaining work are in [`PROGRESS.md`](PROGRESS.md). The findings below describe the code as it was at `e25d76f`.
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** a dated snapshot of the code on 2026-10-06 (`e25d76f`), kept as the evidence behind the [`ISSUES.md`](ISSUES.md) rows; it is not the current state.
+> As recorded on 2026-10-06, every P0 was fixed or contained after Phases 1–6; partials are listed in [`ISSUES.md`](ISSUES.md) with commit ids. The tenancy model is in [`adr/0001-tenancy-model.md`](adr/0001-tenancy-model.md); progress and remaining work are in [`PROGRESS.md`](PROGRESS.md).
 
 **Date:** 2026-10-06 · **Scope:** backend `authsec` @ `e25d76f` (branch `authsec-staging`), frontend `Authsec-ui` @ `2f4a852` (branch `multitenacyV2`) · **Mode:** read-only, no code changes.
 
@@ -42,7 +43,7 @@ This document is the curated summary. Every issue has a row in [`ISSUES.md`](ISS
 
 ## 2. Architecture map
 
-### 2.1 Backend: `/home/sauron/k1/authsec/merger/authsec`
+### 2.1 Backend: `authsec`
 
 | Aspect | Finding |
 |---|---|
@@ -61,7 +62,7 @@ This document is the curated summary. Every issue has a row in [`ISSUES.md`](ISS
 | CI | `.github/workflows/go-ci.yml` (build, test, and IGA suites against a postgres:16 service), `pr-checks.yml` (opt-in integration on postgres:15), `deploy.yml` (deploys to the k3s prod namespace **on push to `authsec-staging`**), `mirror.yml`. |
 | Sibling repos | `../mt-plugin`: the extracted DB-per-tenant gRPC service (131-table tenant template with `tenant_id` everywhere). No longer called by authsec; the client was deleted. `../sharedmodels`: legacy shared structs, still containing `tenant.go`. |
 
-### 2.2 Frontend: `/home/sauron/k1/authsec/Authsec-ui`
+### 2.2 Frontend: `Authsec-ui`
 
 | Aspect | Finding |
 |---|---|

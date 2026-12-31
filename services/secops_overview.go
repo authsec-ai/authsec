@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -161,7 +162,8 @@ func overviewAvailable(fields map[string]any) map[string]any {
 // Overview reads ws's overview at now. An error is a database failure; a
 // part that cannot be read for want of schema is reported inside the view.
 // allDown reports that no part is available (the route answers 503).
-func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (OverviewView, bool, error) {
+// viewer is the person asking (uuid.Nil: not a person).
+func Overview(ctx context.Context, db *gorm.DB, ws, viewer uuid.UUID, now time.Time) (OverviewView, bool, error) {
 	now = now.UTC()
 	// TENANT-EXEMPT: the schema checks read the Postgres catalog only.
 	st := OverviewStatus(db)
@@ -185,7 +187,7 @@ func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (Ov
 		}{
 			{OverviewPartCases, func(tx *gorm.DB) (map[string]any, error) { return overviewCases(tx, ws) }},
 			{OverviewPartStops, func(tx *gorm.DB) (map[string]any, error) { return overviewStops(tx, ws) }},
-			{OverviewPartApprovals, func(tx *gorm.DB) (map[string]any, error) { return overviewApprovals(tx, ws, now) }},
+			{OverviewPartApprovals, func(tx *gorm.DB) (map[string]any, error) { return overviewApprovals(ctx, tx, ws, viewer, now) }},
 			{OverviewPartExposures, func(tx *gorm.DB) (map[string]any, error) { return overviewExposures(tx, ws, now) }},
 		}
 		for _, p := range parts {
@@ -234,40 +236,77 @@ func Overview(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) (Ov
 
 // overviewCases: open cases by severity and C5's confidence (the weakest
 // automatic join, agentCaseConfidenceSQL), over at most the newest 10 000
-// open cases (truncated says when there are more).
+// open cases (truncated says when there are more), and how many of them nobody
+// is assigned.
 func overviewCases(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 	var rows []struct {
 		Severity   string
 		Confidence string
 		N          int64
+		Unassigned int64
 	}
 	if err := tx.Raw(`WITH open AS (
-	                     SELECT c.id, c.severity, c.workspace_id FROM agent_case c
-	                      WHERE c.workspace_id = ? AND c.state = 'open'
+	                     SELECT c.id, c.severity, c.workspace_id, c.opened_by, c.assignee_user_id FROM agent_case c
+	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
 	                      ORDER BY c.opened_at DESC LIMIT ?)
-	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n
+	                  SELECT o.severity, `+agentCaseConfidenceSQL("o")+` AS confidence, count(*) AS n,
+	                         count(*) FILTER (WHERE o.assignee_user_id IS NULL) AS unassigned
 	                    FROM open o GROUP BY 1, 2`, ws, overviewMaxOpenCases+1).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	severities := []string{"high", "medium", "low"}
-	confidences := []string{AgentCaseConfidenceStrong, AgentCaseConfidenceMedium, AgentCaseConfidenceUnrecorded}
+	confidences := []string{AgentCaseConfidenceStrong, AgentCaseConfidenceMedium, AgentCaseConfidenceOperator, AgentCaseConfidenceUnrecorded}
 	bySev, byConf := zeroCounts(severities), zeroCounts(confidences)
 	matrix := map[string]map[string]int64{}
 	for _, s := range severities {
 		matrix[s] = zeroCounts(confidences)
 	}
-	var total int64
+	var total, unassigned int64
 	for _, r := range rows {
 		total += r.N
+		unassigned += r.Unassigned
 		bySev[r.Severity] += r.N
 		byConf[r.Confidence] += r.N
 		if m, ok := matrix[r.Severity]; ok {
 			m[r.Confidence] += r.N
 		}
 	}
+	byAssignee, err := overviewCaseLoad(tx, ws)
+	if err != nil {
+		return nil, err
+	}
 	truncated := total > overviewMaxOpenCases
 	return map[string]any{"open": total, "by_severity": bySev, "by_confidence": byConf, "matrix": matrix,
-		"truncated": truncated}, nil
+		"unassigned": unassigned, "by_assignee": byAssignee, "truncated": truncated}, nil
+}
+
+// OverviewCaseLoad is one person's open cases; UserID nil is the cases nobody has.
+type OverviewCaseLoad struct {
+	UserID         *uuid.UUID `json:"user_id"`
+	Open           int64      `json:"open"`
+	High           int64      `json:"high"`
+	OldestOpenedAt time.Time  `json:"oldest_opened_at"`
+}
+
+// overviewCaseLoad: the open cases per assignee, nobody's first, then the
+// most loaded; at most overviewItems rows. Over the same cases as the counts.
+func overviewCaseLoad(tx *gorm.DB, ws uuid.UUID) ([]OverviewCaseLoad, error) {
+	out := []OverviewCaseLoad{}
+	if err := tx.Raw(`WITH open AS (
+	                     SELECT c.severity, c.opened_at, c.assignee_user_id FROM agent_case c
+	                      WHERE c.workspace_id = ? AND c.state = 'open' AND `+caseCurrentSQL("c", "id")+`
+	                      ORDER BY c.opened_at DESC LIMIT ?)
+	                  SELECT o.assignee_user_id AS user_id, count(*) AS open,
+	                         count(*) FILTER (WHERE o.severity = 'high') AS high, min(o.opened_at) AS oldest_opened_at
+	                    FROM open o GROUP BY 1
+	                   ORDER BY (o.assignee_user_id IS NULL) DESC, 2 DESC, 1 LIMIT ?`,
+		ws, overviewMaxOpenCases+1, overviewItems).Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].OldestOpenedAt = out[i].OldestOpenedAt.UTC()
+	}
+	return out, nil
 }
 
 func zeroCounts(keys []string) map[string]int64 {
@@ -287,8 +326,11 @@ type OverviewStop struct {
 	State      string    `json:"state"`
 	ProofState string    `json:"proof_state"`
 	IdentityID uuid.UUID `json:"identity_id"`
-	Target     string    `json:"target"`
-	CreatedAt  time.Time `json:"created_at"`
+	// IdentityARN names the stop when Target is empty: an identity or
+	// older-sessions stop is on the identity itself.
+	IdentityARN string    `json:"identity_arn"`
+	Target      string    `json:"target"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // overviewStops: stops not released whose proof is unproven or
@@ -300,13 +342,15 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 		N          int64
 	}
 	if err := tx.Raw(`SELECT proof_state, count(*) AS n FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	                   WHERE workspace_id = ? AND state NOT IN ('released', 'ended') AND proof_state IN ? AND effective IS NOT FALSE
+	                     AND `+notRemovedConnectorSQL("agent_containment", "connector_id")+`
 	                   GROUP BY proof_state`, ws, overviewInconclusive).Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	items := []OverviewStop{}
-	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, target, created_at FROM agent_containment
-	                   WHERE workspace_id = ? AND state <> 'released' AND proof_state IN ? AND effective IS NOT FALSE
+	if err := tx.Raw(`SELECT id, level, state, proof_state, identity_id, identity_arn, target, created_at FROM agent_containment
+	                   WHERE workspace_id = ? AND state NOT IN ('released', 'ended') AND proof_state IN ? AND effective IS NOT FALSE
+	                     AND `+notRemovedConnectorSQL("agent_containment", "connector_id")+`
 	                   ORDER BY created_at DESC, id DESC LIMIT ?`, ws, overviewInconclusive, overviewItems).Scan(&items).Error; err != nil {
 		return nil, err
 	}
@@ -325,35 +369,79 @@ func overviewStops(tx *gorm.DB, ws uuid.UUID) (map[string]any, error) {
 /* -------------------------------- approvals ------------------------------- */
 
 // overviewApprovals: A1's inbox counted per kind (containment_release
-// included) with the oldest request, and break-glass reviews overdue.
-func overviewApprovals(tx *gorm.DB, ws uuid.UUID, now time.Time) (map[string]any, error) {
-	byKind := zeroCounts(approvalKindOrder)
-	var total, overdue int64
-	var oldest *time.Time
-	for _, k := range approvalKindOrder {
-		spec := approvalKinds[k]
-		var r struct {
-			N      int64
-			Oldest *time.Time
-		}
-		// The inbox's own statement, counted: one per kind, bound to ws.
-		if err := tx.Raw(`SELECT count(*) AS n, min(requested_at) AS oldest FROM (`+spec.pending+`) x`, ws, now).Scan(&r).Error; err != nil {
-			return nil, err
-		}
-		byKind[k] = r.N
-		total += r.N
-		if r.Oldest != nil && (oldest == nil || r.Oldest.Before(*oldest)) {
-			t := r.Oldest.UTC()
-			oldest = &t
-		}
-		var n int64
-		if err := tx.Raw(`SELECT count(*) FROM (`+spec.breakGlass+`) x WHERE review_due_at < ?`, ws, now).Scan(&n).Error; err != nil {
-			return nil, err
-		}
-		overdue += n
+// included) with the oldest request, break-glass reviews overdue, and what of
+// it viewer can decide (null when the caller is not a person).
+func overviewApprovals(ctx context.Context, tx *gorm.DB, ws, viewer uuid.UUID, now time.Time) (map[string]any, error) {
+	// The inbox's own statements: one per kind, bound to ws.
+	pending, err := pendingApprovalRows(tx, ws, approvalKindOrder, now)
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{"pending": total, "by_kind": byKind, "oldest_requested_at": oldest, "overdue_reviews": overdue,
-		"route": approvalsBase + "/approvals"}, nil
+	reviews, err := breakGlassRows(tx, ws, approvalKindOrder)
+	if err != nil {
+		return nil, err
+	}
+	reviews = slices.DeleteFunc(reviews, func(r approvalRow) bool { return !r.ReviewDueAt.Before(now) })
+	byKind := zeroCounts(approvalKindOrder)
+	for _, r := range pending {
+		byKind[r.Kind]++
+	}
+	var oldest *time.Time
+	if len(pending) > 0 {
+		t := pending[0].RequestedAt.UTC()
+		oldest = &t
+	}
+	out := map[string]any{"pending": len(pending), "by_kind": byKind, "oldest_requested_at": oldest, "overdue_reviews": len(reviews),
+		"for_you": nil, "route": approvalsBase + "/approvals"}
+	if viewer == uuid.Nil {
+		return out, nil
+	}
+	toApprove, err := approvalDecisions(ctx, tx, ws, viewer, pending)
+	if err != nil {
+		return nil, err
+	}
+	toReview, err := approvalDecisions(ctx, tx, ws, viewer, reviews)
+	if err != nil {
+		return nil, err
+	}
+	out["for_you"] = overviewApprovalsForYou(toApprove, toReview)
+	return out, nil
+}
+
+// OverviewYourApprovals splits the inbox for one person: Decide and
+// ReviewsOverdue wait for them, Yours are their own requests, which wait for
+// someone else, and Others are requests they can't decide either.
+type OverviewYourApprovals struct {
+	Decide         int `json:"decide"`
+	ReviewsOverdue int `json:"reviews_overdue"`
+	Yours          int `json:"yours"`
+	Others         int `json:"others"`
+	// NoApprover is how many of Yours and Others nobody else can approve
+	// either, so waiting for another administrator would never end (AS-471).
+	NoApprover int `json:"no_approver"`
+}
+
+func overviewApprovalsForYou(pending, reviews []*ApprovalDecision) OverviewYourApprovals {
+	var v OverviewYourApprovals
+	for _, d := range pending {
+		switch {
+		case d.CanApprove:
+			v.Decide++
+		case d.Yours:
+			v.Yours++
+		default:
+			v.Others++
+		}
+		if !d.CanApprove && d.OtherApprovers == 0 {
+			v.NoApprover++
+		}
+	}
+	for _, d := range reviews {
+		if d.CanApprove {
+			v.ReviewsOverdue++
+		}
+	}
+	return v
 }
 
 /* -------------------------------- exposures ------------------------------- */
@@ -368,7 +456,8 @@ func overviewExposures(tx *gorm.DB, ws uuid.UUID, now time.Time) (map[string]any
 		New      int64
 	}
 	if err := tx.Raw(`SELECT severity, count(*) AS n, count(*) FILTER (WHERE first_seen_at >= ?) AS new
-	                    FROM exposure WHERE workspace_id = ? AND status = ? GROUP BY severity`,
+	                    FROM exposure WHERE workspace_id = ? AND status = ?
+	                     AND `+notRemovedConnectorSQL("exposure", "connector_id")+` GROUP BY severity`,
 		since, ws, ExposureOpen).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -415,8 +504,9 @@ func overviewSources(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, trun
 	// W1's other heartbeats (the AWS ones are judged per connection above),
 	// bounded: truncated says when there are more.
 	var hbs []SourceHeartbeat
-	if err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat
+	if err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat h
 	                   WHERE workspace_id = ? AND source_kind NOT IN (?, ?, ?, ?)
+	                     AND `+notRemovedConnectorSQL("h", "connector_id")+`
 	                   ORDER BY source_kind, source_ref LIMIT ?`,
 		ws, CoverageSourceStream, CoverageSourcePoll, CoverageSourceGuardDuty, agentruntime.DeliveryTrailBackfill,
 		overviewMaxHeartbeats+1).Scan(&hbs).Error; err != nil {
@@ -445,10 +535,18 @@ func overviewSources(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, trun
 		return a.Before(*b)
 	})
 	n := int64(len(silent))
+	// Counted over every silent source, not the listed ones: GuardDuty sends
+	// only what it finds, so its silence is not a source that stopped.
+	guardDuty := int64(0)
+	for i := range silent {
+		if silent[i].Source == CoverageSourceGuardDuty {
+			guardDuty++
+		}
+	}
 	if len(silent) > overviewItems {
 		silent = silent[:overviewItems]
 	}
-	return map[string]any{"silent": n, "by_state": states, "items": silent, "truncated": truncated,
+	return map[string]any{"silent": n, "silent_guardduty": guardDuty, "by_state": states, "items": silent, "truncated": truncated,
 		"route": "/api/iga/v1/coverage/sources"}, nil
 }
 

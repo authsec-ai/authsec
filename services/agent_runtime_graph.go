@@ -150,6 +150,7 @@ func (AgentRuntimeGraphSource) AgentRuntimeFacts(tx *gorm.DB, ws uuid.UUID, subj
 // is the identity's one workload.
 func arGraphFacts(st *agentRuntimeState, ident *arIdentity) *igaread.AgentRuntimeFacts {
 	f := &igaread.AgentRuntimeFacts{
+		IdentityID:   ident.ID,
 		Label:        subjectFromState(st, ident).Label,
 		OpenFindings: st.openFindings[ident.ID],
 		Workloads:    map[uuid.UUID]igaread.AgentRuntimeWorkloadFacts{},
@@ -179,7 +180,7 @@ func arGraphFacts(st *agentRuntimeState, ident *arIdentity) *igaread.AgentRuntim
 		switch {
 		case w.isAgent():
 			wf.Label = agentruntime.LabelAgent
-		case f.AIWorkload && one == w:
+		case f.AIWorkload && one == w && ai.Label != agentruntime.LabelNotAIWorkload:
 			wf.Label = ai.Label
 		}
 		if s := st.suggestions[*w.GraphID]; s != nil {
@@ -221,9 +222,12 @@ func loadAgentRuntimeStateFor(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (*agen
 		return nil, fmt.Errorf("read model-call usage: %w", err)
 	}
 	for _, u := range usage {
+		// The whole document, day buckets included: the label reads the
+		// time window (as loadAgentRuntimeState does).
 		if len(u.Attrs) > 0 {
-			_ = json.Unmarshal(u.Attrs, &u.usage)
+			_ = json.Unmarshal(u.Attrs, &u.doc)
 		}
+		u.usage = u.doc.ModelCallUsage
 		st.usage[u.IdentityID] = u
 	}
 
@@ -315,6 +319,9 @@ func loadAgentRuntimeStateFor(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) (*agen
 		} else {
 			st.hints[h.IdentityID] = append(st.hints[h.IdentityID], h)
 		}
+	}
+	if err := st.loadLabelOverrides(tx, ws); err != nil {
+		return nil, err
 	}
 	return st, nil
 }

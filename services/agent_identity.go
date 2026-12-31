@@ -276,10 +276,21 @@ func decodeAgentCursor(c string) (time.Time, uuid.UUID, error) {
 var validAgentStates = map[string]bool{AgentStateActive: true, AgentStateRetired: true, AgentStateMerged: true,
 	AgentStateTransferred: true, AgentStateDeletedAtSource: true, AgentStateNotAnAgent: true}
 
-// ListAgents lists ws's agents, newest first.
+// AgentStateAll is the list filter that names every state (state=all).
+const AgentStateAll = "all"
+
+// ListAgents lists ws's agents, newest first. With no state it lists the
+// current (active) agents only (DECISION PV-2): a retired, merged,
+// transferred or deleted-at-source agent is history, listed by naming its
+// state or with state=all.
 func (s *AgentIdentityService) ListAgents(ctx context.Context, ws uuid.UUID, f AgentListFilter) ([]AgentListItem, string, error) {
-	if f.State != "" && !validAgentStates[f.State] {
-		return nil, "", GovBadParam("state", "state must be one of active, retired, merged, transferred, deleted_at_source, not_an_agent.")
+	switch {
+	case f.State == "":
+		f.State = AgentStateActive
+	case f.State == AgentStateAll:
+		f.State = ""
+	case !validAgentStates[f.State]:
+		return nil, "", GovBadParam("state", "state must be one of active, retired, merged, transferred, deleted_at_source, not_an_agent, all.")
 	}
 	if f.Limit <= 0 || f.Limit > 200 {
 		f.Limit = 50
@@ -503,6 +514,19 @@ func (s *AgentIdentityService) EndAgent(ctx context.Context, ws, id, actor uuid.
 	}
 	var out *AgentRow
 	err = s.inWS(ctx, ws, func(tx *gorm.DB) error {
+		var err error
+		out, err = endAgentTx(tx, ws, id, actor, req, reason, state, event)
+		return err
+	})
+	return out, err
+}
+
+// endAgentTx is EndAgent's transaction (tx under RLS for ws; reason checked,
+// state and event the action's): also the answer of an agent ask
+// (agentAskAnswered).
+func endAgentTx(tx *gorm.DB, ws, id, actor uuid.UUID, req AgentEndRequest, reason, state, event string) (*AgentRow, error) {
+	var out *AgentRow
+	err := func() error {
 		a, err := loadAgent(tx, ws, id, true)
 		if err != nil {
 			return err
@@ -570,10 +594,13 @@ func (s *AgentIdentityService) EndAgent(ctx context.Context, ws, id, actor uuid.
 			state, reason, actor, mergeInto, transferTo, ws, id).Error; err != nil {
 			return err
 		}
-		// Endings close the agent's open hygiene findings: there is nothing
-		// left to act on.
-		if err := tx.Exec(`UPDATE agent_hygiene_finding SET state = 'resolved', resolved_at = now()
-		        WHERE workspace_id = ? AND agent_id = ? AND state = 'open'`, ws, id).Error; err != nil {
+		// Endings close the agent's open hygiene findings (giving a stale
+		// agent's IGA rows back their rollup state) and withdraw every open
+		// ask about it: there is nothing left to act on or decide.
+		if err := endAgentFindingsTx(tx, ws, id); err != nil {
+			return err
+		}
+		if _, err := closeAllAgentAsksTx(tx, ws, id, fmt.Sprintf("The agent was %s by a person: %s", state, reason), time.Now().UTC()); err != nil {
 			return err
 		}
 		payload := map[string]any{"agent_id": id, "reason": reason, "previous_state": a.State, "aliases": aliasRefs(aliases)}
@@ -588,7 +615,7 @@ func (s *AgentIdentityService) EndAgent(ctx context.Context, ws, id, actor uuid.
 		}
 		out, err = loadAgent(tx, ws, id, false)
 		return err
-	})
+	}()
 	return out, err
 }
 

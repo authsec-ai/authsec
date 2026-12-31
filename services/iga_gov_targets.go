@@ -461,7 +461,8 @@ type roleAttrs struct {
 
 // RoleIneligibility lists why a role cannot be targeted in R1a (§2.2, §3.1,
 // A11): not a role, no immutable RoleId, service-linked or reserved,
-// authsec:protected, or AuthSec's own (ManagedBy=AuthSec). Empty: eligible.
+// authsec:protected, or AuthSec's own by either tag its stacks set. Empty:
+// eligible.
 // The compiler adds the reasons only a live read can give (document size,
 // a recreated RoleId).
 func RoleIneligibility(kind, continuity, roleID, path string, tags map[string]string) []string {
@@ -483,7 +484,10 @@ func RoleIneligibility(kind, continuity, roleID, path string, tags map[string]st
 			out = append(out, "authsec_protected")
 		}
 	}
-	if tags["ManagedBy"] == "AuthSec" {
+	// The enforcement role is denied both tags in AWS (ProtectAuthSecRoles,
+	// ProtectAuthSecManagedRoles), except on the split roles it manages.
+	if tags["ManagedBy"] == "AuthSec" ||
+		(tags[igagov.TagManagedBy] == igagov.TagManagedByValue && !strings.HasPrefix(path, igagov.SplitDirectRolePath)) {
 		out = append(out, "authsec_managed_role")
 	}
 	sort.Strings(out)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/models"
 )
@@ -116,6 +117,10 @@ type CoverageConnector struct {
 	Sources         []CoverageSource `json:"sources"`
 	ExpectedRegions []string         `json:"expected_regions"`
 	Regions         []CoverageRegion `json:"regions"`
+	// ExcludedOwnEventBridgeInvocations: what the scheduled poll left out
+	// (only EventBridge's own AssumeRole of the connection's recorded invoke
+	// role, AS-370), with counts and times per region; null before 535.
+	ExcludedOwnEventBridgeInvocations *PollExclusionHealth `json:"excluded_own_eventbridge_invocations"`
 }
 
 // AWSSourceCoverage is the report's `aws` block.
@@ -182,9 +187,9 @@ func readAWSSources(tx *gorm.DB, ws uuid.UUID, limit int) ([]awsSourceConnector,
 		Attrs     json.RawMessage
 	}
 	if err := tx.Raw(`SELECT id, scope_id AS account_id, status, attrs FROM cloud_connector
-	                   WHERE workspace_id = ? AND provider = ? AND status <> ?
+	                   WHERE workspace_id = ? AND provider = ? AND `+readscope.ConnectorSQL(readscope.CurrentInventory, "")+`
 	                   ORDER BY scope_id, id LIMIT ?`,
-		ws, models.CloudProviderAWS, models.CloudConnectorRevoked, limit+1).Scan(&rows).Error; err != nil {
+		ws, models.CloudProviderAWS, limit+1).Scan(&rows).Error; err != nil {
 		return nil, false, err
 	}
 	truncated := len(rows) > limit
@@ -340,7 +345,7 @@ func (c *awsSourceConnector) trail(now time.Time) string {
 // trailNeed is NeedTrail's state from the connections (DECISION A2-2).
 func trailNeed(conns []awsSourceConnector, now time.Time) (string, string) {
 	if len(conns) == 0 {
-		return detect.CoverageUnavailable, "No AWS connection delivers CloudTrail: connect an account and turn on its event stream."
+		return detect.CoverageUnavailable, "No AWS account is sending CloudTrail events. Connect an account and turn on its event stream."
 	}
 	var unfed []string
 	for i := range conns {
@@ -352,15 +357,14 @@ func trailNeed(conns []awsSourceConnector, now time.Time) (string, string) {
 	case len(unfed) == 0:
 		return detect.CoverageAvailable, ""
 	case len(unfed) == len(conns):
-		return detect.CoverageUnavailable, "No CloudTrail source is receiving: no event stream is receiving (off, silent or never delivered) " +
-			"and no scan read CloudTrail in the last 8 days."
+		return detect.CoverageUnavailable, "No CloudTrail events are arriving: no event stream is delivering, and no scan has read CloudTrail in the last 8 days."
 	}
 	sort.Strings(unfed)
 	if len(unfed) > 10 {
 		unfed = append(unfed[:10], "...")
 	}
-	return detect.CoverageDegraded, "CloudTrail is not reaching AuthSec from account(s) " + strings.Join(unfed, ", ") +
-		": no event stream receiving and no scan read in the last 8 days."
+	return detect.CoverageDegraded, "No CloudTrail events are arriving from AWS account" + pluralS(len(unfed)) + " " + strings.Join(unfed, ", ") +
+		": the event stream isn't delivering, and no scan has read CloudTrail in the last 8 days."
 }
 
 // guardDutyNeed is NeedGuardDuty's state (DECISION A2-3).
@@ -386,8 +390,8 @@ func guardDutyNeed(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector, now ti
 			return detect.CoverageAvailable, "", nil
 		}
 	}
-	return detect.CoverageUnavailable, "No GuardDuty finding received in the last 7 days: GuardDuty may be off or the aws.guardduty " +
-		"EventBridge rule absent (an account where GuardDuty found nothing reads the same way).", nil
+	return detect.CoverageUnavailable, "No GuardDuty finding in the last 7 days. GuardDuty may be off, not connected to AuthSec, " +
+		"or have found nothing.", nil
 }
 
 /* ---------------------------------- skew ---------------------------------- */
@@ -588,8 +592,14 @@ func SourceCoverageReport(ctx context.Context, db *gorm.DB, ws uuid.UUID, now ti
 		for _, s := range skews {
 			by[s.ConnectorID] = append(by[s.ConnectorID], s)
 		}
+		excluded, err := readPollExclusions(tx, ws, ids)
+		if err != nil {
+			return err
+		}
 		for _, c := range conns {
-			out.AWS.Connectors = append(out.AWS.Connectors, buildCoverageConnector(c, by[c.ID], now))
+			cc := buildCoverageConnector(c, by[c.ID], now)
+			cc.ExcludedOwnEventBridgeInvocations = excluded[c.ID]
+			out.AWS.Connectors = append(out.AWS.Connectors, cc)
 		}
 		if rulesOK {
 			facts, err = ruleCoverageNeedsWith(tx, ws, conns, now)

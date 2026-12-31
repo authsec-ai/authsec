@@ -99,6 +99,10 @@ const (
 	// StateRequested is a stop AuthSec cannot write itself (the platform
 	// level): recorded, and asked of whoever can (W4).
 	StateRequested = "requested"
+	// StateEnded is a stop AuthSec can no longer act on: its integration was
+	// removed (migration 420; state_reason integration_removed). Terminal;
+	// nothing in AWS is called to reach it.
+	StateEnded = "ended"
 )
 
 // LiveStates are the states that hold the (workspace, identity, level,

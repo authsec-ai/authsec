@@ -69,34 +69,34 @@ const (
 
 // Tier-3 error codes.
 const (
-	GovCodeRuleChangePending      = "rule_change_pending"
-	GovCodeApproverNotAuthorized  = "approver_not_authorized"
-	GovCodeRuleVersionStale       = "rule_version_stale"
+	GovCodeRuleChangePending     = "rule_change_pending"
+	GovCodeApproverNotAuthorized = "approver_not_authorized"
+	GovCodeRuleVersionStale      = "rule_version_stale"
 )
 
 // AgentDetectionRuleVersion is one agent_detection_rule_version row.
 type AgentDetectionRuleVersion struct {
-	ID                  uuid.UUID       `json:"id" gorm:"column:id"`
-	WorkspaceID         uuid.UUID       `json:"workspace_id" gorm:"column:workspace_id"`
-	VersionNo           int             `json:"version" gorm:"column:version_no"`
-	BaseVersionNo       *int            `json:"base_version" gorm:"column:base_version_no"`
-	Detections          json.RawMessage `json:"detections" gorm:"column:detections"`
-	SlackEnabled        bool            `json:"slack_enabled" gorm:"column:slack_enabled"`
-	DedupeWindowMinutes int             `json:"dedupe_window_minutes" gorm:"column:dedupe_window_minutes"`
-	RetentionDays       int             `json:"retention_days" gorm:"column:retention_days"`
-	Loosening           json.RawMessage `json:"loosening" gorm:"column:loosening"`
-	State               string          `json:"state" gorm:"column:state"`
-	ProposedBy          *uuid.UUID      `json:"proposed_by" gorm:"column:proposed_by"`
-	ProposedAt          time.Time       `json:"proposed_at" gorm:"column:proposed_at"`
-	ApprovedBy          *uuid.UUID      `json:"approved_by" gorm:"column:approved_by"`
-	ApprovedAt          *time.Time      `json:"approved_at" gorm:"column:approved_at"`
-	RejectedBy          *uuid.UUID      `json:"rejected_by" gorm:"column:rejected_by"`
-	RejectedAt          *time.Time      `json:"rejected_at" gorm:"column:rejected_at"`
-	ActivatedAt         *time.Time      `json:"activated_at" gorm:"column:activated_at"`
-	SupersededAt        *time.Time      `json:"superseded_at" gorm:"column:superseded_at"`
-	Reason              string          `json:"reason" gorm:"column:reason"`
-	BreakGlass          bool            `json:"break_glass" gorm:"column:break_glass"`
-	ReviewDueAt         *time.Time      `json:"review_due_at" gorm:"column:review_due_at"`
+	ID                  uuid.UUID          `json:"id" gorm:"column:id"`
+	WorkspaceID         uuid.UUID          `json:"workspace_id" gorm:"column:workspace_id"`
+	VersionNo           int                `json:"version" gorm:"column:version_no"`
+	BaseVersionNo       *int               `json:"base_version" gorm:"column:base_version_no"`
+	Detections          json.RawMessage    `json:"detections" gorm:"column:detections"`
+	SlackEnabled        bool               `json:"slack_enabled" gorm:"column:slack_enabled"`
+	DedupeWindowMinutes int                `json:"dedupe_window_minutes" gorm:"column:dedupe_window_minutes"`
+	RetentionDays       int                `json:"retention_days" gorm:"column:retention_days"`
+	Loosening           AgentRuleLoosening `json:"loosening" gorm:"column:loosening"`
+	State               string             `json:"state" gorm:"column:state"`
+	ProposedBy          *uuid.UUID         `json:"proposed_by" gorm:"column:proposed_by"`
+	ProposedAt          time.Time          `json:"proposed_at" gorm:"column:proposed_at"`
+	ApprovedBy          *uuid.UUID         `json:"approved_by" gorm:"column:approved_by"`
+	ApprovedAt          *time.Time         `json:"approved_at" gorm:"column:approved_at"`
+	RejectedBy          *uuid.UUID         `json:"rejected_by" gorm:"column:rejected_by"`
+	RejectedAt          *time.Time         `json:"rejected_at" gorm:"column:rejected_at"`
+	ActivatedAt         *time.Time         `json:"activated_at" gorm:"column:activated_at"`
+	SupersededAt        *time.Time         `json:"superseded_at" gorm:"column:superseded_at"`
+	Reason              string             `json:"reason" gorm:"column:reason"`
+	BreakGlass          bool               `json:"break_glass" gorm:"column:break_glass"`
+	ReviewDueAt         *time.Time         `json:"review_due_at" gorm:"column:review_due_at"`
 }
 
 const agentRuleVersionColumns = `id, workspace_id, version_no, base_version_no, detections, slack_enabled, dedupe_window_minutes,
@@ -307,7 +307,7 @@ func (s *AgentAlertService) ProposeSettings(ctx context.Context, ws, actor uuid.
 				return err
 			}
 			settings, err := readAgentAlertSettingsWithPending(tx, ws)
-			out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Applied: true, BreakGlass: true, Loosening: loosening, Version: v}
+			out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Applied: true, BreakGlass: true, Loosening: agentRuleLooseningWords(loosening), Version: v}
 			return err
 		}
 		var pending int64
@@ -328,7 +328,7 @@ func (s *AgentAlertService) ProposeSettings(ctx context.Context, ws, actor uuid.
 			return err
 		}
 		settings, err := readAgentAlertSettingsWithPending(tx, ws)
-		out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Pending: true, Loosening: loosening, Version: v}
+		out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Pending: true, Loosening: agentRuleLooseningWords(loosening), Version: v}
 		return err
 	})
 	return out, err
@@ -484,11 +484,7 @@ func (s *AgentAlertService) ApproveRuleVersion(ctx context.Context, ws, id, acto
 		if err := afterAgentRuleActivated(tx, ws, v, actor, now); err != nil {
 			return err
 		}
-		var loosening []string
-		_ = json.Unmarshal(v.Loosening, &loosening)
-		if loosening == nil {
-			loosening = []string{}
-		}
+		loosening := v.Loosening.Codes()
 		if err := appendGovEvent(tx, ws, GovEventAgentAlertRulesApproved, models.GovActorUser, actor.String(), govEventRefs{},
 			map[string]any{"rule_version_id": v.ID, "version": v.VersionNo, "proposed_by": v.ProposedBy,
 				"before": agentRuleSnapshot(cur), "after": agentRuleSnapshot(v.settings(ws)), "loosening": loosening,
@@ -496,7 +492,7 @@ func (s *AgentAlertService) ApproveRuleVersion(ctx context.Context, ws, id, acto
 			return err
 		}
 		settings, err := readAgentAlertSettingsWithPending(tx, ws)
-		out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Applied: true, Loosening: loosening, Version: v}
+		out = &AgentAlertSettingsChange{Settings: settings, Changed: true, Applied: true, Loosening: agentRuleLooseningWords(loosening), Version: v}
 		return err
 	})
 	return out, err

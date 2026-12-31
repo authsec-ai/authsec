@@ -42,7 +42,10 @@ const (
 	SetupUnknown    = "unknown"     // AuthSec cannot see this stage (reason says why)
 )
 
-// SetupStages is every stage, in order.
+// SetupStages is every stage buildEventStreamSetup decides, in order.
+// GET .../event-stream adds the monitoring stages (SetupStagesAll,
+// agent_event_stream_readiness.go) between stack_launched and
+// events_received.
 var SetupStages = []string{SetupStageRoleVerified, SetupStageFirstScan, SetupStageGraphPublished,
 	SetupStageStackLaunched, SetupStageEventsReceived}
 
@@ -53,6 +56,19 @@ type EventStreamSetup struct {
 	Stages []EventStreamSetupStage `json:"stages"`
 	// Next is the first stage not done ("" when every stage is done).
 	Next string `json:"next"`
+	// Blocker is what Next is about: its stage, reason code, action and the
+	// regions it holds (null when Next is ""). AWS unified onboarding P1.
+	Blocker *SetupBlocker `json:"blocker"`
+}
+
+// SetupBlocker is the next stage's reason and action.
+type SetupBlocker struct {
+	Stage      string   `json:"stage"`
+	State      string   `json:"state"`
+	ReasonCode *string  `json:"reason_code"`
+	Action     *string  `json:"action"`
+	Regions    []string `json:"regions"`
+	Message    *string  `json:"message"`
 }
 
 // EventStreamSetupStage is one stage.
@@ -62,6 +78,10 @@ type EventStreamSetupStage struct {
 	State  string     `json:"state"`
 	At     *time.Time `json:"at"`
 	Reason *string    `json:"reason"`
+	// ReasonCode and Action: the stable code of Reason and what to do about
+	// it (wt/CONTRACT-aws-readiness.md §3); null when nothing is to be done.
+	ReasonCode *string `json:"reason_code"`
+	Action     *string `json:"action"`
 	// Basis says what the state is read from.
 	Basis string `json:"basis"`
 	// Ref: the scan run id (first_scan) or the graph revision (graph_published).
@@ -73,10 +93,12 @@ type EventStreamSetupStage struct {
 
 // EventStreamSetupRegion is one region of a region-scoped stage.
 type EventStreamSetupRegion struct {
-	Region   string     `json:"region"`
-	Expected bool       `json:"expected"`
-	State    string     `json:"state"`
-	At       *time.Time `json:"at"`
+	Region     string     `json:"region"`
+	Expected   bool       `json:"expected"`
+	State      string     `json:"state"`
+	At         *time.Time `json:"at"`
+	ReasonCode *string    `json:"reason_code"`
+	Action     *string    `json:"action"`
 }
 
 type setupConnRow struct {
@@ -99,10 +121,20 @@ type setupGraphRow struct {
 	PublishedAt *time.Time
 }
 
-// Setup returns the connector's setup state per stage and region. delivery
-// is the stream's delivery (Delivery), read by the caller for the same GET.
+// Setup returns the connector's setup state per stage and region, the
+// monitoring stages included (SetupAndReadiness, from the cached read).
+// delivery is the stream's delivery (Delivery), read by the caller for the
+// same GET.
 func (s *AgentRuntimeIngestService) Setup(ctx context.Context, ws, connectorID uuid.UUID, view AgentEventStreamView,
 	delivery StreamDelivery) (EventStreamSetup, error) {
+	setup, _, _, err := s.SetupAndReadiness(ctx, ws, connectorID, view, delivery, false)
+	return setup, err
+}
+
+// setupBase is the stages buildEventStreamSetup decides with the stack
+// reads applied, and the stack reads.
+func (s *AgentRuntimeIngestService) setupBase(ctx context.Context, ws, connectorID uuid.UUID, view AgentEventStreamView,
+	delivery StreamDelivery) (EventStreamSetup, map[string]stackRead, error) {
 	var (
 		conn  setupConnRow
 		scan  setupScanRow
@@ -139,9 +171,12 @@ func (s *AgentRuntimeIngestService) Setup(ctx context.Context, ws, connectorID u
 			 WHERE p.workspace_id = ? AND r.connector_id = ?`, ws, connectorID).Scan(&graph).Error
 	})
 	if err != nil {
-		return EventStreamSetup{}, err
+		return EventStreamSetup{}, nil, err
 	}
-	return buildEventStreamSetup(conn, scan, graph, graphSchema, view, delivery), nil
+	setup := buildEventStreamSetup(conn, scan, graph, graphSchema, view, delivery)
+	// Stack launched from CloudFormation (DECISION F4-12).
+	stacks := readEventStreamStacks(ctx, ws, connectorID, view, delivery)
+	return withStackReads(setup, view, delivery, stacks), stacks, nil
 }
 
 func setupStr(s string) *string {

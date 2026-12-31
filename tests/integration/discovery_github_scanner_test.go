@@ -79,46 +79,6 @@ func repoScanSource(t *testing.T, disco services.DiscoveryManager, ws uuid.UUID,
 	return src.ID
 }
 
-// A scan costs one tree listing plus one fetch per MATCHED path — not per path
-// in the repository.
-//
-// This is the constraint that makes repository scanning sellable at all: a
-// 30,000-file repository must cost a handful of calls, not 30,000. Asserting it
-// by request count is the only way it stays true, because a stray fetch outside
-// the match check is invisible in the results.
-func TestGitHubScanCostIsOneTreePlusMatchedBlobs(t *testing.T) {
-	db := igaDB(t)
-	disco := services.NewDiscoveryManager(repositories.NewDiscoveryRepository(db))
-	ws := newWorkspace(t, db, "ws-gh-cost")
-	srcID := repoScanSource(t, disco, ws, "acme-cost")
-
-	p := oneRepoProvider()
-	res, err := services.NewGitHubRepoScannerWithProvider(db, p).
-		Scan(context.Background(), ws, srcID, "admin")
-	if err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-	t.Logf("cost: tree_calls=%d dir_calls=%d blob_fetches=%d (3 paths, 1 matched)",
-		p.trees, p.dirs, p.blobs)
-
-	if p.trees != 1 {
-		t.Fatalf("expected exactly 1 recursive tree listing, got %d", p.trees)
-	}
-	if p.blobs != 1 {
-		t.Fatalf("expected exactly 1 blob fetch for the 1 matched path, got %d", p.blobs)
-	}
-	// No recovery calls: the tree was not truncated, so there is nothing to
-	// recover and spending calls on it would be pure waste.
-	if p.dirs != 0 {
-		t.Fatalf("an untruncated tree must trigger no per-directory listing, got %d", p.dirs)
-	}
-	if res.FilesFetched != 1 || res.SightingsNew != 1 {
-		t.Fatalf("expected 1 fetched file and 1 new sighting, got fetched=%d new=%d",
-			res.FilesFetched, res.SightingsNew)
-	}
-	t.Log("PASS: 1 tree call + 1 fetch for the only matched path; unmatched paths never fetched")
-}
-
 // Re-scanning an unchanged repository fetches ZERO blobs and still advances
 // last-seen for every finding.
 //

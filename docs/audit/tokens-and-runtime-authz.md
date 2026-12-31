@@ -2,7 +2,7 @@
 
 # AuthSec backend: tokens, runtime authorization and side-channel audit
 
-- Repo: `/home/sauron/k1/authsec/merger/authsec` (branch `multitenacyV2`, HEAD `e25d76f`)
+- Repo: `authsec` (branch `multitenacyV2`, HEAD `e25d76f`)
 - Date: 2026-10-06. Read-only audit: no files, git state or databases were changed.
 - Paths are relative to the repo root.
 - Severity scale:

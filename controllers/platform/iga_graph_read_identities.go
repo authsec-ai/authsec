@@ -9,6 +9,7 @@ import "github.com/gin-gonic/gin"
 //	GET /identities/:id/used-by              workloads, principals, members
 //	GET /identities/:id/permissions          policies, boundary, inherited, activity
 //	GET /identities/:id/reach                what it reaches, by configured path (C3)
+//	GET /identities/:id/permission-check     one action on one exact resource, against its configured policies (AS-486)
 //	GET /external-principals/:id             the far end of a trust
 //	GET /external-principals/:id/referenced-by  the can_assume edges from it
 //
@@ -44,6 +45,14 @@ func (ctl *IGAGraphReadController) GetIdentityPermissions(c *gin.Context) {
 func (ctl *IGAGraphReadController) GetIdentityReach(c *gin.Context) {
 	ctl.serve(c, func(g graphCall) (any, error) {
 		return g.Reader.IdentityReach(g.C.Request.Context(), g.C.Param("id"), g.C.Request.URL.Query())
+	})
+}
+
+// GetIdentityPermissionCheck handles
+// GET /api/iga/v1/identities/:id/permission-check?resource=&action=.
+func (ctl *IGAGraphReadController) GetIdentityPermissionCheck(c *gin.Context) {
+	ctl.serve(c, func(g graphCall) (any, error) {
+		return g.Reader.PermissionCheck(g.C.Request.Context(), g.C.Param("id"), g.C.Request.URL.Query())
 	})
 }
 

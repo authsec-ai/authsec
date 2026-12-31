@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/agentcontain"
+	"github.com/authsec-ai/authsec/internal/authz"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -29,7 +32,7 @@ import (
 //	POST .../containments/:id/release-requests/:rid/review   governance:approve  review of a break-glass release
 //	POST .../containments/:id/probe                          governance:enforce  active probe with AuthSec's own credentials
 //	POST .../containments/:id/narrow                         governance:enforce  a narrower stop; the wider one ends once it is proven
-//	GET  .../alerts/:id/stop-scopes, .../cases/:id/stop-scopes governance:read  scopes offered, prefilled (C7, §7.3)
+//	GET  .../alerts/:id/stop-scopes, .../cases/:id/stop-scopes governance:read  scopes offered, prefilled, each with missing_permission (C7, §7.3)
 //	POST .../alerts/:id/stops, .../cases/:id/stops           governance:enforce  {scope, identity_id?, access_key_id?, reason}
 //
 // Mounted on their own /api/iga/v1 group with the policy surface's contract:
@@ -87,9 +90,53 @@ func (ctl *IGAGovPolicyController) StopScopesFrom(kind string) gin.HandlerFunc {
 				return nil, nil, err
 			}
 			out, err := ctl.contain().StopScopesFor(c.Request.Context(), ws, kind, id)
-			return out, nil, err
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, nil, ctl.setMissingPermissions(c, ws, out.Options)
 		})
 	}
+}
+
+// setMissingPermissions marks each option with the permission the person
+// reading lacks to take it, decided as StopFrom decides it: the route's
+// governance:enforce, then governance:emergency for a wide level. A caller
+// who is not a workspace member can start no stop and gets no mark.
+func (ctl *IGAGovPolicyController) setMissingPermissions(c *gin.Context, ws uuid.UUID, options []services.StopScopeOption) error {
+	// TENANT-EXEMPT: not a statement here: humanActor checks the membership under the token's workspace (tenancy.QueryRowContext).
+	uid, err := humanActor(c, ctl.db(), ws)
+	if errors.Is(err, errNotWorkspaceHuman) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	actor, err := uuid.Parse(uid)
+	if err != nil {
+		return err
+	}
+	emergency, err := ctl.contain().HoldsPermission(c.Request.Context(), ws, actor, "governance", "emergency")
+	if err != nil {
+		return err
+	}
+	enforce := authz.Allows(c, "governance", "enforce")
+	for i := range options {
+		missing := missingStopPermission(options[i].Level, enforce, emergency)
+		options[i].MissingPermission = &missing
+	}
+	return nil
+}
+
+// missingStopPermission is the first permission a stop at level still needs
+// ("" none).
+func missingStopPermission(level string, enforce, emergency bool) string {
+	switch {
+	case !enforce:
+		return "governance:enforce"
+	case wideLevels[level] && !emergency:
+		return "governance:emergency"
+	}
+	return ""
 }
 
 // StopFrom handles POST /alerts/:id/stops and /cases/:id/stops: a stop with
@@ -119,8 +166,7 @@ func (ctl *IGAGovPolicyController) StopFrom(kind string) gin.HandlerFunc {
 				return nil, nil, err
 			}
 			return out, &audited{"agent_containment_request", "agent_containment", out.ID.String(), nil,
-				gin.H{"from_kind": kind, "from_id": id, "scope": req.Scope, "identity_id": out.IdentityID, "level": out.Level,
-					"target": out.Target, "reason": out.Reason}}, nil
+				stopAudit(out.AgentContainment, gin.H{"from_kind": kind, "from_id": id, "scope": req.Scope, "reason": out.Reason})}, nil
 		})
 	}
 }
@@ -185,6 +231,8 @@ func (ctl *IGAGovPolicyController) CreateContainment(c *gin.Context) {
 		if err := bindBody(c, &req, "{identity_id, workload_ids?, level, reason, target?, case_id?}"); err != nil {
 			return nil, nil, err
 		}
+		// N4-7: the new console must send the preview's revision.
+		req.RequireRevision = middlewares.GetAuthSecClient(c).Product == middlewares.ClientIGAConsole
 		// W5: an automation identity names the case of its stop; a case
 		// named must be an open case of this workspace (W2 parses and stores
 		// it as the first hold).
@@ -284,8 +332,16 @@ func (ctl *IGAGovPolicyController) ReleaseContainment(c *gin.Context) {
 		return
 	}
 	auditAdminMutation(c, ws.String(), "agent_containment_release", "agent_containment", id.String(), http.StatusOK, nil,
-		gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass})
+		stopAudit(out.Containment.AgentContainment, gin.H{"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied,
+			"break_glass": out.Request.BreakGlass}))
 	answerPending(c, http.StatusOK, ReleaseCompatBody(out), out)
+}
+
+// stopAudit adds what the stop acts on to an audit record's values, so the
+// record that ends a stop names the same identity as the one that made it.
+func stopAudit(v services.AgentContainment, values gin.H) gin.H {
+	values["identity_id"], values["identity_arn"], values["level"], values["target"] = v.IdentityID, v.IdentityARN, v.Level, v.Target
+	return values
 }
 
 // ReleaseCompatBody is the answer of POST /containments/:id/release (see
@@ -310,7 +366,8 @@ func (ctl *IGAGovPolicyController) AddContainmentHold(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_hold", "agent_containment", id.String(), nil, gin.H{"case_id": req.CaseID}}, nil
+		return out, &audited{"agent_containment_hold", "agent_containment", id.String(), nil,
+			stopAudit(out.AgentContainment, gin.H{"case_id": req.CaseID})}, nil
 	})
 }
 
@@ -333,8 +390,9 @@ func (ctl *IGAGovPolicyController) ReleaseContainmentHold(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_hold_release", "agent_containment", id.String(), nil, gin.H{"case_id": caseID,
-			"reason": req.Reason, "release_request_id": out.Request.ID, "applied": out.Applied, "break_glass": out.Request.BreakGlass}}, nil
+		return out, &audited{"agent_containment_hold_release", "agent_containment", id.String(), nil,
+			stopAudit(out.Containment.AgentContainment, gin.H{"case_id": caseID, "reason": req.Reason, "release_request_id": out.Request.ID,
+				"applied": out.Applied, "break_glass": out.Request.BreakGlass})}, nil
 	})
 }
 
@@ -353,11 +411,17 @@ func (ctl *IGAGovPolicyController) releaseDecision(c *gin.Context, action string
 		if err := bindBody(c, &req, "{reason}"); err != nil {
 			return nil, nil, err
 		}
+		// Read first: the decision answers its request, and its record names the stop.
+		v, err := ctl.contain().Get(c.Request.Context(), ws, id)
+		if err != nil {
+			return nil, nil, err
+		}
 		out, err := do(ws, actor, id, rid, req)
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{action, "agent_containment", id.String(), nil, gin.H{"release_request_id": rid, "reason": req.Reason}}, nil
+		return out, &audited{action, "agent_containment", id.String(), nil,
+			stopAudit(v.AgentContainment, gin.H{"release_request_id": rid, "reason": req.Reason})}, nil
 	})
 }
 
@@ -415,8 +479,8 @@ func (ctl *IGAGovPolicyController) NarrowContainment(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return out, &audited{"agent_containment_narrow", "agent_containment", out.ID.String(), nil, gin.H{"narrowed_from": id,
-			"level": out.Level, "target": out.Target, "reason": req.Reason}}, nil
+		return out, &audited{"agent_containment_narrow", "agent_containment", out.ID.String(), nil,
+			stopAudit(out.AgentContainment, gin.H{"narrowed_from": id, "reason": req.Reason})}, nil
 	})
 }
 

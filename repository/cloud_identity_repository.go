@@ -284,7 +284,7 @@ func (r *cloudIdentityRepository) GetIdentityByNativeID(workspaceID uuid.UUID, n
 }
 
 func (r *cloudIdentityRepository) ListIdentities(workspaceID uuid.UUID, f CloudIdentityFilter) ([]models.CloudIdentity, int64, error) {
-	q := r.db.Model(&models.CloudIdentity{}).Where("workspace_id = ?", workspaceID)
+	q := r.db.Model(&models.CloudIdentity{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_identity"))
 	if f.ConnectorID != nil {
 		q = q.Where("connector_id = ?", *f.ConnectorID)
 	}
@@ -354,7 +354,7 @@ func clampLimit(limit int) int {
 }
 
 func (r *cloudIdentityRepository) ListSecrets(workspaceID uuid.UUID, f CloudSecretFilter) ([]models.CloudSecret, int64, error) {
-	q := r.db.Model(&models.CloudSecret{}).Where("workspace_id = ?", workspaceID)
+	q := r.db.Model(&models.CloudSecret{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_secret"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}

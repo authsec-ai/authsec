@@ -1,4 +1,4 @@
-//go:build integration && contract
+//go:build integration
 
 package flows
 
@@ -119,7 +119,11 @@ func Test_OAuth_AuthCodeToken_HydraError(t *testing.T) {
 
 	// Seed a minimal OAuth client — no RS or ARC required because the Hydra
 	// rejection happens before any DB lookup beyond the client itself.
-	_, clientID, _ := seedAuthCodeClient(t, config.DB, uuid.New(), n)
+	ws, err := SeedWorkspaceWithAdmin(config.DB, n)
+	if err != nil {
+		t.Fatalf("SeedWorkspaceWithAdmin: %v", err)
+	}
+	_, clientID, _ := seedAuthCodeClient(t, config.DB, ws.WorkspaceID, n)
 
 	env.Fakes.Hydra.OnToken(func(_ *http.Request) (int, map[string]interface{}) {
 		return http.StatusBadRequest, map[string]interface{}{
@@ -155,13 +159,21 @@ func Test_OAuth_AuthCodeToken_RedirectURIMismatch(t *testing.T) {
 	storedRedirectURI := fmt.Sprintf("http://stored-%s.example.com/callback", n)
 
 	// Seed OAuth client.
-	_, clientID, hydraClientID := seedAuthCodeClient(t, config.DB, uuid.New(), n)
+	ws, err := SeedWorkspaceWithAdmin(config.DB, n)
+	if err != nil {
+		t.Fatalf("SeedWorkspaceWithAdmin: %v", err)
+	}
+	rs, err := AddResourceServer(config.DB, ws, "http://dummy-rs-"+n+".example.com", n)
+	if err != nil {
+		t.Fatalf("AddResourceServer: %v", err)
+	}
+	_, clientID, hydraClientID := seedAuthCodeClient(t, config.DB, ws.WorkspaceID, n)
 
-	// Seed ARC with a redirect_uri. Dummy RS/workspace UUIDs are fine here
-	// because the redirect_uri check (step 5) fires before the RS lookup (step 6).
+	// Seed ARC with a redirect_uri; the redirect_uri check (step 5) fires
+	// before the RS lookup (step 6).
 	seedARC(t, config.DB, contextID, hydraClientID,
-		uuid.New(), uuid.New(),
-		"http://dummy-rs-"+n+".example.com/mcp",
+		rs.RSID, ws.WorkspaceID,
+		rs.ResourceURI,
 		storedRedirectURI,
 	)
 

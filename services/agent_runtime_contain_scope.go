@@ -113,6 +113,104 @@ func containPriorLookup(tx *gorm.DB, ws uuid.UUID) agentcontain.PriorLookup {
 	}
 }
 
+// containScopeObservabilityTx judges whether a refusal can ever prove the
+// stop (AS-405, agentcontain.JudgeScopeObservability): whether the stopped
+// scope last performed any action successfully before T, from the evidence
+// store, over the prior lookup's window. A call an explicit deny cannot
+// block (invoked by a service, sts:GetCallerIdentity) or that is not an API
+// call never counts. ok=false when the evidence store is not there (nothing
+// can be judged).
+func containScopeObservabilityTx(tx *gorm.DB, ws uuid.UUID, row AgentContainment, c agentcontain.Contained, now time.Time) (agentcontain.ScopeObservability, bool, error) {
+	if ready, _ := AgentEvidenceStatus(tx); !ready {
+		return agentcontain.ScopeObservability{}, false, nil
+	}
+	before := c.IssuedBeforeT()
+	from := before.Add(-containPriorLookback)
+	principal := agentruntime.RedactPrincipalARN(row.IdentityARN)
+	const scoped = `workspace_id = ? AND provider = ? AND principal = ? AND event_time < ? AND event_time >= ?
+		AND COALESCE(body->>'invoked_by', '') = '' AND COALESCE(body->>'event_type', '') IN ('', 'AwsApiCall')
+		AND NOT (event_source = 'sts.amazonaws.com' AND event_name = 'GetCallerIdentity')`
+	var succeeded []struct {
+		EventSource string
+		EventName   string
+	}
+	if err := tx.Table("agent_evidence_event").Distinct("event_source", "event_name").
+		Where(scoped+" AND outcome = 'success'", ws, agentruntime.ProviderAWS, principal, before, from).
+		Limit(50).Find(&succeeded).Error; err != nil {
+		return agentcontain.ScopeObservability{}, false, err
+	}
+	// C7-4: the action counts only when its LATEST attempt before T
+	// succeeded (the proof's own lookup, for the identity).
+	lookup := containPriorLookup(tx, ws)
+	observable := 0
+	for _, a := range succeeded {
+		p, ok, err := lookup(agentcontain.PriorQuery{Subject: agentcontain.ProofSubject{IdentityARN: row.IdentityARN},
+			EventSource: a.EventSource, EventName: a.EventName, Before: before})
+		if err != nil {
+			return agentcontain.ScopeObservability{}, false, err
+		}
+		if ok && p.Outcome == "success" {
+			observable++
+			break
+		}
+	}
+	var actions []agentcontain.ScopeAction
+	if observable == 0 {
+		var last []struct {
+			EventSource string
+			EventName   string
+			Outcome     string
+			EventTime   time.Time
+			Category    string
+		}
+		if err := tx.Raw(`SELECT DISTINCT ON (event_source, event_name) event_source, event_name, outcome, event_time, category FROM (
+			SELECT event_source, event_name, outcome, event_time, id, COALESCE(body->>'event_category', '') AS category
+			  FROM agent_evidence_event WHERE `+scoped+` ORDER BY event_time DESC, id DESC LIMIT 2000) s
+			ORDER BY event_source, event_name, event_time DESC, id DESC`,
+			ws, agentruntime.ProviderAWS, principal, before, from).Scan(&last).Error; err != nil {
+			return agentcontain.ScopeObservability{}, false, err
+		}
+		for _, x := range last {
+			at := x.EventTime.UTC()
+			actions = append(actions, agentcontain.ScopeAction{EventSource: x.EventSource, EventName: x.EventName, Category: x.Category,
+				LastOutcome: x.Outcome, LastAt: &at, Why: agentcontain.ActionLastNotSuccess})
+		}
+		// Refusals after the stop set aside because the action was never
+		// seen succeeding before it.
+		var v struct {
+			SetAside []agentcontain.Rejected `json:"set_aside"`
+		}
+		_ = json.Unmarshal(row.Verification, &v)
+		var ids []string
+		for _, r := range v.SetAside {
+			if r.Why == agentcontain.RejectNoPrior {
+				ids = append(ids, r.EventID)
+			}
+		}
+		if len(ids) > 0 {
+			var refused []struct {
+				EventSource string
+				EventName   string
+				Outcome     string
+				EventTime   time.Time
+				Category    string
+			}
+			if err := tx.Table("agent_evidence_event").
+				Select("event_source, event_name, outcome, event_time, COALESCE(body->>'event_category', '') AS category").
+				Where("workspace_id = ? AND provider = ? AND event_id IN ?", ws, agentruntime.ProviderAWS, ids).
+				Order("event_time, id").Limit(agentcontain.MaxScopeActions).Find(&refused).Error; err != nil {
+				return agentcontain.ScopeObservability{}, false, err
+			}
+			for _, x := range refused {
+				at := x.EventTime.UTC()
+				actions = append(actions, agentcontain.ScopeAction{EventSource: x.EventSource, EventName: x.EventName, Category: x.Category,
+					LastOutcome: x.Outcome, LastAt: &at, Why: agentcontain.ActionRefusedNeverSucceeded})
+			}
+		}
+	}
+	return agentcontain.JudgeScopeObservability(observable, actions, before, from, now), true, nil
+}
+
 // containProofFor is the proof of one stop by a batch of events: a refusal
 // in the stop's scope, after the cutoff, of an action the principal last did
 // successfully, naming the stop's own policy (agentcontain.ScopedProof);
@@ -411,11 +509,7 @@ func containRollbackTx(tx *gorm.DB, ws uuid.UUID, r AgentContainment, events []a
 		return nil
 	}
 	c := containedOf(r)
-	skew := int64(0)
-	if r.ProofSkewMs != nil {
-		skew = *r.ProofSkewMs
-	}
-	cut := r.ReleasedAt.Add(agentcontain.ProofAllowance(skew))
+	cut := containRollbackCutoff(r)
 	deny := agentcontain.ContainPolicyName(r.UniqueID, r.ID)
 	var ok, bad *agentruntime.Event
 	for i := range events {
@@ -459,6 +553,48 @@ func containRollbackTx(tx *gorm.DB, ws uuid.UUID, r AgentContainment, events []a
 	return appendGovEvent(tx, ws, name, models.GovActorSystem, AgentContainVerifySinkName, govEventRefs{}, map[string]any{
 		"containment_id": r.ID, "level": r.Level, "identity_arn": r.IdentityARN, "event_id": hit.EventID, "event_time": hit.EventTime,
 		"event_source": hit.EventSource, "event_name": hit.EventName, "released_by": r.ReleasedBy, "release_reason": r.ReleaseReason, "note": note})
+}
+
+// containRollbackScope is verification.rollback_scope: the rollback's
+// cutoff, fixed at release (F2).
+type containRollbackScope struct {
+	CutoffAt time.Time `json:"cutoff_at"`
+	SkewMs   int64     `json:"skew_ms"`
+}
+
+// containRollbackScopeTx (DECISION F2-5) is what a released identity stop records for its
+// rollback verification (F2, §7.1 "Rules for every stop" applied to the
+// rollback): the cutoff = the release time (after the last restore) plus
+// the connector's evidence skew measured at release (DECISION C7-1's rule),
+// as a jsonb patch of verification.
+func containRollbackScopeTx(tx *gorm.DB, ws uuid.UUID, row *AgentContainment, releasedAt time.Time) (string, error) {
+	skew := int64(0)
+	if ok, _ := AgentEvidenceStatus(tx); ok {
+		var err error
+		if skew, err = containMeasuredSkewTx(tx, ws, row.ConnectorID, releasedAt); err != nil {
+			return "", err
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"rollback_scope": containRollbackScope{
+		CutoffAt: releasedAt.Add(agentcontain.ProofAllowance(skew)).UTC(), SkewMs: skew}})
+	return string(raw), err
+}
+
+// containRollbackCutoff is the time after which a call counts for or
+// against a released stop's rollback: the cutoff recorded at release, else
+// (a release before F2) released_at plus the stop's own allowance.
+func containRollbackCutoff(r AgentContainment) time.Time {
+	var v struct {
+		Scope *containRollbackScope `json:"rollback_scope"`
+	}
+	if json.Unmarshal(r.Verification, &v) == nil && v.Scope != nil && !v.Scope.CutoffAt.IsZero() {
+		return v.Scope.CutoffAt
+	}
+	skew := int64(0)
+	if r.ProofSkewMs != nil {
+		skew = *r.ProofSkewMs
+	}
+	return r.ReleasedAt.Add(agentcontain.ProofAllowance(skew))
 }
 
 // containRollbackWindowTx declares a pending rollback inconclusive once its
@@ -532,6 +668,10 @@ type StopScopeView struct {
 	Basis        string     `json:"basis,omitempty"`
 	EvidenceIDs  []string   `json:"evidence_ids"`
 	Rollback     string     `json:"rollback,omitempty"`
+	// ReasonCode: why an inconclusive result is not proven, when known
+	// (scope_activity_not_observable: the row's proof_state is
+	// cannot_verify; AS-405).
+	ReasonCode string `json:"reason_code,omitempty"`
 }
 
 // stopScopeOf is the scope view of a key, sessions_before or identity stop
@@ -572,6 +712,11 @@ func stopScopeOf(r AgentContainment) *StopScopeView {
 		v.Result = ScopeInconclusive
 		if r.Effective != nil && !*r.Effective {
 			v.Result = ScopeFailed
+		}
+	}
+	if v.Result == ScopeInconclusive || v.Result == ScopeApplied {
+		if sv := stopVerificationOf(r); sv.Unverifiable != nil {
+			v.ReasonCode = sv.Unverifiable.ReasonCode
 		}
 	}
 	return v

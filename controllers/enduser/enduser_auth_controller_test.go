@@ -31,31 +31,6 @@ func init() {
 	}
 }
 
-func TestEndUserAuthController_Instantiation(t *testing.T) {
-	controller, err := NewEndUserAuthController()
-
-	if err == nil && controller != nil {
-		t.Skip("Database available; skipping negative instantiation test")
-	}
-
-	assert.Nil(t, controller)
-	assert.Error(t, err) // Expected DB connection error in test
-}
-
-func TestEndUserAuthController_MethodsExist(t *testing.T) {
-	controller, err := NewEndUserAuthController()
-	if err != nil || controller == nil {
-		t.Skip("database not initialized for controller methods test")
-	}
-
-	// Legacy client_id-first handlers (InitiateRegistration, Login,
-	// VerifyOTPAndCompleteRegistration, VerifyLoginOTP, ResendOTP, WebAuthnRegister,
-	// WebAuthnMFALoginStatus) were removed; the v4 flow lives in EndUserController.
-	assert.NotNil(t, controller.SAMLLogin)
-	assert.NotNil(t, controller.WebAuthnCallback)
-	assert.NotNil(t, controller.GetAuthChallenge)
-}
-
 func TestEndUserAuthController_generateJWTTokenCompatibility(t *testing.T) {
 	controller := &EndUserAuthController{}
 

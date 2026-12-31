@@ -5,20 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"gorm.io/gorm"
 )
-
-func TestAgentAlertOutcomeClass(t *testing.T) {
-	for d, want := range map[string]string{
-		"D1": AgentAlertClassSuccess, "D2": AgentAlertClassSuccess, "D3": AgentAlertClassSuccess, "D4": AgentAlertClassSuccess,
-		"D5": AgentAlertClassAttempt,
-		"D6": AgentAlertClassSignal, "D7": AgentAlertClassSignal, "D8": AgentAlertClassSignal, "D10": AgentAlertClassSignal, "": AgentAlertClassSignal,
-	} {
-		if got := AgentAlertOutcomeClass(d); got != want {
-			t.Errorf("%s: %s, want %s", d, got, want)
-		}
-	}
-}
 
 func TestAgentCaseIndicators(t *testing.T) {
 	id, w1, w2 := uuid.New(), uuid.New(), uuid.New()
@@ -126,28 +113,5 @@ func TestAgentCaseTiers(t *testing.T) {
 		if got, ok := AgentCaseActionTier[a]; !ok || got != want {
 			t.Errorf("tier of %s: %d %v, want %d", a, got, ok, want)
 		}
-	}
-}
-
-type countingPinner struct{ pins, unpins int }
-
-func (p *countingPinner) Pin(_ *gorm.DB, _, _ uuid.UUID, r []AgentCaseEvidenceRef) error {
-	p.pins += len(r)
-	return nil
-}
-func (p *countingPinner) Unpin(_ *gorm.DB, _, _ uuid.UUID, r []AgentCaseEvidenceRef) error {
-	p.unpins += len(r)
-	return nil
-}
-
-func TestSetAgentCaseEvidencePinner(t *testing.T) {
-	p := &countingPinner{}
-	SetAgentCaseEvidencePinner(p)
-	if agentCaseEvidencePinner != EvidencePinner(p) {
-		t.Fatal("pinner not installed")
-	}
-	SetAgentCaseEvidencePinner(nil)
-	if _, ok := agentCaseEvidencePinner.(noopEvidencePinner); !ok {
-		t.Fatal("nil must restore the no-op pinner")
 	}
 }

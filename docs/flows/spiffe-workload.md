@@ -14,12 +14,12 @@ A workload authenticates only when BOTH halves are registered:
 | **Subject mapping** | "`spiffe://td/...` → this service account + role" | `service_accounts.spiffe_id` |
 
 - **AuthSec-managed** — AuthSec runs SPIRE and **mints** the SPIFFE ID under its own
-  trust domain. `POST /applications/:id/machine-access/workload` (`CreateWorkloadAccess`).
+  trust domain. `POST /authsec/applications/:id/machine-access/workload` (`CreateWorkloadAccess`).
   The issuer is AuthSec's own SPIRE; no provider row needed.
 - **Federated (bring-your-own SPIRE)** — the customer's own SPIRE issues the SVID under
   *their* trust domain. You register (1) the issuer as a `workload_identity_providers`
   row (kind=`spiffe`, with `trust_domain`), and (2) the **exact external SPIFFE ID** as a
-  service account via `POST /applications/:id/access/federated-workload`
+  service account via `POST /authsec/applications/:id/access/federated-workload`
   (`CreateFederatedWorkloadAccess`). AuthSec never mints — it stores the external ID
   verbatim. `service_accounts.spiffe_match_type` = `exact` (the column is shaped for a
   future `prefix`/pattern mode; only `exact` ships today).
@@ -67,7 +67,7 @@ Handler: `tokenClientCredentialsGrant` → `AuthenticateClient` (spiffe branch i
 
 ### 3. SVID validation (`authenticateSPIFFESVID`)
 
-`services/client_auth.go` — `authenticateSPIFFESVID(ctx, db, assertion, tokenEndpoint)`:
+`services/client_auth.go` — `authenticateSPIFFESVID(ctx, db, svid, tokenEndpoint, wantClientID)`:
 
 1. Parse JWT-SVID header (no sig check yet) → get `iss` + `sub`.
 2. Verify issuer: must be a registered, active `workload_identity_providers` entry, or
@@ -90,8 +90,8 @@ Once the service account is resolved, the flow is identical to `flows/m2m.md`:
 - `NativeIssuer.Issue(ctx, NativeClaims{Family:"m2m", SubjectType:"service_account", ...})`.
 - No `act` claim (the SVID is the direct credential, not a delegation).
 
-Optional: if the SVID carries a `spiffe_id` actor (delegation scenario), `act.spiffe_id`
-is set in the minted token for downstream audit.
+`NativeClaims.ActorSpiffeID` (emitted as `act.spiffe_id`) exists, but no grant handler sets
+it today.
 
 ## mTLS path (X.509-SVID)
 
@@ -102,37 +102,40 @@ For service-to-service calls where mTLS replaces the token entirely:
 
 ## SPIRE OIDC discovery
 
-SPIRE publishes its own OIDC discovery endpoint. AuthSec pulls SPIRE's JWKS to include
-in the `/oauth/jwks` union. `SpiffeKeyService` (`services/spiffe_key_service.go`) manages
-the key pair for JWT-SVIDs that AuthSec itself signs (for the SPIFFE OIDC provider role).
+SPIRE publishes its own OIDC discovery endpoint. AuthSec fetches a workload issuer's JWKS
+only to verify SVIDs (step 3); `/oauth/jwks` serves Hydra's keys plus the native keys, not
+SPIRE's (`OAuthASService.FetchJWKS`). `SpiffeKeyService` (`services/spiffe_key_service.go`)
+manages the key pair for JWT-SVIDs that AuthSec itself signs (the deprecated delegate-SVID
+endpoint, `controllers/platform/spiffe_delegate_controller.go`).
 
 Environment:
 - `SPIFFE_OIDC_ISSUER` — must match `OIDCIssuer` in SPIRE server config.
 - `SPIFFE_JWKS_KEY_ID` — stable `kid` for SPIRE JWKS cache.
-- `SPIFFE_RSA_PRIVATE_KEY` — PEM private key for AuthSec's SPIFFE signing role.
+- `SPIFFE_RSA_PRIVATE_KEY_B64` — base64 PEM private key for AuthSec's SPIFFE signing role.
 
 ## Workload registration
 
+Only with `ENABLE_EMBEDDED_SPIRE=true` (default off):
+
 ```
-POST /workspaces/:wsid/workload-entries
+POST /authsec/spire/registry/workloads        (workspace owner/admin)
 {
   "spiffe_id": "spiffe://authsec.dev/ns/prod/sa/my-service",
-  "parent_id": "spiffe://authsec.dev/ns/spire/sa/spire-agent",
-  "selectors": [{"type": "k8s", "value": "ns:prod"}],
-  "ttl": 3600
+  "owner": "<owner>"
 }
 ```
 
-This creates a `workload_entries` row and syncs to SPIRE via the SPIRE entry API
-(`entryv1.EntryClient`, `spire_controller.go`).
+This creates a `spire_workloads` row and, when a SPIRE entry client is configured, creates
+the entry through the SPIRE entry API (`entryv1.EntryClient`, `spire_controller.go`); if
+that fails, the row is removed.
 
 ## When you're building
 
-- **New workload type?** Register selectors in `workload_entries`. If the attestation
+- **New workload type?** Register selectors in `spire_workload_entries` (migration 120). If the attestation
   plugin isn't configured in SPIRE, the workload won't get an SVID.
 - **New SVID claim?** Extend `authenticateSPIFFESVID` to extract and validate it.
-- **Debugging "invalid_client: SPIFFE ID not found"?** Check `service_accounts.spiffe_id`
-  matches the SVID's `sub` exactly.
+- **Debugging "invalid_client: no active workload mapped to this subject"?** Check
+  `service_accounts.spiffe_id` matches the SVID's `sub` exactly.
 
 ## Related
 

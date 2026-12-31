@@ -9,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
-
-	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 )
 
 // What an exposure reaches (SPEC-authsec-iga-backend.md §6.3: "each exposure
@@ -22,13 +20,15 @@ import (
 // FALLBACK below reads the identity's own and its groups' policy documents
 // from discovery (cloud_policy) and classifies each allowed action.
 //
-// DECISION C6-7 (the fallback is an over-approximation, stated as such):
-// conditions, permission boundaries, SCPs and explicit denies are NOT
-// evaluated; a NotAction statement reads as every class. The result says
-// "configured path, not proven access" and names its source, so a reader
-// never mistakes it for C3's answer. Batch 3 installs C3's source
-// (secops_b3_wiring.go, NewC3ExposureReachSource); the fallback still serves
-// an identity the graph has no row for, or whose graph read is unavailable.
+// DECISION C6-7 as revised by N3-6 (exposure_reach_fallback.go): the
+// fallback evaluates unconditional explicit denies and the permissions
+// boundary from the stored documents (a boundary not collected makes the
+// reach unknown); conditions and SCPs are NOT evaluated, and a NotAction
+// statement reads as every class. The result says "configured path, not
+// proven access" and names its source, so a reader never mistakes it for
+// C3's answer. Batch 3 installs C3's source at boot (secops_b3_wiring.go,
+// NewC3ExposureReachSource); the fallback still serves an identity the
+// graph has no row for, or whose graph read is unavailable.
 
 // Action classes (§6.3: never default to read).
 const (
@@ -172,115 +172,47 @@ func (fallbackReach) Reach(tx *gorm.DB, ws uuid.UUID, arns []string) (map[string
 	}
 	var pols []struct {
 		PrincipalIdentityID uuid.UUID
+		AttachmentKind      string
 		Name                string
 		Document            string
 	}
-	if err := tx.Raw(`SELECT pa.principal_identity_id, cp.name, cp.document::text AS document
+	// The boundary is read even without a document: a boundary that was not
+	// collected makes the reach unknown (N3-6), never unbounded.
+	if err := tx.Raw(`SELECT pa.principal_identity_id, pa.attachment_kind, cp.name, COALESCE(cp.document::text, '') AS document
 	    FROM cloud_policy_attachment pa
 	    JOIN cloud_policy cp ON cp.workspace_id = pa.workspace_id AND cp.id = pa.policy_row_id
-	   WHERE pa.workspace_id = ? AND pa.principal_identity_id IN ? AND pa.attachment_kind IN ('attached', 'inline')
-	     AND cp.document IS NOT NULL ORDER BY cp.name`, ws, holders).Scan(&pols).Error; err != nil {
+	   WHERE pa.workspace_id = ? AND pa.principal_identity_id IN ? AND pa.attachment_kind IN ('attached', 'inline', 'boundary')
+	     AND (cp.document IS NOT NULL OR pa.attachment_kind = 'boundary') ORDER BY cp.name`, ws, holders).Scan(&pols).Error; err != nil {
 		return nil, err
 	}
-	var jewels []struct {
-		NativeID string
-		Name     string
-	}
+	var jewels []fallbackJewel
 	if remHasColumn(tx, "cloud_resource", "crown_jewel") {
 		if err := tx.Raw(`SELECT native_id, name FROM cloud_resource WHERE workspace_id = ? AND crown_jewel ORDER BY native_id LIMIT ?`,
 			ws, reachMaxCrownJewels).Scan(&jewels).Error; err != nil {
 			return nil, err
 		}
 	}
-	type acc struct {
-		classes map[string]bool
-		res     map[string]*ExposureReachResource
-		jewels  map[string]*ExposureReachResource
-		notes   map[string]bool
-	}
-	per := map[uuid.UUID]*acc{}
-	for _, id := range idList {
-		per[id] = &acc{classes: map[string]bool{}, res: map[string]*ExposureReachResource{}, jewels: map[string]*ExposureReachResource{}, notes: map[string]bool{}}
-	}
-	apply := func(a *acc, pathText, doc string) {
-		stmts, _, err := awsdiscovery.ParsePolicyDocument(doc)
-		if err != nil {
-			a.notes["a policy document could not be parsed: "+pathText] = true
-			return
-		}
-		for _, st := range stmts {
-			if st.Effect != "allow" {
-				continue
-			}
-			classes := map[string]bool{}
-			for _, act := range st.Actions {
-				for _, c := range classifyActionFallback(act) {
-					classes[c] = true
-				}
-			}
-			if len(st.NotActions) > 0 {
-				for _, c := range allActionClasses {
-					classes[c] = true
-				}
-				a.notes["NotAction statements read as every class"] = true
-			}
-			if st.Condition != "" {
-				a.notes["conditions are not evaluated"] = true
-			}
-			cl := sortedKeys(classes)
-			for c := range classes {
-				a.classes[c] = true
-			}
-			patterns := st.Resources
-			if len(st.NotResources) > 0 || st.Unbounded() {
-				patterns = []string{"*"}
-			}
-			for _, pat := range patterns {
-				r := a.res[pat]
-				if r == nil {
-					r = &ExposureReachResource{Ref: pat, Path: pathText}
-					a.res[pat] = r
-				}
-				r.Classes = mergeClasses(r.Classes, cl)
-				for _, j := range jewels {
-					if !arnPatternMatch(pat, j.NativeID) || !actionsTouchService(st.Actions, st.NotActions, j.NativeID) {
-						continue
-					}
-					jr := a.jewels[j.NativeID]
-					if jr == nil {
-						jr = &ExposureReachResource{Ref: j.NativeID, Name: j.Name, CrownJewel: true, Path: pathText}
-						a.jewels[j.NativeID] = jr
-					}
-					jr.Classes = mergeClasses(jr.Classes, cl)
-				}
-			}
-		}
-	}
+	per := map[uuid.UUID][]fallbackPolicy{}
 	for _, p := range pols {
-		if a := per[p.PrincipalIdentityID]; a != nil {
-			apply(a, "policy "+p.Name, p.Document)
+		boundary := p.AttachmentKind == "boundary"
+		if _, own := arnOf[p.PrincipalIdentityID]; own {
+			text := "policy " + p.Name
+			if boundary {
+				text = "boundary " + p.Name
+			}
+			per[p.PrincipalIdentityID] = append(per[p.PrincipalIdentityID], fallbackPolicy{Path: text, Boundary: boundary, Document: p.Document})
+		}
+		if boundary {
+			continue // a group has no permissions boundary
 		}
 		for _, g := range groupOf[p.PrincipalIdentityID] {
-			if a := per[g.user]; a != nil {
-				apply(a, "group "+g.name+" policy "+p.Name, p.Document)
+			if _, own := arnOf[g.user]; own {
+				per[g.user] = append(per[g.user], fallbackPolicy{Path: "group " + g.name + " policy " + p.Name, Document: p.Document})
 			}
 		}
 	}
-	for id, a := range per {
-		r := ExposureReach{Known: true, Source: ExposureReachFallbackName, Statement: reachStatement, Classes: sortedKeys(a.classes),
-			Resources: []ExposureReachResource{}, CrownJewels: []ExposureReachResource{},
-			Notes: append([]string{"explicit denies, permission boundaries and SCPs are not evaluated by the fallback"}, sortedKeys(a.notes)...)}
-		for _, k := range sortedResKeys(a.res) {
-			if len(r.Resources) == reachMaxResources {
-				r.Truncated = true
-				break
-			}
-			r.Resources = append(r.Resources, *a.res[k])
-		}
-		for _, k := range sortedResKeys(a.jewels) {
-			r.CrownJewels = append(r.CrownJewels, *a.jewels[k])
-		}
-		out[arnOf[id]] = r
+	for _, id := range idList {
+		out[arnOf[id]] = fallbackIdentityReach(per[id], jewels)
 	}
 	return out, nil
 }

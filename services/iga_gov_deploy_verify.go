@@ -404,10 +404,7 @@ func (s *GovDeployments) canary(db *gorm.DB, d models.IGAGovDeployment, p igagov
 // turned into trail coverage; govCanaryWindowUndecided reads it too.
 func scanTrailReads(startedAt *time.Time, requestedAt time.Time, coverage json.RawMessage) []igagov.TrailRead {
 	var cov struct {
-		Surfaces map[string]struct {
-			State string `json:"state"`
-			Count int    `json:"count"`
-		} `json:"surfaces"`
+		Surfaces map[string]models.SurfaceCoverage `json:"surfaces"`
 	}
 	_ = json.Unmarshal(coverage, &cov)
 	at := requestedAt
@@ -422,8 +419,11 @@ func scanTrailReads(startedAt *time.Time, requestedAt time.Time, coverage json.R
 		if sc.State != models.CloudCoverageReached && sc.State != "partial" {
 			continue
 		}
-		out = append(out, igagov.TrailRead{From: at.Add(-igagov.MaxTrailScanGap).UTC(), To: at.UTC(),
-			CapHit: sc.State == "partial" || sc.Count >= 10000})
+		from := at.Add(-igagov.MaxTrailScanGap).UTC()
+		// A partial surface that is only catching up on a backlog older than
+		// the window still stands for the window (AS-400).
+		out = append(out, igagov.TrailRead{From: from, To: at.UTC(),
+			CapHit: (sc.State == "partial" && !sc.TrailWindowWhole(from)) || sc.Count >= 10000})
 	}
 	return out
 }

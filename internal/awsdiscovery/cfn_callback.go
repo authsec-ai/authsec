@@ -95,6 +95,11 @@ type RegistrationProperties struct {
 	ExternalID      string `json:"ExternalId"`
 	AccountID       string `json:"AccountId"`
 	TemplateVersion string `json:"TemplateVersion"`
+	// RequestID and RootStackID are set by the AWS unified onboarding's
+	// parent stack (wt/CONTRACT-aws-unified.md §B.3); empty on a standalone
+	// discovery stack.
+	RequestID   string `json:"RequestId"`
+	RootStackID string `json:"RootStackId"`
 }
 
 // CFNRequest is a custom-resource request, reduced to the fields AuthSec uses.

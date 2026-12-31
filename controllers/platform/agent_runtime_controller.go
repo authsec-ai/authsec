@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -80,6 +81,11 @@ func RegisterAgentRuntimeRoutes(g gin.IRoutes, ctl *AgentRuntimeController, requ
 	g.POST("/agent-runtime/suggestions/:id/confirm", review, gate, ctl.ConfirmSuggestion)
 	g.POST("/agent-runtime/suggestions/:id/dismiss", review, gate, ctl.DismissSuggestion)
 	g.GET("/agent-runtime/findings", read, gate, ctl.ListFindings)
+	// An analyst's correction of an identity's AI label (migration 390).
+	// Tier 1 when it tightens; "not an AI workload" (and removing an "AI
+	// workload" override) waits for a second person (governance_tiers.go).
+	g.PUT("/agent-runtime/ai-workloads/:id/label-override", review, gate, ctl.SetLabelOverride)
+	g.DELETE("/agent-runtime/ai-workloads/:id/label-override", review, gate, ctl.ClearLabelOverride)
 }
 
 // requireSchema answers 503 with the reason until migrations 147-149 verify.
@@ -390,6 +396,77 @@ func (ctl *AgentRuntimeController) DismissSuggestion(c *gin.Context) {
 		if !replayed {
 			auditAdminMutation(c, ws.String(), "dismiss_agent_suggestion", "agent_suggestion", id.String(),
 				http.StatusOK, nil, out)
+		}
+		return out, gin.H{"replayed": replayed}, nil
+	})
+}
+
+// labelOverrideBody is PUT .../ai-workloads/:id/label-override.
+type labelOverrideBody struct {
+	Label     *string    `json:"label"`
+	Reason    *string    `json:"reason"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+// SetLabelOverride handles PUT /agent-runtime/ai-workloads/:id/label-override
+// (:id is the identity id: label_assessment.identity_id). data is
+// {ai_workload, applied, pending, pending_change}; a loosening change waits
+// for a second person (answerPending writes the answer).
+func (ctl *AgentRuntimeController) SetLabelOverride(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := arSuggestionID(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		actor, err := ctl.arActor(c, ws)
+		if err != nil {
+			return nil, nil, err
+		}
+		var b labelOverrideBody
+		if err := decodeARBody(c, &b, "label", "reason", "expires_at"); err != nil {
+			return nil, nil, err
+		}
+		if b.Label == nil {
+			return nil, nil, services.GovBadParam("label", "label is required: ai_workload or not_ai_workload.")
+		}
+		if b.Reason == nil {
+			return nil, nil, services.GovBadParam("reason", "reason is required: it is the audit record.")
+		}
+		out, err := ctl.service().SetLabelOverride(c.Request.Context(), ws, services.SetLabelOverrideRequest{
+			IdentityID: id, Label: *b.Label, Reason: *b.Reason, ExpiresAt: b.ExpiresAt, Actor: actor})
+		if err != nil {
+			return nil, nil, err
+		}
+		auditAdminMutation(c, ws.String(), "set_ai_label_override", "cloud_identity", id.String(), http.StatusOK, nil, out)
+		return out, nil, nil
+	})
+}
+
+// ClearLabelOverride handles DELETE /agent-runtime/ai-workloads/:id/label-override
+// with {"reason": "..."}.
+func (ctl *AgentRuntimeController) ClearLabelOverride(c *gin.Context) {
+	arCall(c, func(ws uuid.UUID) (any, any, error) {
+		id, err := arSuggestionID(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		actor, err := ctl.arActor(c, ws)
+		if err != nil {
+			return nil, nil, err
+		}
+		var b dismissBody
+		if err := decodeARBody(c, &b, "reason"); err != nil {
+			return nil, nil, err
+		}
+		if b.Reason == nil {
+			return nil, nil, services.GovBadParam("reason", "reason is required: it is the audit record.")
+		}
+		out, replayed, err := ctl.service().ClearLabelOverride(c.Request.Context(), ws, id, actor, *b.Reason)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !replayed {
+			auditAdminMutation(c, ws.String(), "clear_ai_label_override", "cloud_identity", id.String(), http.StatusOK, nil, out)
 		}
 		return out, gin.H{"replayed": replayed}, nil
 	})

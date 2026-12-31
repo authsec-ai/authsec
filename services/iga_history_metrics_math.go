@@ -292,7 +292,7 @@ func socDefinition(id string, v socVariants) MetricDefinition {
 		return MetricDefinition{ID: id, Version: 1, Text: "Seconds from an alert's creation to its resolution (the alert's state time once resolved). Alerts created in the period; median and 90th percentile; unresolved alerts counted apart."}
 	case SOCOutcomeMix:
 		if v.caseOutcome {
-			return MetricDefinition{ID: id, Version: 1, Text: "Cases closed in the period by outcome code (true_positive, benign, false_positive, duplicate)."}
+			return MetricDefinition{ID: id, Version: 3, Text: "Cases a person closed in the period by outcome code (true_positive, benign, false_positive, duplicate); cases the system closed (integration_removed, subject_deleted) are not counted."}
 		}
 		if v.alertOutcome {
 			return MetricDefinition{ID: id, Version: 2, Text: "Alerts resolved in the period by outcome code (true_positive, benign, false_positive, duplicate)."}

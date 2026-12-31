@@ -452,10 +452,9 @@ func TestP2WdetailCanClassifyAndDecision(t *testing.T) {
 	}
 }
 
-// D-89 / D-73: a revoked connector's workload stays readable with its stored
-// state, its account reads not connected, and every route's meta.coverage
-// says nothing of that account is refreshed any more ({surface: "*", state:
-// revoked}).
+// REVIEW-pr124 P1 #7 (replaces D-89 / D-73 here): a revoked (removing,
+// removed, purging) connector's workload is not current inventory: every
+// detail route of it answers 404.
 func TestP2WdetailRevokedConnector(t *testing.T) {
 	l, a := wdetailSharedLab(t, "p2-wdetail-revoked")
 	if err := a.svc.RevokeConnector(l.ws, a.conn); err != nil {
@@ -464,19 +463,8 @@ func TestP2WdetailRevokedConnector(t *testing.T) {
 	api := l.api()
 	id := wdetailWorkload(t, l, "ticket-tools").String()
 	for _, path := range wdetailPaths(id) {
-		body := wdetailGet(t, api, path)
-		found := false
-		for _, c := range digl(body, "meta", "coverage") {
-			if digs(c, "account_id") == a.id && digs(c, "surface") == "*" && digs(c, "state") == models.CloudConnectorRevoked {
-				found = true
-			}
+		if code, body := api.get(path); code != 404 {
+			t.Errorf("GET %s after removal = %d %s, want 404", path, code, wdetailJSON(body))
 		}
-		if !found {
-			t.Errorf("GET %s meta.coverage = %s, want the revoked account noted", path, wdetailJSON(dig(body, "meta", "coverage")))
-		}
-	}
-	d := dig(wdetailGet(t, api, "/workloads/"+id), "data")
-	if dig(d, "account", "connected") != false || digs(d, "state") != "current" || digs(d, "lifecycle") != models.IGALifecycleActive {
-		t.Errorf("revoked detail = %s, want its stored state, account not connected", wdetailJSON(d))
 	}
 }

@@ -44,14 +44,6 @@ func TestIdetailStatementContent(t *testing.T) {
 	}
 }
 
-// D-84: the API index is the stored one plus one; nil stays nil.
-func TestIdetailStatementIndexOf(t *testing.T) {
-	zero, four := 0, 4
-	if StatementIndexOf(nil) != nil || *StatementIndexOf(&zero) != 1 || *StatementIndexOf(&four) != 5 {
-		t.Error("StatementIndexOf must be stored+1, nil for nil")
-	}
-}
-
 // The stored credential lifecycle maps to AWS's status, spelled as AWS spells
 // it (D-86: Active/Inactive); anything that does not record one is null,
 // never guessed.

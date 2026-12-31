@@ -2,6 +2,7 @@ package awsdiscovery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"regexp"
@@ -324,5 +325,27 @@ func TestC6TemplateGrantsExposureReads(t *testing.T) {
 	}
 	if !GrantsExposureReads(TemplateVersion) || GrantsExposureReads("2026-11-07") || GrantsExposureReads("") {
 		t.Error("GrantsExposureReads")
+	}
+}
+
+// AS-512: which files a public statement opens, never a condition's values.
+func TestPublicPolicyStatements(t *testing.T) {
+	got := PublicPolicyStatements(`{"Statement":[
+		{"Sid":"PartnerRead","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/licenses/*"},
+		{"Sid":"Team","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:root"},"Action":"s3:*","Resource":"*"},
+		{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"*"},
+		{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::b"],"Condition":{"IpAddress":{"aws:SourceIp":"203.0.113.9/32"}}}]}`)
+	if len(got) != 2 || got[0].Sid != "PartnerRead" || got[0].Conditional || len(got[0].Resources) != 1 || got[0].Resources[0] != "arn:aws:s3:::b/licenses/*" ||
+		got[1].Sid != "" || !got[1].Conditional || got[1].Actions[0] != "s3:ListBucket" {
+		t.Fatalf("%+v", got)
+	}
+	if out, _ := json.Marshal(got); strings.Contains(string(out), "203.0.113.9") {
+		t.Fatalf("a condition's value was kept: %s", out)
+	}
+	if one := PublicPolicyStatements(`{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"*"}}`); len(one) != 1 {
+		t.Fatalf("a single statement: %+v", one)
+	}
+	if none := PublicPolicyStatements(`not json`); none == nil || len(none) != 0 {
+		t.Fatalf("an unreadable document: %+v", none)
 	}
 }

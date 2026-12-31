@@ -24,6 +24,7 @@ import (
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsenforce"
+	"github.com/authsec-ai/authsec/internal/integrationlifecycle"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/internal/vault"
 	"github.com/authsec-ai/authsec/models"
@@ -151,6 +152,9 @@ type EnforcementBindingService struct {
 	// is processed under (nil: the process-wide gate, read per message).
 	policyGate    func() *PolicyGate
 	templateCheck func(ctx context.Context, templateURL string) error
+	// requestBinding finds (and creates) the binding of the unified
+	// onboarding request that issued an ExternalId (nil: none).
+	requestBinding func(ctx context.Context, accountID, externalID string) (*models.CloudEnforcementBinding, error)
 }
 
 // NewEnforcementBindingService builds the service against real AWS. cfg is
@@ -183,6 +187,14 @@ func (s *EnforcementBindingService) gate() *PolicyGate {
 		return s.policyGate()
 	}
 	return PolicyGateState()
+}
+
+// WithRequestBinding installs the unified onboarding's lookup: the binding
+// of the request that issued an enforcement ExternalId, created when absent
+// (AWSOnboardingRequestService.EnforcementBindingForRequest).
+func (s *EnforcementBindingService) WithRequestBinding(f func(ctx context.Context, accountID, externalID string) (*models.CloudEnforcementBinding, error)) *EnforcementBindingService {
+	s.requestBinding = f
+	return s
 }
 
 // WithAssumer swaps the AWS boundary (tests use a fake).
@@ -597,8 +609,9 @@ func (s *EnforcementBindingService) StartSession(
 	if err != nil {
 		return nil, err
 	}
-	if c.Status == models.CloudConnectorRevoked {
-		return nil, enfErr(http.StatusConflict, EnfCodeConnectorRevoked, "This AWS connection was revoked; reconnect the account first.", nil)
+	if ge := LifecycleRefusal(c.Lifecycle(false), integrationlifecycle.ActionSetup, c.ID); ge != nil {
+		// The integration lifecycle's 409 (integration_removing / _removed / _purging).
+		return nil, enfErr(http.StatusConflict, ge.Code, ge.Message, ge.Detail)
 	}
 	if s.principal == "" {
 		return nil, enfErr(http.StatusServiceUnavailable, EnfCodeNotConfigured,
@@ -977,8 +990,9 @@ func (s *EnforcementBindingService) BindManual(
 	if err != nil {
 		return nil, err
 	}
-	if c.Status == models.CloudConnectorRevoked {
-		return nil, enfErr(http.StatusConflict, EnfCodeConnectorRevoked, "This AWS connection was revoked; reconnect the account first.", nil)
+	if ge := LifecycleRefusal(c.Lifecycle(false), integrationlifecycle.ActionSetup, c.ID); ge != nil {
+		// The integration lifecycle's 409 (integration_removing / _removed / _purging).
+		return nil, enfErr(http.StatusConflict, ge.Code, ge.Message, ge.Detail)
 	}
 	if templateVersion == "" {
 		templateVersion = awsdiscovery.EnforcementTemplateVersion
@@ -1178,7 +1192,7 @@ func (s *EnforcementBindingService) runAndRecord(
 			awsenforce.CapAssume: {Status: awsenforce.StatusError, ErrorCode: "ExternalIdUnreadable", Message: err.Error(), CheckedAt: at},
 		}}
 		for _, cp := range awsenforce.Capabilities[1:] {
-			rep.Capabilities[cp] = awsenforce.CapabilityResult{Status: awsenforce.StatusUntested, Message: "not run: the role could not be assumed", CheckedAt: at}
+			rep.Capabilities[cp] = awsenforce.CapabilityResult{Status: awsenforce.StatusUntested, Message: "Not tested: AuthSec couldn't assume the role.", CheckedAt: at}
 		}
 	} else if err := expectedSelfTestRole(b, b.SelftestRoleARN); err != nil {
 		// Never probe a role that is not this binding's self-test role.
@@ -1466,6 +1480,15 @@ func (s *EnforcementBindingService) handleCreate(
 	b, err := s.findByExternalID(stack.AccountID, props.ExternalID)
 	if err != nil {
 		return transient("binding lookup: " + err.Error())
+	}
+	if b == nil && s.requestBinding != nil {
+		// The unified onboarding (contract §B.6): no binding yet, but an
+		// onboarding request of this account issued this ExternalId. Its
+		// binding is created (the request's reserved id, for the request's
+		// connector) and the flow below continues as for any pending binding.
+		if b, err = s.requestBinding(ctx, stack.AccountID, props.ExternalID); err != nil {
+			return transient("request binding: " + err.Error())
+		}
 	}
 	if b == nil {
 		return fail(AWSOnbCodeUnknownLink, "no binding for this account and ExternalId")

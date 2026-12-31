@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/config"
+	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/services"
 )
 
@@ -71,6 +72,10 @@ func RegisterRemediationRoutes(g gin.IRoutes, ctl *RemediationController, requir
 	g.POST("/remediations/:id/apply", read, ctl.Apply)
 	g.GET("/remediations/:id/proof", read, ctl.Proof)
 	g.POST("/remediations/:id/cancel", read, ctl.Cancel)
+	// SecOps F1: a rotation's old key, explicit actions only.
+	g.GET("/remediations/:id/old-key", read, ctl.OldKey)
+	g.POST("/remediations/:id/old-key/deactivate", read, ctl.DeactivateOldKey)
+	g.POST("/remediations/:id/old-key/delete", read, ctl.DeleteOldKey)
 }
 
 func (ctl *RemediationController) svc() *services.RemediationService {
@@ -159,7 +164,7 @@ func remediationAudit(v *services.RemediationView) map[string]any {
 	if v == nil {
 		return nil
 	}
-	return map[string]any{"id": v.ID, "kind": v.Kind, "target_ref": v.Target.Ref, "state": v.State, "mode": v.Mode, "mode_reason": v.ModeReason}
+	return map[string]any{"id": v.ID, "kind": v.Kind, "target_ref": v.Target.Ref, "target_name": v.TargetName, "state": v.State, "mode": v.Mode, "mode_reason": v.ModeReason}
 }
 
 // Get handles GET /remediations/:id.
@@ -235,7 +240,7 @@ func (ctl *RemediationController) Apply(c *gin.Context) {
 		if err != nil {
 			return nil, nil, err
 		}
-		res, err := ctl.svc().ApplyRevision(c.Request.Context(), ws, id, actor, note, revision)
+		res, err := ctl.svc().ApplyWithRevision(c.Request.Context(), ws, id, actor, note, revision, middlewares.GetAuthSecClient(c).Product == middlewares.ClientIGAConsole)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -251,6 +256,11 @@ func (ctl *RemediationController) Proof(c *gin.Context) {
 		id, err := aidPathID(c, "id")
 		if err != nil {
 			return nil, nil, err
+		}
+		// A person's check is kept as theirs; an automation's as AuthSec's own.
+		if actor, err := ctl.actor(c, ws); err == nil {
+			p, err := ctl.svc().Check(c.Request.Context(), ws, id, actor)
+			return p, nil, err
 		}
 		p, err := ctl.svc().Proof(c.Request.Context(), ws, id)
 		return p, nil, err

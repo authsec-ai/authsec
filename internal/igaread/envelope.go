@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/authsec-ai/authsec/models"
 	"gorm.io/gorm"
 )
 
@@ -48,6 +49,41 @@ type CoverageNote struct {
 	Surface   string `json:"surface"`
 	State     string `json:"state"`
 	Affects   string `json:"affects"`
+	// Integration is the connector whose scan left the gap, so the console can
+	// open the setup that would fix it (AS-470).
+	Integration string `json:"integration,omitempty"`
+	// API and ErrorCode are the call that failed and the code AWS answered, as
+	// collection stamped them (D-71): absent when it recorded none, never
+	// guessed. The provider's own message is not carried here; GET /coverage
+	// has it. ScannedAt is when the scan this is read from finished (AS-470).
+	API       string     `json:"api,omitempty"`
+	ErrorCode string     `json:"error_code,omitempty"`
+	ScannedAt *time.Time `json:"scanned_at,omitempty"`
+	// Cause and Remedy say why the surface was not reached and what can help,
+	// from the state and code the run stored (models.SurfaceCause; B2,
+	// AS-481): grant_permission only with an AccessDenied-family code for
+	// API. Absent when the run recorded no state for the surface.
+	Cause  string `json:"cause,omitempty"`
+	Remedy string `json:"remedy,omitempty"`
+}
+
+// coverageNote is the note of one surface a run did not reach, with the cause
+// the run recorded for it.
+func coverageNote(conn *ConnectorInfo, surface, state, affects string, cov models.ScanCoverage) CoverageNote {
+	stored := cov.Surfaces[surface]
+	n := CoverageNote{Surface: surface, State: state, Affects: affects,
+		API: stored.API, ErrorCode: stored.ErrorCode}
+	if stored.State != "" { // the state the run recorded, before not_selected reads as stale
+		n.Cause, n.Remedy = models.SurfaceCause(surface, stored.State, stored.API, stored.ErrorCode)
+	}
+	if conn != nil { // a connector no longer listed keeps its gap, unnamed
+		n.AccountID, n.Integration = conn.AccountID, R(RefConnector, conn.ID)
+	}
+	if cov.FinishedAt != nil {
+		at := PublicationTime(*cov.FinishedAt)
+		n.ScannedAt = &at
+	}
+	return n
 }
 
 // ListMeta is the list envelope's meta (§5.2). Facets maps a facet name to its
@@ -63,6 +99,7 @@ type ListMeta struct {
 	TotalAtLeast *int64                  `json:"total_at_least,omitempty"`
 	Facets       map[string][]FacetValue `json:"facets,omitempty"`
 	Coverage     []CoverageNote          `json:"coverage"`
+	InventoryFreshness
 }
 
 // NewListMeta starts a list meta from the snapshot's revision.
@@ -74,6 +111,7 @@ func NewListMeta(q *Query, limit int) ListMeta {
 
 // Stamp sets rev, published_at and graph_state from the snapshot.
 func (m *ListMeta) Stamp(q *Query) {
+	m.InventoryFreshness = q.freshnessMeta()
 	if q.Rev == nil {
 		m.Rev, m.PublishedAt, m.GraphState = nil, nil, GraphNotPublished
 		return
@@ -120,11 +158,12 @@ type DetailMeta struct {
 	PublishedAt  *time.Time     `json:"published_at"`
 	GraphState   string         `json:"graph_state"`
 	Capabilities map[string]any `json:"capabilities"`
+	InventoryFreshness
 }
 
 // NewDetailMeta stamps a detail meta from the snapshot.
 func NewDetailMeta(q *Query) DetailMeta {
-	d := DetailMeta{GraphState: GraphNotPublished, Capabilities: map[string]any{}}
+	d := DetailMeta{GraphState: GraphNotPublished, Capabilities: map[string]any{}, InventoryFreshness: q.freshnessMeta()}
 	if q.Rev != nil {
 		rev, at := q.Rev.Rev, PublicationTime(q.Rev.PublishedAt)
 		d.Rev, d.PublishedAt, d.GraphState = &rev, &at, GraphPublished

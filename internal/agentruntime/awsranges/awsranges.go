@@ -31,6 +31,7 @@ const StaleAfter = 7 * 24 * time.Hour
 // Set is one loaded copy of the ranges.
 type Set struct {
 	prefixes   []netip.Prefix
+	regions    map[netip.Prefix]string
 	SyncToken  string
 	CreateDate string
 	LoadedAt   time.Time
@@ -49,6 +50,22 @@ func (s *Set) Contains(ip netip.Addr) bool {
 	return false
 }
 
+// RegionOf is the AWS region whose range holds sourceIP, by the narrowest range
+// that has one; "" for an address outside AWS or in no one region's range.
+func (s *Set) RegionOf(sourceIP string) string {
+	ip, err := netip.ParseAddr(sourceIP)
+	if s == nil || err != nil {
+		return ""
+	}
+	region, bits := "", -1
+	for p, r := range s.regions {
+		if p.Bits() > bits && p.Contains(ip) {
+			region, bits = r, p.Bits()
+		}
+	}
+	return region
+}
+
 // Len is the number of prefixes.
 func (s *Set) Len() int {
 	if s == nil {
@@ -62,9 +79,11 @@ type document struct {
 	CreateDate string `json:"createDate"`
 	Prefixes   []struct {
 		IPPrefix string `json:"ip_prefix"`
+		Region   string `json:"region"`
 	} `json:"prefixes"`
 	IPv6Prefixes []struct {
 		IPv6Prefix string `json:"ipv6_prefix"`
+		Region     string `json:"region"`
 	} `json:"ipv6_prefixes"`
 }
 
@@ -74,21 +93,27 @@ func Parse(raw []byte, loadedAt time.Time) (*Set, error) {
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return nil, fmt.Errorf("aws ip ranges: %w", err)
 	}
-	s := &Set{SyncToken: d.SyncToken, CreateDate: d.CreateDate, LoadedAt: loadedAt.UTC()}
+	s := &Set{SyncToken: d.SyncToken, CreateDate: d.CreateDate, LoadedAt: loadedAt.UTC(), regions: map[netip.Prefix]string{}}
 	seen := map[netip.Prefix]bool{}
-	add := func(v string) {
+	add := func(v, region string) {
 		p, err := netip.ParsePrefix(v)
-		if err != nil || seen[p.Masked()] {
+		if err != nil {
+			return
+		}
+		if region != "" && region != "GLOBAL" {
+			s.regions[p.Masked()] = region
+		}
+		if seen[p.Masked()] {
 			return
 		}
 		seen[p.Masked()] = true
 		s.prefixes = append(s.prefixes, p.Masked())
 	}
 	for _, p := range d.Prefixes {
-		add(p.IPPrefix)
+		add(p.IPPrefix, p.Region)
 	}
 	for _, p := range d.IPv6Prefixes {
-		add(p.IPv6Prefix)
+		add(p.IPv6Prefix, p.Region)
 	}
 	if len(s.prefixes) == 0 {
 		return nil, errors.New("aws ip ranges: no prefixes")
@@ -101,11 +126,65 @@ var current struct {
 	set *Set
 }
 
-// Install makes s the current ranges (Refresh; tests).
+// Install makes s the current ranges (Refresh; tests) and clears the
+// failure record.
 func Install(s *Set) {
 	current.Lock()
 	current.set = s
 	current.Unlock()
+	failure.Lock()
+	failure.count, failure.err, failure.at, failure.next = 0, "", time.Time{}, time.Time{}
+	failure.Unlock()
+}
+
+// failure is this server's record of failed loads since the last success
+// (DECISION N1-9: a replica whose load fails says so on coverage and retries,
+// instead of staying silent until its next daily load).
+var failure struct {
+	sync.Mutex
+	count    int
+	err      string
+	at, next time.Time
+}
+
+// RecordFailure notes a failed load at `at` and when the next try is due.
+func RecordFailure(err error, at, next time.Time) {
+	failure.Lock()
+	defer failure.Unlock()
+	failure.count++
+	failure.at, failure.next = at, next
+	failure.err = ""
+	if err != nil {
+		failure.err = err.Error()
+		if len(failure.err) > 200 {
+			failure.err = failure.err[:200]
+		}
+	}
+}
+
+// ResetFailures clears the failure record (tests).
+func ResetFailures() {
+	failure.Lock()
+	failure.count, failure.err, failure.at, failure.next = 0, "", time.Time{}, time.Time{}
+	failure.Unlock()
+}
+
+// RefreshFailing is how long a loaded copy may go without a successful
+// refresh while refreshes fail before the rule reads degraded (two missed
+// daily loads).
+const RefreshFailing = 48 * time.Hour
+
+// RetryDelay is the wait after the n-th consecutive failed load (n >= 1):
+// one minute, doubling, at most an hour.
+func RetryDelay(n int) time.Duration {
+	d := time.Minute
+	for i := 1; i < n && d < time.Hour; i++ {
+		d *= 2
+	}
+	if d > time.Hour {
+		d = time.Hour
+	}
+	return d
 }
 
 // Current is the loaded ranges, or nil when none loaded.
@@ -119,9 +198,20 @@ func Current() *Set {
 // "degraded" (older than StaleAfter) or "available", with the reason.
 func State(now time.Time) (string, string) {
 	s := Current()
+	failure.Lock()
+	n, msg, at, next := failure.count, failure.err, failure.at, failure.next
+	failure.Unlock()
+	failing := ""
+	if n > 0 {
+		failing = fmt.Sprintf(" Loading them failed %d time(s), last at %s (%s); the next try is at %s.", n,
+			at.UTC().Format(time.RFC3339), msg, next.UTC().Format(time.RFC3339))
+	}
 	switch {
 	case s == nil:
-		return "unavailable", "AWS IP ranges have not been loaded on this server."
+		return "unavailable", "AWS IP ranges have not been loaded on this server." + failing
+	case n > 0 && now.Sub(s.LoadedAt) > RefreshFailing:
+		return "degraded", fmt.Sprintf("AWS IP ranges were last loaded %s ago and refreshing them is failing.%s",
+			now.Sub(s.LoadedAt).Truncate(time.Hour), failing)
 	case now.Sub(s.LoadedAt) > StaleAfter:
 		return "degraded", fmt.Sprintf("AWS IP ranges were last loaded %s ago (older than 7 days).", now.Sub(s.LoadedAt).Truncate(time.Hour))
 	}

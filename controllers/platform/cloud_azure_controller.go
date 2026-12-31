@@ -119,7 +119,7 @@ func (ctl *CloudAzureController) OAuthCallback(c *gin.Context) {
 	// "" for the configured UI origin.
 	redirectTo := func(origin string, query url.Values) string {
 		if config.AppConfig != nil {
-			if u := config.AppConfig.BuildUIRouteURLAt(origin, "/discovery/cloud/azure/oauth/callback", query); u != "" {
+			if u := config.AppConfig.BuildReturnURL(origin, "/discovery/cloud/azure/oauth/callback", query); u != "" {
 				return u
 			}
 		}
@@ -198,7 +198,8 @@ func (ctl *CloudAzureController) GetSession(c *gin.Context) {
 type connectAzureRequest struct {
 	SessionID string `json:"session_id"`
 	// SubscriptionIDs narrows Reader assignment to these subscriptions.
-	// Empty means every subscription the administrator can see.
+	// Left out means every subscription the administrator can see; an empty
+	// list means none of them, only the tenant's directory.
 	SubscriptionIDs []string `json:"subscription_ids"`
 }
 

@@ -1,5 +1,12 @@
 # ADR-0001: Tenancy model
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Decision:** unchanged.
+> - **Built:** the scoped data layer (`internal/tenancy`), the `TENANT-EXEMPT` check in CI, and forced row-level security on every table with `workspace_id` (migrations 111, 130), enforced for the `authsec_tenant` role.
+> - **Partial:** roles other than `authsec_tenant` keep the transitional allowance; the `authsec_platform` role (§4.4) is not created.
+> - **Not built:** `authz.SameWorkspace` (§5.2), the `workspace_id` claim on native tokens (§5.1), the platform realm (§7) and `docs/tenancy/tables.md` (§6).
+
 - **Status:** Accepted (2026-10-06). The owner delegated the open questions ("do what you recommend"); each decision below can be revisited by superseding this ADR.
 - **Context source:** `docs/AUDIT.md` §4, `docs/ISSUES.md`, `docs/audit/schema-inventory.md`.
 

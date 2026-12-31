@@ -1,7 +1,25 @@
-# Developer entry points. CI runs the same commands (.github/workflows/go-ci.yml).
+# Developer entry points; `make` lists them. scripts/dev.sh does the work, finds
+# or starts a Postgres, makes the test databases and prints one summary per
+# command. The pipeline (Jenkinsfile) runs the same steps before every deploy;
+# nothing here is required before a merge.
 COMPOSE := docker compose -f deploy/dev/docker-compose.yml
+DEV := scripts/dev.sh
 
-.PHONY: build vet test test-integration fmt-check dev-up dev-down run tenant-exempt
+.PHONY: help build vet check fmt-check tenant-exempt test test-iga test-integration \
+	test-db-suites test-all test-clean dev dev-up dev-down run
+
+help:
+	@echo "Run the backend"
+	@echo "  make dev              start Postgres, Hydra and Vault (Docker) and run the backend on :7468"
+	@echo "  make dev-down         stop them (data kept)"
+	@echo "Check and test (any Postgres on 127.0.0.1:5432 is used, else the dev stack's)"
+	@echo "  make check            build, vet, gofmt, race and the repository checks, in parallel"
+	@echo "  make test             unit tests on a freshly migrated database     RUN=<regex>"
+	@echo "  make test-iga         tests/integration across parallel databases   RUN=<regex> SHARDS=<n>"
+	@echo "  make test-integration flows, onboarding and flags-off"
+	@echo "  make test-db-suites   igagraph, awsschedule, igagovschema and tests/ownership"
+	@echo "  make test-all         everything the pipeline runs"
+	@echo "  make test-clean       drop this branch's test databases"
 
 build:
 	go build ./...
@@ -9,22 +27,37 @@ build:
 vet:
 	go vet ./...
 
-# Unit tests. DB-backed unit tests skip when no Postgres is listening on :5432.
-test:
-	go test ./...
+check:
+	@$(DEV) check
 
-# Integration suites (testcontainers Postgres; Docker required). -p 1 because
-# parallel packages race on the testcontainers reaper.
-test-integration:
-	go test -tags integration -p 1 ./tests/integration/flows/ ./tests/integration/onboarding/ ./tests/integration/flagsoff/ -count=1
-
-# Lists files changed against origin/main that gofmt would rewrite.
+# gofmt on the Go files this branch changes against authsec-staging.
 fmt-check:
-	@git diff --name-only --diff-filter=AM origin/main -- '*.go' | xargs -r gofmt -l
+	@$(DEV) gofmt
 
 # Every raw query outside the tenant-scoped layer must say why (ADR-0001 §4.3).
 tenant-exempt:
 	@scripts/check-tenant-exempt.sh
+
+test:
+	@$(DEV) test
+
+test-iga:
+	@$(DEV) test-iga
+
+test-integration:
+	@$(DEV) test-flows
+
+test-db-suites:
+	@$(DEV) test-db-suites
+
+test-all:
+	@$(DEV) test-all
+
+test-clean:
+	@$(DEV) clean
+
+dev:
+	@$(DEV) dev
 
 dev-up:
 	$(COMPOSE) up -d --wait postgres hydra vault

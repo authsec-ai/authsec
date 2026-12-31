@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/internal/igagraph"
 	"github.com/authsec-ai/authsec/internal/igaread"
 	"github.com/authsec-ai/authsec/routes"
 	"github.com/authsec-ai/authsec/services"
@@ -44,6 +45,10 @@ func invWant(t *testing.T, what string, got, want any) {
 func TestP2InventoryEveryProvider(t *testing.T) {
 	l := newInvLab(t, nil)
 	h := l.home
+	// The function's role was read: the list names it, not "unknown".
+	p3exec(t, l.db, `UPDATE iga_workload SET execution_role_state = 'resolved' WHERE workspace_id = ? AND id = ?`, h.ws, h.ids["billing-fn"])
+	p3exec(t, l.db, `INSERT INTO iga_relationship (workspace_id, relationship_type, source_workload_id, target_identity_account_id, basis, state, source_key)
+		VALUES (?, 'executes_as', ?, ?, 'declared', 'current', 'billing-fn-role')`, h.ws, h.ids["billing-fn"], h.ids["billing-role"])
 
 	rows, body := l.list(invWorkloads)
 	invWant(t, "workload names", invNames(rows), []string{"billing-fn", "checkout", "Deploy_100%", "repo-agent", "stale-mixed"})
@@ -54,7 +59,14 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 		"limit": float64(50), "next_cursor": nil, "total_known": true, "total": float64(5),
 		"rev": nil, "published_at": nil, "graph_state": "mixed",
 		"coverage": []any{map[string]any{"account_id": invCluster, "surface": "k8s_sweep", "state": "not_swept",
-			"affects": "no sweep has been received, so this cluster has no inventory yet"}}})
+			"affects": "no sweep has been received, so this cluster has no inventory yet"}},
+		// Inventory state (wt/CONTRACT-lifecycle.md §7.3): the fixture's AWS
+		// connector has no published scan.
+		"inventory_state": "waiting_first_scan", "as_of": nil,
+		"inventory": map[string]any{
+			"aws":   map[string]any{"inventory_state": "waiting_first_scan", "as_of": nil},
+			"azure": map[string]any{"inventory_state": "no_accounts", "as_of": nil},
+		}})
 
 	aws := invRow(t, rows, "billing-fn")
 	invWant(t, "aws workload", aws, map[string]any{
@@ -65,7 +77,8 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 		"first_seen_at": invBase.Format(time.RFC3339), "last_seen_at": invBase.Add(time.Hour).Format(time.RFC3339),
 		"attrs": map[string]any{"package_type": "Zip"},
 		// Nothing is published in this fixture, so no AWS row can claim it.
-		"as_of": nil,
+		"as_of":          nil,
+		"execution_role": map[string]any{"state": "resolved", "identity": refOf("identity", h.ids["billing-role"]), "name": "billing-role"},
 	})
 	k8s := invRow(t, rows, "checkout")
 	invWant(t, "k8s workload", k8s, map[string]any{
@@ -117,6 +130,15 @@ func TestP2InventoryEveryProvider(t *testing.T) {
 	repo := invRow(t, rows, "acme/web")
 	invWant(t, "github resource", []any{repo["native_id"], repo["sub_scope"], repo["state"], repo["attrs"]},
 		[]any{"acme/web", "acme/web", "current", map[string]any{"private": true}})
+
+	// A role is a resource only as a policy's target: by name it would come
+	// first, and it is listed after what holds data, across pages too.
+	h.add(invNode{table: "iga_resources", name: "a-role", provider: "aws", kind: "iam_role",
+		key: igagraph.ResourceRefKey("arn:aws:iam::" + invAccountHome + ":role/a-role"), seen: time.Hour}, invByConnector, "current")
+	rows, body = l.list(invResources + qs("limit", "3"))
+	invWant(t, "resources before what a policy names", invNames(rows), []string{"acme/web", table, "secrets"})
+	rows, _ = l.list(invResources + qs("limit", "3", "cursor", digs(body, "meta", "next_cursor")))
+	invWant(t, "a policy's target last", invNames(rows), []string{"a-role"})
 }
 
 // Listed means: a non-ended support row from any source, not a legacy GitHub
@@ -270,6 +292,21 @@ func TestP2InventoryFilters(t *testing.T) {
 	rows, body = l.list(invWorkloads + qs("limit", "200", "sort", "-last_seen"))
 	invWant(t, "limit 200", num(body, "meta", "limit"), int64(200))
 	invWant(t, "-last_seen", invNames(rows), []string{"stale-mixed", "checkout", "repo-agent", "Deploy_100%", "billing-fn"})
+}
+
+// A policy's text with a variable in it names no resource, though only a
+// wildcard is stored as a selector: the list says so, and leaves it out with
+// the other patterns (AS-496).
+func TestP2InventoryPolicyVariableIsAPattern(t *testing.T) {
+	l := newInvLab(t, nil)
+	const variable = "arn:aws:s3:::home-${aws:username}"
+	l.home.add(invNode{table: "iga_resources", name: variable, provider: "aws", kind: "s3_bucket", key: igagraph.ResourceRefKey(variable),
+		attrs: map[string]any{"account_connected": true}, seen: time.Hour}, invByConnector, "current")
+	rows, _ := l.list(invResources + "?kind=selector")
+	invWant(t, "patterns", invNames(rows), []string{variable})
+	invWant(t, "its kind", invRow(t, rows, variable)["kind"], "selector")
+	rows, _ = l.list(invResources + "?provider=aws&exclude_kind=selector")
+	invWant(t, "resources only", invNames(rows), []string{"arn:aws:dynamodb:us-east-1:" + invAccountHome + ":table/orders"})
 }
 
 // Keyset paging under a signed cursor bound to the workspace, the route, the

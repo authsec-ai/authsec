@@ -1,5 +1,11 @@
 # SPEC: Connectors / External Services — Identity-Aware Outbound Action Broker
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the control plane `/authsec/connectors/*` (`routes/routes.go:1438`), the broker `/broker/connectors/*` and `/broker/mcp/*` (`routes/routes.go:2161-2175`), the Slack and GitHub adapters, the R0.1 connection schema, R0.5 refresh under a lock (`services/connector_oauth_service.go`) and the R4 user connect routes.
+> - **Not built:** R0.2 (a secret update still overwrites the whole Vault entry), R0.4 (`connector_assignments.client_id` is plain text), R1 (idempotency, rate limits, the Google adapter) and the R3 refresh worker. The R2 screens are in another repository and were not checked.
+> - **Demonstrated once, 2026-07-06** (recorded below): one agent ran `github.listCommits` through the broker end to end.
+
 > **Product-boundary note:** These are AuthSec **Action Connectors**. They execute
 > typed outbound provider actions and are not the Discovery Integrations or
 > Remediation Integrations used by
@@ -25,15 +31,10 @@
 > 3. The broker is a per-workspace **Resource Server**; every runtime token must be
 >    audience-bound to it (RFC 8707).
 >
-> **Spec status (2026-07-06): SHIPPED AND PROVEN END-TO-END.** A real LangChain agent
-> (`marco/github-commits-agent`) holding only an AuthSec client credential executed
-> `github.listCommits` through the broker against a live repo; the GitHub token never
-> left AuthSec; the action landed in `audit_events` attributed to the agent identity.
-> Done since the 07-03 revision: console UI (list + wizard + drawer) live; GitHub
-> `listCommits` action; GORM oauth-column fix; Caddy `/broker/*` route; Vault kv/
-> self-healing reconciler; new-workspace RBAC provisioning fix + backfill.
-> Still open: R0 schema hardening, refresh lock, idempotency/rate limits, R3 refresh
-> worker + notifications, R4 user consent, R5 SDK/docs.
+> **Dated observation (2026-07-06):** a LangChain agent holding only an AuthSec client
+> credential executed `github.listCommits` through the broker against a live repo; the
+> GitHub token never left AuthSec; the action landed in `audit_events` attributed to the
+> agent identity.
 > **The forward plan now lives in the Agent Identity PRD** (report + PRD artifact,
 > 2026-07-06): I-1 identity plumbing (last_seen, one-transaction grant, agent activity
 > API) → I-2 Agent 360 page → I-3 governance → I-4 delegation (=R4). Key finding
@@ -99,14 +100,14 @@ invariants); the broker only consumes the resulting AuthSec access token.
 ## Current state — BUILT (verified in code, 2026-07-03)
 
 ### Runtime data plane (`controllers/platform/connector_broker_controller.go`)
-- `authenticate()` (:73): native-token-only verifier — rejects HMAC/Hydra-opaque, loads
+- `authenticate()` (:74): native-token-only verifier — rejects HMAC/Hydra-opaque, loads
   RS by unverified `aud`, requires `managed=true` + type `connector_broker`, then runs the
   **same `VerifyProtectedResourceToken()`** as native introspection (signature + DB +
   revocation + audience + registration gate + live RBAC) → `AuthContext`. Confused-deputy
   guard in place.
-- `GET /broker/connectors` (:120) — enabled + agent_accessible + assigned-to-caller only.
-- `GET /broker/connectors/:id/actions` (:152) — typed action catalog.
-- `POST /broker/connectors/:id/actions/:key:execute` → `runAction()` (:232) policy chain:
+- `GET /broker/connectors` (:121) — enabled + agent_accessible + assigned-to-caller only.
+- `GET /broker/connectors/:id/actions` (:153) — typed action catalog.
+- `POST /broker/connectors/:id/actions/:key:execute` → `runAction()` (:233) policy chain:
   `connector:execute` scope → enabled + agent_accessible (fail closed) → assignment
   (client × connector × action) → typed action + adapter resolve → connection select
   (user-scope when XAA `sub` present, else workspace) → Vault credential resolve
@@ -117,39 +118,40 @@ invariants); the broker only consumes the resulting AuthSec access token.
 
 ### Control plane (`controllers/platform/connector_controller.go`)
 - CRUD + audit events (`connector.create|update|delete|connect_start|assign|unassign`).
-- `POST /:id/connections/oauth/start` (:303) + `GET /connector-oauth/callback` (:337) —
+- `POST /:id/connections/oauth/start` (:333) + `GET /connector-oauth/callback` (:372) —
   state + PKCE S256, 10-min one-shot `connector_oauth_states` row, Google offline-consent
   handling, token stored in Vault, workspace-scope Connection upserted w/ lifecycle.
-- Assignments CRUD (:360–428).
-- `GET /:id/config` (:433) — **admin control plane only**, 404 when `enabled=false`,
+- Assignments CRUD (:441–511).
+- `GET /:id/config` (:827) — **admin control plane only**, 404 when `enabled=false`,
   returns only `connector_id,name,provider_key,enabled,config,subscriptions`.
 - **No `/credentials` endpoint exists anywhere.** `VaultPath` is `json:"-"` on both
   `Connector` and `ConnectorConnection` — never serialized.
 
 ### Services
-- `connector_service.go`: CRUD; `ResolveActionCredential()` (:302) broker-side resolver.
-  ⚠️ `Update()` (:214) still **clobbers** the Vault blob on secret update.
+- `connector_service.go`: CRUD; `ResolveActionCredential()` (:370) broker-side resolver.
+  ⚠️ `Update()` (:185) still **clobbers** the Vault blob on secret update.
 - `connector_oauth_service.go`: `Start()`/`HandleCallback()`/`Refresh()` (on-demand only).
 - `connector_broker_service.go`: `EnsureBrokerResourceServer()` — idempotent per-workspace
   managed RS at `authsec://broker/connectors/{ws}`; wires `connector:execute` scope →
   global permission.
-- Adapters (`internal/connectoradapters/`): **Slack, GitHub**. No Google adapter yet.
+- Adapters (`internal/connectoradapters/`): **Slack, GitHub** (GitHub via OAuth or GitHub App installation tokens). No Google adapter yet.
 
 ### Schema (`001_bootstrap.sql`)
-- `connector_providers` (:3038): + `supported_auth_methods[]`, `oauth_authorize_url`,
+- `connector_providers` (:3085): + `supported_auth_methods[]`, `oauth_authorize_url`,
   `oauth_token_url`, `oauth_scopes_supported[]`, `oauth_default_scopes[]`.
-- `connectors` (:3062): `UNIQUE(workspace_id,name)` + **`UNIQUE(workspace_id,id)`** (:3084)
+- `connectors` (:3109): `UNIQUE(workspace_id,name)` + **`UNIQUE(workspace_id,id)`** (:3136)
   → composite workspace FKs available and used by assignments.
-- `connector_connections` (:3095): scope workspace|user, auth_type, vault_path, lifecycle
-  (status/expiry/refresh flags/last_refresh_error). ⚠️ Gaps listed below.
-- `connector_assignments` (:3123): composite workspace FK; **correct partial unique
+- `connector_connections` (:3153): `workspace_id` + composite FK, `binding_type`
+  workspace|user, `auth_method`, vault_path, lifecycle (status/expiry/refresh flags/
+  last_refresh_error/`version`), partial unique indexes (:3197–3199).
+- `connector_assignments` (:3208): composite workspace FK; **correct partial unique
   indexes** (NULL action_key = all-actions grant). ⚠️ `client_id` is bare text.
-- `connector_actions` (:3149): **keyed by `provider_key`** (catalog-level — adopted; better
+- `connector_actions` (:3239): **keyed by `provider_key`** (catalog-level — adopted; better
   than the earlier per-connector design), adapter_key, fixed http_method, I/O schemas,
   required_scopes.
-- `connector_oauth_states` (:3172): PKCE verifier `json:"-"`, 10-min TTL.
-- RBAC seed: `connector:{create,read,update,delete,config,assign,execute}` (:3237).
-- `mcp_tools.resource_server_id NOT NULL` (:560) — broker RS satisfies it for P-MCP.
+- `connector_oauth_states` (:3262): PKCE verifier `json:"-"`, 10-min TTL.
+- RBAC seed: `connector:{create,read,update,delete,config,assign,execute}` (:3394).
+- `mcp_tools.resource_server_id NOT NULL` (:576) — broker RS satisfies it for P-MCP.
 
 ### Corrections to earlier review claims (for the record)
 - `AuthMiddleware` audience is **configurable** (`ExpectedAudience`, default `authsec-api`),
@@ -163,8 +165,8 @@ invariants); the broker only consumes the resulting AuthSec access token.
 ## Remaining work (the actual forward plan)
 
 ### R0 — Hardening (before any new features; mostly one schema pass + service fixes)
-1. **`connector_connections` schema** (single-state rule: edit CREATE inline, wipe +
-   re-bootstrap; no ALTER):
+1. **`connector_connections` schema** — built (`001_bootstrap.sql:3153`); any further change
+   ships as a numbered migration plus the same change in bootstrap (`docs/primitives/schema.md`):
    - add `workspace_id uuid NOT NULL` + composite FK `(workspace_id, connector_id) →
      connectors(workspace_id, id)` (workspace-scoping rule)
    - `subject_user_id` → `uuid`; rename `scope` → `binding_type` (avoid OAuth-scope
@@ -174,13 +176,13 @@ invariants); the broker only consumes the resulting AuthSec access token.
    - add `external_account_id/label`, `token_type`, `refresh_expires_at`, `revoked_at`,
      `last_used_at`, `version int NOT NULL DEFAULT 1`
 2. **Vault secret update = safe patch** (read-modify-write or per-key subpaths), not clobber
-   (`connector_service.go:214`).
+   (`connector_service.go:185`).
 3. **Vault tenancy:** per-workspace path prefix policies (or per-tenant AppRole) — a single
    broad `VAULT_TOKEN` defeats tenant isolation. Document the `vault-prod` policy and
    Kubernetes service identity in the production K3s deployment spec.
 4. **`connector_assignments.client_id`** → FK to `mcp_oauth_clients.client_id` (or validate
    existence on grant + cleanup on client delete; document choice).
-5. **Refresh protocol (specified, not asserted):** advisory lock keyed on
+5. **Refresh protocol** (built: `services/connector_oauth_service.go`): advisory lock keyed on
    `hash(connection_id)`; single refresher, waiters block briefly then re-read; CAS
    `UPDATE ... SET version=version+1 WHERE id=$ AND version=$prev`, on conflict re-read +
    retry once; provider-401 during refresh → `status='error'`.
@@ -259,7 +261,7 @@ invariants); the broker only consumes the resulting AuthSec access token.
 ## Acceptance criteria (remaining work only)
 
 **R0**
-- [ ] Re-bootstrapped `connector_connections` has workspace_id + composite FK, uuid
+- [ ] `connector_connections` has workspace_id + composite FK, uuid
       subject, `binding_type`, partial unique indexes (second workspace binding rejected),
       lifecycle columns incl. `version`
 - [ ] Secret update patches one key without destroying others (Vault read-back proves it)

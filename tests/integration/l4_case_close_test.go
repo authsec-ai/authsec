@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -442,12 +443,30 @@ func TestL4CaseCloseBlocksOnPendingApprovalsAndFixes(t *testing.T) {
 	p3exec(t, db, `UPDATE agent_remediation SET state = 'failed' WHERE id = ?`, running)
 
 	// Nothing pending: the active stop does not block (L4-3); it stays.
+	// AS-407: the case also holds it; the close answer says it is still held
+	// and names the release step.
+	p3exec(t, db, `INSERT INTO agent_containment_hold (workspace_id, containment_id, case_id, held_by, held_at) VALUES (?, ?, ?, ?, now())`,
+		a.ws, stop, caseA, a.author)
 	code, body = closeA()
 	if code != http.StatusOK || len(digl(body, "changed", "alert_ids")) != 3 {
 		t.Fatalf("close once nothing is pending: %d %v", code, body)
 	}
 	if len(digl(body, "impact", "controls", "active_stops")) < 1 {
 		t.Fatalf("the close answer does not show the stop left behind: %v", dig(body, "impact", "controls"))
+	}
+	if held := digl(body, "held_stops"); len(held) != 1 || digs(body, "held_stops", 0, "containment_id") != stop.String() ||
+		digs(body, "held_stops", 0, "release", "action") != services.AgentCaseReleaseHold ||
+		digs(body, "held_stops", 0, "release", "path") != "/api/iga/v1/agent-runtime/containments/"+stop.String()+"/holds/"+cA+"/release" {
+		t.Fatalf("the close answer names the held stop and its release step: %v", dig(body, "held_stops"))
+	}
+	exp, err := services.NewAgentCaseService(db).Export(context.Background(), a.ws, caseA, a.author)
+	if err != nil || !strings.Contains(string(exp.Bundle), `"held_stops":[`) || !strings.Contains(string(exp.Bundle), `"action":"release_hold"`) {
+		t.Fatalf("the export states the stop is still held: %v %s", err, func() string {
+			if exp == nil {
+				return ""
+			}
+			return string(exp.Bundle)
+		}())
 	}
 	var stopState string
 	db.Raw(`SELECT state FROM agent_containment WHERE id = ?`, stop).Scan(&stopState)

@@ -123,14 +123,18 @@ type AWSAgentView struct {
 	// Kind is the runtime kind (bedrock_agent, bedrock_agentcore_runtime,
 	// lambda_function, ecs_task_definition, ec2_instance), or the identity
 	// kind (iam_role, iam_user) when nothing collected runs as it.
-	Kind        string    `json:"kind"`
-	Label       string    `json:"label"`
-	Name        string    `json:"name"`
-	NativeID    string    `json:"native_id"`
-	Status      string    `json:"status"`
-	ConnectorID uuid.UUID `json:"connector_id"`
-	Account     string    `json:"account"`
-	Region      string    `json:"region"`
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
+	// LabelAssessment is why the identity's AI label is what it is
+	// (confidence, reasons, the analyst's override); nil when the row has no
+	// AI evidence.
+	LabelAssessment *AILabelAssessment `json:"label_assessment,omitempty"`
+	Name            string             `json:"name"`
+	NativeID        string             `json:"native_id"`
+	Status          string             `json:"status"`
+	ConnectorID     uuid.UUID          `json:"connector_id"`
+	Account         string             `json:"account"`
+	Region          string             `json:"region"`
 
 	ExecutionRole *AWSAgentIdentityRef `json:"execution_role"`
 	Keys          []AWSAgentKey        `json:"keys"`
@@ -149,8 +153,11 @@ type AWSAgentView struct {
 	ActivityAttribution string `json:"activity_attribution"`
 	OpenAlerts          int    `json:"open_alerts"`
 	OpenCases           int    `json:"open_cases"`
-	OpenFindings        int    `json:"open_findings"`
-	SharedRole          bool   `json:"shared_role"`
+	// CaseLinks splits OpenCases by what ties each to this row, each case once
+	// by its strongest basis (agent_case_link.go).
+	CaseLinks    map[string]int `json:"case_links"`
+	OpenFindings int            `json:"open_findings"`
+	SharedRole   bool           `json:"shared_role"`
 
 	Suggestion *AISuggestionRef `json:"suggestion"`
 	// Workloads are the inventory rows this agent is (one, or several after
@@ -160,14 +167,22 @@ type AWSAgentView struct {
 
 	// Config is the full configuration: the detail route only.
 	Config *AWSAgentConfig `json:"config,omitempty"`
+	// Attribution is who made the calls and who may have been behind them: the
+	// detail route only.
+	Attribution *AWSAgentAttribution `json:"attribution,omitempty"`
 
 	// unexported: what the rows are built and merged from.
 	identityID *uuid.UUID
 	alerts     map[uuid.UUID]bool
-	cases      map[uuid.UUID]bool
+	cases      map[uuid.UUID]AgentCaseTie
 	graphIDs   []uuid.UUID
 	cwIDs      []uuid.UUID
 	rank       int
+	// observedBy and findingsBy are Models.Observed and OpenFindings per
+	// identity: both belong to the identity, so rows of one agent that run as
+	// the same role carry the same ones, and a merge must not add them twice.
+	observedBy map[uuid.UUID]map[string]int
+	findingsBy map[uuid.UUID]int
 }
 
 // AWSAgentIdentityRef is the identity an agent runs as.
@@ -291,16 +306,21 @@ type AWSAgentConfig struct {
 
 // AWSAgentUsage is the model-call evidence of the identity an agent runs as.
 type AWSAgentUsage struct {
-	Calls         int            `json:"calls"`
-	Errors        int            `json:"errors"`
-	Denied        int            `json:"denied"`
-	Tokens        int64          `json:"tokens"`
-	Endpoints     map[string]int `json:"endpoints"`
-	OtherServices map[string]int `json:"other_services"`
-	FirstCallAt   *time.Time     `json:"first_call_at"`
-	LastCallAt    *time.Time     `json:"last_call_at"`
-	Coverage      AICoverage     `json:"coverage"`
-	Live          AILiveEvidence `json:"live"`
+	// Calls are the successful ones and Errors every failed one AWS did not
+	// refuse for authorization (throttles included), as they always were.
+	// AWSAgentOutcomes says the same as separate facts.
+	Calls  int `json:"calls"`
+	Errors int `json:"errors"`
+	AWSAgentOutcomes
+	// Window is the same evidence over the last AgentRuntimeWindowDays days.
+	Window        *AWSAgentUsageWindow `json:"window"`
+	Tokens        int64                `json:"tokens"`
+	Endpoints     map[string]int       `json:"endpoints"`
+	OtherServices map[string]int       `json:"other_services"`
+	FirstCallAt   *time.Time           `json:"first_call_at"`
+	LastCallAt    *time.Time           `json:"last_call_at"`
+	Coverage      AICoverage           `json:"coverage"`
+	Live          AILiveEvidence       `json:"live"`
 }
 
 // AWSAgentFilter is the AWS view's parameters.
@@ -406,7 +426,7 @@ func (s *AgentIdentityService) GetAWSAgent(ctx context.Context, ws, id uuid.UUID
 		return nil, err
 	}
 	if v := findAWSAgent(all, id); v != nil {
-		return v, nil
+		return v, s.withAttribution(ctx, ws, v)
 	}
 	return nil, GovNotFound()
 }
@@ -438,7 +458,7 @@ func (s *AgentIdentityService) awsAgentForAgent(ctx context.Context, ws, id uuid
 	}
 	for _, v := range all {
 		if v.AgentID != nil && *v.AgentID == id {
-			return v, nil
+			return v, s.withAttribution(ctx, ws, v)
 		}
 	}
 	return nil, nil
@@ -538,8 +558,8 @@ type awsInventory struct {
 	sugg       map[uuid.UUID]*arSuggestion // by graph workload id
 	dests      map[uuid.UUID][]awsInvDest  // by cloud workload id
 	alerts     []awsInvAlert
-	caseOf     map[uuid.UUID][]uuid.UUID // alert id -> open case ids
-	wlCount    map[uuid.UUID]int         // collected workloads per identity
+	caseSigns  map[uuid.UUID][]agentCaseSign // identity id -> what ties open cases to it
+	wlCount    map[uuid.UUID]int             // collected workloads per identity
 }
 
 func regclassExists(tx *gorm.DB, name string) (bool, error) {
@@ -570,8 +590,8 @@ func sourceKeyNativeIDs(key string) []string {
 func loadAWSInventory(tx *gorm.DB, ws uuid.UUID, now time.Time) (*awsInventory, error) {
 	inv := &awsInventory{identities: map[uuid.UUID]*awsInvIdentity{}, keys: map[uuid.UUID][]AWSAgentKey{},
 		lastUsed: map[uuid.UUID]time.Time{}, agentOf: map[uuid.UUID]uuid.UUID{}, agentState: map[uuid.UUID]string{},
-		sugg: map[uuid.UUID]*arSuggestion{}, dests: map[uuid.UUID][]awsInvDest{}, caseOf: map[uuid.UUID][]uuid.UUID{},
-		wlCount: map[uuid.UUID]int{}}
+		sugg: map[uuid.UUID]*arSuggestion{}, dests: map[uuid.UUID][]awsInvDest{},
+		caseSigns: map[uuid.UUID][]agentCaseSign{}, wlCount: map[uuid.UUID]int{}}
 	st, err := loadAgentRuntimeState(tx, ws, nil, nil)
 	if err != nil {
 		return nil, err
@@ -813,31 +833,21 @@ func (inv *awsInventory) loadAlerts(tx *gorm.DB, ws uuid.UUID, ids []uuid.UUID) 
 		return err
 	}
 	if err := tx.Raw(`SELECT id, identity_id, workload_ids FROM agent_alert
-	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved'`, ws, ids).Scan(&inv.alerts).Error; err != nil {
+	                  WHERE workspace_id = ? AND identity_id IN ? AND state <> 'resolved' AND NOT historical`, ws, ids).Scan(&inv.alerts).Error; err != nil {
 		return fmt.Errorf("read alerts: %w", err)
 	}
-	alertIDs := make([]uuid.UUID, 0, len(inv.alerts))
 	for i := range inv.alerts {
 		_ = json.Unmarshal(inv.alerts[i].WorkloadIDs, &inv.alerts[i].workloads)
-		alertIDs = append(alertIDs, inv.alerts[i].ID)
-	}
-	if len(alertIDs) == 0 {
-		return nil
 	}
 	if ok, err := regclassExists(tx, "agent_case_alert"); err != nil || !ok {
 		return err
 	}
-	var links []struct {
-		AlertID uuid.UUID
-		CaseID  uuid.UUID
+	signs, err := readAgentCaseSigns(tx, ws, ids, nil, true)
+	if err != nil {
+		return err
 	}
-	if err := tx.Raw(`SELECT l.alert_id, l.case_id FROM agent_case_alert l
-	                  JOIN agent_case c ON c.workspace_id = l.workspace_id AND c.id = l.case_id
-	                  WHERE l.workspace_id = ? AND l.alert_id IN ? AND c.state = 'open'`, ws, alertIDs).Scan(&links).Error; err != nil {
-		return fmt.Errorf("read cases: %w", err)
-	}
-	for _, l := range links {
-		inv.caseOf[l.AlertID] = append(inv.caseOf[l.AlertID], l.CaseID)
+	for _, s := range signs {
+		inv.caseSigns[s.IdentityID] = append(inv.caseSigns[s.IdentityID], s)
 	}
 	return nil
 }
@@ -921,7 +931,7 @@ func mergeByAgent(rows []*AWSAgentView) []*AWSAgentView {
 		lead.absorb(r)
 	}
 	for _, r := range out {
-		r.OpenAlerts, r.OpenCases = len(r.alerts), len(r.cases)
+		r.countOpen()
 	}
 	return out
 }
@@ -936,27 +946,59 @@ func (v *AWSAgentView) absorb(o *AWSAgentView) {
 	for _, m := range o.Models.Configured {
 		v.Models.Configured = arAppendUnique(v.Models.Configured, m)
 	}
-	for m, n := range o.Models.Observed {
-		v.Models.Observed[m] += n
-	}
 	for _, p := range o.Models.ProvidersContacted {
 		v.Models.ProvidersContacted = arAppendUnique(v.Models.ProvidersContacted, p)
 	}
 	for id := range o.alerts {
 		v.alerts[id] = true
 	}
-	for id := range o.cases {
-		v.cases[id] = true
+	for id, l := range o.cases {
+		if l.rank() > v.cases[id].rank() {
+			v.cases[id] = l
+		}
 	}
 	if o.LastActivityAt != nil && (v.LastActivityAt == nil || o.LastActivityAt.After(*v.LastActivityAt)) {
 		v.LastActivityAt = o.LastActivityAt
 	}
 	v.HasActivity = v.LastActivityAt != nil
-	v.OpenFindings += o.OpenFindings
+	v.absorbIdentities(o)
 	v.Collection.Errors = append(v.Collection.Errors, o.Collection.Errors...)
 	v.Collection.ToolsIncomplete = v.Collection.ToolsIncomplete || o.Collection.ToolsIncomplete
 	v.Collection.KnowledgeBasesIncomplete = v.Collection.KnowledgeBasesIncomplete || o.Collection.KnowledgeBasesIncomplete
 	v.Collection.DetailIncomplete = v.Collection.DetailIncomplete || o.Collection.DetailIncomplete
+}
+
+// absorbIdentities adds what o's identities did, each identity once.
+func (v *AWSAgentView) absorbIdentities(o *AWSAgentView) {
+	add := func(observed map[string]int, findings int) {
+		for m, n := range observed {
+			v.Models.Observed[m] += n
+		}
+		v.OpenFindings += findings
+	}
+	if len(o.observedBy) == 0 {
+		add(o.Models.Observed, o.OpenFindings)
+		return
+	}
+	for id, observed := range o.observedBy {
+		if _, counted := v.observedBy[id]; counted {
+			continue
+		}
+		add(observed, o.findingsBy[id])
+		if v.observedBy == nil {
+			v.observedBy, v.findingsBy = map[uuid.UUID]map[string]int{}, map[uuid.UUID]int{}
+		}
+		v.observedBy[id], v.findingsBy[id] = observed, o.findingsBy[id]
+	}
+}
+
+// keepByIdentity records what the row counts as its identity's.
+func (v *AWSAgentView) keepByIdentity() {
+	if v.identityID == nil {
+		return
+	}
+	v.observedBy = map[uuid.UUID]map[string]int{*v.identityID: mergeModelCallCounts(map[string]int{}, v.Models.Observed)}
+	v.findingsBy = map[uuid.UUID]int{*v.identityID: v.OpenFindings}
 }
 
 func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, region string) *AWSAgentView {
@@ -965,7 +1007,7 @@ func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, regio
 		Destinations: []AWSAgentDestination{}, Workloads: []AIWorkloadRef{},
 		Models:     AWSAgentModels{Configured: []string{}, Observed: map[string]int{}, ProvidersContacted: []string{}},
 		Collection: AWSAgentCollection{Errors: []string{}},
-		alerts:     map[uuid.UUID]bool{}, cases: map[uuid.UUID]bool{}, ActivityAttribution: "identity"}
+		alerts:     map[uuid.UUID]bool{}, cases: map[uuid.UUID]AgentCaseTie{}, ActivityAttribution: "identity"}
 	if c, ok := inv.st.connectors[conn]; ok {
 		v.Account = c.ScopeID
 	}
@@ -976,6 +1018,8 @@ func (inv *awsInventory) newRow(kind, name, native string, conn uuid.UUID, regio
 func (inv *awsInventory) identityRow(ai *AIWorkload) *AWSAgentView {
 	v := inv.newRow(ai.Identity.Kind, ai.Identity.Name, ai.Identity.ARN, ai.Identity.ConnectorID, "")
 	v.ID, v.IDKind, v.Label = ai.Identity.ID, AWSAgentIDIdentity, ai.Label
+	assessment := ai.Assessment
+	v.LabelAssessment = &assessment
 	id := ai.Identity.ID
 	v.identityID = &id
 	v.SharedRole = ai.SharedRole
@@ -988,6 +1032,7 @@ func (inv *awsInventory) identityRow(ai *AIWorkload) *AWSAgentView {
 	inv.withAlerts(v, id, nil)
 	v.Config = &AWSAgentConfig{ConfigHints: ai.ConfigHints, NetworkTraffic: ai.NetworkTraffic}
 	inv.finishConfig(v, ai)
+	v.keepByIdentity()
 	return v
 }
 
@@ -1022,6 +1067,8 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 		v.Label = agentruntime.LabelAgent
 	case ai != nil:
 		v.Label = ai.Label
+		assessment := ai.Assessment
+		v.LabelAssessment = &assessment
 	case v.Suggestion != nil && v.Suggestion.State == SuggestionPending:
 		v.Label = agentruntime.LabelSuggestedAgent
 	default:
@@ -1118,6 +1165,7 @@ func (inv *awsInventory) workloadRow(w *arWorkload, ai *AIWorkload) *AWSAgentVie
 		inv.withAlerts(v, *w.IdentityID, &w.ID)
 	}
 	inv.finishConfig(v, ai)
+	v.keepByIdentity()
 	return v
 }
 
@@ -1150,7 +1198,20 @@ func (inv *awsInventory) withIdentity(v *AWSAgentView, id *uuid.UUID, unresolved
 			last = k.LastUsedAt
 		}
 	}
-	v.bumpActivity(last)
+	v.identityUsed(last)
+}
+
+// identityUsed records a use of the row's own identity: activity, and the
+// role's last use when it is later than the scan's reading of it, which is
+// hours old between scans (AS-440). DNS and flow traffic is no use of a role.
+func (v *AWSAgentView) identityUsed(t *time.Time) {
+	v.bumpActivity(t)
+	r := v.ExecutionRole
+	if r == nil || t == nil || t.IsZero() || (r.LastUsedAt != nil && !t.After(*r.LastUsedAt)) {
+		return
+	}
+	tt := *t
+	r.LastUsedAt = &tt
 }
 
 func (v *AWSAgentView) bumpActivity(t *time.Time) {
@@ -1179,8 +1240,8 @@ func (inv *awsInventory) withUsage(v *AWSAgentView, ai *AIWorkload) {
 			v.Models.Observed[m] += n
 		}
 	}
-	v.bumpActivity(u.usage.LastCallAt)
-	v.bumpActivity(u.usage.LiveLastCallAt)
+	v.identityUsed(u.usage.LastCallAt)
+	v.identityUsed(u.usage.LiveLastCallAt)
 }
 
 // withDestinations adds the workload's DNS and flow destinations, newest
@@ -1208,7 +1269,7 @@ func (inv *awsInventory) withDestinations(v *AWSAgentView, cw uuid.UUID) {
 }
 
 // withAlerts adds the unresolved alerts on the identity that name this
-// workload (or no workload at all), and their open cases.
+// workload (or no workload at all), and the open cases tied to it.
 func (inv *awsInventory) withAlerts(v *AWSAgentView, identity uuid.UUID, cw *uuid.UUID) {
 	for _, a := range inv.alerts {
 		if a.IdentityID != identity {
@@ -1227,11 +1288,20 @@ func (inv *awsInventory) withAlerts(v *AWSAgentView, identity uuid.UUID, cw *uui
 			}
 		}
 		v.alerts[a.ID] = true
-		for _, c := range inv.caseOf[a.ID] {
-			v.cases[c] = true
-		}
 	}
-	v.OpenAlerts, v.OpenCases = len(v.alerts), len(v.cases)
+	subject := agentCaseSubject{identity: identity}
+	if cw != nil {
+		subject.workload = *cw
+	}
+	v.cases = agentCaseTies([]agentCaseSubject{subject}, inv.caseSigns[identity])
+	v.countOpen()
+}
+
+func (v *AWSAgentView) countOpen() {
+	v.OpenAlerts, v.OpenCases, v.CaseLinks = len(v.alerts), len(v.cases), map[string]int{}
+	for _, l := range v.cases {
+		v.CaseLinks[l.Basis]++
+	}
 }
 
 // withGateways resolves an AgentCore runtime's gateway ids to the collected
@@ -1267,11 +1337,7 @@ func (inv *awsInventory) finishConfig(v *AWSAgentView, ai *AIWorkload) {
 	if ai == nil || ai.usageR == nil || v.Config == nil {
 		return
 	}
-	u := ai.usageR.usage
-	v.Config.Usage = &AWSAgentUsage{Calls: u.Calls, Errors: u.Errors, Denied: u.Denied, Tokens: u.Tokens,
-		Endpoints: arNonNil(u.Endpoints), OtherServices: arNonNil(u.OtherServices), FirstCallAt: u.FirstCallAt,
-		LastCallAt: u.LastCallAt, Coverage: AICoverage{From: u.CoveredFrom, To: u.CoveredTo, Partial: u.Partial},
-		Live: AILiveEvidence{Calls: u.LiveCalls, Denied: u.LiveDenied, LastCallAt: u.LiveLastCallAt, Models: arNonNil(u.LiveModels)}}
+	v.Config.Usage = awsAgentUsage(ai.usageR, inv.st.clock())
 }
 
 func actionGroupTool(g models.AWSAgentActionGroup) AWSAgentTool {

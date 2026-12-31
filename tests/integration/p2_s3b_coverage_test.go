@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -80,8 +81,21 @@ func s3bThrottle(op string) error {
 
 // s3bS3Policy answers GetBucketPolicy per bucket: a document, or an error.
 type s3bS3Policy struct {
-	docs map[string]string
-	errs map[string]error
+	docs    map[string]string
+	errs    map[string]error
+	foreign string // a bucket the account's own list leaves out
+	listErr error
+}
+
+func (f *s3bS3Policy) ListBuckets(_ context.Context, in *s3.ListBucketsInput, _ ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	name := aws.ToString(in.Prefix)
+	if name == f.foreign {
+		name += "-logs" // another bucket the prefix matches
+	}
+	return &s3.ListBucketsOutput{Buckets: []s3types.Bucket{{Name: aws.String(name)}}}, nil
 }
 
 func (f *s3bS3Policy) GetBucketPolicy(_ context.Context, in *s3.GetBucketPolicyInput, _ ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
@@ -392,10 +406,12 @@ func TestP2S3bResourcePolicyFailuresAreCounted(t *testing.T) {
 		t.Fatalf("identity scan: %v", err)
 	}
 	noPolicy := &smithy.GenericAPIError{Code: "NoSuchBucketPolicy", Message: "The bucket policy does not exist"}
+	foreign, listErr := "", error(nil)
 	scan := func(errs map[string]error) *services.PermissionSnapshot {
 		t.Helper()
 		out, err := services.NewAWSPermissionScanner(db, svc).WithIAMAPI(iamFake).WithEKSAPI(newFakeEKS()).
 			WithResourcePolicyAPIs(&s3bS3Policy{
+				foreign: foreign, listErr: listErr,
 				docs: map[string]string{"s3b-readable": `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",` +
 					`"Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::s3b-readable/*"}]}`},
 				errs: errs,
@@ -438,11 +454,26 @@ func TestP2S3bResourcePolicyFailuresAreCounted(t *testing.T) {
 		t.Fatalf("resource_policies with a throttled read = %+v, want partial (D-93) naming the throttle", cov)
 	}
 
-	// Clean: reached, every resource counted.
-	out = scan(map[string]error{"s3b-nopolicy": noPolicy})
+	// Clean: reached, every resource counted. A bucket a statement names that
+	// doesn't exist has no policy, which is an answer and not a gap.
+	out = scan(map[string]error{"s3b-nopolicy": noPolicy,
+		"s3b-locked": &smithy.GenericAPIError{Code: "NoSuchBucket", Message: "The specified bucket does not exist"}})
 	if cov := out.Surfaces[models.SurfaceResourcePolicies]; cov.State != models.CloudCoverageReached || cov.Count != 3 ||
 		cov.API != "" || cov.ErrorCode != "" {
 		t.Fatalf("resource_policies with every read clean = %+v, want reached, count 3, no failed call", cov)
+	}
+
+	// A refused bucket the account's own list leaves out is another account's:
+	// no permission here would read it, so it is not this account's gap.
+	foreign = "s3b-locked"
+	refused := map[string]error{"s3b-locked": denied("s3:GetBucketPolicy"), "s3b-nopolicy": noPolicy}
+	if cov := scan(refused).Surfaces[models.SurfaceResourcePolicies]; cov.State != models.CloudCoverageReached || cov.Count != 2 {
+		t.Fatalf("resource_policies with another account's bucket = %+v, want reached, count 2", cov)
+	}
+	// A list that can't be read proves nothing: the refusal stays a gap.
+	listErr = denied("s3:ListAllMyBuckets")
+	if cov := scan(refused).Surfaces[models.SurfaceResourcePolicies]; cov.State != models.CloudCoveragePartial || cov.Count != 1 {
+		t.Fatalf("resource_policies with an unreadable bucket list = %+v, want partial, count 1", cov)
 	}
 }
 

@@ -83,8 +83,9 @@ defect that should be fixed in the spec itself.
   Other sort keys: `account` on the account id with unknown last in both
   directions; `classification` by rank provider_native_agent < classified_agent
   < unclassified; identity `kind` iam_role < iam_user < iam_group; `service`
-  alphabetical, null last; `last_confirmed` D-1's derived value, nulls last; `-`
-  reverses the rank. *Raise:* §2.14.6 (name, then account) vs §5.3 and the
+  alphabetical, null last; `last_confirmed` D-1's derived value, nulls last;
+  identity `origin` (AS-464) the customer's own < those with AuthSec's setup tag
+  < AWS's `/aws-service-role/` path; `-` reverses the rank. *Raise:* §2.14.6 (name, then account) vs §5.3 and the
   workload index (no account).
 - **D-14 Facets (spec-settled, §5.2 l.5715, §2.14.10 l.1671-1672, §5.1
   l.5600).** Each facet's counts apply every other active filter; the account
@@ -659,10 +660,55 @@ defect that should be fixed in the spec itself.
   principal type (AWS/Service/`*` → sts_assume_role, Federated OIDC →
   oidc_federation, Federated SAML → saml_federation); one edge per (statement
   key, principal, role).
-- **D-89 Revoked connectors.** Their objects and edges stay visible with their
-  stored state; `account.connected` is false; claims from them carry
-  `account_not_connected`; `/pipeline` lists the connector as revoked. *Raise:*
-  whether revocation should stale its support rows.
+- **D-89 Removed (revoked) AWS connectors** (revised 2026-12-08, migration 370,
+  `services/integration_lifecycle.go`). Can't see is not deleted: a scan that
+  cannot assume the role or is denied everywhere retires nothing (`canEnd`
+  unchanged) and the connection reads `lost`, with `since` and the error code
+  (`internal/igaread/connections_access.go`). Removing the integration
+  (`DELETE /authsec/discovery/aws/connectors/:id`) revokes it as before and,
+  in one workspace transaction, archives what it found: its support rows and
+  its own relationships, assignments and grants end (`integration_removed`);
+  every object no other source supports retires (`integration_removed`,
+  restorable like `unsupported` when a re-onboard sees it again) with a
+  lifecycle event under the workspace's current revision and the connector's
+  last published run (a removal publishes no revision), and the reconciler's
+  cascade ends what hangs off it; open agent findings resolve
+  (`resolved_reason`); open and accepted exposures close (`closed`, never
+  `fixed`); open cases whose every alert is the connector's close by the
+  system (outcome `integration_removed`, `closed_by` null; cases with another
+  integration's alerts or something pending stay open and are listed); its
+  remaining alerts in no open case resolve (`not_recorded`); the event stream,
+  enforcement and remediation bindings are marked revoked (no AWS call). A run
+  of a removed connector is never projected. Nothing is deleted.
+  `POST .../connectors/:id/purge` (removed only, the account id typed back)
+  deletes the collected operational data and returns per-table counts of what
+  it deleted and kept; the graph stays retired, and the scan runs and
+  observations its history cites, cases with notes (append-only), stops, fixes
+  and leaked-key responses are kept. The audit log and the governance log are
+  never deleted; each step appends to them.
+- **D-89a The console shows only the current state** (2026-12-14, track V,
+  migration 430). PV-1: a removed cloud connector is listed on Integrations
+  only as `removed` (AWS: `purge_available`, capability purge only) with
+  nothing it read; a purged one is never listed and its detail is 404.
+  PV-2: agent lists default to current agents (`/agent-identities` active,
+  `state=all`; `/discovery/agents` live, `live=false`), never a removed
+  integration's mirror. PV-3: action and posture lists (asks, stops, fixes,
+  leaked keys, suppressions, approvals, exposures, findings, coverage,
+  overview, legacy AWS lists) default to open/current items and leave out a
+  removed or purged integration's subjects and ended agents (an agent
+  deleted at source stays current: its ask is the question). PV-4: alerts,
+  cases and evidence are history: the default and open views leave a
+  removed account out; resolved/closed/all keep it until the purge; a
+  purged one's alert is 404; graph details of retired objects stay
+  readable (`lifecycle=all` lists). PV-5: an AWS agent whose every source
+  AWS ended retires without an ask (`deleted_in_aws` with the integration
+  live, else `integration_removed`); any non-AWS source keeps the ask.
+  PV-6: an exposure whose subject left the inventory closes as
+  `subject_deleted`, never `fixed`. PV-7: event rescans follow every
+  inventoried deletion and a restart re-derives pending requests from 24 h
+  of stream evidence (covered ones settle). PV-8: a successful Delete* on
+  the stream marks `cloud_resource.deleted_at`; current reads hide it, a
+  Create* clears it; partial scans still retire nothing (D-89).
 - **D-90 Regions failure modes.** `GET …/regions` when `ec2:DescribeRegions`
   fails: 200 with the selected regions, `enabled: null`, and `error: {code, api:
   "ec2:DescribeRegions"}` plus `template_outdated`. `PATCH` then answers `422

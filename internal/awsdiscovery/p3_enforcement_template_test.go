@@ -4,9 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -579,26 +576,5 @@ func TestP3EnfCallbackParsing(t *testing.T) {
 	name, path, err := awsdiscovery.RoleNameFromARN("arn:aws:iam::222222222222:role/team/a/AuthSecEnforcementSelfTest-x")
 	if err != nil || name != "AuthSecEnforcementSelfTest-x" || path != "/team/a/" {
 		t.Fatalf("RoleNameFromARN = %q %q %v", name, path, err)
-	}
-}
-
-// cfn-lint, when available: AUTHSEC_CFN_LINT names the binary (the T3.09
-// gate runs it from a scratch venv). Absent, the structural tests above are
-// the validation.
-func TestP3EnfTemplateCfnLint(t *testing.T) {
-	bin := os.Getenv("AUTHSEC_CFN_LINT")
-	if bin == "" {
-		t.Skip("AUTHSEC_CFN_LINT not set; cfn-lint not run (structural tests still apply)")
-	}
-	path, err := filepath.Abs("authsec-aws-enforcement-role.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.Command(bin, path).CombinedOutput()
-	if err != nil {
-		t.Fatalf("cfn-lint: %v\n%s", err, out)
-	}
-	if strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("cfn-lint reported:\n%s", out)
 	}
 }

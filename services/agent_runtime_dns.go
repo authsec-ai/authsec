@@ -339,12 +339,15 @@ func dnsCoverage(reads []dnsLogGroupRead, skipped []dnsLogGroup, writeErr error)
 			Error: "recording DNS evidence: " + writeErr.Error()}
 	}
 	var failed []dnsLogGroupRead
-	var notes []string
+	var notes, notYet []string
 	read := 0
 	for _, r := range reads {
 		switch {
 		case r.Err != nil:
 			failed = append(failed, r)
+		case r.Read.NotYetLogged:
+			// AS-410: nothing to read yet, which is not a refusal and not a gap.
+			notYet = append(notYet, dnsNotYetLoggedNote(r))
 		default:
 			read++
 			if r.Read.Truncated {
@@ -364,24 +367,52 @@ func dnsCoverage(reads []dnsLogGroupRead, skipped []dnsLogGroup, writeErr error)
 		notes = append(notes, fmt.Sprintf("%d log group(s) above the per-scan cap of %d not read: %s",
 			len(skipped), dnsMaxLogGroupsPerRegion, strings.Join(names, ", ")))
 	}
-	if len(failed) > 0 && read == 0 && len(skipped) == 0 {
-		cov := surfaceResult(0, failed[0].Err)
+	if len(failed) > 0 && read == 0 && len(skipped) == 0 && len(notYet) == 0 {
+		cov := dnsReadFailureCoverage(failed[0].Err)
 		cov.Error = fmt.Sprintf("%d of %d log groups could not be read: %s", len(failed), len(reads), cov.Error)
 		return cov
 	}
 	if len(failed) == 0 && len(notes) == 0 {
-		return models.SurfaceCoverage{State: models.CloudCoverageReached, Count: read}
+		// Every group read whole or not logging yet: reached, with the groups
+		// that had nothing to read named.
+		cov := models.SurfaceCoverage{State: models.CloudCoverageReached, Count: read}
+		if len(notYet) > 0 {
+			cov.Error = strings.Join(notYet, "; ")
+		}
+		return cov
 	}
 	cov := models.SurfaceCoverage{State: models.CloudCoveragePartial, Count: read}
 	for _, f := range failed {
 		notes = append([]string{f.Group.ARN + ": " + f.Err.Error()}, notes...)
 	}
+	notes = append(notes, notYet...)
 	if len(failed) > 0 {
-		first := surfaceResult(0, failed[len(failed)-1].Err)
+		first := dnsReadFailureCoverage(failed[len(failed)-1].Err)
 		cov.API, cov.ErrorCode = first.API, first.ErrorCode
 	}
 	cov.Error = fmt.Sprintf("%d of %d log groups read whole; ", read-dnsPartialReads(reads), len(reads)+len(skipped)) + strings.Join(notes, "; ")
 	return cov
+}
+
+// dnsReadFailureCoverage is one failed log-group read as coverage. A query
+// window Logs Insights refused (before the group's creation or beyond its
+// retention) is partial, never denied: nothing was refused (AS-410).
+func dnsReadFailureCoverage(err error) models.SurfaceCoverage {
+	cov := surfaceResult(0, err)
+	if errors.Is(err, awsdiscovery.ErrDNSWindowNotLogged) {
+		cov.State = models.CloudCoveragePartial
+	}
+	return cov
+}
+
+// dnsNotYetLoggedNote names a log group skipped this scan because its window
+// ends before the group existed or kept anything.
+func dnsNotYetLoggedNote(r dnsLogGroupRead) string {
+	note := r.Group.ARN + ": not_yet_logged: nothing to read before " + r.Read.Window.To.Format(time.RFC3339)
+	if !r.Read.LogGroupCreated.IsZero() {
+		note += " (the log group was created " + r.Read.LogGroupCreated.Format(time.RFC3339) + ")"
+	}
+	return note + "; read from the next scan"
 }
 
 func dnsPartialReads(reads []dnsLogGroupRead) int {
@@ -1145,7 +1176,8 @@ func (st dnsEvidenceStore) Record(ctx context.Context, w dnsWrite) (dnsWriteResu
 
 			// 4. Move the settled cursors; record failed attempts.
 			for _, r := range w.Reads {
-				if r.Skipped {
+				// Not yet logged (AS-410): no query ran, the mark stays.
+				if r.Skipped || r.Read.NotYetLogged {
 					continue
 				}
 				if r.Err != nil {

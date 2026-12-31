@@ -265,8 +265,3 @@ func Test_XAA_SelfDelegationRejected(t *testing.T) {
 		t.Errorf("self-delegation: expected error=invalid_grant, got body=%v", r.Body)
 	}
 }
-
-// Test_XAA_FlagOff_IssuanceBlocked documents that flag-off tests live in flagsoff/.
-func Test_XAA_FlagOff_IssuanceBlocked(t *testing.T) {
-	t.Log("flag-off issuance rejection is covered by tests/integration/flagsoff/ — skipping in flows binary (XAA flags are ON here)")
-}

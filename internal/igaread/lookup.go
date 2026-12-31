@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/igagraph"
+	"github.com/authsec-ai/authsec/internal/readscope"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -114,8 +115,10 @@ func lookupConnector(q *Query, connectorID uuid.UUID) (account, partition string
 		ScopeID   string
 		Partition string
 	}
+	// Only a current integration's rows open a graph node: a removed,
+	// purging or purged one's are not current inventory (404).
 	if err := q.DB().Raw(`SELECT provider, scope_id, COALESCE(attrs->>'partition', '') AS partition
-	                        FROM cloud_connector WHERE workspace_id = ? AND id = ?`,
+	                        FROM cloud_connector WHERE workspace_id = ? AND id = ? AND `+readscope.ConnectorSQL(readscope.CurrentInventory, ""),
 		q.WS, connectorID).Scan(&rows).Error; err != nil {
 		return "", "", false, err
 	}

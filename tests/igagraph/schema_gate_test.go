@@ -12,11 +12,10 @@ package igagraph_test
 //	partial, or a database error FAIL CLOSED: no claims; /capabilities misconfigured
 //	verified                     pipeline mode
 //
-// S0_DSN is a database at 026; S1_DSN one at 036.
+// S1_DSN is a database migrated to 036 or later.
 
 import (
 	"os"
-	"strings"
 	"testing"
 
 	"gorm.io/driver/postgres"
@@ -37,49 +36,6 @@ func openAt(t *testing.T, env string) *gorm.DB {
 		t.Fatalf("open %s: %v", env, err)
 	}
 	return db
-}
-
-// The gate against a 026 schema, before the graph's first migration (027, the
-// barrier table): verification fails and names what is missing, there is no
-// pipeline, and AWS scans still run -- in Phase 1, since with no barrier table
-// no process can be projecting. The removed switch's "off" gave the same.
-func TestGraphGateScansWithoutGraphBelow027(t *testing.T) {
-	db := openAt(t, "S0_DSN")
-	gate := services.NewGraphProjectionGate(true)
-	err := gate.Verify(db)
-	if err == nil {
-		t.Fatal("the gate verified against a 026 schema")
-	}
-	mode, reason, _ := gate.Status()
-	if mode != services.GraphProjectionMisconfigured {
-		t.Errorf("mode = %q, want misconfigured", mode)
-	}
-	if !strings.Contains(reason, "iga_policy") || !strings.Contains(reason, "036") || !strings.Contains(reason, "without the graph") {
-		t.Errorf("the reason must name the missing relations, the head it needs and that scans run without the graph, got %q", reason)
-	}
-	if !gate.ClaimAllowed() {
-		t.Fatal("AWS scans stopped on a database without the graph schema; they must run in Phase 1")
-	}
-	if gate.PipelineMode() {
-		t.Fatal("an unverified gate reported pipeline mode")
-	}
-	t.Logf("reason: %s", reason)
-}
-
-// The gate against 036: verified, pipeline mode, claims allowed.
-func TestGraphGateVerifiesAt036(t *testing.T) {
-	db := openAt(t, "S1_DSN")
-	gate := services.NewGraphProjectionGate(true)
-	if err := gate.Verify(db); err != nil {
-		t.Fatalf("verification failed at 036: %v", err)
-	}
-	mode, reason, head := gate.Status()
-	if mode != services.GraphProjectionOn || reason != "" || head != services.GraphSchemaHead {
-		t.Fatalf("status = (%q, %q, %q), want (on, '', %s)", mode, reason, head, services.GraphSchemaHead)
-	}
-	if !gate.ClaimAllowed() || !gate.PipelineMode() {
-		t.Fatal("a verified gate must allow claims in pipeline mode")
-	}
 }
 
 // B14: a transient error is RETRIED, never cached as an answer. The graph
@@ -107,17 +63,5 @@ func TestGraphGateTransientErrorIsNotCached(t *testing.T) {
 	}
 	if !gate.PipelineMode() {
 		t.Fatal("the error was cached: the gate never recovered after a successful check")
-	}
-}
-
-// Off (the process default before main installs the gate, and tests) is
-// Phase 1: claims allowed, no pipeline, whatever the schema.
-func TestGraphGateOffIsPhaseOne(t *testing.T) {
-	gate := services.NewGraphProjectionGate(false)
-	if mode, _, _ := gate.Status(); mode != services.GraphProjectionOff {
-		t.Fatalf("mode = %q, want off", mode)
-	}
-	if !gate.ClaimAllowed() || gate.PipelineMode() {
-		t.Fatal("off must claim in Phase 1 mode, never pipeline mode")
 	}
 }

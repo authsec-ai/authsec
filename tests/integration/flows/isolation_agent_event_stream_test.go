@@ -79,7 +79,19 @@ func postEvents(t *testing.T, secret, body string) *httptest.ResponseRecorder {
 
 func enableStream(t *testing.T, token string, connector uuid.UUID) string {
 	t.Helper()
-	w := testsupport.Get(t).Do("POST", "/authsec/discovery/aws/connectors/"+connector.String()+"/event-stream", map[string]any{}, token)
+	return streamSecret(t, token, connector, "")
+}
+
+// rotateStream rotates the stream's secret. Rotation is only POST
+// .../event-stream/rotate: the old POST no longer rotates (DECISION F4-11).
+func rotateStream(t *testing.T, token string, connector uuid.UUID) string {
+	t.Helper()
+	return streamSecret(t, token, connector, "/rotate")
+}
+
+func streamSecret(t *testing.T, token string, connector uuid.UUID, suffix string) string {
+	t.Helper()
+	w := testsupport.Get(t).Do("POST", "/authsec/discovery/aws/connectors/"+connector.String()+"/event-stream"+suffix, map[string]any{}, token)
 	if w.Code != http.StatusOK {
 		t.Fatalf("enable event stream: %d %s", w.Code, w.Body.String())
 	}
@@ -204,8 +216,20 @@ func Test_Isolation_AgentEventStream(t *testing.T) {
 		t.Fatalf("B reading its own stream: %d %s", w.Code, w.Body.String())
 	}
 
+	assertCrossTenant404(t, "POST", base+"/rotate", map[string]any{}, a.AdminToken)
+	assertCrossTenant404(t, "POST", base+"/enable", map[string]any{}, a.AdminToken)
+
+	// ---- The old POST on an active stream changes no secret (F4-11).
+	if w := env.Do("POST", "/authsec/discovery/aws/connectors/"+connA.String()+"/event-stream", map[string]any{}, a.AdminToken); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), `"secret":null`) {
+		t.Fatalf("old POST on an active stream: %d %s", w.Code, w.Body.String())
+	}
+	if w := postEvents(t, secretA, cloudTrailEvent(acctA, uuid.NewString(), "")); w.Code != http.StatusAccepted {
+		t.Fatalf("A's secret after the old POST: %d, want 202 (rotated?)", w.Code)
+	}
+
 	// ---- Rotation and revocation.
-	newA := enableStream(t, a.AdminToken, connA)
+	newA := rotateStream(t, a.AdminToken, connA)
 	if w := postEvents(t, secretA, cloudTrailEvent(acctA, uuid.NewString(), "")); w.Code != http.StatusUnauthorized {
 		t.Errorf("old secret after rotation: %d, want 401", w.Code)
 	}

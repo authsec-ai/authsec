@@ -53,6 +53,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -246,10 +247,11 @@ type ReachDeny struct {
 }
 
 // ReachBoundary is the acting principal's boundary against the path:
-// inside (every action), partly, or outside (none).
+// inside (every action), partly, outside (none), or unknown when none of its
+// statements were read: it still limits the path, but not how is known.
 type ReachBoundary struct {
 	Policy ReachPolicyRef `json:"policy"`
-	Allows string         `json:"allows"` // inside | partly | outside
+	Allows string         `json:"allows"` // inside | partly | outside | unknown
 }
 
 // ReachSummary counts the rows.
@@ -387,6 +389,7 @@ type reachStmt struct {
 	GrantID      uuid.UUID
 	Effect       string
 	Kind         string // assignment kind (deny/boundary rows)
+	State        string // of the grant or assignment: current, or stale when the last scan didn't confirm it
 	Sid          string
 	Index        *int
 	Conditional  bool
@@ -416,6 +419,11 @@ type reachNode struct {
 	allows   []*reachStmt // own and groups' Allow grants
 	denies   []*reachStmt // own and groups' Deny statements
 	boundary []*reachStmt // own boundary's Allow statements
+	// boundaryDenies are its Deny statements; boundaryUnread: none of its
+	// statements is on record (AWS wouldn't show its document).
+	boundaryDenies []*reachStmt
+	boundaryUnread bool
+	boundaryID     uuid.UUID
 }
 
 func reachOf(q *Query, raw string, opts ReachOptions) (*ReachView, error) {
@@ -593,26 +601,50 @@ func reachLoadAccess(q *Query, nodes []*reachNode) error {
 	}
 
 	var allows []*reachStmt
-	if err := q.DB().Raw(`SELECT e.id, g.subject_identity_account_id AS holder, g.id AS grant_id, e.effect, '' AS kind,
+	if err := q.DB().Raw(`SELECT e.id, g.subject_identity_account_id AS holder, g.id AS grant_id, e.effect, '' AS kind, g.state,
 	                             e.sid, e.statement_index AS "index", e.conditional, e.negated, e.native_rights,
 	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind
 	        FROM iga_access_edges g
 	        JOIN iga_entitlements e ON e.workspace_id = g.workspace_id AND e.id = g.entitlement_id AND e.effect = 'allow'
 	        JOIN iga_policy p ON p.workspace_id = e.workspace_id AND p.id = e.policy_id
 	       WHERE g.workspace_id = ? AND g.provider = 'aws' AND g.subject_identity_account_id IN ? AND g.state IN ?
-	       ORDER BY lower(p.display_name), p.id, e.statement_index NULLS LAST, e.id, g.id`, q.WS, holders, live).Scan(&allows).Error; err != nil {
+	       ORDER BY lower(p.display_name), p.id, e.statement_index NULLS LAST, e.id, g.state, g.id`, q.WS, holders, live).Scan(&allows).Error; err != nil {
 		return err
 	}
+	// The boundary in force (current before stale, newest first), from its
+	// assignment: one whose document wasn't read, or that only denies, has no
+	// Allow statement and is a ceiling all the same.
+	var bounds []struct {
+		Holder, Policy uuid.UUID
+		Name, Kind     string
+		Stated         bool
+	}
+	if err := q.DB().Raw(`SELECT a.holder_identity_account_id AS holder, p.id AS policy, p.display_name AS name, p.policy_kind AS kind,
+	                             EXISTS (SELECT 1 FROM iga_entitlements e
+	                                      WHERE e.workspace_id = p.workspace_id AND e.policy_id = p.id AND e.lifecycle = 'active') AS stated
+	        FROM iga_policy_assignment a
+	        JOIN iga_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_id AND p.provider = 'aws'
+	       WHERE a.workspace_id = ? AND a.holder_identity_account_id IN ? AND a.state IN ? AND a.assignment_kind = ?
+	       ORDER BY a.state, a.valid_from DESC, p.id`, q.WS, ids, live, models.AssignmentBoundary).Scan(&bounds).Error; err != nil {
+		return err
+	}
+	for _, b := range bounds {
+		if n := byID[b.Holder]; n.Boundary == nil {
+			n.Boundary = &ReachPolicyRef{Ref: R(RefPolicy, b.Policy), Name: b.Name, Kind: b.Kind}
+			n.boundaryID, n.boundaryUnread = b.Policy, !b.Stated
+		}
+	}
 	var restricts []*reachStmt
-	if err := q.DB().Raw(`SELECT DISTINCT e.id, a.holder_identity_account_id AS holder, e.effect, a.assignment_kind AS kind,
+	if err := q.DB().Raw(`SELECT DISTINCT e.id, a.holder_identity_account_id AS holder, e.effect, a.assignment_kind AS kind, a.state,
 	                             e.sid, e.statement_index AS "index", e.conditional, e.negated, e.native_rights,
 	                             p.id AS policy_id, p.display_name AS policy_name, p.policy_kind
 	        FROM iga_policy_assignment a
 	        JOIN iga_policy p ON p.workspace_id = a.workspace_id AND p.id = a.policy_id AND p.provider = 'aws'
 	        JOIN iga_entitlements e ON e.workspace_id = p.workspace_id AND e.policy_id = p.id AND e.lifecycle = 'active'
 	       WHERE a.workspace_id = ? AND a.holder_identity_account_id IN ? AND a.state IN ?
-	         AND ((a.assignment_kind <> ? AND e.effect = 'deny') OR (a.assignment_kind = ? AND e.effect = 'allow'))`,
-		q.WS, holders, live, models.AssignmentBoundary, models.AssignmentBoundary).Scan(&restricts).Error; err != nil {
+	         AND (a.assignment_kind = ? OR e.effect = 'deny')
+	       ORDER BY a.state, e.id`,
+		q.WS, holders, live, models.AssignmentBoundary).Scan(&restricts).Error; err != nil {
 		return err
 	}
 	stmtIDs := map[uuid.UUID]bool{}
@@ -643,10 +675,13 @@ func reachLoadAccess(q *Query, nodes []*reachNode) error {
 		prep(s)
 		if s.Kind == models.AssignmentBoundary {
 			// A boundary is the holder's own; a group's (which AWS does not
-			// allow) is never a member's ceiling.
-			if n := byID[s.Holder]; n != nil {
-				n.boundary = append(n.boundary, s)
-				n.Boundary = &ReachPolicyRef{Ref: R(RefPolicy, s.PolicyID), Name: s.PolicyName, Kind: s.PolicyKind}
+			// allow) is never a member's ceiling, and neither is one replaced.
+			if n := byID[s.Holder]; n != nil && n.boundaryID == s.PolicyID {
+				if s.Effect == models.EffectDeny {
+					n.boundaryDenies = append(n.boundaryDenies, s)
+				} else {
+					n.boundary = append(n.boundary, s)
+				}
 			}
 			continue
 		}
@@ -900,9 +935,137 @@ func reachActionServices(arnService string) []string {
 	return []string{arnService}
 }
 
-type reachRowAcc struct {
-	row   *ReachResource
-	order int
+// reachHit is one resource one Allow statement reaches: the text it names, or
+// a classified resource its pattern matches.
+type reachHit struct {
+	node      *reachNode
+	stmt      *reachStmt
+	target    string // the statement's own text
+	text      string // the resource's
+	kind      string
+	ref       *uuid.UUID // nil for a pattern's match
+	matchedBy string
+	acts      reachActs
+}
+
+// reachActs are a statement's actions on one service, and the worst class.
+type reachActs struct {
+	actions []ReachAction
+	class   awsactions.Class
+}
+
+type reachActsKey struct {
+	stmt    *reachStmt
+	service string
+}
+
+// reachWalk visits every hit of the principals' Allow statements. It is
+// walked twice (rank, then build), so what a pattern matches and what a
+// statement's actions are on a service are worked out once.
+type reachWalk struct {
+	nodes      []*reachNode
+	classified []reachKnown
+	matches    map[string][]reachKnown
+	acts       map[reachActsKey]reachActs
+}
+
+func (w *reachWalk) actsOn(s *reachStmt, service string) reachActs {
+	key := reachActsKey{s, service}
+	a, ok := w.acts[key]
+	if !ok {
+		a = reachActs{actions: reachApplicable(s, service), class: awsactions.ClassUnknown}
+		for _, act := range a.actions {
+			a.class = awsactions.Max(a.class, act.Class)
+		}
+		w.acts[key] = a
+	}
+	return a
+}
+
+func (w *reachWalk) matching(pattern string) []reachKnown {
+	m, ok := w.matches[pattern]
+	if !ok {
+		for _, k := range w.classified {
+			if awsactions.MatchARN(pattern, k.NativeID) {
+				m = append(m, k)
+			}
+		}
+		w.matches[pattern] = m
+	}
+	return m
+}
+
+// each visits the hits in the order the statements were read.
+func (w *reachWalk) each(visit func(reachHit)) {
+	for _, n := range w.nodes {
+		for _, s := range n.allows {
+			for _, t := range s.pos {
+				id := t.ResourceID
+				h := reachHit{node: n, stmt: s, target: t.Text, text: t.Text, kind: t.Kind, ref: &id, matchedBy: "exact"}
+				if !isSelector(t.Text) {
+					if h.acts = w.actsOn(s, awsactions.ServiceOfARN(t.Text)); len(h.acts.actions) > 0 {
+						visit(h)
+					}
+					continue
+				}
+				// The selector itself, then the classified resources it matches.
+				h.acts = w.actsOn(s, "")
+				visit(h)
+				for _, k := range w.matching(t.Text) {
+					if reachExcluded(s, k.NativeID) {
+						continue
+					}
+					m := reachHit{node: n, stmt: s, target: t.Text, text: k.NativeID, kind: k.Kind, matchedBy: "selector",
+						acts: w.actsOn(s, awsactions.ServiceOfARN(k.NativeID))}
+					if len(m.acts.actions) > 0 {
+						visit(m)
+					}
+				}
+			}
+		}
+	}
+}
+
+// reachRank is a row's place in the answer: crown jewels first, then the
+// worst class, then the sensitivity, then the text.
+type reachRank struct {
+	text        string
+	crownJewel  bool
+	class       awsactions.Class
+	sensitivity int
+}
+
+func (a *reachRank) before(b *reachRank) bool {
+	switch {
+	case a.crownJewel != b.crownJewel:
+		return a.crownJewel
+	case a.class != b.class:
+		return awsactions.Higher(a.class, b.class)
+	case a.sensitivity != b.sensitivity:
+		return a.sensitivity > b.sensitivity
+	}
+	return a.text < b.text
+}
+
+// reachRanked is every resource the walk reaches, in the answer's order. The
+// cap is applied to this, never while reading, so what is cut is what matters
+// least (AS-504).
+func reachRanked(w *reachWalk, known map[string]reachKnown) []*reachRank {
+	sensRank := map[string]int{models.SensitivityHigh: 2, models.SensitivityMedium: 1}
+	byText := map[string]*reachRank{}
+	var out []*reachRank
+	w.each(func(h reachHit) {
+		r, ok := byText[h.text]
+		if !ok {
+			k := known[h.text]
+			r = &reachRank{text: h.text, crownJewel: k.CrownJewel, class: awsactions.ClassUnknown, sensitivity: sensRank[k.Sensitivity]}
+			byText[h.text] = r
+			out = append(out, r)
+		}
+		r.class = awsactions.Max(r.class, h.acts.class)
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].before(out[j]) })
+	return out
 }
 
 func reachRows(q *Query, nodes []*reachNode, truncate func(string)) ([]ReachResource, error) {
@@ -942,8 +1105,8 @@ func reachRows(q *Query, nodes []*reachNode, truncate func(string)) ([]ReachReso
 		       WHERE workspace_id = ? AND native_id LIKE 'arn:%'
 		         AND (crown_jewel OR sensitivity IN ('high', 'med') OR data_category <> ''
 		              OR sensitivity_source IN (?, ?))
-		       ORDER BY crown_jewel DESC, native_id LIMIT ?`, q.WS, models.SensitivityFromCustomer, models.SensitivityFromAWSTag,
-			ReachKnownResourceCap+1).Scan(&classified).Error; err != nil {
+		       ORDER BY crown_jewel DESC, (sensitivity = 'high') DESC, (sensitivity = 'med') DESC, native_id LIMIT ?`,
+			q.WS, models.SensitivityFromCustomer, models.SensitivityFromAWSTag, ReachKnownResourceCap+1).Scan(&classified).Error; err != nil {
 			return nil, err
 		}
 		if len(classified) > ReachKnownResourceCap {
@@ -957,37 +1120,37 @@ func reachRows(q *Query, nodes []*reachNode, truncate func(string)) ([]ReachReso
 		}
 	}
 
-	rows := map[string]*reachRowAcc{}
+	walk := &reachWalk{nodes: nodes, classified: classified, matches: map[string][]reachKnown{}, acts: map[reachActsKey]reachActs{}}
+	ranked := reachRanked(walk, known)
+	if len(ranked) > ReachRowCap {
+		ranked = ranked[:ReachRowCap]
+		truncate("resources")
+	}
+	rows := make(map[string]*ReachResource, len(ranked)) // nil until its first hit
+	for _, r := range ranked {
+		rows[r.text] = nil
+	}
 	states := map[string][3]int{} // configured, denied, outside paths per row
-	full := false
-	get := func(text, kind string, ref *uuid.UUID, matchedBy string) *ReachResource {
-		if acc, ok := rows[text]; ok {
-			return acc.row
-		}
-		if len(rows) >= ReachRowCap {
-			full = true
-			return nil
-		}
-		r := &ReachResource{Text: text, Kind: kind, Service: ARNService(text), Account: ARNAccount(text),
-			Selector: isSelector(text), MatchedBy: matchedBy, ClassCounts: map[awsactions.Class]int{},
+	newRow := func(h reachHit) *ReachResource {
+		r := &ReachResource{Text: h.text, Kind: h.kind, Service: ARNService(h.text), Account: ARNAccount(h.text),
+			Selector: isSelector(h.text), MatchedBy: h.matchedBy, ClassCounts: map[awsactions.Class]int{},
 			Actions: []ReachAction{}, Paths: []ReachPath{}, Class: awsactions.ClassUnknown, State: ReachConfigured}
 		if r.Selector {
 			r.Service = ""
 		}
-		if ref != nil {
-			s := R(RefResource, *ref)
+		if h.ref != nil {
+			s := R(RefResource, *h.ref)
 			r.Ref = &s
-		} else if id, ok := exact[text]; ok {
+		} else if id, ok := exact[h.text]; ok {
 			s := R(RefResource, id)
 			r.Ref = &s
 		}
-		if k, ok := known[text]; ok {
+		if k, ok := known[h.text]; ok {
 			r.Classification = k.classification()
 			if r.Kind == "" {
 				r.Kind = k.Kind
 			}
 		}
-		rows[text] = &reachRowAcc{row: r, order: len(rows)}
 		return r
 	}
 	addPath := func(r *ReachResource, n *reachNode, s *reachStmt, target string, actions []ReachAction) {
@@ -1044,64 +1207,28 @@ func reachRows(q *Query, nodes []*reachNode, truncate func(string)) ([]ReachReso
 		r.State = reachRowState(c[0], c[1], c[2])
 	}
 
-	for _, n := range nodes {
-		for _, s := range n.allows {
-			for _, t := range s.pos {
-				if full {
-					break
-				}
-				if !isSelector(t.Text) {
-					acts := reachApplicable(s, awsactions.ServiceOfARN(t.Text))
-					if len(acts) == 0 {
-						continue
-					}
-					id := t.ResourceID
-					if r := get(t.Text, t.Kind, &id, "exact"); r != nil {
-						addPath(r, n, s, t.Text, acts)
-					}
-					continue
-				}
-				// The selector itself.
-				id := t.ResourceID
-				if r := get(t.Text, t.Kind, &id, "exact"); r != nil {
-					addPath(r, n, s, t.Text, reachApplicable(s, ""))
-				}
-				// The classified resources it matches.
-				for _, k := range classified {
-					if full {
-						break
-					}
-					if !awsactions.MatchARN(t.Text, k.NativeID) || reachExcluded(s, k.NativeID) {
-						continue
-					}
-					acts := reachApplicable(s, awsactions.ServiceOfARN(k.NativeID))
-					if len(acts) == 0 {
-						continue
-					}
-					r := get(k.NativeID, k.Kind, nil, "selector")
-					if r == nil {
-						break
-					}
-					if r.MatchedBy == "selector" && !contains(r.Selectors, t.Text) {
-						r.Selectors = append(r.Selectors, t.Text)
-					}
-					addPath(r, n, s, t.Text, acts)
-				}
-			}
+	walk.each(func(h reachHit) {
+		r, kept := rows[h.text]
+		if !kept {
+			return
 		}
-	}
-	if full {
-		truncate("resources")
-	}
+		if r == nil {
+			r = newRow(h)
+			rows[h.text] = r
+		}
+		if h.matchedBy == "selector" && r.MatchedBy == "selector" && !contains(r.Selectors, h.target) {
+			r.Selectors = append(r.Selectors, h.target)
+		}
+		addPath(r, h.node, h.stmt, h.target, h.acts.actions)
+	})
 
-	out := make([]ReachResource, 0, len(rows))
-	order := map[string]int{}
-	for text, acc := range rows {
-		r := acc.row
+	out := make([]ReachResource, 0, len(ranked))
+	for _, rank := range ranked {
+		r := rows[rank.text]
 		for _, a := range r.Actions {
 			r.ClassCounts[a.Class]++
-			r.Class = awsactions.Max(r.Class, a.Class)
 		}
+		r.Class = rank.class
 		r.Highlight = awsactions.Highlighted(r.Class)
 		sort.SliceStable(r.Actions, func(i, j int) bool {
 			if r.Actions[i].Class != r.Actions[j].Class {
@@ -1109,31 +1236,8 @@ func reachRows(q *Query, nodes []*reachNode, truncate func(string)) ([]ReachReso
 			}
 			return r.Actions[i].Action < r.Actions[j].Action
 		})
-		order[text] = acc.order
 		out = append(out, *r)
 	}
-	sensRank := map[string]int{models.SensitivityHigh: 2, models.SensitivityMedium: 1}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		cja, cjb := a.Classification != nil && a.Classification.CrownJewel, b.Classification != nil && b.Classification.CrownJewel
-		if cja != cjb {
-			return cja
-		}
-		if a.Class != b.Class {
-			return awsactions.Higher(a.Class, b.Class)
-		}
-		sa, sb := 0, 0
-		if a.Classification != nil {
-			sa = sensRank[a.Classification.Sensitivity]
-		}
-		if b.Classification != nil {
-			sb = sensRank[b.Classification.Sensitivity]
-		}
-		if sa != sb {
-			return sa > sb
-		}
-		return a.Text < b.Text
-	})
 	return out, nil
 }
 
@@ -1231,7 +1335,9 @@ func reachActionMatch(s *reachStmt, a ReachAction) string {
 
 func reachDenies(n *reachNode, r *ReachResource, actions []ReachAction) []ReachDeny {
 	out := []ReachDeny{}
-	for _, d := range n.denies {
+	// A boundary's own Deny refuses like any other: AWS evaluates an explicit
+	// Deny in every policy that applies, whatever the boundary allows.
+	for _, d := range slices.Concat(n.denies, n.boundaryDenies) {
 		rm := reachResourceMatch(d, r)
 		if rm == "none" {
 			continue
@@ -1272,6 +1378,9 @@ func reachFullyDenied(ds []ReachDeny) bool {
 func reachBoundaryOf(n *reachNode, r *ReachResource, actions []ReachAction) *ReachBoundary {
 	if n.Boundary == nil {
 		return nil
+	}
+	if n.boundaryUnread {
+		return &ReachBoundary{Policy: *n.Boundary, Allows: "unknown"}
 	}
 	inside, outside := 0, 0
 	for _, a := range actions {

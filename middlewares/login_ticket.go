@@ -11,9 +11,11 @@ import (
 
 	"github.com/authsec-ai/authsec/config"
 	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	"github.com/authsec-ai/authsec/internal/sessiontoken"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 // LoginSubject is who a request on the MFA surface is allowed to act for.
@@ -24,6 +26,11 @@ type LoginSubject struct {
 	// Ticket is the raw login ticket when the subject came from one; empty for
 	// a Bearer session.
 	Ticket string
+	// Realm is the ticket's realm (empty for a Bearer session).
+	Realm string
+	// FirstFactor is the ticket's first factor ("password", "oidc",
+	// "invitation", ...); empty for a Bearer session.
+	FirstFactor string
 }
 
 const loginSubjectKey = "login_subject"
@@ -49,6 +56,26 @@ var identityFields = []string{"email", "user_email", "workspace_id", "tenant_id"
 // the ticket as having passed its second factor; registration and setup
 // routes must not set it.
 func RequireLoginSubject(realm string, markMFA bool) gin.HandlerFunc {
+	return requireLoginSubject(realm, markMFA, false)
+}
+
+// RequireLoginEnrolment is RequireLoginSubject for the routes that ENROL a
+// second factor (WebAuthn registration, TOTP, SMS and biometric setup). A
+// console ticket whose first factor was an external identity provider may
+// verify a factor the account already has but never enrol one: whoever holds
+// the provider account must not be able to add their own second factor to
+// an administrator (AS-517). Such a request is refused with 403
+// mfa_enrol_requires_password; a password or invitation ticket, and a
+// session, enrol as before.
+func RequireLoginEnrolment(realm string) gin.HandlerFunc {
+	return requireLoginSubject(realm, false, true)
+}
+
+// MFAEnrolRequiresPasswordCode is the refusal code of an enrolment step on a
+// console ticket from an external identity provider.
+const MFAEnrolRequiresPasswordCode = "mfa_enrol_requires_password"
+
+func requireLoginSubject(realm string, markMFA, enrolment bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		subject, err := resolveLoginSubject(c, realm)
 		if err != nil {
@@ -63,6 +90,23 @@ func RequireLoginSubject(realm string, markMFA bool) gin.HandlerFunc {
 				"error": "request does not match the signed-in user (" + field + ")",
 			})
 			return
+		}
+
+		// A console sign-in stays bound to an eligible operator through every
+		// MFA step: suspending or removing the person between the password and
+		// the second factor stops the sign-in here (AS-250).
+		if subject.Ticket != "" && subject.Realm == logintickets.RealmAdmin {
+			if !operatorStillEligible(c, subject) {
+				return
+			}
+			if enrolment && subject.FirstFactor == logintickets.FirstFactorOIDC {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "A second factor can only be added after signing in with your password. " +
+						"Sign in with your email and password to set one up, then use Google or Microsoft next time.",
+					"code": MFAEnrolRequiresPasswordCode,
+				})
+				return
+			}
 		}
 
 		c.Set(loginSubjectKey, subject)
@@ -139,6 +183,8 @@ func resolveLoginSubject(c *gin.Context, realm string) (*LoginSubject, error) {
 		UserID:      t.UserID.String(),
 		Email:       t.Email,
 		Ticket:      value,
+		Realm:       t.Realm,
+		FirstFactor: t.FirstFactor,
 	}, nil
 }
 
@@ -215,4 +261,30 @@ func peekBody(c *gin.Context) ([]byte, error) {
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	c.Set("_login_peeked_body", body)
 	return body, nil
+}
+
+// operatorStillEligible re-checks a console ticket's subject with the shared
+// eligibility rule and answers the refusal itself.
+func operatorStillEligible(c *gin.Context, s *LoginSubject) bool {
+	ws, err1 := uuid.Parse(s.WorkspaceID)
+	uid, err2 := uuid.Parse(s.UserID)
+	if err1 != nil || err2 != nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid login ticket"})
+		return false
+	}
+	conn := config.GetDatabase()
+	if conn == nil || conn.DB == nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "database not initialized"})
+		return false
+	}
+	if _, err := operatorauth.Check(c.Request.Context(), conn.DB, ws, uid); err != nil {
+		if r, ok := operatorauth.AsRefusal(err); ok {
+			c.AbortWithStatusJSON(r.Status, r.Body())
+			return false
+		}
+		log.Printf("login ticket: eligibility check failed: %v", err)
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "sign-in check failed"})
+		return false
+	}
+	return true
 }

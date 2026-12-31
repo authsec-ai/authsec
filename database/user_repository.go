@@ -395,3 +395,21 @@ func (ur *UserRepository) validateUserForCreation(ctx context.Context, tx *sql.T
 	}
 	return nil
 }
+
+// GetMembershipStatuses returns the workspace_memberships status of every
+// member of the workspace carried by ctx, by user id. A user with no row is
+// absent (an end user, or a creator from before memberships).
+func (ur *UserRepository) GetMembershipStatuses(ctx context.Context) (map[uuid.UUID]string, error) {
+	out := map[uuid.UUID]string{}
+	err := queryScoped(ctx, ur.db.DB, `SELECT user_id, status FROM workspace_memberships WHERE workspace_id = $1`, nil,
+		func(rows *sql.Rows) error {
+			var id uuid.UUID
+			var status string
+			if err := rows.Scan(&id, &status); err != nil {
+				return err
+			}
+			out[id] = status
+			return nil
+		})
+	return out, err
+}

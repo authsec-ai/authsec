@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	"github.com/authsec-ai/authsec/models"
 )
 
@@ -141,9 +142,11 @@ func TestPossibleAIWorkloadLabels(t *testing.T) {
 		if AgentAlertLabels[agentruntime.LabelPossibleAIWorkload] {
 			t.Fatal("a possible AI workload must not count as AI (§5.7)")
 		}
-		title := agentAlertTitle(agentruntime.Subject{IdentityID: uuid.New(), Name: "bot", Label: agentruntime.LabelPossibleAIWorkload}, "D2",
-			agentruntime.Event{PrincipalType: "AssumedRole"})
-		if !strings.HasSuffix(title, "possible AI workload)") {
+		// Its title names what it is from facts (a role), never a guess.
+		title := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{IdentityID: uuid.New(), Name: "bot",
+			Label: agentruntime.LabelPossibleAIWorkload}, Finding: detect.Finding{Detection: detect.D2},
+			Event: agentruntime.Event{PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111111111111:role/bot"}})
+		if !strings.HasPrefix(title, "Role `bot` (IAM role)") || strings.Contains(title, "AI") {
 			t.Fatalf("title %q", title)
 		}
 	})

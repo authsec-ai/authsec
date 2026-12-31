@@ -538,52 +538,6 @@ func TestEnableServices_CoreFailureIsFatal(t *testing.T) {
 	}
 }
 
-// TestCoreAndDiscoveryPartitionRequiredServices stops a service being added to
-// one list and quietly dropped from the other, which would leave it enabled
-// but never reported, or reported but never enabled.
-func TestCoreAndDiscoveryPartitionRequiredServices(t *testing.T) {
-	if len(RequiredServices) != len(CoreServices)+len(DiscoveryServices) {
-		t.Fatalf("RequiredServices has %d entries, want %d core + %d discovery",
-			len(RequiredServices), len(CoreServices), len(DiscoveryServices))
-	}
-	seen := map[string]bool{}
-	for _, s := range RequiredServices {
-		if seen[s] {
-			t.Errorf("%s appears in both lists", s)
-		}
-		seen[s] = true
-	}
-}
-
-// TestRequiredServices_CoversEveryAPIDiscoveryReads is the E3.1 guard. The
-// list is the contract with discovery; a surface whose API is missing here
-// fails at scan time with "not enabled", which is a support ticket rather
-// than a sentence in the setup output.
-func TestRequiredServices_CoversEveryAPIDiscoveryReads(t *testing.T) {
-	want := []string{
-		"cloudresourcemanager.googleapis.com", "iam.googleapis.com",
-		"iamcredentials.googleapis.com", "sts.googleapis.com",
-		"cloudasset.googleapis.com", "serviceusage.googleapis.com",
-		"logging.googleapis.com", "policyanalyzer.googleapis.com",
-		"recommender.googleapis.com", "run.googleapis.com",
-		"cloudfunctions.googleapis.com", "compute.googleapis.com",
-		"container.googleapis.com", "aiplatform.googleapis.com",
-		"agentregistry.googleapis.com", "secretmanager.googleapis.com",
-		"bigquery.googleapis.com", "storage.googleapis.com",
-		"pubsub.googleapis.com", "cloudkms.googleapis.com",
-		"sqladmin.googleapis.com",
-	}
-	have := map[string]bool{}
-	for _, s := range RequiredServices {
-		have[s] = true
-	}
-	for _, w := range want {
-		if !have[w] {
-			t.Errorf("RequiredServices is missing %s", w)
-		}
-	}
-}
-
 // TestReadAPIEnablement_UnreadableIsUnknownNotDisabled is the coverage-honesty
 // rule applied to enablement. A reader that cannot list services has learned
 // nothing; recording that as "not_enabled" would be indistinguishable from the

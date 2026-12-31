@@ -29,7 +29,7 @@ the subject's active `role_bindings` in the target workspace × RS pair.
 | `roles` | Named role per workspace + RS (name, description, workspace_id, resource_server_id) |
 | `permissions` | Named permission (name, resource, action, workspace_id) |
 | `role_permissions` | M2M: role → permission |
-| `oauth_scopes` | The actual OAuth scope string (`scope_value`) registered against an RS |
+| `oauth_scopes` | The actual OAuth scope string (`scope_string`) registered against an RS |
 | `oauth_scope_permissions` | M2M: permission → oauth_scope (the mapping that makes a permission grant a scope) |
 | `role_bindings` | Subject (user / group / service_account) bound to a role for a workspace + RS |
 
@@ -71,24 +71,27 @@ CRUD for roles and permissions. Key operations:
 
 Manages `oauth_scopes` (the scope registry for a workspace + RS). CRUD over `oauth_scopes`
 table; `scope_preset_catalog.go` provides preset scope bundles (standard sets for common RS types).
+It also writes the permission → scope links (`oauth_scope_permissions`,
+`LinkPermissionsTenantScoped`).
 
 ## `services/scope_mapper.go`
 
-Links permissions → scopes (`oauth_scope_permissions`). `MapPermissionToScope`,
-`UnmapPermissionFromScope`, `GetScopesForPermission`.
+Maps MCP tools to scopes (`MapToolsToScopes`) for the scope matrix. It does not write
+`oauth_scope_permissions`.
 
 ## Approve-with-role (atomic binding)
 
-When an access request is approved, the binding is created atomically with the approval:
-`role_assignment_requests` row transitions to `approved`, and a `role_bindings` row is
-inserted in the same transaction (`services/xaa_service.go`, `ApproveWithRole`).
+When an access request is approved with a role, the binding is created atomically with the
+approval: the client registration and open `access_requests` rows flip to `approved`, and a
+`role_bindings` row is inserted in the same transaction
+(`services/oauth_as_service.go`, `ApproveClientRegistrationWithBinding`).
 This ensures the subject immediately has effective scopes after approval — no window
 where approval succeeded but the binding wasn't yet there.
 
 ## When you're building
 
 - **New scope for an RS?** Insert into `oauth_scopes` (via registry API or bootstrap seed).
-  Then map a permission to it via `scope_mapper`. Then bind a role to that permission.
+  Then map a permission to it (`oauth_scope_permissions`). Then bind a role to that permission.
 - **Debugging "no scopes granted"?** Call `ResolveWithReport` — the `ScopeDiagnostic`
   list shows exactly which gate blocked each scope.
 - **New subject type?** Add a dispatch branch in `ScopeResolver.PrincipalHasEffectiveScopes`

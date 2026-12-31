@@ -516,19 +516,20 @@ func TestAgentGatewayHintsRatesAndRetention(t *testing.T) {
 		VALUES (?, ?, ?, 'cache', now() - interval '40 days', 'a', 'tools/call', 'mcp_tool', 's/t', 'allow')`, old, a.ws, gw).Error; err != nil {
 		t.Fatal(err)
 	}
-	var total int64
-	db.Raw(`SELECT count(*) FROM agent_gateway_decision WHERE workspace_id = ?`, a.ws).Scan(&total)
-	deleted, err := svc.PurgeDecisions(context.Background(), a.ws)
-	if err != nil || deleted != 1 {
-		t.Fatalf("purge: %d %v", deleted, err)
+	// FlushDecisions also purges in the background, so either purge may be the one that removes it.
+	const recent = `SELECT count(*) FROM agent_gateway_decision WHERE workspace_id = ? AND id <> ?`
+	var total, left, kept int64
+	db.Raw(recent, a.ws, old).Scan(&total)
+	if _, err := svc.PurgeDecisions(context.Background(), a.ws); err != nil {
+		t.Fatalf("purge: %v", err)
 	}
-	var left int64
-	db.Raw(`SELECT count(*) FROM agent_gateway_decision WHERE workspace_id = ?`, a.ws).Scan(&left)
-	if left != total-1 {
-		t.Fatalf("purge removed recent rows: %d of %d left", left, total)
+	db.Raw(`SELECT count(*) FROM agent_gateway_decision WHERE id = ?`, old).Scan(&kept)
+	db.Raw(recent, a.ws, old).Scan(&left)
+	if kept != 0 || left != total || total == 0 {
+		t.Fatalf("purge kept the old row (%d) or removed recent rows: %d of %d left", kept, left, total)
 	}
 	// The purge setting alone cannot delete a recent row.
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec(`SET LOCAL authsec.gateway_decision_purge = 'on'`).Error; err != nil {
 			return err
 		}

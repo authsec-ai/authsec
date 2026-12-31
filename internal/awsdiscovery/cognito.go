@@ -279,30 +279,10 @@ func collectUserPools(ctx context.Context, partition, account, region string, ap
 			cov.State, cov.Reason = CoveragePartial, "scan stopped"
 			break
 		}
-		out, err := api.DescribeUserPool(ctx, &cognitoidentityprovider.DescribeUserPoolInput{UserPoolId: aws.String(id)})
-		if err != nil || out == nil || out.UserPool == nil {
-			if err != nil {
-				failCoverage(&cov, "cognito-idp:DescribeUserPool", err)
-			}
+		p, ok := readUserPool(ctx, api, cognitoPlace{partition, account, region}, id, &cov)
+		if !ok {
 			continue
 		}
-		up := out.UserPool
-		p := CognitoUserPool{ID: id, Name: aws.ToString(up.Name), Region: region, ARN: aws.ToString(up.Arn),
-			MFA: string(up.MfaConfiguration), DeletionProtection: string(up.DeletionProtection), Status: string(up.Status)}
-		if p.ARN == "" {
-			p.ARN = CognitoUserPoolARN(partition, region, account, id)
-		}
-		// AdminCreateUserConfig absent: AWS's default is AllowAdminCreateUserOnly=false (self sign-up on).
-		p.SelfSignUp = up.AdminCreateUserConfig == nil || !up.AdminCreateUserConfig.AllowAdminCreateUserOnly
-		n := int(up.EstimatedNumberOfUsers)
-		p.EstimatedUsers = &n
-		for _, a := range up.AutoVerifiedAttributes {
-			p.AutoVerified = append(p.AutoVerified, string(a))
-		}
-		for _, a := range up.UsernameAttributes {
-			p.UsernameAttributes = append(p.UsernameAttributes, string(a))
-		}
-		p.PreSignUpTrigger = up.LambdaConfig != nil && aws.ToString(up.LambdaConfig.PreSignUp) != ""
 		pools = append(pools, p)
 	}
 	cov.Items = len(pools)
@@ -350,34 +330,76 @@ func collectIdentityPools(ctx context.Context, partition, account, region string
 			cov.State, cov.Reason = CoveragePartial, "scan stopped"
 			break
 		}
-		out, err := api.DescribeIdentityPool(ctx, &cognitoidentity.DescribeIdentityPoolInput{IdentityPoolId: aws.String(id)})
-		if err != nil || out == nil {
-			if err != nil {
-				failCoverage(&cov, "cognito-identity:DescribeIdentityPool", err)
-			}
+		p, ok := readIdentityPool(ctx, api, cognitoPlace{partition, account, region}, id, &cov)
+		if !ok {
 			continue
-		}
-		p := CognitoIdentityPool{ID: id, Name: aws.ToString(out.IdentityPoolName), Region: region,
-			ARN: CognitoIdentityPoolARN(partition, region, account, id), AllowUnauthenticated: out.AllowUnauthenticatedIdentities,
-			AllowClassicFlow: aws.ToBool(out.AllowClassicFlow), Providers: identityPoolProviders(partition, account, out),
-			RoleMappings: []CognitoRoleMapping{}}
-		roles, rerr := api.GetIdentityPoolRoles(ctx, &cognitoidentity.GetIdentityPoolRolesInput{IdentityPoolId: aws.String(id)})
-		if rerr != nil {
-			_, code := FailedCall(rerr)
-			if code == "" {
-				code = "error"
-			}
-			p.RolesError = "cognito-identity:GetIdentityPoolRoles " + code
-			failCoverage(&cov, "cognito-identity:GetIdentityPoolRoles", rerr)
-		} else if roles != nil {
-			p.AuthenticatedRoleARN = roles.Roles["authenticated"]
-			p.UnauthenticatedRoleARN = roles.Roles["unauthenticated"]
-			p.RoleMappings = roleMappings(roles.RoleMappings)
 		}
 		pools = append(pools, p)
 	}
 	cov.Items = len(pools)
 	return pools, cov
+}
+
+// cognitoPlace is where a pool is.
+type cognitoPlace struct{ partition, account, region string }
+
+// readUserPool reads one user pool; false when AWS didn't return it (cov says why).
+func readUserPool(ctx context.Context, api CognitoIDPAPI, at cognitoPlace, id string, cov *SurfaceCoverage) (CognitoUserPool, bool) {
+	out, err := api.DescribeUserPool(ctx, &cognitoidentityprovider.DescribeUserPoolInput{UserPoolId: aws.String(id)})
+	if err != nil || out == nil || out.UserPool == nil {
+		if err != nil {
+			failCoverage(cov, "cognito-idp:DescribeUserPool", err)
+		}
+		return CognitoUserPool{}, false
+	}
+	up := out.UserPool
+	p := CognitoUserPool{ID: id, Name: aws.ToString(up.Name), Region: at.region, ARN: aws.ToString(up.Arn),
+		MFA: string(up.MfaConfiguration), DeletionProtection: string(up.DeletionProtection), Status: string(up.Status)}
+	if p.ARN == "" {
+		p.ARN = CognitoUserPoolARN(at.partition, at.region, at.account, id)
+	}
+	// AdminCreateUserConfig absent: AWS's default is AllowAdminCreateUserOnly=false (self sign-up on).
+	p.SelfSignUp = up.AdminCreateUserConfig == nil || !up.AdminCreateUserConfig.AllowAdminCreateUserOnly
+	n := int(up.EstimatedNumberOfUsers)
+	p.EstimatedUsers = &n
+	for _, a := range up.AutoVerifiedAttributes {
+		p.AutoVerified = append(p.AutoVerified, string(a))
+	}
+	for _, a := range up.UsernameAttributes {
+		p.UsernameAttributes = append(p.UsernameAttributes, string(a))
+	}
+	p.PreSignUpTrigger = up.LambdaConfig != nil && aws.ToString(up.LambdaConfig.PreSignUp) != ""
+	return p, true
+}
+
+// readIdentityPool reads one identity pool and its roles; false when AWS
+// didn't return the pool. Unreadable roles are RolesError, never "no role".
+func readIdentityPool(ctx context.Context, api CognitoIdentityAPI, at cognitoPlace, id string, cov *SurfaceCoverage) (CognitoIdentityPool, bool) {
+	out, err := api.DescribeIdentityPool(ctx, &cognitoidentity.DescribeIdentityPoolInput{IdentityPoolId: aws.String(id)})
+	if err != nil || out == nil {
+		if err != nil {
+			failCoverage(cov, "cognito-identity:DescribeIdentityPool", err)
+		}
+		return CognitoIdentityPool{}, false
+	}
+	p := CognitoIdentityPool{ID: id, Name: aws.ToString(out.IdentityPoolName), Region: at.region,
+		ARN: CognitoIdentityPoolARN(at.partition, at.region, at.account, id), AllowUnauthenticated: out.AllowUnauthenticatedIdentities,
+		AllowClassicFlow: aws.ToBool(out.AllowClassicFlow), Providers: identityPoolProviders(at.partition, at.account, out),
+		RoleMappings: []CognitoRoleMapping{}}
+	roles, rerr := api.GetIdentityPoolRoles(ctx, &cognitoidentity.GetIdentityPoolRolesInput{IdentityPoolId: aws.String(id)})
+	if rerr != nil {
+		_, code := FailedCall(rerr)
+		if code == "" {
+			code = "error"
+		}
+		p.RolesError = "cognito-identity:GetIdentityPoolRoles " + code
+		failCoverage(cov, "cognito-identity:GetIdentityPoolRoles", rerr)
+	} else if roles != nil {
+		p.AuthenticatedRoleARN = roles.Roles["authenticated"]
+		p.UnauthenticatedRoleARN = roles.Roles["unauthenticated"]
+		p.RoleMappings = roleMappings(roles.RoleMappings)
+	}
+	return p, true
 }
 
 func identityPoolProviders(partition, account string, out *cognitoidentity.DescribeIdentityPoolOutput) []CognitoProvider {

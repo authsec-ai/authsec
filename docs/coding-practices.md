@@ -24,9 +24,10 @@ controller (HTTP, Gin)
    a value + error.
 2. **Controller method** on the appropriate `*Controller` struct — reads params, calls
    service, writes response.
-3. **Route** in `router.go` — group by concern, apply the right middleware.
-4. **Schema** — if a new table is needed, edit `migrations/master/001_bootstrap.sql`
-   inline, add a `models/*.go` struct.
+3. **Route** in `routes/routes.go` (IGA routes in `routes/iga_routes.go`) — group by concern, apply the right middleware.
+4. **Schema** — if a new table is needed, add the next numbered file in
+   `migrations/master/` and bring `001_bootstrap.sql` to the same end state
+   (`scripts/bootstrap-parity-check.sh` checks this); add a `models/*.go` struct.
 5. **Audit** — call `auditAdminMutation(c, wsID, action, resource, resourceID, statusCode, old, new)`
    on every create/update/delete.
 
@@ -82,7 +83,7 @@ cross-checking the URL param.
 
 ## Naming
 
-Use market-standard terms (see `AGENTS.md` terminology table):
+Use market-standard terms:
 - `workspace_id` not `tenant_id`
 - `service_account` not `workload` for M2M identities
 - `resource_server` not `mcp_server` at the auth layer

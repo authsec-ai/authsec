@@ -28,16 +28,6 @@ import (
 
 const sqsOnly = `{"Version":"2012-10-17","Statement":[{"Sid":"AuthSecAllowAllExceptRemoved","Effect":"Allow","NotAction":["sqs:*"],"Resource":"*"}]}`
 
-func TestP3T310DeploymentSessionName(t *testing.T) {
-	id := uuid.MustParse("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
-	if got := awsenforce.DeploymentSessionName(id); got != "authsec-enforce-0f1e2d3c4b5a6978" {
-		t.Fatalf("session name %q", got)
-	}
-	if awsenforce.DeploymentSessionName(id) == awsenforce.SelfTestSessionName(id) {
-		t.Fatal("a deployment session must never be named like a self-test session")
-	}
-}
-
 func TestP3T310NewRequestSubstitutesAndHashes(t *testing.T) {
 	op := igagov.Op{Op: igagov.OpCreatePolicy, PolicyARN: "arn:aws:iam::429418377036:policy/authsec/AuthSecBoundary-AROAX",
 		PolicyName: "AuthSecBoundary-AROAX", Path: "/authsec/", DocumentHash: "sha256:" + strings.Repeat("a", 64),

@@ -56,6 +56,9 @@ type AgentRuntimeSubject struct {
 // AgentRuntimeFacts is what agent runtime visibility knows about one AWS
 // identity (a cloud_identity row).
 type AgentRuntimeFacts struct {
+	// IdentityID is the cloud_identity row: what its alerts and findings are
+	// filed under.
+	IdentityID uuid.UUID
 	// Label is the identity's label by the inference service's rule
 	// (agentruntime.Label*), "" when it has none.
 	Label string
@@ -130,6 +133,19 @@ type AgentRuntimeSource interface {
 	AgentRuntimeFacts(tx *gorm.DB, ws uuid.UUID, subjects []AgentRuntimeSubject) (map[string]*AgentRuntimeFacts, error)
 	// ModelActions are the IAM actions model-level containment denies.
 	ModelActions() []string
+	// IdentityDeletion is AWS's own record of the deletion of the role or user
+	// with this ARN, between the scan that last found it and the one that no
+	// longer did (nil: none is held, which proves nothing).
+	IdentityDeletion(tx *gorm.DB, ws uuid.UUID, arn string, seen, gone time.Time) (*IdentityDeletion, error)
+}
+
+// IdentityDeletion is when an identity was deleted, by whom (the caller's
+// ARN) and the CloudTrail event that says so, with AuthSec's record of it.
+type IdentityDeletion struct {
+	At         time.Time `json:"at"`
+	By         string    `json:"by"`
+	EventID    string    `json:"event_id"`
+	EvidenceID uuid.UUID `json:"evidence_id"`
 }
 
 var (
@@ -160,6 +176,10 @@ func agentRuntimeSource() AgentRuntimeSource {
 
 // GraphAgentRuntime is a node's agent_runtime object.
 type GraphAgentRuntime struct {
+	// IdentityID is the inventory's id of the identity whose alerts and
+	// findings are counted here (the alerts list's identity_id filter);
+	// absent on a workload that shares its role, which counts none of them.
+	IdentityID *uuid.UUID `json:"identity_id,omitempty"`
 	// Label is possible_ai_workload | ai_workload | suggested_agent | agent; null when the node is
 	// shown only for an alert, a finding or a containment and the inference
 	// rule gives it no label (a workload on a shared role, an identity whose
@@ -229,7 +249,9 @@ func agentRuntimeOfIdentity(f *AgentRuntimeFacts) *GraphAgentRuntime {
 	if !f.AIWorkload && !agentSuggestionPendingOf(f.Suggestion) && f.OpenAlerts == 0 && f.OpenFindings == 0 && c == nil {
 		return nil
 	}
-	return agentRuntimeView(f.Label, f, f.AIWorkload, f.OpenAlerts, f.HighestSeverity, f.OpenFindings, f.Suggestion, c)
+	out := agentRuntimeView(f.Label, f, f.AIWorkload, f.OpenAlerts, f.HighestSeverity, f.OpenFindings, f.Suggestion, c)
+	out.IdentityID = agentRuntimeIdentityID(f)
+	return out
 }
 
 // agentRuntimeOfWorkload is a workload node's decoration through the identity
@@ -257,7 +279,19 @@ func agentRuntimeOfWorkload(f *AgentRuntimeFacts, workload uuid.UUID) *GraphAgen
 	if !ai && !agentSuggestionPendingOf(wf.Suggestion) && alerts == 0 && findings == 0 && c == nil {
 		return nil
 	}
-	return agentRuntimeView(wf.Label, f, ai, alerts, severity, findings, wf.Suggestion, c)
+	out := agentRuntimeView(wf.Label, f, ai, alerts, severity, findings, wf.Suggestion, c)
+	if single {
+		out.IdentityID = agentRuntimeIdentityID(f)
+	}
+	return out
+}
+
+func agentRuntimeIdentityID(f *AgentRuntimeFacts) *uuid.UUID {
+	if f.IdentityID == uuid.Nil {
+		return nil
+	}
+	id := f.IdentityID
+	return &id
 }
 
 func agentRuntimeView(label string, f *AgentRuntimeFacts, ai bool, alerts int, severity string, findings int,

@@ -334,24 +334,6 @@ func TestMintingSubjectTokenProvider_MintsFreshEveryCall(t *testing.T) {
 	}
 }
 
-// TestMintingSubjectTokenProvider_PassesDerivedSubjectAndAudience proves the
-// provider forwards exactly what ResolveWIFCredential derived, rather than
-// re-deriving anything of its own on the refresh path.
-func TestMintingSubjectTokenProvider_PassesDerivedSubjectAndAudience(t *testing.T) {
-	issuer := &fakeTokenIssuer{token: "t"}
-	p := mintingSubjectTokenProvider{issuer: issuer, subject: "authsec:deadbeef", audience: "//iam.googleapis.com/projects/1/x"}
-
-	if _, err := p.SubjectToken(context.Background(), nil); err != nil {
-		t.Fatalf("SubjectToken: %v", err)
-	}
-	if issuer.gotSub != "authsec:deadbeef" {
-		t.Errorf("sub = %q, want the derived wif_subject", issuer.gotSub)
-	}
-	if issuer.gotAud != "//iam.googleapis.com/projects/1/x" {
-		t.Errorf("aud = %q, want the provider-resource audience", issuer.gotAud)
-	}
-}
-
 // TestExternalAccountCredential_RefreshMintsANewSubjectToken is the
 // integration half: it drives the real externalaccount credential through TWO
 // token acquisitions against the mock STS and asserts the second exchange

@@ -639,8 +639,8 @@ func (s *AgentAskService) SyncExternal(ctx context.Context, ws, id uuid.UUID) er
 				return err
 			}
 			w.severity, w.subjectID = c.Severity, c.ID
-			w.summary = fmt.Sprintf("AuthSec case #%d: %s", c.Number, clipText(c.Title, 200))
-			w.desc = fmt.Sprintf("Case #%d (%s severity, %s), %d alerts.", c.Number, c.Severity, c.State, c.AlertCount)
+			w.summary = fmt.Sprintf("AuthSec incident #%d: %s", c.Number, clipText(c.Title, 200))
+			w.desc = fmt.Sprintf("Incident #%d (%s severity, %s), %d alerts.", c.Number, c.Severity, c.State, c.AlertCount)
 			w.link = govConsoleLink(ws, "/iga/agent-runtime/cases/"+c.ID.String())
 		}
 		return nil

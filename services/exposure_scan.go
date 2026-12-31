@@ -64,6 +64,8 @@ var exposureDeps = struct {
 	clients ExposureScanClients
 	db      *gorm.DB
 	kick    func(ws, connectorID uuid.UUID)
+	// reassess replaces the background run of a queued reassessment (tests).
+	reassess func(ws, exposureID uuid.UUID)
 }{}
 
 // SetExposureScanClients installs the AWS access of the exposure scan (nil:
@@ -295,6 +297,10 @@ func jsonOf(v any) string {
 	return string(b)
 }
 
+// A reading never replaces a newer one: a finding's own resource is read again
+// on its own (exposure_reassess.go) while an account's scan may still be
+// running, and the scan's rows are dated by its start.
+
 // storeCognitoInventory writes one connector's Cognito inventory (DECISION
 // C6-2) and the identity pool -> role links with their audience.
 func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv awsdiscovery.CognitoInventory, now time.Time) error {
@@ -310,7 +316,8 @@ func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv 
 		    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?)
 		    ON CONFLICT (workspace_id, arn) DO UPDATE SET connector_id = EXCLUDED.connector_id, name = EXCLUDED.name,
 		        self_sign_up = EXCLUDED.self_sign_up, mfa_configuration = EXCLUDED.mfa_configuration, estimated_users = EXCLUDED.estimated_users,
-		        deletion_protection = EXCLUDED.deletion_protection, attrs = EXCLUDED.attrs, last_seen_at = EXCLUDED.last_seen_at`,
+		        deletion_protection = EXCLUDED.deletion_protection, attrs = EXCLUDED.attrs, last_seen_at = EXCLUDED.last_seen_at
+		      WHERE cloud_cognito_user_pool.last_seen_at <= EXCLUDED.last_seen_at`,
 			ws, c.ID, c.Account, p.Region, p.ID, p.ARN, truncate(p.Name, 256), p.SelfSignUp, mfaValue(p.MFA), p.EstimatedUsers,
 			truncate(p.DeletionProtection, 32), jsonOf(attrs), now, now).Error; err != nil {
 			return err
@@ -353,13 +360,14 @@ func storeCognitoInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv 
 		        authenticated_role_arn = EXCLUDED.authenticated_role_arn, unauthenticated_role_arn = EXCLUDED.unauthenticated_role_arn,
 		        providers = EXCLUDED.providers, role_mappings = EXCLUDED.role_mappings, roles_error = EXCLUDED.roles_error,
 		        last_seen_at = EXCLUDED.last_seen_at
+		      WHERE cloud_cognito_identity_pool.last_seen_at <= EXCLUDED.last_seen_at
 		    RETURNING id`, ws, c.ID, c.Account, p.Region, p.ID, p.ARN, truncate(p.Name, 256), p.AllowUnauthenticated, p.AllowClassicFlow,
 			p.AuthenticatedRoleARN, p.UnauthenticatedRoleARN, jsonOf(p.Providers), jsonOf(p.RoleMappings), truncate(p.RolesError, 512), now, now).
 			Scan(&rowIDs).Error; err != nil {
 			return err
 		}
-		if len(rowIDs) != 1 {
-			return fmt.Errorf("identity pool %s: upsert returned %d rows", p.ARN, len(rowIDs))
+		if len(rowIDs) == 0 {
+			continue // read again since this reading began: that one stands
 		}
 		rowID := rowIDs[0]
 		if p.RolesError != "" {
@@ -443,16 +451,19 @@ func storeS3PublicInventory(tx *gorm.DB, ws uuid.UUID, c *exposureConnector, inv
 			access = ""
 		}
 		if err := tx.Exec(`INSERT INTO cloud_s3_public_access (workspace_id, connector_id, account_id, region, bucket_name, bucket_arn,
-		        account_block, bucket_block, policy_public, acl_public_read, acl_public_write, public_policy_actions, effective_public,
-		        public_via, access, read_errors, first_seen_at, last_seen_at)
-		    VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?::jsonb, ?, ?)
+		        account_block, bucket_block, policy_public, acl_public_read, acl_public_write, public_policy_actions, public_statements,
+		        effective_public, public_via, access, read_errors, first_seen_at, last_seen_at)
+		    VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb, ?, ?::jsonb, ?, ?)
 		    ON CONFLICT (workspace_id, bucket_arn) DO UPDATE SET connector_id = EXCLUDED.connector_id, region = EXCLUDED.region,
 		        account_block = EXCLUDED.account_block, bucket_block = EXCLUDED.bucket_block, policy_public = EXCLUDED.policy_public,
 		        acl_public_read = EXCLUDED.acl_public_read, acl_public_write = EXCLUDED.acl_public_write,
-		        public_policy_actions = EXCLUDED.public_policy_actions, effective_public = EXCLUDED.effective_public,
-		        public_via = EXCLUDED.public_via, access = EXCLUDED.access, read_errors = EXCLUDED.read_errors, last_seen_at = EXCLUDED.last_seen_at`,
+		        public_policy_actions = EXCLUDED.public_policy_actions, public_statements = EXCLUDED.public_statements,
+		        effective_public = EXCLUDED.effective_public, public_via = EXCLUDED.public_via, access = EXCLUDED.access,
+		        read_errors = EXCLUDED.read_errors, last_seen_at = EXCLUDED.last_seen_at
+		      WHERE cloud_s3_public_access.last_seen_at <= EXCLUDED.last_seen_at`,
 			ws, c.ID, c.Account, truncate(b.Region, 32), b.Name, b.ARN, jsonOf(b.Account), jsonOf(b.Bucket), b.PolicyPublic, b.ACLPublicRead,
-			b.ACLPublicWrite, jsonOf(nonNilStrings(b.PublicPolicyActions)), b.EffectivePublic, jsonOf(nonNilStrings(b.PublicVia)), access,
+			b.ACLPublicWrite, jsonOf(nonNilStrings(b.PublicPolicyActions)), jsonOf(append([]awsdiscovery.PublicStatement{}, b.PublicStatements...)),
+			b.EffectivePublic, jsonOf(nonNilStrings(b.PublicVia)), access,
 			jsonOf(nonNilStrings(b.ReadErrors)), now, now).Error; err != nil {
 			return err
 		}
@@ -507,9 +518,13 @@ func RequestExposureScan(ctx context.Context, db *gorm.DB, ws, connectorID uuid.
 	return nil
 }
 
-// ExposureSweep scans the due connectors of one workspace and re-evaluates
-// its exposures (old keys and log searches move without a scan).
+// ExposureSweep finishes the workspace's waiting reassessments, scans its due
+// connectors and re-evaluates its exposures (old keys and log searches move
+// without a scan).
 func ExposureSweep(ctx context.Context, db *gorm.DB, ws uuid.UUID, now time.Time) error {
+	if err := runDueReassessments(ctx, db, ws, now); err != nil {
+		log.Printf("[exposures] workspace %s: reassessments: %v", ws, err)
+	}
 	var due []uuid.UUID
 	if err := tenancy.InWorkspaceRead(ctx, db, ws, func(tx *gorm.DB) error {
 		return tx.Raw(`SELECT c.id FROM cloud_connector c
@@ -541,9 +556,8 @@ func RunExposureWorker(ctx context.Context, db *gorm.DB) {
 	}
 	for {
 		if ok, _ := ExposuresStatus(db); ok {
-			var wss []uuid.UUID
-			// TENANT-EXEMPT: the worker runs across workspaces and lists workspace ids only; each is swept in its own workspace-bound transaction (tenancy.InWorkspace).
-			if err := db.WithContext(ctx).Raw(`SELECT id FROM workspaces ORDER BY id`).Scan(&wss).Error; err != nil && ctx.Err() == nil {
+			wss, err := listWorkspaceIDs(ctx, db)
+			if err != nil && ctx.Err() == nil {
 				log.Printf("[exposures] list workspaces: %v", err)
 			}
 			for _, ws := range wss {

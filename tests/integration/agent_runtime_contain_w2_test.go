@@ -434,7 +434,15 @@ func TestContainW2ProbeUsesOnlyAuthSecCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.run(a.g.ws, c.ID)
+	got := l.run(a.g.ws, c.ID)
+	// F2: a probe counts only after the cutoff, and proves the stop only for
+	// an action the role performed successfully before it (§7.1).
+	l.clock = got.ProofCutoffAt.Add(time.Minute)
+	p3exec(t, l.db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal,
+		    account_id, event_source, event_name, outcome, raw_hash)
+		VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, '111111111111', ?, ?, 'success', ?)`, a.g.ws, "w2-probe-prior-"+a.g.ws.String()[:8],
+		a.g.conn, got.CreatedAt.Add(-time.Hour), agentruntime.RedactPrincipalARN(a.roleARN), services.ContainProbeEventSource,
+		services.ContainProbeEventName, strings.Repeat("ab", 32))
 	if _, err := l.svc.Probe(ctx, a.g.ws, a.g.author, c.ID); govCode(err) != services.GovCodeProbeNotPossible {
 		t.Fatalf("not a brokered role: %v", err)
 	}

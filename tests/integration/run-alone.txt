@@ -1,0 +1,8 @@
+# Tests that scripts/dev.sh runs after the parallel shards, with nothing else
+# running: they assert a time-bounded answer, and on a busy machine the time
+# budget binds first. One test name per line.
+#
+# E11 checks that the 500-node budget binds on a 510-workload role. Beside
+# seven other shards on the build node, its first query passed the 3 s graph
+# budget (bound_by "time", 1 node); alone it passes there in 9 s.
+TestP2EgatesE11HardBudgetsThroughTheRoutes

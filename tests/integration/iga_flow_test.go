@@ -88,8 +88,20 @@ func newWorkspace(t *testing.T, db *gorm.DB, name string) uuid.UUID {
 	if err != nil {
 		t.Fatalf("create workspace: %v", err)
 	}
-	t.Cleanup(func() { db.Exec(`DELETE FROM workspaces WHERE id = ?`, id) })
+	t.Cleanup(func() {
+		parkJobs(db, id)
+		db.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
+	})
 	return id
+}
+
+// parkJobs leaves none of a finished test's jobs claimable, whether or not
+// its workspace can be deleted: workers in later tests claim the oldest due
+// job of any workspace (queued and due, or running with a lapsed lease), so a
+// leftover made whichever test shared the database next fail.
+func parkJobs(db *gorm.DB, ws uuid.UUID) {
+	db.Exec(`UPDATE iga_gov_job SET run_after = NOW() + INTERVAL '100 years' WHERE workspace_id = ? AND status = 'queued'`, ws)
+	db.Exec(`UPDATE iga_gov_job SET lease_expires_at = NOW() + INTERVAL '100 years' WHERE workspace_id = ? AND status = 'running'`, ws)
 }
 
 // fixtures builds a provider with three deliberately different repositories:

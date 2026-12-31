@@ -231,6 +231,17 @@ func (s *ResourceServerOnboardingService) EnsureDefaultAccessBinding(ctx context
 		return false, nil
 	}
 
+	// Playground people (Sam, Alex) only ever hold the roles the Playground
+	// gave them on its own apps: a real app's default role must never be
+	// handed to them.
+	if !rs.IsSandbox {
+		var sandboxUsers int64
+		s.db.WithContext(ctx).Table("users").Where("id = ? AND workspace_id = ? AND is_sandbox", userUUID, workspaceUUID).Count(&sandboxUsers)
+		if sandboxUsers > 0 {
+			return false, nil
+		}
+	}
+
 	var policy models.ResourceServerAccessPolicy
 	err = s.db.Where("resource_server_id = ? AND workspace_id = ? AND enabled = true", rs.ID, workspaceUUID).First(&policy).Error
 	if err != nil {

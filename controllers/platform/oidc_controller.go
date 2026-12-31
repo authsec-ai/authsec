@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
-	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/database"
+	"github.com/authsec-ai/authsec/internal/logintickets"
+	"github.com/authsec-ai/authsec/internal/operatorauth"
 	sharedmodels "github.com/authsec-ai/authsec/internal/sharedmodels"
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/middlewares"
@@ -86,7 +88,7 @@ func (oc *OIDCController) generateAdminJWTToken(adminUser *models.AdminUser) (st
 // OIDCController handles OIDC authentication flows
 type OIDCController struct {
 	oidcService            *services.OIDCService
-	workspaceRepo             *database.AdminWorkspaceRepository
+	workspaceRepo          *database.AdminWorkspaceRepository
 	userRepo               *database.UserRepository
 	adminUserRepo          *database.AdminUserRepository
 	pendingRepo            *database.PendingRegistrationRepository
@@ -122,7 +124,7 @@ func NewOIDCController() (*OIDCController, error) {
 
 	return &OIDCController{
 		oidcService:            services.NewOIDCService(db),
-		workspaceRepo:             database.NewAdminWorkspaceRepository(db),
+		workspaceRepo:          database.NewAdminWorkspaceRepository(db),
 		userRepo:               database.NewUserRepository(db),
 		adminUserRepo:          database.NewAdminUserRepository(db),
 		pendingRepo:            database.NewPendingRegistrationRepository(db),
@@ -137,6 +139,34 @@ func (oc *OIDCController) SetPKIService(pkiSvc *spireservices.PKIProvisioningSer
 	if oc.icpProvisioningService != nil {
 		oc.icpProvisioningService.SetPKIService(pkiSvc)
 	}
+}
+
+// initiateOptions reads what the initiating request contributes to a flow:
+// the allowed host it started on (Origin, else Referer; AS-064) and whether
+// that is the IGA console (IGA_UI_ORIGIN), whose sign-in returns to the
+// console's own /sign-in/callback page.
+func initiateOptions(c *gin.Context) services.InitiateOptions {
+	origin := middlewares.AllowedOriginHost(c)
+	full := strings.TrimSpace(c.GetHeader("Origin"))
+	if full == "" || full == "null" {
+		if u, err := url.Parse(strings.TrimSpace(c.GetHeader("Referer"))); err == nil && u.Scheme != "" && u.Host != "" {
+			full = u.Scheme + "://" + u.Host
+		}
+	}
+	return services.InitiateOptions{
+		OriginDomain: origin,
+		Console:      origin != "" && config.IsConsoleOrigin(full),
+	}
+}
+
+// consoleState reports whether an OIDC state belongs to a sign-in started on
+// the IGA console (it returns to the console's /sign-in/callback).
+func consoleState(state *models.OIDCState) bool {
+	if state == nil || state.RedirectURI == "" {
+		return false
+	}
+	ca, ok := config.Console()
+	return ok && state.RedirectURI == ca.Origin+services.ConsoleSignInCallbackPath
 }
 
 // Initiate handles unified OIDC flow - automatically determines register vs login
@@ -193,6 +223,10 @@ func (oc *OIDCController) Initiate(c *gin.Context) {
 			workspaceID = &existingTenant.WorkspaceID
 			log.Printf("OIDC: Tenant '%s' found (workspace_id=%s), initiating LOGIN flow", input.WorkspaceDomain, existingTenant.WorkspaceID)
 		} else {
+			// A new workspace may not take a system address (F4).
+			if shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) {
+				return
+			}
 			// Tenant doesn't exist → REGISTER flow (create new tenant)
 			action = "register"
 			workspaceID = nil
@@ -200,22 +234,8 @@ func (oc *OIDCController) Initiate(c *gin.Context) {
 		}
 	}
 
-	// Set request host for callback URL (use API domain, e.g., dev.authsec.dev)
-	oc.oidcService.SetRequestHost(c.Request.Host)
-	log.Printf("DEBUG Initiate: Set requestHost='%s' for OIDC callback", c.Request.Host)
-
-	// Capture origin domain for post-auth redirect (where user came from)
-	origin := middlewares.AllowedOriginHost(c) // Origin or Referer, only an allowed host (AS-064)
-	if origin != "" {
-		// Clean up origin (remove https:// prefix if present)
-		origin = strings.TrimPrefix(origin, "https://")
-		origin = strings.TrimPrefix(origin, "http://")
-		oc.oidcService.SetRequestOrigin(origin)
-		log.Printf("DEBUG Initiate: Set requestOrigin='%s' for post-auth redirect", origin)
-	}
-
-	// Initiate OIDC flow
-	response, err := oc.oidcService.InitiateOIDCFlow(&input, action, workspaceID)
+	// Initiate OIDC flow. The request's origin is passed per call (AS-515).
+	response, err := oc.oidcService.InitiateOIDCFlow(&input, action, workspaceID, initiateOptions(c))
 	if err != nil {
 		log.Printf("Failed to initiate OIDC flow: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -398,6 +418,9 @@ func (oc *OIDCController) InitiateRegistration(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid tenant domain format. Use only lowercase letters, numbers, and hyphens."})
 		return
 	}
+	if shared.RefuseReservedWorkspaceDomain(c, input.WorkspaceDomain) { // F4
+		return
+	}
 
 	// Check if tenant domain already exists
 	existingTenant, err := oc.workspaceRepo.GetWorkspaceByDomain(input.WorkspaceDomain)
@@ -442,11 +465,8 @@ func (oc *OIDCController) InitiateLogin(c *gin.Context) {
 		return
 	}
 
-	// Set request host for callback URL
-	oc.oidcService.SetRequestHost(c.Request.Host)
-
 	// Initiate OIDC flow with action "login" and tenant ID
-	response, err := oc.oidcService.InitiateOIDCFlow(&input, "login", &tenant.WorkspaceID)
+	response, err := oc.oidcService.InitiateOIDCFlow(&input, "login", &tenant.WorkspaceID, initiateOptions(c))
 	if err != nil {
 		log.Printf("Failed to initiate OIDC login: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -735,6 +755,13 @@ func (oc *OIDCController) ExchangeCode(c *gin.Context) {
 	state, userInfo, err := oc.oidcService.HandleCallback(&input)
 	if err != nil {
 		log.Printf("OIDC code exchange error: %v", err)
+		if errors.Is(err, services.ErrIdentityNotVerified) {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"error": "The identity provider's sign-in could not be verified. Try again.",
+				"code":  "identity_not_verified",
+			})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
@@ -796,8 +823,6 @@ func (oc *OIDCController) handleLoginAndGenerateToken(c *gin.Context, state *mod
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get user info"})
 			return
 		}
-		// Update last login
-		oc.oidcService.UpdateLastLogin(identity.ID)
 	} else {
 		// No OIDC identity - check if user exists by email in this tenant
 		user, err = oc.userRepo.GetUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), *state.WorkspaceID), userInfo.Email)
@@ -805,64 +830,78 @@ func (oc *OIDCController) handleLoginAndGenerateToken(c *gin.Context, state *mod
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "User not found in this workspace"})
 			return
 		}
-
-		// User exists by email but no OIDC identity - link the OIDC provider
-		profileDataJSON, _ := json.Marshal(map[string]interface{}{"name": userInfo.Name, "picture": userInfo.Picture})
-		newIdentity := &models.OIDCUserIdentity{
-			WorkspaceID:    *state.WorkspaceID,
-			UserID:         user.ID,
-			ProviderName:   state.ProviderName,
-			ProviderUserID: userInfo.Sub,
-			Email:          userInfo.Email,
-			ProfileData:    string(profileDataJSON),
-		}
-		if err := oc.oidcService.CreateIdentity(newIdentity); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to link social login."})
-			return
-		}
 	}
-
-	// Now that we have the user, generate a token for them - pass origin domain for correct redirect
-	oc.generateAndRespondWithTokenAndOrigin(c, user, state.OriginDomain)
-}
-
-// handleDiscoverAndGenerateToken is a modified version of handleDiscoverCallback for the SPA flow
-func (oc *OIDCController) handleDiscoverAndGenerateToken(c *gin.Context, state *models.OIDCState, userInfo *models.OIDCUserInfo) {
-	// Global email lookup — intentional for the discover flow (pre-workspace).
-	// Safety: if multiple workspaces share the same email, we take the first match.
-	// The returned token is always scoped to that user's workspace_id so there's
-	// no cross-workspace privilege. A more defensive approach would be to return
-	// all matching workspaces and let the user choose, but that's a UX change.
-	existingUser, err := oc.userRepo.GetUserByEmail(userInfo.Email)
-
-	if err == nil && existingUser != nil {
-		// User EXISTS by email - auto-login to their workspace
-		// Link identity if it doesn't exist
-		existingIdentity, _ := oc.oidcService.GetIdentityByTenantAndProviderUser(existingUser.WorkspaceID, state.ProviderName, userInfo.Sub)
-		if existingIdentity == nil {
-			profileDataJSON, _ := json.Marshal(map[string]interface{}{"name": userInfo.Name, "picture": userInfo.Picture})
-			identity := &models.OIDCUserIdentity{
-				WorkspaceID:    existingUser.WorkspaceID,
-				UserID:         existingUser.ID,
-				ProviderName:   state.ProviderName,
-				ProviderUserID: userInfo.Sub,
-				Email:          userInfo.Email,
-				ProfileData:    string(profileDataJSON),
-			}
-			oc.oidcService.CreateIdentity(identity)
-		} else {
-			oc.oidcService.UpdateLastLogin(existingIdentity.ID)
-		}
-
-		// Generate a token and respond - pass origin domain for correct redirect
-		oc.generateAndRespondWithTokenAndOrigin(c, existingUser, state.OriginDomain)
+	if user.WorkspaceID != *state.WorkspaceID {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "User not found in this workspace"})
 		return
 	}
 
-	// User DOES NOT EXIST by email
-	// Check if this is from app.authsec.dev (empty workspace_domain) or custom domain
+	// The identity is linked (or its link refreshed) only when the session
+	// is issued after the second factor, never here (AS-516).
+	oc.respondConsoleTicket(c, user.WorkspaceID, user.ID, pendingIdentity(state.ProviderName, userInfo))
+}
+
+// pendingIdentity is the provider identity a console ticket carries to link
+// when the session is issued.
+func pendingIdentity(provider string, userInfo *models.OIDCUserInfo) *logintickets.PendingIdentity {
+	if userInfo == nil || userInfo.Sub == "" {
+		return nil
+	}
+	return &logintickets.PendingIdentity{Provider: provider, Subject: userInfo.Sub, Email: strings.ToLower(userInfo.Email), Name: userInfo.Name}
+}
+
+// noConsoleAccountMessage answers a verified identity that is no console
+// administrator anywhere.
+const noConsoleAccountMessage = "There is no AuthSec console account for this sign-in. " +
+	"If you were invited, accept the invitation from your email first; otherwise ask an administrator of your workspace to invite you."
+
+// handleDiscoverAndGenerateToken signs in to the console with a provider
+// identity when no workspace is named (the console's "Sign in with Google /
+// Microsoft"). The identity is matched against eligible console operators
+// only (operatorauth: a linked identity first, else the email the provider
+// verified), never against every account with the email (AS-516).
+func (oc *OIDCController) handleDiscoverAndGenerateToken(c *gin.Context, state *models.OIDCState, userInfo *models.OIDCUserInfo) {
+	ctx := c.Request.Context()
+	db := config.GetDatabase().DB
+
+	candidates, err := operatorauth.FindByProviderIdentity(ctx, db, state.ProviderName, userInfo.Sub)
+	if err == nil && len(candidates) == 0 && userInfo.EmailVerified && userInfo.Email != "" {
+		candidates, err = operatorauth.FindByVerifiedEmail(ctx, db, state.ProviderName, userInfo.Sub, userInfo.Email)
+	}
+	if err != nil {
+		log.Printf("ERROR OIDC discover: operator lookup failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
+		return
+	}
+	for _, cand := range candidates {
+		if _, cerr := operatorauth.Check(ctx, db, cand.WorkspaceID, cand.UserID); cerr != nil {
+			if _, refused := operatorauth.AsRefusal(cerr); !refused {
+				log.Printf("ERROR OIDC discover: eligibility check failed: %v", cerr)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
+				return
+			}
+			continue
+		}
+		oc.respondConsoleTicket(c, cand.WorkspaceID, cand.UserID, pendingIdentity(state.ProviderName, userInfo))
+		return
+	}
+
+	// No console account for this identity.
+	if !userInfo.EmailVerified || userInfo.Email == "" {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Your identity provider did not confirm your email address, so it cannot be matched to a console account. Sign in with your email and password.",
+			"code":  "email_not_verified",
+		})
+		return
+	}
+	if consoleState(state) {
+		// The console never offers workspace sign-up here.
+		c.JSON(http.StatusForbidden, gin.H{"error": noConsoleAccountMessage, "code": "no_console_account"})
+		return
+	}
+
+	// Legacy UI: offer registration when no workspace was named.
 	if state.WorkspaceDomain == "" {
-		// From app.authsec.dev or custom domain - allow registration with needs_domain.
 		// state_token is the only proof /oidc/complete-registration accepts
 		// that this provider verified this email and subject.
 		regState, err := oc.oidcService.IssueRegistrationState(state.ProviderName, userInfo, state.OriginDomain)
@@ -894,44 +933,67 @@ func (oc *OIDCController) handleDiscoverAndGenerateToken(c *gin.Context, state *
 	}
 }
 
-func (oc *OIDCController) generateAndRespondWithTokenAndOrigin(c *gin.Context, user *models.ExtendedUser, originDomain string) {
-	// user.WorkspaceDomain is the authoritative workspace domain (e.g., papa.dev.authsec.dev).
-	// originDomain is just where the request came from (e.g., dev.authsec.dev for generic login).
-	// Always return the DB value so the frontend knows which workspace to redirect to.
-	workspaceDomain := user.WorkspaceDomain
-	log.Printf("DEBUG generateAndRespondWithTokenAndOrigin: workspaceDomain='%s' (from DB), originDomain='%s'",
-		workspaceDomain, originDomain)
-
-	// Look up the AdminUser to generate a properly-scoped JWT — in the
-	// resolved user's own workspace only, never by email alone.
-	adminUser, err := oc.adminUserRepo.GetAdminUserByEmailAndTenant(database.WithWorkspace(c.Request.Context(), user.WorkspaceID), user.Email)
-	if err != nil {
-		log.Printf("ERROR generateAndRespondWithTokenAndOrigin: failed to look up admin user by email %s: %v", user.Email, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load user account"})
+// respondConsoleTicket answers a provider identity that resolved to an
+// eligible console operator: a login ticket (first factor "oidc") for that
+// person, carrying the identity to link when the session is issued, and the
+// person's own second factor. A provider sign-in only VERIFIES a second
+// factor the account already has: with none, it is refused (403
+// mfa_enrol_requires_password) and no ticket is issued (AS-517).
+func (oc *OIDCController) respondConsoleTicket(c *gin.Context, ws, userID uuid.UUID, pending *logintickets.PendingIdentity) {
+	ctx := c.Request.Context()
+	db := config.GetDatabase().DB
+	if _, err := operatorauth.Check(ctx, db, ws, userID); err != nil {
+		if r, ok := operatorauth.AsRefusal(err); ok {
+			c.JSON(r.Status, r.Body())
+			return
+		}
+		log.Printf("ERROR OIDC sign-in: eligibility check failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
 		return
 	}
-
-	// The OIDC identity is the first factor only. No session token is handed
-	// out here: one returned at this point let an admin with MFA skip it.
-	// The MFA step and the session callback that follow require this ticket.
-	if adminUser.WorkspaceID == nil || *adminUser.WorkspaceID != user.WorkspaceID || adminUser.ID != user.ID {
+	user, err := oc.userRepo.GetUserByID(database.WithWorkspace(ctx, ws), userID)
+	if err != nil || user == nil || user.WorkspaceID != ws || user.ID != userID {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Failed to load user account"})
 		return
 	}
-	ticket, err := logintickets.Issue(config.GetDatabase().DB, logintickets.RealmAdmin, user.WorkspaceID, adminUser.ID, adminUser.Email, "oidc")
+
+	methods, defaultMethod, err := operatorauth.SecondFactors(ctx, db, user.ID, user.ClientID)
 	if err != nil {
-		log.Printf("ERROR generateAndRespondWithTokenAndOrigin: failed to issue login ticket: %v", err)
+		log.Printf("ERROR OIDC sign-in: reading second factors failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
+		return
+	}
+	if len(methods) == 0 && user.MFADefaultMethod != nil && *user.MFADefaultMethod != "" {
+		// As the password step: a method recorded only on the account.
+		defaultMethod = *user.MFADefaultMethod
+		methods = []string{defaultMethod}
+	}
+	if len(methods) == 0 {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Your account has no second factor yet. Sign in with your email and password once to set one up, then you can use Google or Microsoft.",
+			"code":  middlewares.MFAEnrolRequiresPasswordCode,
+		})
+		return
+	}
+
+	ticket, err := logintickets.IssueWithIdentity(db, logintickets.RealmAdmin, ws, user.ID, user.Email, logintickets.FirstFactorOIDC, pending)
+	if err != nil {
+		log.Printf("ERROR OIDC sign-in: failed to issue login ticket: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start sign-in"})
 		return
 	}
 
 	c.JSON(http.StatusOK, models.LoginResponse{
-		WorkspaceID:  user.WorkspaceID.String(),
-		WorkspaceDomain: workspaceDomain,
-		Email:        user.Email,
-		FirstLogin:   user.LastLogin == nil,
-		MFARequired:  true,
-		LoginTicket:  ticket,
+		WorkspaceID:      ws.String(),
+		WorkspaceDomain:  user.WorkspaceDomain,
+		Email:            user.Email,
+		UserID:           user.ID.String(),
+		FirstLogin:       user.LastLogin == nil,
+		MFARequired:      true,
+		MFAMethod:        defaultMethod,
+		Methods:          methods,
+		WebAuthnRequired: defaultMethod == "webauthn",
+		LoginTicket:      ticket,
 	})
 }
 
@@ -948,8 +1010,8 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 		tenant, _ := oc.workspaceRepo.GetWorkspaceByID(existingIdentity.WorkspaceID.String())
 		if tenant != nil {
 			c.JSON(http.StatusConflict, gin.H{
-				"error":         "Account already exists",
-				"message":       "You already have an account. Please login instead.",
+				"error":            "Account already exists",
+				"message":          "You already have an account. Please login instead.",
 				"workspace_domain": tenant.WorkspaceDomain,
 			})
 			return
@@ -967,21 +1029,24 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 
 	// Create the workspace identity row (single master DB — no per-tenant database).
 	fullDomain := fmt.Sprintf("%s.%s", state.WorkspaceDomain, config.AppConfig.WorkspaceDomainSuffix)
+	if shared.RefuseReservedWorkspaceDomain(c, fullDomain) { // F4 (a state minted before the name was reserved)
+		return
+	}
 	username := userInfo.Email
 	providerID := userInfo.Sub
 	tenant := &models.Tenant{
-		ID:           workspaceID, // Use same ID for both id and workspace_id for simplicity
-		WorkspaceID:  workspaceID,
-		Email:        userInfo.Email,
-		Username:     &username,
-		Name:         userInfo.Name,
+		ID:              workspaceID, // Use same ID for both id and workspace_id for simplicity
+		WorkspaceID:     workspaceID,
+		Email:           userInfo.Email,
+		Username:        &username,
+		Name:            userInfo.Name,
 		WorkspaceDomain: fullDomain,
-		Provider:     state.ProviderName,
-		ProviderID:   &providerID,
-		Status:       "active",
-		Source:       "oidc",
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		Provider:        state.ProviderName,
+		ProviderID:      &providerID,
+		Status:          "active",
+		Source:          "oidc",
+		CreatedAt:       time.Now(),
+		UpdatedAt:       time.Now(),
 	}
 
 	// Phase E: `projects` table dropped — no project row created.
@@ -990,19 +1055,19 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 	usernameStr := userInfo.Email
 	adminUser := &models.ExtendedUser{
 		User: sharedmodels.User{
-			ID:           userID,
-			Email:        userInfo.Email,
-			Name:         userInfo.Name,
-			PasswordHash: "", // No password for OIDC users
-			ClientID:     clientID,
-			WorkspaceID:  workspaceID,
-			ProjectID:    projectID,
+			ID:              userID,
+			Email:           userInfo.Email,
+			Name:            userInfo.Name,
+			PasswordHash:    "", // No password for OIDC users
+			ClientID:        clientID,
+			WorkspaceID:     workspaceID,
+			ProjectID:       projectID,
 			WorkspaceDomain: fullDomain,
-			Provider:     state.ProviderName,
-			ProviderID:   userInfo.Sub,
-			Username:     &usernameStr,
-			ProviderData: datatypes.JSON("{}"),
-			Active:       true,
+			Provider:        state.ProviderName,
+			ProviderID:      userInfo.Sub,
+			Username:        &usernameStr,
+			ProviderData:    datatypes.JSON("{}"),
+			Active:          true,
 		},
 	}
 
@@ -1018,6 +1083,7 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, userInfo.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.
@@ -1055,11 +1121,11 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 	// Audit log: OIDC registration completed
 	middlewares.Audit(c, "oidc", workspaceID.String(), "register", &middlewares.AuditChanges{
 		After: map[string]interface{}{
-			"workspace_id":  workspaceID.String(),
+			"workspace_id":     workspaceID.String(),
 			"workspace_domain": fullDomain,
-			"user_id":       userID.String(),
-			"email":         userInfo.Email,
-			"provider":      state.ProviderName,
+			"user_id":          userID.String(),
+			"email":            userInfo.Email,
+			"provider":         state.ProviderName,
 		},
 	})
 
@@ -1073,12 +1139,12 @@ func (oc *OIDCController) handleRegistrationCallback(c *gin.Context, state *mode
 
 	// Return HTML page that communicates with frontend
 	renderOAuthCallbackHTML(c, map[string]interface{}{
-		"success":       true,
-		"message":       "Registration successful",
+		"success":          true,
+		"message":          "Registration successful",
 		"workspace_domain": redirectDomain,
-		"workspace_id":  workspaceID.String(),
-		"client_id":     clientID.String(),
-		"first_login":   true,
+		"workspace_id":     workspaceID.String(),
+		"client_id":        clientID.String(),
+		"first_login":      true,
 	})
 }
 
@@ -1112,6 +1178,9 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	workspaceDomain := strings.ToLower(strings.TrimSpace(input.WorkspaceDomain))
 	if !isValidWorkspaceDomain(workspaceDomain) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid tenant domain format. Use only lowercase letters, numbers, and hyphens."})
+		return
+	}
+	if shared.RefuseReservedWorkspaceDomain(c, workspaceDomain) { // F4
 		return
 	}
 
@@ -1152,18 +1221,18 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	username := input.Email
 	providerIDPtr := input.ProviderUserID
 	tenant := &models.Tenant{
-		ID:           workspaceID, // Use same ID for both id and workspace_id for simplicity
-		WorkspaceID:  workspaceID,
-		Email:        input.Email,
-		Username:     &username,
-		Name:         input.Name,
+		ID:              workspaceID, // Use same ID for both id and workspace_id for simplicity
+		WorkspaceID:     workspaceID,
+		Email:           input.Email,
+		Username:        &username,
+		Name:            input.Name,
 		WorkspaceDomain: fullDomain,
-		Provider:     input.Provider,
-		ProviderID:   &providerIDPtr,
-		Status:       "active",
-		Source:       "oidc",
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		Provider:        input.Provider,
+		ProviderID:      &providerIDPtr,
+		Status:          "active",
+		Source:          "oidc",
+		CreatedAt:       time.Now(),
+		UpdatedAt:       time.Now(),
 	}
 
 	// Phase E: `projects` table dropped — no project row created.
@@ -1172,19 +1241,19 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	usernameStr := input.Email
 	adminUser := &models.ExtendedUser{
 		User: sharedmodels.User{
-			ID:           userID,
-			Email:        input.Email,
-			Name:         input.Name,
-			PasswordHash: "", // No password for OIDC users
-			ClientID:     clientID,
-			WorkspaceID:  workspaceID,
-			ProjectID:    projectID,
+			ID:              userID,
+			Email:           input.Email,
+			Name:            input.Name,
+			PasswordHash:    "", // No password for OIDC users
+			ClientID:        clientID,
+			WorkspaceID:     workspaceID,
+			ProjectID:       projectID,
 			WorkspaceDomain: fullDomain,
-			Provider:     input.Provider,
-			ProviderID:   input.ProviderUserID,
-			Username:     &usernameStr,
-			ProviderData: datatypes.JSON("{}"),
-			Active:       true,
+			Provider:        input.Provider,
+			ProviderID:      input.ProviderUserID,
+			Username:        &usernameStr,
+			ProviderData:    datatypes.JSON("{}"),
+			Active:          true,
 		},
 	}
 
@@ -1200,6 +1269,7 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 	}
 
 	oc.provisionWorkspacePKI(workspaceID, input.Name, fullDomain)
+	services.EnsurePlaygroundAfterSignup(workspaceID)
 
 	// Phase A: legacy tenant_mappings bridge deleted. Per OAuth 2.1 + MCP
 	// authorization spec, OAuth client_id → workspace is not a defined mapping.
@@ -1235,12 +1305,12 @@ func (oc *OIDCController) CompleteRegistration(c *gin.Context) {
 
 	// Return JSON response without token (frontend should login separately)
 	c.JSON(http.StatusOK, gin.H{
-		"success":       true,
-		"message":       "Registration successful - welcome to your new workspace!",
+		"success":          true,
+		"message":          "Registration successful - welcome to your new workspace!",
 		"workspace_domain": fullDomain,
-		"workspace_id":  workspaceID.String(),
-		"client_id":     clientID.String(),
-		"first_login":   true, // Always true for new registrations
+		"workspace_id":     workspaceID.String(),
+		"client_id":        clientID.String(),
+		"first_login":      true, // Always true for new registrations
 	})
 }
 
@@ -1423,9 +1493,9 @@ func (oc *OIDCController) LinkIdentity(c *gin.Context) {
 	// Initiate OIDC flow with action "link"
 	oidcInput := &models.OIDCInitiateInput{
 		WorkspaceDomain: tenant.WorkspaceDomain,
-		Provider:     input.Provider,
+		Provider:        input.Provider,
 	}
-	response, err := oc.oidcService.InitiateOIDCFlow(oidcInput, "link", &tid)
+	response, err := oc.oidcService.InitiateOIDCFlow(oidcInput, "link", &tid, initiateOptions(c))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -1615,6 +1685,15 @@ func renderOAuthCallbackHTML(c *gin.Context, data map[string]interface{}) {
 		}
 	}
 
+	// The opener receives the result only on the page's own origin, never '*'
+	// (AS-515): the code and state are for that page alone.
+	targetOrigin := ""
+	if u, err := url.Parse(redirectURL); err == nil && u.Scheme != "" && u.Host != "" {
+		targetOrigin = u.Scheme + "://" + u.Host
+	}
+	redirectJSON, _ := json.Marshal(redirectURL)
+	originJSON, _ := json.Marshal(targetOrigin)
+
 	html := fmt.Sprintf(`
 <!DOCTYPE html>
 <html>
@@ -1623,11 +1702,12 @@ func renderOAuthCallbackHTML(c *gin.Context, data map[string]interface{}) {
     <script>
         window.onload = function() {
             const data = %s;
-            const redirectURL = '%s';
+            const redirectURL = %s;
+            const targetOrigin = %s;
 
-            // If opened in popup window, send message to opener
-            if (window.opener && !window.opener.closed) {
-                window.opener.postMessage({ type: 'oauth-callback', data: data }, '*');
+            // If opened in popup window, send message to opener (its own origin only)
+            if (targetOrigin && window.opener && !window.opener.closed) {
+                window.opener.postMessage({ type: 'oauth-callback', data: data }, targetOrigin);
                 setTimeout(() => window.close(), 100);
             } else {
                 // If opened in same window, redirect to frontend with query params
@@ -1646,7 +1726,7 @@ func renderOAuthCallbackHTML(c *gin.Context, data map[string]interface{}) {
     <p>Processing authentication... Please wait.</p>
 </body>
 </html>
-	`, string(dataJSON), redirectURL)
+	`, string(dataJSON), string(redirectJSON), string(originJSON))
 
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.String(http.StatusOK, html)

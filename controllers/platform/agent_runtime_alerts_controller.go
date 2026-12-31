@@ -41,6 +41,7 @@ import (
 //	POST   /suppressions/:id/renew       governance:enforce   {reason, days?}
 //	POST   /suppressions/:id/end         governance:enforce   {reason}
 //	GET    /siem-endpoints               governance:read or discovery:read
+//	GET    /siem-endpoints/:id/deliveries?cursor=&limit=  governance:read or discovery:read
 //	POST   /siem-endpoints               governance:enforce   {url, secret?}
 //	DELETE /siem-endpoints/:id           governance:enforce
 //	POST   /siem-endpoints/:id/test      governance:enforce
@@ -110,6 +111,7 @@ func RegisterAgentRuntimeAlertRoutes(g gin.IRoutes, ctl *AgentRuntimeAlertsContr
 	g.POST("/automation-identities", write, ctl.requireSchema, ctl.CreateAutomationIdentity)
 	g.POST("/automation-identities/:id/end", write, ctl.requireSchema, ctl.EndAutomationIdentity)
 	g.GET("/siem-endpoints", read, ctl.requireSchema, ctl.ListSIEMEndpoints)
+	g.GET("/siem-endpoints/:id/deliveries", read, ctl.requireSchema, ctl.ListSIEMDeliveries)
 	g.POST("/siem-endpoints", write, ctl.requireSchema, ctl.CreateSIEMEndpoint)
 	g.DELETE("/siem-endpoints/:id", write, ctl.requireSchema, ctl.DeleteSIEMEndpoint)
 	g.POST("/siem-endpoints/:id/test", write, ctl.requireSchema, ctl.TestSIEMEndpoint)
@@ -199,11 +201,22 @@ func (ctl *AgentRuntimeAlertsController) ListAlerts(c *gin.Context) {
 		govErrorOut(c, services.GovBadParam("suppressed", "suppressed must be true or false."))
 		return
 	}
+	// historical=false is the incident queue (activity since monitoring
+	// started); historical=true the context alerts on earlier activity.
+	switch c.Query("historical") {
+	case "":
+	case "true", "false":
+		v := c.Query("historical") == "true"
+		f.Historical = &v
+	default:
+		govErrorOut(c, services.GovBadParam("historical", "historical must be true or false."))
+		return
+	}
 	limit, ok := queryLimit(c)
 	if !ok {
 		return
 	}
-	rows, next, err := ctl.svc().List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
+	rows, next, err := ctl.svc().ListWithCases(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
@@ -587,6 +600,29 @@ func (ctl *AgentRuntimeAlertsController) ListSIEMEndpoints(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": eps})
+}
+
+// ListSIEMDeliveries handles GET /siem-endpoints/:id/deliveries: what happened
+// to each alert sent there, for as long as the alert is kept.
+func (ctl *AgentRuntimeAlertsController) ListSIEMDeliveries(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	limit, ok := queryInt(c, "limit", 1, services.MaxGovPage)
+	if !ok {
+		return
+	}
+	rows, next, err := ctl.svc().ListSIEMDeliveries(c.Request.Context(), ws, id, c.Query("cursor"), limit)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
 }
 
 type createSIEMEndpointBody struct {

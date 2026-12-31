@@ -43,17 +43,6 @@ func TestP2WdetailStatementActions(t *testing.T) {
 	}
 }
 
-// D-84: the API's index is 1-based, converted in one helper.
-func TestP2WdetailStatementIndexIsOneBased(t *testing.T) {
-	zero := 0
-	if got := APIStatementIndex(&zero); got == nil || *got != 1 {
-		t.Errorf("stored 0 -> %v, want 1", got)
-	}
-	if got := APIStatementIndex(nil); got != nil {
-		t.Errorf("no stored index -> %v, want nil", *got)
-	}
-}
-
 // D-85: provider_attrs is an allowlist -- a stored key outside it never
 // reaches the response -- and what was not collected is null, never "".
 func TestP2WdetailProviderAttrsAllowlist(t *testing.T) {

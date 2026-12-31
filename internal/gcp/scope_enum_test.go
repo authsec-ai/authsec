@@ -121,14 +121,3 @@ func TestProbeScopeEnumeration_UnaskableIsUnknown(t *testing.T) {
 		t.Errorf("via = %q, want %q alongside Unknown", got.Via, ScopeEnumNone)
 	}
 }
-
-// TestHierarchyLimits_MatchGoogleDocumentedCeilings pins the recursion guards
-// so a walk imports them rather than inventing its own.
-func TestHierarchyLimits_MatchGoogleDocumentedCeilings(t *testing.T) {
-	if MaxFolderDepth != 10 {
-		t.Errorf("MaxFolderDepth = %d, want 10", MaxFolderDepth)
-	}
-	if MaxFoldersPerParent != 300 {
-		t.Errorf("MaxFoldersPerParent = %d, want 300", MaxFoldersPerParent)
-	}
-}

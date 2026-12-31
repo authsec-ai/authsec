@@ -337,7 +337,64 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 		}
 		return nil
 	}
-	writers := map[string]bool{"event": true, "appendEvent": true, "appendGovEvent": true}
+	// The argument that carries the event name, by writer.
+	writers := map[string]int{"event": 2, "appendEvent": 2, "appendGovEvent": 2}
+	// A helper may take the event name as a parameter and append it inside its
+	// own body; such helpers are found here, never listed by hand. endAgentTx
+	// does, since the ending's action (retire, merge, transfer, not an agent)
+	// picks the event. Its calls are resolved at each call site's argument,
+	// where a person's action decided the name. helperEventArg is the argument a helper's event comes in at,
+	// keyed by name AND arity: `event` is a method on a dozen receivers with
+	// the name at a different position in each (h.event(tx, name, payload) vs
+	// a.event(tx, ws, name, kind, actor, policy, version, payload)), and the
+	// call site's argument count is what tells which one it calls.
+	helperKey := func(name string, arity int) string { return name + "/" + strconv.Itoa(arity) }
+	helperEventArg := map[string]int{}
+	for _, af := range parsed {
+		for _, d := range af.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			paramAt := map[string]int{}
+			arity := 0
+			if fd.Type.Params != nil {
+				for _, f := range fd.Type.Params.List {
+					for _, n := range f.Names {
+						paramAt[n.Name] = arity
+						arity++
+					}
+				}
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				x, ok := n.(*ast.CallExpr)
+				if !ok || len(x.Args) < 3 {
+					return true
+				}
+				name := ""
+				switch f := x.Fun.(type) {
+				case *ast.Ident:
+					name = f.Name
+				case *ast.SelectorExpr:
+					name = f.Sel.Name
+				}
+				wi, ok := writers[name]
+				if !ok || len(x.Args) <= wi {
+					return true
+				}
+				if id, ok := x.Args[wi].(*ast.Ident); ok {
+					if p, ok := paramAt[id.Name]; ok {
+						k := helperKey(fd.Name.Name, arity)
+						if old, seen := helperEventArg[k]; seen && old != p {
+							t.Fatalf("two helpers %s take the event at arguments %d and %d: the scan cannot tell their calls apart; rename one", k, old, p)
+						}
+						helperEventArg[k] = p
+					}
+				}
+				return true
+			})
+		}
+	}
 	for _, af := range parsed {
 		for _, d := range af.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -380,9 +437,14 @@ func govEventNamesInSource(t *testing.T) map[string][]string {
 					case *ast.SelectorExpr:
 						name = f.Sel.Name
 					}
-					if writers[name] && len(x.Args) >= 3 {
-						for _, v := range valuesOf(x.Args[2], locals) {
+					if i, ok := writers[name]; ok && len(x.Args) > i {
+						for _, v := range valuesOf(x.Args[i], locals) {
 							add(v, where)
+						}
+					}
+					if p, ok := helperEventArg[helperKey(name, len(x.Args))]; ok && p < len(x.Args) {
+						for _, v := range valuesOf(x.Args[p], locals) {
+							add(v, where+":"+name)
 						}
 					}
 				}
@@ -504,7 +566,7 @@ func TestP3T320EveryMutationAudited(t *testing.T) {
 		"POST /runtime/policies/:id/versions/:no/reject", "POST /runtime/policies/:id/versions/:no/withdraw",
 		"POST /runtime/policies/:id/agentcore/push", "PUT /runtime/settings", "POST /runtime/routing-proofs",
 		"POST /runtime/routing-proofs/:id/revoke", "POST /runtime/holds/:id/approve", "POST /runtime/holds/:id/reject",
-		"POST /runtime/broker-roles", "POST /runtime/broker-roles/:id/disable",
+		"POST /runtime/broker-roles", "POST /runtime/broker-roles/:id/disable", "POST /runtime/broker-roles/:id/verify-trust",
 	} {
 		method, path, _ := strings.Cut(r, " ")
 		exempt[method+" "+prefix+path] = "audited in TestP3R2R3RoutesAudited"

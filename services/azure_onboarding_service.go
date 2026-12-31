@@ -539,8 +539,8 @@ type AzureConnectResult struct {
 }
 
 // Connect performs the onboarding for the session's tenant. subscriptionIDs
-// narrows it to a subset of the administrator's visible subscriptions; empty
-// means all of them.
+// narrows it to a subset of the administrator's visible subscriptions: nil
+// means all of them, an empty list none (the tenant's directory only).
 func (s *AzureOnboardingService) Connect(parent context.Context, sessionID string, workspaceID uuid.UUID, actor string, subscriptionIDs []string) (*AzureConnectResult, error) {
 	ctx, cancel := context.WithTimeout(parent, azureConnectBudget)
 	defer cancel()
@@ -591,9 +591,11 @@ func (s *AzureOnboardingService) Connect(parent context.Context, sessionID strin
 		logAzureError("list subscriptions", err)
 		return nil, err
 	}
-	selected, err := selectSubscriptions(subs, wanted)
-	if err != nil {
-		return nil, err
+	selected := subs
+	if subscriptionIDs != nil {
+		if selected, err = selectSubscriptions(subs, wanted); err != nil {
+			return nil, err
+		}
 	}
 
 	// 6. The tenant connector -- the Graph half of the connection.
@@ -717,10 +719,9 @@ func normalizeSubscriptionIDs(ids []string) (map[string]bool, error) {
 	return out, nil
 }
 
+// selectSubscriptions is exactly the wanted ones: none wanted is none, never
+// all of them (AS-491).
 func selectSubscriptions(visible []azure.Subscription, wanted map[string]bool) ([]azure.Subscription, error) {
-	if len(wanted) == 0 {
-		return visible, nil
-	}
 	out := make([]azure.Subscription, 0, len(wanted))
 	found := map[string]bool{}
 	for _, sub := range visible {

@@ -309,7 +309,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 
 		/* ------------------------------ identities ----------------------------- */
 
-		{route: "GET /identities", path: "/identities?facets=account,kind", shape: contractList(contractIdentityRow, contractListMeta()),
+		{route: "GET /identities", path: "/identities?facets=account,kind", shape: contractList(contractIdentityListRow, contractListMeta()),
 			check: func(t *testing.T, b map[string]any) {
 				rows := digl(b, "data")
 				if len(rows) != 9 || num(b, "meta", "total") != 9 {
@@ -334,7 +334,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 					t.Errorf("identities coverage = %s, want B's denied iam_groups and iam_roles", contractJSON(dig(b, "meta", "coverage")))
 				}
 			}},
-		{route: "GET /identities", path: "/identities?lifecycle=retired", shape: contractList(contractIdentityRow, contractListMeta()),
+		{route: "GET /identities", path: "/identities?lifecycle=retired", shape: contractList(contractIdentityListRow, contractListMeta()),
 			check: func(t *testing.T, b map[string]any) {
 				rows := digl(b, "data")
 				if len(rows) != 1 || digs(rows[0], "ref") != f.temp || digs(rows[0], "retired_reason") != "unsupported" || digs(rows[0], "state") != "ended" {
@@ -471,6 +471,7 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 			}},
 		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.priya) + "/reach", shape: contractReach},
 		{route: "GET /identities/:id/reach", path: "/identities/" + u(f.ops) + "/reach", shape: contractReach},
+		{route: "GET /identities/:id/permission-check", path: "/identities/" + u(f.shared) + "/permission-check?resource=arn:aws:s3:::nobody-names-it&action=s3:GetObject", shape: contractPermissionCheck},
 		{route: "GET /identities/:id/changes", path: "/identities/" + u(f.shared) + "/changes", shape: contractChanges,
 			check: func(t *testing.T, b map[string]any) {
 				if ev := contractEvents(b); ev["relationship_started"] == nil || ev["policy_detached"] == nil || ev["first_seen"] == nil {
@@ -599,6 +600,21 @@ func contractCases(t *testing.T, f *contractFixture) []contractCase {
 				// holders, three (holder, grant) rows (D-99).
 				if num(b, "meta", "total") != 2 || len(acc) != 3 {
 					t.Errorf("access meta = %s, want the two holders counted", contractJSON(b["meta"]))
+				}
+			}},
+		{route: "GET /resources/:id/policies", path: "/resources/" + u(f.bucket) + "/policies", shape: contractResourcePolicies,
+			check: func(t *testing.T, b map[string]any) {
+				if dig(b, "data", "resource", "patterns_matched") != true || digs(b, "data", "resource", "ref") != f.bucket {
+					t.Errorf("bucket policies = %s, want patterns matched against the exact bucket", contractJSON(dig(b, "data", "resource")))
+				}
+				if num(b, "meta", "total") != int64(len(digl(b, "data", "statements"))) {
+					t.Errorf("policies meta = %s, want total = the statements on one page", contractJSON(b["meta"]))
+				}
+			}},
+		{route: "GET /resources/:id/policies", path: "/resources/" + u(f.tickets) + "/policies", shape: contractResourcePolicies,
+			check: func(t *testing.T, b map[string]any) {
+				if dig(b, "data", "resource", "patterns_matched") != false || !strings.Contains(contractJSON(dig(b, "data", "unsupported")), "anchor_is_pattern") {
+					t.Errorf("support-tickets/* policies = %s, want an anchor that is a pattern, flagged", contractJSON(b["data"]))
 				}
 			}},
 		{route: "GET /resources/:id/access", path: "/resources/" + u(f.finance) + "/access", shape: contractResourceAccess,
@@ -897,7 +913,7 @@ func contractParameterCases(t *testing.T, f *contractFixture) []contractCase {
 	}
 	conn := refOf("cloud_connector", f.a.conn)
 	wl := contractList(contractWorkloadRow, contractListMeta())
-	id := contractList(contractIdentityRow, contractListMeta())
+	id := contractList(contractIdentityListRow, contractListMeta())
 	rs := contractList(contractResourceRow, contractListMeta())
 	all := []string{"orphan-fn", "support-bot", "ticket-tools", "ticket-worker"}
 	var out []contractCase

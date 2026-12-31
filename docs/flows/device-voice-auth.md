@@ -1,17 +1,21 @@
 # Flow: Device Auth & Voice Auth
 
 > Device flow: for devices without a browser (OAuth 2.0 Device Authorization Grant,
-> RFC 8628). Voice auth: biometric voice verification for user identity confirmation.
+> RFC 8628). Voice auth: a voice assistant signs a user in with a spoken one-time code.
+>
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** both are served under
+> `/authsec/uflow/auth/device/*` and `/authsec/uflow/auth/voice/*` (`routes/routes.go:894`, `:911`);
+> both mint 24 h HMAC tokens. `/oauth/token` has no device-code grant.
 
 ## Device Flow (RFC 8628)
 
 ### Step 1: Device authorization request
 
 ```
-POST /oauth/device/code     (or /auth/workspace/device/initiate)
+POST /authsec/uflow/auth/device/code      (JSON body)
   client_id=<client_id>
-  scope=<requested scopes>
-  resource=<resource_uri>
+  workspace_domain=<workspace domain>
+  scopes=[<requested scopes>]
 ```
 
 Returns:
@@ -21,7 +25,7 @@ Returns:
   "user_code": "XKCD-4321",
   "verification_uri": "https://app.authsec.ai/activate",
   "verification_uri_complete": "https://app.authsec.ai/activate?user_code=XKCD-4321",
-  "expires_in": 900,
+  "expires_in": 300,
   "interval": 5
 }
 ```
@@ -30,9 +34,12 @@ State stored in `device_codes` table.
 
 ### Step 2: User activation
 
-User opens `verification_uri` in a browser, enters the `user_code` (or scans QR), and
-completes the normal OIDC login + consent flow. The device code is linked to the user
-session and marked `status='approved'`.
+User opens `verification_uri` in a browser (`DEVICE_VERIFICATION_URI`, default
+`https://app.authsec.ai/activate`), enters the `user_code` (or scans QR), and signs in.
+Approval arrives on `POST /authsec/uflow/auth/device/authorize` (signed-in session) or
+`/authorize-oidc` (OIDC code); voice and TOTP approval routes also exist
+(`/auth/voice/device-approve`, `/auth/totp/device-approve`). The device code is marked
+`status='authorized'` (or `'denied'`).
 
 Tables: `device_codes` (device authorization state), `workspace_device_tokens`
 (workspace-plane scoped tokens), `device_tokens` (legacy).
@@ -40,7 +47,7 @@ Tables: `device_codes` (device authorization state), `workspace_device_tokens`
 ### Step 3: Client polls
 
 ```
-POST /oauth/token
+POST /authsec/uflow/auth/device/token      (JSON body)
   grant_type=urn:ietf:params:oauth:grant-type:device_code
   client_id=<client_id>
   device_code=<device_code>
@@ -48,26 +55,29 @@ POST /oauth/token
 
 Polling responses:
 - `authorization_pending` — user hasn't completed yet; retry after `interval`.
-- `slow_down` — client is polling too fast.
+- `slow_down` — client is polling faster than `interval` (5 s).
 - `access_denied` — user denied.
-- `expired_token` — device code expired (15-min default).
-- 200 + token — user approved.
+- `expired_token` — device code expired (5-min default).
+- 200 + token — user approved (HMAC token, 24 h, `TokenService.GenerateDeviceAuthToken`).
 
 Handler: `services/device_auth_service.go` → `DeviceAuthService`.
 
 ## Voice Authentication
 
-Voice auth (`services/voice_auth_service.go`) supports biometric identity verification:
+Voice auth (`services/voice_auth_service.go`) signs a user in to a voice assistant
+(Alexa, Google, any platform string). There is no biometric voice matching.
 
-1. **Enrollment**: user records a voice passphrase (stored as `voice_identity_links` row
-   linking user + voice model ID).
-2. **Verification**: during login or a step-up, a voice verification challenge is issued.
-   User speaks the phrase; `voice_sessions` tracks the challenge state.
-3. **Outcome**: `VoiceAuthService.VerifyVoice(ctx, userID, audioData)` returns a
-   confidence score. Above threshold → `voice_sessions.status='verified'`; used as a
-   second factor in the `hmgr_controller` login flow.
+1. **Initiate**: the assistant's backend, authenticated as an OAuth client, calls
+   `POST /authsec/uflow/auth/voice/initiate`. A `voice_sessions` row is created with a
+   4-digit OTP (3-minute expiry) that the assistant reads out.
+2. **Verify**: `POST /auth/voice/verify` with the session token and OTP (at most 5 attempts).
+   If the voice user is already linked (`voice_identity_links`), a 24 h token is issued and
+   the session is marked `verified`. Otherwise a device code is started and the user
+   finishes in a browser (device flow above).
+3. **Linking**: a signed-in user links or unlinks a voice-platform user id with
+   `POST /auth/voice/link` and `/unlink`.
 
-Tables: `voice_sessions` (active voice challenges), `voice_identity_links` (user ↔ voice model).
+Tables: `voice_sessions` (OTP sessions), `voice_identity_links` (user ↔ voice-platform user id).
 
 ## Related
 

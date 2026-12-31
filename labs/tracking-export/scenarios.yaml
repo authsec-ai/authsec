@@ -1,0 +1,34 @@
+# Scenario mapping for a tracking export (tracking_features/1).
+#
+# TEMPLATE. This file maps lab scenario ids (S01-S16,
+# wt/BRIEF-tracking-parallel.md section 1) to the event_ref values of ONE lab
+# run's export. It is kept apart from the export: the export never carries a
+# scenario id, and nothing in AuthSec reads this file.
+#
+# event_ref = the keyed reference the export writes (64 hex since 2026-12-22,
+# AS-363; ask /tracking/export/refs). The examples below predate it: formerly
+# the first 12 hex digits of SHA-256 of "<workspace id>:<CloudTrail
+# eventID>" (the same as the export's event_ref; see README.md). Write only event_refs
+# here, never raw event ids, ARNs, account ids or names.
+#
+# The two entries below are SYNTHETIC examples (the hashes of the made-up
+# workspace id "example-workspace" with event ids "example-event-1" and
+# "example-event-2"); replace them with a real
+# lab run's refs.
+
+format: tracking-scenarios/1
+features_version: tracking_features/1
+features_checksum: 91637159fd86aacab3050754105ee65659706ac50ad6a46ba74839fc1b43baf5
+run:
+  id: example-run            # a name for the lab run, free text, no ids
+  export_from: "2026-12-10T00:00:00Z"
+  export_to: "2026-12-11T00:00:00Z"
+scenarios:
+  - scenario: S01            # expected successful receipt read
+    event_refs: ["f454a14ed269"]
+    expected_baseline: timeline
+    note: synthetic example
+  - scenario: S03            # denied read of a verified sensitive target
+    event_refs: ["31ddda45f536"]
+    expected_baseline: queue
+    note: synthetic example

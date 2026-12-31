@@ -4,6 +4,7 @@ package flows
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/authsec-ai/authsec/config"
@@ -92,24 +93,28 @@ func Test_AdminScoped_InviteAndCancel(t *testing.T) {
 	a, b, _, db := twoTenantsWithData(t)
 	env := testsupport.Get(t)
 
+	// The older console's invite route creates a single-use invitation in the
+	// caller's workspace (AS-253): no account, binding or membership exists
+	// until the invitee accepts, and no temporary password is returned.
 	email := "inv-" + emailSafeNonce() + "@" + a.WS.WorkspaceDomain
 	w := env.Do("POST", "/authsec/uflow/admin/invite", map[string]interface{}{
 		"email": email, "username": "u" + emailSafeNonce(),
 	}, a.AdminToken)
 	assertStatus(t, w, http.StatusCreated)
-	uid := columnValue(t, "users", "id", "LOWER(email) = LOWER(?) AND workspace_id = ?", email, a.WS.WorkspaceID)
-	if uid == "" {
-		t.Fatalf("invited user not created: %s", w.Body.String())
+	if strings.Contains(w.Body.String(), "temporary_password") {
+		t.Fatalf("invite must not return a temporary password: %s", w.Body.String())
 	}
-	assertCount(t, 1, "role_bindings", "user_id = ? AND workspace_id = ?", uid, a.WS.WorkspaceID)
-	assertCount(t, 1, "workspace_memberships",
-		"user_id = ? AND workspace_id = ? AND source = 'invite' AND status = 'active'", uid, a.WS.WorkspaceID)
+	assertCount(t, 0, "users", "LOWER(email) = LOWER(?) AND workspace_id = ?", email, a.WS.WorkspaceID)
+	invID := columnValue(t, "workspace_invitations", "id", "email = LOWER(?) AND workspace_id = ? AND status = 'pending'", email, a.WS.WorkspaceID)
+	if invID == "" {
+		t.Fatalf("invitation not created: %s", w.Body.String())
+	}
 
-	w = env.Do("POST", "/authsec/uflow/admin/invite/cancel", map[string]interface{}{"user_id": uid}, a.AdminToken)
+	// B cannot cancel it; A can.
+	AssertCrossTenantNotFound(t, "POST", "/authsec/uflow/admin/invite/cancel", map[string]interface{}{"invitation_id": invID}, b.AdminToken)
+	w = env.Do("POST", "/authsec/uflow/admin/invite/cancel", map[string]interface{}{"invitation_id": invID}, a.AdminToken)
 	assertStatus(t, w, http.StatusOK)
-	assertCount(t, 0, "users", "id = ?", uid)
-	assertCount(t, 0, "role_bindings", "user_id = ?", uid)
-	assertCount(t, 0, "workspace_memberships", "user_id = ?", uid)
+	assertCount(t, 1, "workspace_invitations", "id = ? AND status = 'cancelled'", invID)
 
 	assertCount(t, 1, "users", "id = ?", db.InviteeID)
 	assertCount(t, 1, "workspace_memberships", "user_id = ? AND workspace_id = ?", db.InviteeID, b.WS.WorkspaceID)

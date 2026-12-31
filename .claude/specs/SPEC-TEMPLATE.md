@@ -7,6 +7,14 @@
 > Fill in every section before starting implementation. Leave nothing blank —
 > a blank section means "we haven't thought about this yet."
 
+> **Status** (checked YYYY-MM-DD against `authsec-staging` <commit>)
+>
+> - **Built:** what is wired from route to handler to table, with `path:line`.
+> - **Partial / Not built:** what is missing.
+> - **Demonstrated / Not demonstrated:** real runs, with dates. A passing test is not one.
+>
+> Keep this block, delete the instructions above it, and update it whenever the code changes.
+
 ## Summary
 
 One paragraph. What is this feature? Who uses it? What problem does it solve?

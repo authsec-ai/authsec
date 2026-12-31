@@ -303,6 +303,14 @@ func mergeLiveModelCalls(prev modelCallDoc, id modelCallIdentity, events []agent
 		} else {
 			u.LiveDenied++
 		}
+		if interactive, offAWS := modelCallHumanSignals(e); interactive || offAWS {
+			if interactive {
+				u.LiveInteractive++
+			}
+			if offAWS {
+				u.LiveOffAWS++
+			}
+		}
 		at := e.EventTime.UTC()
 		u.LiveLastCallAt = laterCall(u.LiveLastCallAt, at)
 		if u.LiveRegions == nil {

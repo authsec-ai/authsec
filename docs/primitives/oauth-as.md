@@ -21,11 +21,11 @@ interactive flows, and dispatches native grants — **all token issuance goes th
 | `POST /oauth/introspect` | `Introspect` | Classify → native path or Hydra proxy. |
 | `POST /oauth/revoke` | `Revoke` | Classify → native or Hydra. A Hydra refresh token also revokes the native access token linked to it (RFC 7009 §2.1). |
 | `GET /oauth/userinfo` | `Userinfo` | OIDC userinfo. A native access token is verified locally (never sent to Hydra) and must carry a user subject and `openid`; M2M tokens get 401. |
-| `GET /oauth/jwks` | `JWKS` | Union: native RS256 (`NativeKeys().PublicJWKS()`) + Hydra keys + SPIFFE key. |
+| `GET /oauth/jwks` | `JWKS` | Hydra keys, plus native RS256 (`NativeKeys().PublicJWKS()`) when `XAA_NATIVE_SEALER` is on. No SPIFFE key. |
 | `POST /oauth/register` | `Register` | RFC 7591 Dynamic Client Registration. |
-| `GET/PUT/DELETE /oauth/register/:id` | `GetRegistration` / `UpdateRegistration` / `DeleteRegistration` | RFC 7592 client management. |
-| `POST /oauth/bc-authorize` | `BCAuthorize` | CIBA backchannel authorize (requires `XAA_CIBA=true`). |
-| `POST /oauth/par` | — | PAR **disabled** — explicit `invalid_request_uri` error. |
+| `GET/PUT/DELETE /oauth/register/:client_id` | `RFC7592Get` / `RFC7592Put` / `RFC7592Delete` | RFC 7592 client management. |
+| `POST /oauth/bc-authorize` | `BackchannelAuthorize` | CIBA backchannel authorize (requires `XAA_CIBA=true`). |
+| `POST /oauth/par` | — | PAR **disabled**: no route is registered; a `request_uri` at `/oauth/authorize` gets `invalid_request_uri`. |
 
 ## Grant dispatch (`POST /oauth/token`)
 
@@ -52,7 +52,7 @@ urn:openid:params:grant-type:ciba               → tokenCIBAGrant         (CIBA
 ```
 Browser → GET /oauth/authorize
   └─ validateOAuthPolicy (client + RS lookup, redirect URI, PKCE)
-  └─ EnsureHydraClientHasRSScopes (JIT scope widening for DCR clients)
+  └─ EnsureHydraClientHasAuthorizeScopes (JIT scope widening for DCR clients)
   └─ StoreAuthRequestContext (server-side context_id, NOT client state)
   └─ Redirect → Hydra /oauth2/auth?authsec_ctx=contextID
 
@@ -73,9 +73,10 @@ a 403 is always returned even if Hydra revocation fails.
 
 `OAuthASController` wires an optional PDP (`internal/policy.SimplePDP`), controlled
 by `POLICY_ENGINE_MODE` env:
-- `""` / unset → PDP disabled, gates-only.
+- unset → `"enforce"` (the default, `config/config.go:423`).
+- `"off"` (any value other than `shadow`/`enforce`) → PDP disabled, gates-only.
 - `"shadow"` → PDP consulted, audit row written, but decision never blocks.
-- `"enforce"` → `EffectDeny` from PDP blocks the token and returns 403.
+- `"enforce"` → `EffectDeny` from PDP blocks the token and returns 403; a PDP error also blocks.
 
 PDP audit is recorded via `policy.RecordAudit` with `gate_effect=permit` (thin gates
 passed) + `pdp_effect` from the decision.
@@ -102,7 +103,7 @@ allowing the SPA to live on a different domain.
   pattern from `tokenAuthCodeGrant`.
 - **New discovery field?** Edit `OAuthASService.ASMetadata` — it builds the metadata map.
   The same function backs both RFC 8414 and OIDC Discovery endpoints.
-- **New DCR field?** `Register` + `GetRegistration` / `UpdateRegistration` / `DeleteRegistration`
+- **New DCR field?** `Register` + `RFC7592Get` / `RFC7592Put` / `RFC7592Delete`
   in the controller; `mcp_oauth_clients` schema in `001_bootstrap.sql`.
 - **Never** add a second `/token` entry point. All grants, all clients, one handler.
 

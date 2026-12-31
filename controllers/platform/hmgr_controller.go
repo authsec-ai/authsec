@@ -577,7 +577,6 @@ func (ctrl *HmgrController) InitiateAuthHandler(c *gin.Context) {
 	if originDomain == "" {
 		originDomain = middlewares.AllowedHostOr(middlewares.EffectiveHost(c), "")
 	}
-	ctrl.oidcSvc.SetRequestOrigin(originDomain)
 
 	// Delegate to the v4 service. Action="hydra_login" tells the callback at
 	// /authsec/uflow/oidc/callback to accept the Hydra challenge and 302
@@ -588,7 +587,7 @@ func (ctrl *HmgrController) InitiateAuthHandler(c *gin.Context) {
 		WorkspaceDomain: originDomain,
 		ApplicationID:   appID,
 		LoginChallenge:  req.LoginChallenge,
-	}, "hydra_login", &workspaceID)
+	}, "hydra_login", &workspaceID, services.InitiateOptions{OriginDomain: originDomain})
 	if err != nil {
 		// Workspace gate or Application policy rejected. Surface as 403 so
 		// the UI's catch block shows the right error to the user.
@@ -1178,6 +1177,16 @@ func (ctrl *HmgrController) finalizeMCPConsent(
 		}
 	}
 
+	// Signing in to the Playground Assistant covers its sample servers: consent
+	// given again lifts a revocation recorded there.
+	if mcpClient != nil && workspaceUUID != uuid.Nil && subjectUUID != uuid.Nil {
+		for _, sampleID := range services.PlaygroundSampleServerIDs(c.Request.Context(), config.DB, workspaceUUID, rs.ID) {
+			if err := ctrl.consentService.MarkReconsented(workspaceUUID, subjectUUID, mcpClient.ID, sampleID); err != nil {
+				log.Printf("[MCP_AUTH] ConsentHandler: failed to clear sample consent context_id=%s rs=%s: %v", arcCtx.ContextID, sampleID, err)
+			}
+		}
+	}
+
 	log.Printf("[MCP_AUTH] ConsentHandler: consent completed context_id=%s client=%s rs=%s remember=%v scopes=%d",
 		arcCtx.ContextID, consentRequest.Client.ClientID, rs.ResourceURI, remember, len(grantedScopes))
 
@@ -1274,8 +1283,16 @@ button.deny{background:#edf1f7;color:#16202a;}
 legend{font-weight:600;}
 @media (max-width:560px){.durations{grid-template-columns:repeat(2,minmax(0,1fr));}}
 </style></head><body><main>`)
+	// Name the app the way its admin named it; its id alone means nothing to
+	// the person deciding.
+	displayName := consentRequest.Client.ClientID
+	if ctrl.authzCtx != nil {
+		if cl, err := ctrl.authzCtx.GetMCPOAuthClientByClientID(consentRequest.Client.ClientID); err == nil && strings.TrimSpace(cl.ClientName) != "" {
+			displayName = cl.ClientName
+		}
+	}
 	builder.WriteString("<h1>Authorize access</h1>")
-	builder.WriteString("<p><strong>" + html.EscapeString(consentRequest.Client.ClientID) + "</strong> is requesting access to your resources.</p>")
+	builder.WriteString("<p><strong>" + html.EscapeString(displayName) + "</strong> is requesting access to your resources.</p>")
 	builder.WriteString("<form method=\"post\" action=\"/authsec/hmgr/consent\">")
 	builder.WriteString("<input type=\"hidden\" name=\"consent_challenge\" value=\"" + html.EscapeString(consentChallenge) + "\">")
 	builder.WriteString("<fieldset><legend>Select the permissions to grant</legend>")
@@ -1339,7 +1356,7 @@ legend{font-weight:600;}
 	}
 
 	builder.WriteString("</fieldset>")
-	clientName := html.EscapeString(consentRequest.Client.ClientID)
+	clientName := html.EscapeString(displayName)
 	builder.WriteString(`<fieldset><legend>How long can ` + clientName + ` act for you?</legend>`)
 	builder.WriteString(`<p class="scope-desc" style="margin:6px 0 0">When this runs out, it loses access and has to ask you again. You or an administrator can end it sooner.</p>`)
 	builder.WriteString(`<div class="durations">`)

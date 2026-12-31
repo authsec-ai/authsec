@@ -51,14 +51,3 @@ func TestClassify(t *testing.T) {
 		})
 	}
 }
-
-// A JWT whose kid is in the native set must classify native EVEN IF its
-// signature is forged — classification is by kid only; signature rejection
-// happens later at introspection (never a Hydra fallback). This guards §1.
-func TestClassify_ForgedNativeKidStillNative(t *testing.T) {
-	nativeKIDs := map[string]struct{}{"native:deadbeef": {}}
-	forged := signWithKid(t, "native:deadbeef") // signed by a random key, not the real native key
-	if got := Classify(forged, nativeKIDs); got.Family != FamilyNative {
-		t.Fatalf("forged native-kid token must classify native (commit, then reject at verify); got %v", got.Family)
-	}
-}

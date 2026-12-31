@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/authsec-ai/authsec/middlewares"
 	"math/rand"
@@ -31,6 +32,7 @@ import (
 	"gorm.io/gorm"
 
 	platform "github.com/authsec-ai/authsec/controllers/platform"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/awsremediate"
 	"github.com/authsec-ai/authsec/internal/awsremediate/remediatetest"
 	"github.com/authsec-ai/authsec/internal/iacpr"
@@ -123,6 +125,8 @@ type remAPI struct {
 	eng    *gin.Engine
 	ws     uuid.UUID
 	claims map[string]string
+	// legacy: the request is today's console's (no X-AuthSec-Client).
+	legacy bool
 }
 
 func newRemAPI(t *testing.T, db *gorm.DB) *remAPI {
@@ -160,7 +164,9 @@ func (a *remAPI) do(method, path string, body any) (int, map[string]any) {
 		rd = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, "/api/iga/v1"+path, rd)
-	req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
+	if !a.legacy {
+		req.Header.Set(middlewares.AuthSecClientHeader, l1ConsoleClient) // the new console (SecOps L1)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -320,6 +326,146 @@ func TestRemediationRemoveGrantWriteSecondPersonProofAndIsolation(t *testing.T) 
 	}
 }
 
+// AS-477: a fix whose request was rejected or expired still says it awaits
+// approval, so the fix itself says how its request ended.
+func TestRemediationSaysHowItsApprovalRequestEnded(t *testing.T) {
+	db := igaDB(t)
+	w := remSeed(t, db, "rao", true)
+	remInstall(t, db, w.fake, nil)
+	pol := w.fake.PolicyARN("/", "S3Wide")
+	w.fake.AddPolicy(pol, remS3Doc, nil)
+	w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil).Attached = []string{pol}
+	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
+	pcs := services.NewPendingChangeService(db)
+
+	request := func() (string, uuid.UUID) {
+		t.Helper()
+		code, body := api.do("POST", "/remediations", map[string]any{"kind": "remove_grant", "reason": "agent can delete buckets",
+			"target": map[string]any{"provider": "aws", "ref": w.roleARN, "detail": map[string]any{"policy_arn": pol}}})
+		if code != 200 {
+			t.Fatalf("create: %d %v", code, body)
+		}
+		id := remData(body)["id"].(string)
+		if a := remData(body)["approval_request"]; a != nil {
+			t.Fatalf("a draft has a request: %v", a)
+		}
+		code, body = api.do("POST", "/remediations/"+id+"/apply", nil)
+		if code != 200 {
+			t.Fatalf("apply: %d %v", code, body)
+		}
+		return id, uuid.MustParse(remData(body)["pending_change"].(map[string]any)["id"].(string))
+	}
+	// The same answer on the fix and on its row in the list.
+	outcome := func(id, want string, decided bool) map[string]any {
+		t.Helper()
+		_, body := api.do("GET", "/remediations/"+id, nil)
+		fix := remData(body)
+		a, _ := fix["approval_request"].(map[string]any)
+		if fix["state"] != "awaiting_approval" || a["state"] != want || (a["decided_at"] != nil) != decided {
+			t.Fatalf("fix %v, request %v, want %s", fix["state"], a, want)
+		}
+		_, body = api.do("GET", "/remediations?state=awaiting_approval", nil)
+		for _, r := range body["data"].([]any) {
+			if row := r.(map[string]any); row["id"] == id && fmt.Sprint(row["approval_request"]) != fmt.Sprint(a) {
+				t.Fatalf("listed as %v, read as %v", row["approval_request"], a)
+			}
+		}
+		return a
+	}
+
+	id, pc := request()
+	outcome(id, "pending", false)
+	if _, _, err := pcs.Reject(context.Background(), w.ws, pc, w.approver, "not this week"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if a := outcome(id, "rejected", true); a["reason"] != "not this week" {
+		t.Fatalf("reason %v", a["reason"])
+	}
+	if code, body := api.do("POST", "/remediations/"+id+"/cancel", nil); code != 200 {
+		t.Fatalf("cancel: %d %v", code, body)
+	}
+
+	// Past its expiry it is expired, though nothing has marked it yet.
+	id, pc = request()
+	if err := db.Exec(`UPDATE pending_change SET expires_at = now() - interval '1 minute' WHERE workspace_id = ? AND id = ?`, w.ws, pc).Error; err != nil {
+		t.Fatal(err)
+	}
+	if a := outcome(id, "expired", true); a["decided_at"] != a["expires_at"] {
+		t.Fatalf("ended at %v, expired at %v", a["decided_at"], a["expires_at"])
+	}
+}
+
+// P0-04: two administrators decide one request at the same time. Exactly one
+// decision stands, AWS is written once or not at all, the other is told the
+// request is no longer pending, and the requester's next read agrees.
+func TestRemediationOneRequestTwoAdmins(t *testing.T) {
+	db := igaDB(t)
+	w := remSeed(t, db, "two", true)
+	remInstall(t, db, w.fake, nil)
+	pol := w.fake.PolicyARN("/", "S3Wide")
+	w.fake.AddPolicy(pol, remS3Doc, nil)
+	role := w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
+	name := "Cara two"
+	second, secondM := classMember(t, db, w.ws, &name, "cara-two@test.local", "active")
+	remGrant(t, db, secondM, "approve")
+	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
+	pcs := services.NewPendingChangeService(db)
+	for round, reject := range []bool{false, true, false, true} {
+		role.Attached = []string{pol}
+		before := w.fake.Count("iam:DetachRolePolicy")
+		code, body := api.do("POST", "/remediations", map[string]any{"kind": "remove_grant", "reason": "agent can delete buckets",
+			"target": map[string]any{"provider": "aws", "ref": w.roleARN, "detail": map[string]any{"policy_arn": pol}}})
+		if code != 200 {
+			t.Fatalf("create: %d %v", code, body)
+		}
+		id := remData(body)["id"].(string)
+		if code, body = api.do("POST", "/remediations/"+id+"/apply", nil); code != 200 {
+			t.Fatalf("apply: %d %v", code, body)
+		}
+		pc := uuid.MustParse(remData(body)["pending_change"].(map[string]any)["id"].(string))
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, admin := range []uuid.UUID{w.approver, second} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if reject && i == 1 {
+					_, _, errs[i] = pcs.Reject(context.Background(), w.ws, pc, admin, "not now")
+					return
+				}
+				_, _, errs[i] = pcs.Approve(context.Background(), w.ws, pc, admin)
+			}()
+		}
+		wg.Wait()
+		won, lost := 0, 1
+		if errs[0] != nil {
+			won, lost = 1, 0
+		}
+		var ge *services.GovError
+		if errs[won] != nil || !errors.As(errs[lost], &ge) || ge.Code != services.GovCodeChangeNotPending {
+			t.Fatalf("round %d: decisions %v and %v", round, errs[0], errs[1])
+		}
+		rejected := reject && won == 1
+		wrote := w.fake.Count("iam:DetachRolePolicy") - before
+		_, body = api.do("GET", "/remediations/"+id, nil)
+		fix := remData(body)
+		if rejected {
+			if a, _ := fix["approval_request"].(map[string]any); wrote != 0 || a["state"] != "rejected" {
+				t.Fatalf("round %d: rejected, yet %d writes and %v", round, wrote, a)
+			}
+			_, _ = api.do("POST", "/remediations/"+id+"/cancel", nil)
+			continue
+		}
+		if wrote != 1 || fix["state"] != "applied" || fix["approved_by"] != []string{w.approver.String(), second.String()}[won] {
+			t.Fatalf("round %d: %d writes, %v approved by %v", round, wrote, fix["state"], fix["approved_by"])
+		}
+		// The requester's open tab still offers to cancel: nothing is undone by it.
+		if code, body := api.do("POST", "/remediations/"+id+"/cancel", nil); code != 409 || len(role.Attached) != 0 {
+			t.Fatalf("round %d: cancelling an applied fix: %d %v", round, code, body)
+		}
+	}
+}
+
 func TestRemediationPreparedWithoutRole(t *testing.T) {
 	db := igaDB(t)
 	w := remSeed(t, db, "prep", false)
@@ -355,13 +501,26 @@ func TestRemediationPreparedWithoutRole(t *testing.T) {
 	if p := remData(body); p["proven"] == true {
 		t.Fatalf("proven without an event: %v", p)
 	}
-	sum := sha256.Sum256([]byte(id))
-	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
-		    account_id, event_source, event_name, outcome, raw_hash)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'arn:aws:iam::x:user/ops', 'arn:aws:iam::x:user/ops', ?, 'iam.amazonaws.com', 'PutRolePolicy', 'success', ?)`,
-		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]))
+	roleName := strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/")
+	put := func(seed, at, role string) {
+		sum := sha256.Sum256([]byte(id + seed))
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, `+at+`, 'arn:aws:iam::x:user/ops', 'arn:aws:iam::x:user/ops', ?, 'iam.amazonaws.com', 'PutRolePolicy', 'success', ?,
+			        jsonb_build_object('facts', jsonb_build_object('role_name', ?::text)), 2)`,
+			w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]), role)
+	}
+	// F2-3: a PutRolePolicy of ANOTHER role after the request, and one of
+	// this role dated before the request (delivered now), prove nothing.
+	put("other-role", "now()", "someone-else")
+	put("before-request", "now() - interval '1 hour'", roleName)
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
-	if p := remData(body); p["proven"] != true {
+	if p := remData(body); p["proven"] == true {
+		t.Fatalf("proven by another target's write or one from before the request: %v", p)
+	}
+	put("this-role", "now()", roleName)
+	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
+	if p := remData(body); p["proven"] != true || !strings.Contains(fmt.Sprint(p["steps"]), "target_and_time") {
 		t.Fatalf("customer-run prepared change not proven: %v", p)
 	}
 }
@@ -431,7 +590,7 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 	remInstall(t, db, w.fake, &now)
 	w.fake.Now = func() time.Time { return now } // the account's clock is the test's (event times)
 	user := strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/")
-	u := w.fake.AddUser(user, nil, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
+	u := w.fake.AddUser(user, map[string]string{"authsec:key-rotation": "true"}, awsremediate.AccessKey{ID: "AKIAOLDKEY0000000001", Active: true})
 	sec := w.fake.AddSecret("bot-key", map[string]string{"authsec:key-handover": "true"}, false)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
 	// Without a handover secret: prepared.
@@ -441,6 +600,16 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 		t.Fatalf("no handover: %v", r)
 	}
 	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	// F3: a user the customer has not opted in (authsec:key-rotation=true):
+	// prepared, and nothing is written.
+	_, body = api.do("POST", "/remediations", map[string]any{"kind": "rotate_iam_key", "reason": "key leaked",
+		"target": map[string]any{"ref": w.userARN, "detail": map[string]any{"access_key_id": "AKIAOLDKEY0000000001",
+			"handover_secret_arn": sec.ARN}}})
+	if r := remData(body); r["mode"] != "prepared" || r["mode_reason"] != services.RemReasonKeyRotationNotEnabled {
+		t.Fatalf("not opted in: %v", r)
+	}
+	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	arExec(t, db, `UPDATE cloud_identity SET attrs = attrs || '{"tags":{"authsec:key-rotation":"true"}}'::jsonb WHERE id = ?`, w.userIdentity)
 	_, body = api.do("POST", "/remediations", map[string]any{"kind": "rotate_iam_key", "reason": "key leaked",
 		"target": map[string]any{"ref": w.userARN, "detail": map[string]any{"access_key_id": "AKIAOLDKEY0000000001",
 			"handover_secret_arn": sec.ARN, "grace_hours": 2}}})
@@ -455,25 +624,104 @@ func TestRemediationRotateIAMKeyNoSecretAnywhere(t *testing.T) {
 	_, body = api.do("GET", "/remediations/"+id, nil)
 	r = remData(body)
 	steps := r["steps"].([]any)
-	if r["state"] != "applied" || steps[0].(map[string]any)["state"] != "applied" || steps[1].(map[string]any)["state"] != "waiting" {
+	if r["state"] != "applied" || steps[0].(map[string]any)["state"] != "applied" || steps[1].(map[string]any)["state"] != services.RemStepHeld ||
+		steps[2].(map[string]any)["state"] != services.RemStepHeld {
 		t.Fatalf("after rotation: %v %v", r["state"], steps)
 	}
 	if len(u.Keys) != 2 || !u.Keys[0].Active {
-		t.Fatalf("old key deactivated before its grace: %v", u.Keys)
+		t.Fatalf("old key deactivated with the rotation: %v", u.Keys)
 	}
-	// After the grace: the old key is deactivated.
+	// SecOps F1: no deactivation by time, whatever grace_hours said (the
+	// old key waits for an explicit action; f1_key_workflows_test.go).
 	now = now.Add(3 * time.Hour)
 	svc := services.NewRemediationService(db).WithClock(func() time.Time { return now })
 	if err := svc.RemediationSweep(context.Background(), w.ws); err != nil {
 		t.Fatal(err)
 	}
-	if u.Keys[0].Active {
-		t.Fatalf("old key still active after the grace: %v", u.Keys)
+	if !u.Keys[0].Active {
+		t.Fatalf("old key deactivated by time: %v", u.Keys)
 	}
 	remFeedTrail(t, db, w, "")
+	// F1 x F2 (merge): the rotation is proven once the new key is created
+	// and read back; the held old-key steps are offered, not missing
+	// (DECISION F1-6).
+	if p, err := svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || !p.Proven || len(p.Offered) != 2 {
+		t.Fatalf("rotation with held old-key steps: %+v %v", p, err)
+	}
+	// The explicit deactivation (its offer is tested in
+	// f1_key_workflows_test.go) is then verified by F2's §7.1 key rule.
+	if err := svc.RunHeldStep(context.Background(), w.ws, uuid.MustParse(id), 2, w.requester, "explicit deactivation"); err != nil {
+		t.Fatal(err)
+	}
+	if u.Keys[0].Active {
+		t.Fatalf("old key still active after the explicit deactivation: %v", u.Keys)
+	}
+	remFeedTrail(t, db, w, "")
+	// F2 (§7.1 key row for a fix): the deactivation is verified only after
+	// the cutoff (the change plus the measured skew), with CloudTrail
+	// received up to the read, and no success signed by the key after it.
+	deactivated := now
+	keyCall := func(n int, at time.Time, outcome string) {
+		sum := sha256.Sum256([]byte(fmt.Sprint(id, n)))
+		arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, connector_id, event_time, principal, principal_detail,
+			    account_id, event_source, event_name, outcome, raw_hash, access_key_id)
+			VALUES (?, 'aws', 'cloudtrail_poll', ?, ?, ?, ?, ?, ?, 's3.amazonaws.com', 'ListBuckets', ?, ?, 'AKIAOLDKEY0000000001')`,
+			w.ws, uuid.NewString(), w.conn, at, w.userARN, w.userARN, w.account, outcome, hex.EncodeToString(sum[:]))
+	}
 	p, err := svc.Proof(context.Background(), w.ws, uuid.MustParse(id))
+	if err != nil || p.Proven {
+		t.Fatalf("read back, before the cutoff: not proven yet: %+v %v", p, err)
+	}
+	// A success signed by the key dated BEFORE the change, delivered now
+	// (late), and one inside the allowance never fail it.
+	keyCall(1, deactivated.Add(-10*time.Minute), "success")
+	keyCall(2, deactivated.Add(time.Minute), "success")
+	if _, _, _, err := services.NewAgentRuntimeIngestService(db).EnableOrRotate(context.Background(), w.ws, w.conn, "f2", nil); err != nil {
+		t.Fatal(err)
+	}
+	arExec(t, db, `UPDATE agent_event_stream SET last_event_time = ? WHERE workspace_id = ? AND connector_id = ?`,
+		deactivated.Add(time.Hour), w.ws, w.conn)
+	now = deactivated.Add(20 * time.Minute)
+	p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id))
 	if err != nil || !p.Proven {
-		t.Fatalf("rotation proof: %+v %v", p, err)
+		t.Fatalf("rotation proof after the cutoff with coverage: %+v %v", p, err)
+	}
+	// The new key is replaced in its turn: this check cannot confirm the
+	// rotation, and disproves nothing.
+	fix := func() (row struct {
+		State, StateReason string
+		ProvenAt           *time.Time
+		Proven             bool
+	}) {
+		t.Helper()
+		db.Raw(`SELECT state, state_reason, proven_at, (proof->>'proven')::boolean AS proven FROM agent_remediation WHERE workspace_id = ? AND id = ?`,
+			w.ws, id).Scan(&row)
+		return row
+	}
+	verified, created := fix(), u.Keys
+	u.Keys = u.Keys[:1]
+	if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven || p.State != services.RemediationProven ||
+		fix().State != services.RemediationProven {
+		t.Fatalf("a replaced new key must not undo the rotation: %+v %v", p, err)
+	}
+	u.Keys = created
+	// A success signed by the key after the cutoff: the fix did not hold.
+	keyCall(3, deactivated.Add(10*time.Minute), "success")
+	for range 2 {
+		now = now.Add(time.Minute)
+		if p, err = svc.Proof(context.Background(), w.ws, uuid.MustParse(id)); err != nil || p.Proven || p.State != services.RemediationProofFailed ||
+			!strings.Contains(strings.Join(p.Missing, ";"), "succeeded after the change") {
+			t.Fatalf("a success after the cutoff must fail the key's verification: %+v %v", p, err)
+		}
+	}
+	// AS-207: the fix is no longer called verified. What was verified, and
+	// when, stays; the change is one event, however often it is checked.
+	if f := fix(); f.State != services.RemediationProofFailed || !strings.Contains(f.StateReason, "succeeded after the change") ||
+		!f.Proven || f.ProvenAt == nil || !f.ProvenAt.Equal(*verified.ProvenAt) {
+		t.Fatalf("the fix after its key was used again: %+v, verified as %+v", f, verified)
+	}
+	if n := len(aiEvents(t, db, w.ws, services.GovEventRemediationProofFailed)); n != 1 {
+		t.Fatalf("%d %s events", n, services.GovEventRemediationProofFailed)
 	}
 	// No generated secret is in any row of the workspace.
 	var dump []string
@@ -604,9 +852,10 @@ func TestRemediationIaCPullRequestClosedReopens(t *testing.T) {
 	r.Attached = nil
 	sum := sha256.Sum256([]byte(id + "deploy"))
 	arExec(t, db, `INSERT INTO agent_evidence_event (workspace_id, provider, source, event_id, event_time, principal, principal_detail,
-		    account_id, event_source, event_name, outcome, raw_hash)
-		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'cfn', 'cloudformation.amazonaws.com', ?, 'iam.amazonaws.com', 'DetachRolePolicy', 'success', ?)`,
-		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]))
+		    account_id, event_source, event_name, outcome, raw_hash, body, record_version)
+		VALUES (?, 'aws', 'cloudtrail_poll', ?, now(), 'cfn', 'cloudformation.amazonaws.com', ?, 'iam.amazonaws.com', 'DetachRolePolicy', 'success', ?,
+		        jsonb_build_object('facts', jsonb_build_object('role_name', ?::text, 'policy_arn', ?::text)), 2)`,
+		w.ws, uuid.NewString(), w.account, hex.EncodeToString(sum[:]), strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), pol)
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
 	if p := remData(body); p["proven"] != true {
 		t.Fatalf("merged and deployed: %v", p)
@@ -618,17 +867,34 @@ func TestRemediationRetireAgent(t *testing.T) {
 	w := remSeed(t, db, "ret", true)
 	arExec(t, db, `DELETE FROM role_permissions WHERE role_id = (SELECT role_id FROM workspace_memberships WHERE id = ?)`, w.approverM)
 	remInstall(t, db, w.fake, nil)
-	w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
+	role := w.fake.AddRole(strings.TrimPrefix(w.roleARN, "arn:aws:iam::"+w.account+":role/"), nil)
 	u := w.fake.AddUser(strings.TrimPrefix(w.userARN, "arn:aws:iam::"+w.account+":user/"), nil, awsremediate.AccessKey{ID: "AKIARETIRE0000000001", Active: true})
 	agent := uuid.New()
 	arExec(t, db, `INSERT INTO agent (id, workspace_id, display_name, kind) VALUES (?, ?, 'old bot', 'iga')`, agent, w.ws)
 	api := newRemAPI(t, db).as(w.ws, w.requester, w.requesterM)
-	code, body := api.do("POST", "/remediations", map[string]any{"kind": "retire_agent", "reason": "decommissioned",
-		"target": map[string]any{"provider": "authsec", "ref": agent.String(), "detail": map[string]any{"identity_arns": []string{w.roleARN, w.userARN}}}})
-	if code != 200 {
+	retire := map[string]any{"kind": "retire_agent", "reason": "decommissioned",
+		"target": map[string]any{"provider": "authsec", "ref": agent.String(), "detail": map[string]any{"identity_arns": []string{w.roleARN, w.userARN}}}}
+	// F3: the binding's stack predates the deny-all policy: prepared (its
+	// prepared change still creates and attaches a deny, for a person).
+	code, body := api.do("POST", "/remediations", retire)
+	if code != 200 || remData(body)["mode"] != "prepared" || remData(body)["mode_reason"] != services.RemReasonTemplateOutdated {
+		t.Fatalf("old stack: %d %v", code, body)
+	}
+	if prep, _ := json.Marshal(remData(body)["prepared"]); !strings.Contains(string(prep), "create-policy") {
+		t.Fatalf("old stack prepared change %s", prep)
+	}
+	api.do("POST", "/remediations/"+remData(body)["id"].(string)+"/cancel", nil)
+	arExec(t, db, `UPDATE cloud_remediation_binding SET template_version = ? WHERE workspace_id = ?`, awsdiscovery.LeastPrivilegeTemplateVersion, w.ws)
+	code, body = api.do("POST", "/remediations", retire)
+	if code != 200 || remData(body)["mode"] != "write" {
 		t.Fatalf("create: %d %v", code, body)
 	}
 	id := remData(body)["id"].(string)
+	for _, s := range remData(body)["steps"].([]any) {
+		if op := s.(map[string]any)["op"]; op == awsremediate.OpCreatePolicy {
+			t.Fatalf("a retire on the least-privilege stack creates a policy: %v", s)
+		}
+	}
 	if code, body := api.do("POST", "/remediations/"+id+"/apply", nil); code != 200 {
 		t.Fatalf("apply: %d %v", code, body)
 	}
@@ -640,8 +906,11 @@ func TestRemediationRetireAgent(t *testing.T) {
 	if u.Keys[0].Active {
 		t.Fatal("key still active")
 	}
-	if w.fake.Count("iam:AttachRolePolicy") != 1 || w.fake.Count("iam:AttachUserPolicy") != 1 {
+	if w.fake.Count("iam:AttachRolePolicy") != 1 || w.fake.Count("iam:AttachUserPolicy") != 1 || w.fake.Count("iam:CreatePolicy") != 0 {
 		t.Fatalf("deny not attached to both identities: %v", w.fake.Calls)
+	}
+	if len(role.Attached) != 1 || role.Attached[0] != w.fake.RetireDenyARN() {
+		t.Fatalf("the role holds %v, want the stack's deny-all policy", role.Attached)
 	}
 	var state string
 	db.Raw(`SELECT state FROM agent WHERE workspace_id = ? AND id = ?`, w.ws, agent).Scan(&state)
@@ -653,9 +922,21 @@ func TestRemediationRetireAgent(t *testing.T) {
 		t.Fatalf("gateway step %v", gw)
 	}
 	remFeedTrail(t, db, w, "")
+	// F2: the key deactivation is verified by §7.1's key rule: not before
+	// the cutoff (the change plus the measured skew) ...
 	_, body = api.do("GET", "/remediations/"+id+"/proof", nil)
-	if p := remData(body); p["proven"] != true {
-		t.Fatalf("retire proof: %v", p)
+	if p := remData(body); p["proven"] == true || !strings.Contains(fmt.Sprint(p["cannot_verify"]), "has not passed yet") {
+		t.Fatalf("retire proof before the key's cutoff: %v", p)
+	}
+	// ... and after it, with CloudTrail received up to the read.
+	if _, _, _, err := services.NewAgentRuntimeIngestService(db).EnableOrRotate(context.Background(), w.ws, w.conn, "f2", nil); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().UTC().Add(20 * time.Minute)
+	arExec(t, db, `UPDATE agent_event_stream SET last_event_time = ? WHERE workspace_id = ? AND connector_id = ?`, later.Add(time.Minute), w.ws, w.conn)
+	p, err := services.NewRemediationService(db).WithClock(func() time.Time { return later }).Proof(context.Background(), w.ws, uuid.MustParse(id))
+	if err != nil || !p.Proven {
+		t.Fatalf("retire proof: %+v %v", p, err)
 	}
 }
 
@@ -718,9 +999,19 @@ func TestRemediationRevertSnapshot(t *testing.T) {
 		t.Fatalf("collateral %v", loses)
 	}
 	id := r["id"].(string)
-	api.do("POST", "/remediations/"+id+"/apply", nil)
-	if !awsremediate.SameDocument(role.Inline["inline-s3"], old) {
-		t.Fatalf("not reverted: %s", role.Inline["inline-s3"])
+	// F3: restoring a snapshot writes a policy document, which AuthSec's
+	// role never does: prepared, with the exact document and command.
+	if r["mode"] != "prepared" || r["mode_reason"] != services.RemReasonGrantingWrite {
+		t.Fatalf("revert mode %v %v", r["mode"], r["mode_reason"])
+	}
+	if code, body := api.do("POST", "/remediations/"+id+"/apply", nil); code != 409 || remErrCode(body) != services.RemCodePrepared {
+		t.Fatalf("apply a prepared revert: %d %v", code, body)
+	}
+	if awsremediate.SameDocument(role.Inline["inline-s3"], old) || len(w.fake.Calls) != 0 {
+		t.Fatalf("AuthSec wrote the revert: %v", w.fake.Calls)
+	}
+	if prep, _ := json.Marshal(r["prepared"]); !strings.Contains(string(prep), "put-role-policy") || strings.Contains(string(prep), "DeleteBucket") {
+		t.Fatalf("prepared revert %s", prep)
 	}
 	_, body = api.do("GET", "/remediations/"+id, nil)
 	step := remData(body)["steps"].([]any)[0].(map[string]any)
@@ -728,6 +1019,7 @@ func TestRemediationRevertSnapshot(t *testing.T) {
 	if !strings.Contains(string(before), "DeleteBucket") {
 		t.Fatalf("the before-state does not keep the replaced document: %s", before)
 	}
+	api.do("POST", "/remediations/"+id+"/cancel", nil)
 	// Before the snapshot existed: 404.
 	if code, _ := api.do("POST", "/remediations", map[string]any{"kind": "revert_snapshot", "reason": "x",
 		"target": map[string]any{"ref": stable, "detail": map[string]any{"as_of": "2026-10-01"}}}); code != 404 {

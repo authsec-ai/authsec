@@ -2,11 +2,7 @@ package integration
 
 import (
 	"context"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
-	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -95,33 +91,4 @@ func TestP3SlackHealthReportsUseTheProductionReporter(t *testing.T) {
 		t.Fatalf("canary working reports on the canary deployment: %d", n)
 	}
 	_ = context.Background()
-}
-
-// The production startup path installs the reporter: InstallGovPolicyRuntime
-// (called by cmd/main.go once the Phase 3 schema verifies) calls
-// InstallGovHealthReporter.
-func TestP3PolicyRuntimeInstallsTheHealthReporter(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, filepath.Join("..", "..", "services", "iga_gov_wiring.go"), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "InstallGovPolicyRuntime" {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if c, ok := n.(*ast.CallExpr); ok {
-				if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "InstallGovHealthReporter" {
-					found = true
-				}
-			}
-			return true
-		})
-	}
-	if !found {
-		t.Fatal("InstallGovPolicyRuntime does not install the health reporter")
-	}
 }

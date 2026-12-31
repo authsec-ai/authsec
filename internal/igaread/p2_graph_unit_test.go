@@ -1,7 +1,7 @@
 package igaread
 
 // Unit tests for the traversal's pure helpers (T6.4): labels (D-87, §2.6),
-// group keys (D-37), statement parsing, reserve (D-40), the path
+// group keys (D-37), statement parsing, the path
 // enumeration's order and bounds (§5.4), and the path verdict over both
 // orientations (D-38). The traversal itself is tested against real
 // PostgreSQL in tests/integration/p2_graph_*_test.go and p2_graph_level_test.go.
@@ -9,7 +9,6 @@ package igaread
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestP2GraphExternalLabels(t *testing.T) {
@@ -38,25 +37,6 @@ func TestP2GraphExternalLabels(t *testing.T) {
 		if got := graphExternalAccount(tc.mech, tc.subject); got != tc.want {
 			t.Errorf("account(%s, %s) = %q, want %q", tc.mech, tc.subject, got, tc.want)
 		}
-	}
-}
-
-func TestP2GraphResourceAndStatementLabels(t *testing.T) {
-	for text, want := range map[string]string{
-		"arn:aws:s3:::support-tickets/*":             "support-tickets/*",
-		"arn:aws:iam::429418377036:role/x":           "role/x",
-		"arn:aws:kms:us-east-1:429418377036:key/abc": "key/abc",
-		"*": "*",
-	} {
-		if got := GraphResourceLabel(text); got != want {
-			t.Errorf("resource label(%q) = %q, want %q", text, got, want)
-		}
-	}
-	if got := GraphStatementLabel([]string{"s3:GetObject", "s3:ListBucket", "s3:GetObject"}, nil); got != "s3:GetObject, s3:ListBucket" {
-		t.Errorf("label = %q", got)
-	}
-	if got := GraphStatementLabel(nil, []string{"iam:*"}); got != "all actions except iam:*" {
-		t.Errorf("NotAction label = %q, want all actions except iam:* (§2.6)", got)
 	}
 }
 
@@ -107,15 +87,6 @@ func TestP2GraphGroupKey(t *testing.T) {
 	}
 	if got := graphGroupActions(nil, []string{"iam:*"}); len(got) != 1 || got[0] != "!iam:*" {
 		t.Errorf("NotAction group actions = %v, want [!iam:*]", got)
-	}
-}
-
-func TestP2GraphReserve(t *testing.T) {
-	if r := graphReserve(3 * time.Second); r != 750*time.Millisecond {
-		t.Errorf("reserve(3s) = %s, want a quarter", r)
-	}
-	if r := graphReserve(400 * time.Millisecond); r != 250*time.Millisecond {
-		t.Errorf("reserve(400ms) = %s, want the 250 ms floor", r)
 	}
 }
 

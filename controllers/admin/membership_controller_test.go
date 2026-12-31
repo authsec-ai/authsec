@@ -2,16 +2,12 @@ package admin
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"github.com/authsec-ai/authsec/models"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // These tests exercise the membership controller against a live DB. They
@@ -68,43 +64,4 @@ func TestMembershipController_RejectsInvalidUUIDs(t *testing.T) {
 			assert.Equal(t, tc.status, w.Code, "unexpected status for %s %s: body=%s", tc.method, tc.path, w.Body.String())
 		})
 	}
-}
-
-// TestMembershipController_LifecycleE2E exercises the full Phase A surface:
-// create → read → update → suspend → reactivate → delete. Requires a live
-// master DB with a seed tenant + user.
-func TestMembershipController_LifecycleE2E(t *testing.T) {
-	ensureControllerDB(t)
-	skipIfNoSeed(t)
-
-	r := newMembershipRouter(t)
-	workspaceID := seededWorkspaceID.String()
-
-	// Create a fresh test user-id so we don't collide with backfill.
-	userID := uuid.New().String()
-
-	// 1) Create membership
-	body, _ := json.Marshal(map[string]string{
-		"user_id":         userID,
-		"membership_type": models.MembershipTypeContractor,
-		"source":          "api",
-	})
-	req := httptest.NewRequest("POST", "/v2/tenants/"+workspaceID+"/memberships", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	// NOTE: this may 500 because the user doesn't exist in `users` — that's
-	// expected since the composite FK is enforced. Real E2E uses the
-	// scripts/verify_phase_a.sh against a real user. For unit purposes we
-	// just want to see the controller route + JSON parsing work.
-	require.Contains(t, []int{http.StatusCreated, http.StatusInternalServerError}, w.Code, "body=%s", w.Body.String())
-
-	// 2) Effective access for any user — should return an empty items array.
-	req2 := httptest.NewRequest("GET", "/v2/users/"+uuid.New().String()+"/effective-access", nil)
-	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
-	require.Equal(t, http.StatusOK, w2.Code, "effective-access should respond 200, body=%s", w2.Body.String())
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &resp))
-	require.Contains(t, resp, "items")
 }

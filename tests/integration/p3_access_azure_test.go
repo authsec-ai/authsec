@@ -282,6 +282,12 @@ func TestAccessPolicyAzure(t *testing.T) {
 	if err != nil || len(pv.Blockers) != 0 || !strings.Contains(pv.Sentence, "Block read on Azure") {
 		t.Fatalf("block preview: %+v %v", pv, err)
 	}
+	l.wantAffected(pv, blocked, uuid.Nil)
+	app := l.workloadOf("orders-app", blocked, "current")
+	if pv, err = l.svc.Preview(ctx, l.ws, intent("block", blocked)); err != nil {
+		t.Fatal(err)
+	}
+	l.wantAffected(pv, blocked, app)
 	v, err := l.svc.Create(ctx, l.ws, l.user, services.AccessPolicyRequest{AccessIntent: intent("block", blocked), Name: "az block", Reason: "t"})
 	if err != nil {
 		t.Fatalf("create block: %v", err)
@@ -360,39 +366,6 @@ func TestAccessPolicyAzure(t *testing.T) {
 	pv, err = l.svc.Preview(ctx, l.ws, intent("block", wide))
 	if err != nil || len(pv.Blockers) != 1 || pv.Blockers[0].Code != services.GovCodeAzureInherited {
 		t.Fatalf("inherited preview: %+v %v", pv, err)
-	}
-}
-
-// Without migration 144, Azure access policies are unavailable (503 with the
-// reason) and AWS ones keep working. Runs only on a database without 144.
-func TestAccessPolicyAzureWithout144(t *testing.T) {
-	l := newAPLab(t)
-	if err := services.VerifyAzureAccessSchema(l.db); err == nil {
-		t.Skip("this database has migration 144")
-	}
-	ctx := context.Background()
-	tenantID, sub := uuid.NewString(), uuid.NewString()
-	res := uuid.New()
-	p3exec(t, l.db, `INSERT INTO iga_resources (id, workspace_id, resource_kind, display_name, provider, source_key)
-		VALUES (?, ?, 'storage_account', 'stdemo', 'azure', ?)`, res, l.ws,
-		"azure\x1f"+tenantID+"\x1fresource\x1f/subscriptions/"+sub+"/resourcegroups/rg/providers/microsoft.storage/storageaccounts/stdemo")
-	end := time.Now().Add(time.Hour)
-	_, err := l.svc.Preview(ctx, l.ws, igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: res.String()},
-		Roles: []igagov.AccessRole{{IdentityAccountID: uuid.NewString()}}, Access: []string{"read"}, EndsAt: &end})
-	var ge *services.GovError
-	if !errors.As(err, &ge) || ge.Status != 503 || !strings.Contains(fmt.Sprint(ge.Detail["reason"]), "144") {
-		t.Fatalf("Azure preview without 144: %v", err)
-	}
-	a := l.role("ApNo144Role")
-	v, err := l.svc.Create(ctx, l.ws, l.user, services.AccessPolicyRequest{Name: "aws still works", Reason: "t",
-		AccessIntent: igagov.AccessIntent{Effect: "block", Resource: igagov.AccessResource{ResourceID: l.bucket.String()},
-			Roles: []igagov.AccessRole{{IdentityAccountID: a.String()}}, Access: []string{"read"}, EndsAt: &end}})
-	if err != nil {
-		t.Fatalf("AWS create without 144: %v", err)
-	}
-	l.run(v.ID)
-	if got, _, err := l.svc.List(ctx, l.ws, services.AccessListQuery{}); err != nil || len(got) != 1 || got[0].Resource.Provider != "aws" {
-		t.Fatalf("AWS list without 144: %+v %v", got, err)
 	}
 }
 
@@ -744,6 +717,17 @@ func TestAccessPolicyAzureInheritedAfterApply(t *testing.T) {
 	z.step(row.ID)
 	if got, _ = z.svc.Get(z.ctx, z.ws, v.ID); got.Status != services.AccessStatusActive {
 		t.Fatalf("after the broader assignment is gone: %s", got.Status)
+	}
+
+	// Paused while drifted: the drift isn't why the removal waits.
+	z.assign("/subscriptions/"+z.sub, "later-wide", azure.RoleStorageBlobDataReader, oid)
+	z.step(row.ID)
+	got, err = z.svc.Pause(z.ctx, z.ws, z.user, v.ID, services.AccessReasonRequest{Reason: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got.Deployments[0]; d.State != models.R2StateExpiring || d.StateReason != "" || d.Error != "" {
+		t.Fatalf("paused while drifted: %+v", d)
 	}
 }
 

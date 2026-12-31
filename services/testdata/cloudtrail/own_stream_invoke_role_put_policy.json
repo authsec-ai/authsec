@@ -1,0 +1,40 @@
+{
+  "eventVersion": "1.11",
+  "userIdentity": {
+    "type": "AssumedRole",
+    "principalId": "AROAEXAMPLEORGACCESS1:admin-session",
+    "arn": "arn:aws:sts::210987654321:assumed-role/OrganizationAccountAccessRole/admin-session",
+    "accountId": "210987654321",
+    "accessKeyId": "ASIAEXAMPLEKEY000001",
+    "sessionContext": {
+      "sessionIssuer": {
+        "type": "Role",
+        "principalId": "AROAEXAMPLEORGACCESS1",
+        "arn": "arn:aws:iam::210987654321:role/OrganizationAccountAccessRole",
+        "accountId": "210987654321",
+        "userName": "OrganizationAccountAccessRole"
+      },
+      "attributes": {"creationDate": "2026-12-16T11:40:02Z", "mfaAuthenticated": "false"}
+    },
+    "invokedBy": "cloudformation.amazonaws.com"
+  },
+  "eventTime": "2026-12-16T11:47:18Z",
+  "eventSource": "iam.amazonaws.com",
+  "eventName": "PutRolePolicy",
+  "awsRegion": "us-east-1",
+  "sourceIPAddress": "cloudformation.amazonaws.com",
+  "userAgent": "cloudformation.amazonaws.com",
+  "requestParameters": {
+    "roleName": "AuthSec-EventStream-3c2f4e87-AuthSecEventInvokeRole-bF5doi589GxS",
+    "policyName": "InvokeAuthSecApiDestination",
+    "policyDocument": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"events:InvokeApiDestination\",\"Resource\":\"arn:aws:events:us-east-1:210987654321:api-destination/AuthSecEventApiDestination-Xy12/0a1b2c3d-0000-4000-8000-000000000001\",\"Effect\":\"Allow\"}]}"
+  },
+  "responseElements": null,
+  "requestID": "0b1c2d3e-0000-4000-8000-000000000002",
+  "eventID": "10213eaf-0000-4000-8000-000000000001",
+  "readOnly": false,
+  "eventType": "AwsApiCall",
+  "managementEvent": true,
+  "recipientAccountId": "210987654321",
+  "eventCategory": "Management"
+}

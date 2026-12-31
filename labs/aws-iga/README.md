@@ -1,7 +1,7 @@
 # AWS IGA lab — Exercise A
 
 Creates a synthetic, single-account estate in `us-east-1` and `us-west-2` for
-the [AWS lab brief](../../.claude/specs/AuthSec-AWS-Discovery-Lab-Team-Brief.md).
+AWS discovery testing.
 This is a deployment kit, not proof that AuthSec discovers its contents correctly.
 Local Python compilation and CloudFormation linting have passed. Deployment and
 runtime probes have **not** been verified in a real AWS account yet.
@@ -14,7 +14,8 @@ runtime probes have **not** been verified in a real AWS account yet.
    You do not need to create access keys for the launcher.
 2. Open AWS CloudShell in `us-east-1`. It provides an authenticated AWS CLI session:
    https://docs.aws.amazon.com/cloudshell/latest/userguide/welcome.html.
-3. Upload `aws-iga-lab.zip` through **Actions → Upload file**, then run:
+3. Upload `aws-iga-lab.zip` (this directory, zipped so it unpacks to `aws-iga-lab/`;
+   the zip is not in the repository) through **Actions → Upload file**, then run:
 
 ```bash
 unzip aws-iga-lab.zip
@@ -88,7 +89,7 @@ against the manifest. EKS association evidence does not prove that AuthSec has
 inventoried the actual CronJob. Policy-referenced resources are not full resource
 inventory. Service-last-accessed rows are not CloudTrail request evidence.
 
-An initial successful scan is only the baseline. Follow the brief's mutation and
+An initial successful scan is only the baseline. Run the mutation and
 failure-injection exercises separately: unchanged rescan, P03 detachment while P04
 persists, deletion of the legacy Lambda, removal of the Team tag, role recreation,
 denied scope, and worker interruption/recovery. Record before/after IDs, generations,

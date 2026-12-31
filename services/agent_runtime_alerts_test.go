@@ -79,7 +79,7 @@ func TestMergeAgentAlertFindings(t *testing.T) {
 func TestAgentAlertEvidenceCapped(t *testing.T) {
 	var raw json.RawMessage
 	var err error
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 80; i++ {
 		raw, err = appendAgentAlertEvidence(raw, AgentAlertEventRef{EventID: string(rune('A' + i))})
 		if err != nil {
 			t.Fatal(err)
@@ -92,7 +92,7 @@ func TestAgentAlertEvidenceCapped(t *testing.T) {
 	if len(refs) != agentAlertEvidenceHead+agentAlertEvidenceTail {
 		t.Fatalf("%d refs kept", len(refs))
 	}
-	if refs[0].EventID != "A" || refs[4].EventID != "E" || refs[len(refs)-1].EventID != string(rune('A'+39)) {
+	if refs[0].EventID != "A" || refs[4].EventID != "E" || refs[len(refs)-1].EventID != string(rune('A'+79)) {
 		t.Errorf("kept %v ... %v", refs[0], refs[len(refs)-1])
 	}
 }

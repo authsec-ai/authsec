@@ -10,7 +10,6 @@ package integration
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -228,28 +227,6 @@ func activityFixture(t *testing.T, db *gorm.DB, ws uuid.UUID) (*services.AWSWork
 	return services.NewAWSWorkloadScanner(db, svc).
 		WithWorkloadAPIs(l, e, c, p).
 		WithActivityAPI(activity, noSleep), snap
-}
-
-// awsAttrsOf reads one identity's attrs blob back as AWS attributes, straight
-// from the column rather than through the scanner, so the assertion is about
-// what is actually stored.
-func awsAttrsOf(t *testing.T, db *gorm.DB, ws uuid.UUID, nativeID string) models.AWSIdentityAttrs {
-	t.Helper()
-	var raw string
-	if err := db.Raw(
-		`SELECT attrs::text FROM cloud_identity WHERE workspace_id = ? AND native_id = ?`,
-		ws, nativeID,
-	).Scan(&raw).Error; err != nil {
-		t.Fatalf("read attrs for %s: %v", nativeID, err)
-	}
-	if raw == "" {
-		t.Fatalf("no identity row for %s", nativeID)
-	}
-	var attrs models.AWSIdentityAttrs
-	if err := json.Unmarshal([]byte(raw), &attrs); err != nil {
-		t.Fatalf("decode attrs for %s: %v", nativeID, err)
-	}
-	return attrs
 }
 
 // The crash-recovery path B5 exists for, end to end.

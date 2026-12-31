@@ -16,7 +16,8 @@ import (
 // the host is one the operator or a workspace vouches for:
 //   - a host matched by CORS_ALLOW_ORIGIN (exact or "*.suffix"; a bare "*"
 //     does not vouch for anything);
-//   - the host of BASE_URL, the UI origin or the OAuth issuer;
+//   - the host of BASE_URL, the UI origin, the OAuth issuer or the IGA
+//     console (IGA_UI_ORIGIN);
 //   - a workspace's own workspace_domain, or a verified custom domain;
 //   - localhost, in development only.
 // X-Forwarded-Host is read only from a trusted proxy (TRUSTED_PROXIES).
@@ -77,6 +78,11 @@ func HostAllowed(host string) bool {
 				return true
 			}
 		}
+	}
+	// The IGA console's own host (IGA_UI_ORIGIN): a sign-in started there
+	// (admin social login) returns there (SecOps review fix F4).
+	if config.IsConsoleHost(host) {
+		return true
 	}
 	return knownWorkspaceHost(host)
 }

@@ -225,16 +225,10 @@ func setupGCPOnboardingTestDB(t *testing.T) *gorm.DB {
 		}
 	}
 
-	// Only the cloud_* migrations are needed: cloud_connector carries no FK to
-	// any bootstrap table (workspace_id is a bare uuid column, not a foreign
-	// key -- confirmed directly against migrations/master/010_...sql), so
-	// applying 001_bootstrap.sql first would only cost time, not correctness.
-	for _, name := range []string{
-		"010_cloud_discovery_connector.sql",
-		"011_cloud_identity_and_secret.sql",
-		"012_cloud_assume_edge.sql",
-		"013_cloud_permission_and_resource.sql",
-	} {
+	// The bootstrap is the whole current schema. Applying only the cloud_*
+	// migrations (010-013) went stale as soon as a later migration added a
+	// column the onboarding writes (039, cloud_connector.last_error_code).
+	for _, name := range []string{"001_bootstrap.sql"} {
 		p, err := filepath.Abs(filepath.Join("..", "migrations", "master", name))
 		if err != nil {
 			t.Fatalf("resolve %s: %v", name, err)
@@ -255,6 +249,21 @@ func setupGCPOnboardingTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("gorm open: %v", err)
 	}
 	return db
+}
+
+// gcpTestWorkspace creates the workspace a test onboards into: in the whole
+// schema cloud_connector has a foreign key to workspaces
+// (fk_cloud_connector_tenancy_ws).
+func gcpTestWorkspace(t *testing.T, db *gorm.DB) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if err := db.Exec(`INSERT INTO workspaces
+		(id, name, slug, owner_user_id, workspace_type, workspace_domain, email, status, created_at, updated_at)
+		VALUES (?, ?, NULL, ?, 'team', ?, ?, 'active', NOW(), NOW())`,
+		id, "gcp-test-"+id.String()[:8], id, id.String()+".test", id.String()+"@test.local").Error; err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	return id
 }
 
 /* -------------------------------- fixtures --------------------------------- */
@@ -357,12 +366,12 @@ func TestGcpOnboardLifecycle_WIF_NeverTouchesVault(t *testing.T) {
 	fake := newFakeGCPServer()
 	defer fake.Close()
 	fake.saEmail = testSAEmail
-	fake.folderID = "my-folder"
+	fake.folderID = "123456789012"
 	fake.folderParent = "organizations/999"
 	installFakeGCPServer(t, fake)
 
-	ws := uuid.New()
-	in := wifInput(ws, models.CloudScopeFolder, "my-folder")
+	ws := gcpTestWorkspace(t, db)
+	in := wifInput(ws, models.CloudScopeFolder, "123456789012")
 
 	c, created, err := svc.Onboard(context.Background(), ws, in, "admin")
 	if err != nil {
@@ -525,7 +534,7 @@ func TestGcpOnboard_RepeatCreate_UpdatesInPlace_NeverTouchesScanGenerationOrCove
 	fake.projectID = "repeat-scope"
 	installFakeGCPServer(t, fake)
 
-	ws := uuid.New()
+	ws := gcpTestWorkspace(t, db)
 	in := wifInput(ws, models.CloudScopeProject, "repeat-scope")
 
 	first, created, err := svc.Onboard(context.Background(), ws, in, "admin")

@@ -207,11 +207,11 @@ func snapshotSources() []snapSource {
 		{SnapshotKindInventory, "cloud_identity", "cloud_identity", []string{"native_id"}, `SELECT 'cloud_identity:' || id::text,
 		    jsonb_build_object('type', 'cloud_identity', 'id', id, 'connector_id', connector_id, 'kind', kind,
 		      'native_id', native_id, 'name', name, 'enabled', enabled)::text
-		  FROM cloud_identity WHERE workspace_id = ? ORDER BY id LIMIT ?`},
+		  FROM cloud_identity i WHERE i.workspace_id = ? AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = i.workspace_id AND k.id = i.connector_id AND k.status = 'revoked') ORDER BY i.id LIMIT ?`},
 		{SnapshotKindInventory, "cloud_workload", "cloud_workload", []string{"native_id"}, `SELECT 'cloud_workload:' || id::text,
 		    jsonb_build_object('type', 'cloud_workload', 'id', id, 'connector_id', connector_id, 'identity_id', identity_id,
 		      'runtime_kind', runtime_kind, 'native_id', native_id, 'name', name, 'region', region)::text
-		  FROM cloud_workload WHERE workspace_id = ? ORDER BY id LIMIT ?`},
+		  FROM cloud_workload w WHERE w.workspace_id = ? AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = w.workspace_id AND k.id = w.connector_id AND k.status = 'revoked') ORDER BY w.id LIMIT ?`},
 		// W7's agent table, once merged.
 		{SnapshotKindInventory, "agent", "agent", []string{"id", "workspace_id"}, `SELECT 'agent:' || a.id::text,
 		    (to_jsonb(a) - 'updated_at' - 'last_seen_at' - 'last_seen' - 'version')::text
@@ -233,7 +233,7 @@ func snapshotSources() []snapSource {
 		      'native_id', p.native_id, 'name', p.name, 'holder_arn', h.native_id, 'document_hash', p.document_hash,
 		      'document', p.document)::text
 		  FROM cloud_policy p LEFT JOIN cloud_identity h ON h.workspace_id = p.workspace_id AND h.id = p.holder_identity_id
-		 WHERE p.workspace_id = ? AND NOT p.aws_managed AND p.document IS NOT NULL ORDER BY p.id LIMIT ?`},
+		 WHERE p.workspace_id = ? AND NOT p.aws_managed AND p.document IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cloud_connector k WHERE k.workspace_id = p.workspace_id AND k.id = p.connector_id AND k.status = 'revoked') ORDER BY p.id LIMIT ?`},
 		{SnapshotKindReach, "identity_reach", "iga_access_edges", []string{"subject_identity_account_id", "state"}, `SELECT 'identity:' || x.id::text,
 		    jsonb_build_object('identity_id', x.id, 'grants', x.grants, 'resources', x.resources,
 		      'resource_ids', to_jsonb(x.ids[1:500]), 'truncated', x.resources > 500)::text

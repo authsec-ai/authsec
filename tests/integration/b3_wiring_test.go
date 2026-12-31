@@ -158,6 +158,19 @@ func TestB3LogSearchExposureFromC4Alerts(t *testing.T) {
 		t.Errorf("evidence %s", rows[0].Evidence)
 	}
 
+	// Its alert is what there is to act on: who searched, and in which incident.
+	var id uuid.UUID
+	if err := db.Raw(`SELECT id FROM exposure WHERE workspace_id = ? AND kind = ?`, a.g.ws, services.ExposureLogSearched).Row().Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	inc, err := services.GetExposureIncidents(ctx, db, a.g.ws, id)
+	if err != nil || len(inc.Alerts) != 1 || inc.Alerts[0].State != "open" || inc.Alerts[0].Title == "" || inc.Alerts[0].Subject == "" {
+		t.Fatalf("the finding's alerts: %+v %v", inc, err)
+	}
+	if _, err := services.GetExposureIncidents(ctx, db, b.g.ws, id); err == nil {
+		t.Fatal("B read A's alerts")
+	}
+
 	// Workspace B: no alert, no exposure.
 	if res, err = services.RefreshExposures(ctx, db, b.g.ws, now); err != nil {
 		t.Fatal(err)

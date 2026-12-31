@@ -2,6 +2,7 @@ package awsdiscovery
 
 import (
 	_ "embed"
+	"strings"
 	"sync"
 )
 
@@ -25,9 +26,28 @@ import (
 var RemediationCloudFormationTemplate string
 
 // RemediationTemplateVersion identifies the remediation permission set. It
-// must match the template's Metadata.AuthSec.TemplateVersion and its
-// TemplateVersion output (the template test checks both).
-const RemediationTemplateVersion = "2026-11-27"
+// must match the template's Metadata.AuthSec.TemplateVersion, its
+// TemplateVersion output and its registration's property (the template test
+// checks all three).
+//
+// 2026-12-18 (AWS unified onboarding): the optional
+// Custom::AuthSecRemediationRegistration (CallbackTopicArn, RequestId,
+// RootStackId), so the role is verified without pasting its ARN, and
+// ProtectAuthSecManagedPrincipals (roles and users tagged
+// authsec:managed-by=authsec, outside /authsec/split/: the event stream's
+// roles). The grants are those of 2026-12-01; the Description was shortened
+// under CloudFormation's 1024-byte limit (2026-12-01's was 1155).
+const RemediationTemplateVersion = "2026-12-18"
+
+// LeastPrivilegeTemplateVersion is the oldest remediation template that
+// cannot grant (SecOps review fix F3, docs/remediation-role.md): no inline
+// policy writes, no policy versions, no CreatePolicy, no iam:PassRole, an
+// attach limited to the stack's own deny-all policy, CreateAccessKey only on
+// users tagged authsec:key-rotation=true, and explicit denies of every
+// IAM permission-granting action. On an older stack a retire is a prepared
+// change (the old role would need CreatePolicy to block an identity), and
+// every change that writes a policy document is prepared on any stack.
+const LeastPrivilegeTemplateVersion = "2026-12-01"
 
 // ExposureFixTemplateVersion is the oldest remediation template that grants
 // the exposure fixes (UpdateUserPool, UpdateIdentityPool,
@@ -36,6 +56,13 @@ const RemediationTemplateVersion = "2026-11-27"
 // as prepared changes.
 const ExposureFixTemplateVersion = "2026-11-27"
 
+// The remediation callback resource, as the template declares it (template
+// RemediationTemplateVersion; condition HasCallback).
+const (
+	RemediationRegistrationLogicalID    = "AuthSecRemediationRegistration"
+	RemediationRegistrationResourceType = "Custom::AuthSecRemediationRegistration"
+)
+
 // remediationTemplateFile is the published object name of the template.
 const remediationTemplateFile = "authsec-aws-remediation-role.yaml"
 
@@ -43,9 +70,49 @@ const remediationTemplateFile = "authsec-aws-remediation-role.yaml"
 func RemediationStackName(suffix string) string { return "AuthSec-Remediation-" + suffix }
 func RemediationRoleName(suffix string) string  { return "AuthSecRemediation-" + suffix }
 
-// RemediationPolicyPath is the IAM path of every policy the remediation role
-// creates (an AuthSec deny for a retired agent's identity).
+// RemediationPolicyPath is the IAM path of AuthSec's remediation policies:
+// the stack's own deny-all (template LeastPrivilegeTemplateVersion and
+// later) and, in a prepared retire on an older stack, the deny a person
+// creates.
 const RemediationPolicyPath = "/authsec/remediation/"
+
+// RemediationRetireDenyPrefix names the deny-all managed policy the
+// remediation STACK creates (CloudFormation, i.e. the customer, writes its
+// document; the role can only attach it): AuthSecRetireDenyAll-<suffix>.
+const RemediationRetireDenyPrefix = "AuthSecRetireDenyAll-"
+
+// RemediationRetireDenyName is the stack's deny-all policy name.
+func RemediationRetireDenyName(suffix string) string { return RemediationRetireDenyPrefix + suffix }
+
+// RemediationRetireDenyARN is the ARN of the stack's deny-all policy.
+func RemediationRetireDenyARN(partition, account, suffix string) string {
+	if partition == "" {
+		partition = "aws"
+	}
+	return "arn:" + partition + ":iam::" + account + ":policy" + RemediationPolicyPath + RemediationRetireDenyName(suffix)
+}
+
+// RemediationSuffixOfRole is the NameSuffix of a remediation role ARN
+// (AuthSecRemediation-<suffix>), "" when the ARN names another role.
+func RemediationSuffixOfRole(roleARN string) string {
+	i := strings.LastIndex(roleARN, ":role/")
+	if i < 0 {
+		return ""
+	}
+	name := roleARN[i+len(":role/"):]
+	name = name[strings.LastIndex(name, "/")+1:]
+	if !strings.HasPrefix(name, "AuthSecRemediation-") {
+		return ""
+	}
+	return strings.TrimPrefix(name, "AuthSecRemediation-")
+}
+
+// RemediationKeyRotationTag is the tag a customer puts on an IAM user to let
+// the remediation role create (and, when the handover fails, delete) an
+// access key of that user (template LeastPrivilegeTemplateVersion and
+// later). Without it a key rotation is a prepared change: a role that could
+// mint a key for any user could act as any user.
+const RemediationKeyRotationTag = "authsec:key-rotation"
 
 // RemediationKeyHandoverTag is the tag a customer puts on a Secrets Manager
 // secret to let AuthSec write a rotated access key into it (and no other).

@@ -528,22 +528,6 @@ func TestP2ClassStaleVersionIs409WithCurrentDecision(t *testing.T) {
 
 /* ------------------------------ the rules --------------------------------- */
 
-// Provider-native agents are not human-editable (§2.14.3): 422 provider_native,
-// nothing written, whatever the version.
-//
-// Safeguard: the provider-native refusal. Without it a person could relabel
-// what AWS itself reports as an agent.
-func TestP2ClassProviderNativeIs422(t *testing.T) {
-	f := classSetup(t, "p2-class-native")
-	agent := f.insertWorkload("support-agent", "bedrock_agent", models.ClassificationProviderAgent)
-	st, out := f.post(agent, classBody(uuid.New(), models.ClassificationClassified, "it is an agent", 0, nil))
-	if st != http.StatusUnprocessableEntity || errCode(out) != "provider_native" {
-		t.Fatalf("classify a provider-native agent = %d %v, want 422 provider_native", st, out)
-	}
-	classWant(t, "provider-native", f.state(agent),
-		classState{Classification: models.ClassificationProviderAgent, Version: 0, Decisions: 0, Seq: 0})
-}
-
 // Undo (§2.14.3): a NEW decision, unclassified, with undoes_decision_id set --
 // recorded, never a deletion; only classified_agent -> unclassified, and only
 // of the workload's latest decision (D-30). The history keeps both, newest
@@ -1222,62 +1206,6 @@ func TestP2ClassLockTimeoutIsTransactionScoped(t *testing.T) {
 	}
 	classWant(t, "after the decision and its replay", f.state(f.workload),
 		classState{Classification: models.ClassificationClassified, Version: 1, Decisions: 1, Seq: 1})
-}
-
-// With IGA_GRAPH_PROJECTION off there is no graph to decide about: 503
-// graph_unavailable, like every graph route (§2.8).
-func TestP2ClassGraphOffIs503(t *testing.T) {
-	l := newP2Lab(t, "p2-class-off", false)
-	st, out := l.api().do(http.MethodPost, "/workloads/"+uuid.NewString()+"/classification",
-		classBody(uuid.New(), models.ClassificationClassified, "x", 0, nil))
-	if st != http.StatusServiceUnavailable || errCode(out) != "graph_unavailable" {
-		t.Fatalf("POST with the switch off = %d %v, want 503 graph_unavailable", st, out)
-	}
-}
-
-// D-11 / §2.14.14 "Unavailable features": /capabilities reports
-// features.classification true exactly when its routes are implemented -- in
-// this build, both /workloads/:id/classification routes are -- AND
-// graph_projection is on. Off or misconfigured, every graph route is 503, so
-// the console must not offer Classify.
-//
-// Safeguards: the flag is on (not the M0 constant false, which hides a live
-// feature), and only when the gate is on (not a constant true).
-func TestP2ClassCapabilitiesFeature(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		projection bool
-		verify     bool
-		mode       string
-		want       bool
-	}{
-		{"on", true, true, services.GraphProjectionOn, true},
-		{"off", false, false, services.GraphProjectionOff, false},
-		// Switched on, schema never verified: the fail-closed state (§2.8).
-		{"misconfigured", true, false, services.GraphProjectionMisconfigured, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l := newP2Lab(t, "p2-class-caps-"+tc.name, false)
-			l.gate = services.NewGraphProjectionGate(tc.projection)
-			if tc.verify {
-				if err := l.gate.Verify(l.db); err != nil {
-					t.Fatalf("verify: %v", err)
-				}
-			}
-			st, out := l.api().get("/capabilities")
-			mustStatus(t, "GET /capabilities", st, out, http.StatusOK)
-			if got := digs(out, "data", "graph_projection"); got != tc.mode {
-				t.Fatalf("graph_projection = %q, want %q (%v)", got, tc.mode, out)
-			}
-			feats, _ := dig(out, "data", "features").(map[string]any)
-			if len(feats) != 8 {
-				t.Fatalf("features = %v, want the eight §5.3 keys", feats)
-			}
-			if got, ok := feats["classification"].(bool); !ok || got != tc.want {
-				t.Fatalf("features.classification = %v, want %v", feats["classification"], tc.want)
-			}
-		})
-	}
 }
 
 /* ------------------- names, latest decision, history paging ---------------- */

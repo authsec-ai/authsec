@@ -20,7 +20,7 @@
 Required params:
 - `client_id` — the registered MCP OAuth client
 - `response_type=code` (only value accepted)
-- `response_mode=query` (only value accepted; form_post/fragment rejected)
+- `response_mode=query` (optional; any other value, e.g. form_post/fragment, is rejected)
 - `code_challenge` (43–128 chars), `code_challenge_method=S256` (PKCE required)
 - `state` — client-supplied CSRF token
 - `resource` — target RS URI (or inferred if client maps to exactly one RS)
@@ -32,7 +32,7 @@ Required params:
 Key checks:
 - `validateOAuthPolicy(clientID, resource, redirectURI, scopes)` — client exists + RS
   registered for client + redirect URI whitelisted.
-- `EnsureHydraClientHasRSScopes(oauthClient, rs)` — JIT scope-widening for DCR clients
+- `EnsureHydraClientHasAuthorizeScopes(oauthClient, rs, scopes)` — JIT scope-widening for DCR clients
   whose Hydra registration has empty scope (prevents Hydra from rejecting the authorize
   request; RBAC still gates what's actually granted).
 
@@ -72,7 +72,7 @@ Handler: `tokenAuthCodeGrant`.
 
 ## Token types returned
 
-- **`access_token`** — with `XAA_NATIVE_SEALER` on (production), an AuthSec-native
+- **`access_token`** — with `XAA_NATIVE_SEALER` on (default off, `config/config.go:415`), an AuthSec-native
   JWT (RFC 9068, `typ: at+jwt`, `native:` kid): `iss` = AuthSec's issuer, `sub` = the
   user, `aud` = the RFC 8707 resource bound in the `AuthRequestContext`, `client_id`,
   the issued `scope`, `tf=auth_code`, no `act` (the user authorised the client directly).
@@ -109,7 +109,7 @@ and fail to refresh at Hydra ("not whitelisted"). The user signs in again once.
 
 ## When you're building
 
-- **Adding new scopes to the authorize flow?** `EnsureHydraClientHasRSScopes` widens
+- **Adding new scopes to the authorize flow?** `EnsureHydraClientHasAuthorizeScopes` widens
   the Hydra client's registered scopes JIT; RBAC still gates them at exchange.
 - **Debugging `context_id not found`?** Check `auth_request_contexts` — 10-min TTL,
   `consumed` flag. Ensure `authsec_ctx` is flowing through Hydra's session claims.

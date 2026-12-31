@@ -1,12 +1,19 @@
 # AuthSec Connectors — Design Review
 
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **What this is:** the 2026-07-08 design rationale, kept as written. Its production evidence is a dated observation.
+> - **Built:** D2 GitHub App connection per installation, D3 group gating (`controllers/platform/connector_broker_controller.go`), D6 the same-workspace guard (`repository/connector_repository.go:370`), and from D5 the audit outcome fields, input constraints and user connect routes.
+> - **Partial:** D1. Each action audit carries the service account's owner, but `service_accounts.owner_email` can be empty. Token refresh runs on demand; there is no background worker.
+> - D4 is a support policy, not code.
+
 **The Connector Broker & Agent Identity: problem, architecture, and the road to enterprise-grade**
 
 | | |
 |---|---|
 | **Status** | Decisions locked (D1–D6) — ready to build · core shipped, enterprise gaps scheduled (Track A) |
 | **Date** | 2026-07-08 |
-| **Scope** | `authsec` (backend) · `Authsec-ui` · `marco` reference agent |
+| **Scope** | `authsec` (backend) · `Authsec-ui` · reference agent |
 | **Verified on** | Production AuthSec runtime; current platform is K3s |
 
 > A self-contained review document. It states the problem the connector subsystem solves, describes what is built and proven today, lays out the enterprise deployment reality (with the industry patterns it's grounded in), names the places the current design is flawed, and proposes a prioritized path to close them. Written for reviewers who were not part of the build.
@@ -24,7 +31,7 @@
 7. [Teams & multi-tenancy](#7-teams--multi-tenancy)
 8. [The flaw register](#8-the-flaw-register)
 9. [Proposed solution & roadmap](#9-proposed-solution--roadmap)
-10. [Open decisions for reviewers](#10-open-decisions-for-reviewers)
+10. [Resolved decisions](#10-resolved-decisions)
 
 ---
 
@@ -289,4 +296,4 @@ These were the open calls; they are now **decided** and are binding for the buil
 
 ---
 
-*Grounded in: the production AuthSec runtime (M2M flow proven 2026-07-08, `audit_events` #150–156), `authsec@authsec-staging` code (connector broker controller, oauth service, XAA/ID-JAG token engine, service-account provisioning), provider auth models (GitHub Apps vs OAuth Apps, Slack bot tokens, Google per-user OAuth vs domain delegation), and the 2026 agentic-identity literature (Strata, Entrust, IBM, "Authenticated Delegation and Authorized AI Agents" arXiv 2501.09674, "The Start Button Problem" arXiv 2501.12498). Companion documents: SPEC-connectors.md, connectors-infra-handoff.md.*
+*Grounded in: the production AuthSec runtime (M2M flow proven 2026-07-08, `audit_events` #150–156), `authsec@authsec-staging` code (connector broker controller, oauth service, XAA/ID-JAG token engine, service-account provisioning), provider auth models (GitHub Apps vs OAuth Apps, Slack bot tokens, Google per-user OAuth vs domain delegation), and the 2026 agentic-identity literature (Strata, Entrust, IBM, "Authenticated Delegation and Authorized AI Agents" arXiv 2501.09674, "The Start Button Problem" arXiv 2501.12498). Companion document: `.claude/specs/SPEC-connectors.md`.*

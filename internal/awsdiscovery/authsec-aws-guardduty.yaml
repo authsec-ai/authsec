@@ -1,0 +1,109 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  AuthSec GuardDuty detector - turns GuardDuty on in this region for an AWS
+  integration that is already connected, with every optional protection plan
+  OFF. It creates one GuardDuty detector and nothing else.
+
+# WHY: AuthSec receives GuardDuty findings only from a region where GuardDuty
+# is on. AuthSec found no detector here and you agreed to turn GuardDuty on
+# ("Complete setup" in AuthSec). Deploy this stack in each region the link
+# names; the findings reach AuthSec through the event stream's GuardDuty rule
+# (ForwardGuardDutyFindings=true on the event stream stack).
+#
+# COST: GuardDuty charges for its foundational detection (CloudTrail
+# management events, VPC flow logs and DNS logs it analyses) from the moment
+# the detector exists, after any free trial AWS gives. Every OPTIONAL
+# protection plan is listed DISABLED below: GuardDuty turns several on by
+# default otherwise. Turn plans on yourself in GuardDuty if you want them.
+# Deleting this stack deletes the detector, and GuardDuty stops charging.
+#
+# NO DUPLICATES: GuardDuty allows one detector per region; this stack fails
+# in a region that already has one. AuthSec offers it only where it found
+# none, and never where an organization's delegated administrator manages
+# GuardDuty (the administrator turns it on there).
+#
+# The Features names are those of AWS::GuardDuty::Detector in the
+# CloudFormation resource schema (2026-12-10): S3_DATA_EVENTS,
+# EKS_AUDIT_LOGS, EBS_MALWARE_PROTECTION, RDS_LOGIN_EVENTS,
+# LAMBDA_NETWORK_LOGS, RUNTIME_MONITORING (with its agent-management
+# settings), AI_PROTECTION, AI_ANALYST. EKS_RUNTIME_MONITORING is
+# deliberately absent: GuardDuty refuses a request naming it together with
+# RUNTIME_MONITORING, which covers EKS too.
+#
+# PERMISSIONS: none for AuthSec. AuthSec only reads the detector with its
+# discovery role (guardduty:ListDetectors, GetDetector), as before.
+
+Metadata:
+  AuthSec:
+    TemplateVersion: '2026-12-19'
+    Kind: guardduty-detector
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Filled in by AuthSec - do not change
+        Parameters:
+          - ConnectorId
+          - AuthSecComponent
+
+Parameters:
+  ConnectorId:
+    Type: String
+    Description: The AuthSec connector this account is connected as. Used in tags only.
+    AllowedPattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ConstraintDescription: must be the connector id shown in the AuthSec console.
+
+  # Tells AuthSec this stack is the GuardDuty component, not an event stream.
+  AuthSecComponent:
+    Type: String
+    Default: guardduty
+    AllowedValues: [guardduty]
+    Description: Which AuthSec component this stack is. Do not change.
+
+Resources:
+
+  AuthSecGuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: DISABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: DISABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: DISABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: DISABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: DISABLED
+        - Name: RUNTIME_MONITORING
+          Status: DISABLED
+          AdditionalConfiguration:
+            - Name: EKS_ADDON_MANAGEMENT
+              Status: DISABLED
+            - Name: ECS_FARGATE_AGENT_MANAGEMENT
+              Status: DISABLED
+            - Name: EC2_AGENT_MANAGEMENT
+              Status: DISABLED
+        - Name: AI_PROTECTION
+          Status: DISABLED
+        - Name: AI_ANALYST
+          Status: DISABLED
+      Tags:
+        - Key: authsec:managed-by
+          Value: authsec
+        - Key: authsec:connector
+          Value: !Ref ConnectorId
+
+Outputs:
+  TemplateVersion:
+    Description: The AuthSec template version of this stack.
+    Value: '2026-12-19'
+  DetectorId:
+    Description: The GuardDuty detector this stack created.
+    Value: !Ref AuthSecGuardDutyDetector
+  Component:
+    Description: Which AuthSec component this stack is (AuthSec reads it to tell its stacks apart).
+    Value: !Ref AuthSecComponent

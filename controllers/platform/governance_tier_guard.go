@@ -148,13 +148,27 @@ func (ctl *ApprovalsController) svc() *services.ApprovalsService {
 	return services.NewApprovalsService(ctl.db())
 }
 
+// viewerID is the signed-in person a list is read for: uuid.Nil for an
+// automation identity or a token that names no user. It only says what they
+// may do; every decision route checks its actor again (humanActor).
+func viewerID(c *gin.Context) uuid.UUID {
+	if middlewares.IsAutomationIdentity(c) {
+		return uuid.Nil
+	}
+	id, err := uuid.Parse(c.GetString("user_id"))
+	if err != nil {
+		return uuid.Nil
+	}
+	return id
+}
+
 // List handles GET /approvals.
 func (ctl *ApprovalsController) List(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	rows, err := ctl.svc().Pending(c.Request.Context(), ws, c.Query("kind"))
+	rows, err := ctl.svc().Pending(c.Request.Context(), ws, viewerID(c), c.Query("kind"))
 	if err != nil {
 		govErrorOut(c, err)
 		return
@@ -177,7 +191,7 @@ func (ctl *ApprovalsController) ListReviews(c *gin.Context) {
 		govErrorOut(c, services.GovBadParam("overdue", "overdue must be true or false."))
 		return
 	}
-	rows, err := ctl.svc().Reviews(c.Request.Context(), ws, c.Query("kind"), overdue)
+	rows, err := ctl.svc().Reviews(c.Request.Context(), ws, viewerID(c), c.Query("kind"), overdue)
 	if err != nil {
 		govErrorOut(c, err)
 		return

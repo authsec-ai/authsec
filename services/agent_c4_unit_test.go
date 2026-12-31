@@ -117,12 +117,12 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 			t.Errorf("storedSubjectLabel(%q) = %q", in, got)
 		}
 	}
-	title := agentAlertTitle(agentruntime.Subject{Name: "ci-deployer"}, detect.RRefusedSweep, agentruntime.Event{PrincipalType: "AssumedRole"})
-	if !strings.Contains(title, "attempted and refused") || !strings.Contains(title, "IAM role, not an agent") {
-		t.Errorf("title %q", title)
-	}
-	title = agentAlertTitle(agentruntime.Subject{Name: "bot", Label: agentruntime.LabelAgent}, detect.RLogSecretSearch, agentruntime.Event{})
-	if title != "Searched logs for secrets: bot (agent)" {
+	sweep := detect.Finding{Detection: detect.RRefusedSweep,
+		Detail: "attempted and refused on 4 distinct services within 5 minutes (iam, s3, ec2, kms; completed by kms:ListKeys)"}
+	title := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "ci-deployer"}, Finding: sweep,
+		Event: agentruntime.Event{PrincipalType: "AssumedRole", SessionIssuerARN: "arn:aws:iam::111111111111:role/ci-deployer",
+			EventSource: "kms.amazonaws.com", EventName: "ListKeys", ErrorCode: "AccessDenied", AuthorizationDenied: true}})
+	if title != "Role `ci-deployer` (IAM role) was refused across 4 services in 5 minutes (iam, s3, ec2, kms), most recently `kms:ListKeys`" {
 		t.Errorf("title %q", title)
 	}
 	if agentEvidenceResult(agentruntime.Event{ErrorCode: "AccessDenied", AuthorizationDenied: true}) != "attempted" ||
@@ -132,11 +132,11 @@ func TestC4UnresolvedPrincipalsAndTitles(t *testing.T) {
 }
 
 func TestC4RuleCoverageStates(t *testing.T) {
-	ok := struct{ state, reason string }{detect.CoverageAvailable, ""}
-	f := ruleCoverageFacts{detect.NeedTrail: ok, detect.NeedReadOnly: ok, detect.NeedLogSearch: ok, detect.NeedCognito: ok,
-		detect.NeedModelCalls: ok, detect.NeedGuardDuty: ok,
+	ok := needState{detect.CoverageAvailable, ""}
+	f := ruleCoverageFacts{needs: map[string]needState{detect.NeedTrail: ok, detect.NeedReadOnly: ok, detect.NeedLogSearch: ok,
+		detect.NeedCognito: ok, detect.NeedModelCalls: ok, detect.NeedGuardDuty: ok, detect.NeedSecretReads: ok,
 		detect.NeedS3Data:    {detect.CoverageUnavailable, "no S3 data events"},
-		detect.NeedAWSRanges: {detect.CoverageUnavailable, "not loaded"}}
+		detect.NeedAWSRanges: {detect.CoverageUnavailable, "not loaded"}}}
 	m := ruleCoverageFrom(f, detect.CoverageDegraded, "stale")
 	want := map[detect.ID]string{detect.D3: detect.CoverageAvailable, detect.RAnonS3: detect.CoverageUnavailable,
 		detect.RWriteDelete: detect.CoverageUnavailable, detect.ROffAWSRoleCreds: detect.CoverageDegraded,
@@ -149,7 +149,7 @@ func TestC4RuleCoverageStates(t *testing.T) {
 	if !m[detect.RLogSecretSearch].Confirm || m[detect.RLogSecretSearch].Verification != "unverified" {
 		t.Errorf("confirm row %+v", m[detect.RLogSecretSearch])
 	}
-	f[detect.NeedTrail] = struct{ state, reason string }{detect.CoverageUnavailable, "no trail"}
+	f.needs[detect.NeedTrail] = needState{detect.CoverageUnavailable, "no trail"}
 	m = ruleCoverageFrom(f, detect.CoverageAvailable, "")
 	for _, id := range detect.All {
 		if id == detect.RGuardDuty {
@@ -181,5 +181,24 @@ func TestC4EvidenceRowIsTheRedactedRecord(t *testing.T) {
 	}
 	if r.AccessKeyID != "AKIAEXAMPLE" || r.SourceIP != "198.51.100.7" || !strings.Contains(r.Body, `"producer":"trail_backfill"`) {
 		t.Errorf("typed columns %+v", r)
+	}
+}
+
+// "AWSAccount" is an anonymous caller, another account's principal or one of
+// the account's own that AWS names no further: told apart by the account.
+func TestActorKindOfAnUnresolvedAccountCaller(t *testing.T) {
+	ws := uuid.New()
+	const own, other = "111111111111", "222222222222"
+	for name, c := range map[string]struct{ key, subject, resource, want, account string }{
+		"another account":        {"account:" + other + ":AIDA1", "principal AIDA1 of account " + other, own, agentruntime.ActorOtherAccount, other},
+		"the account itself":     {"account:" + own + ":AIDA1", "principal AIDA1 of account " + own, own, agentruntime.ActorThisAccount, ""},
+		"not signed in":          {"anonymous:" + own, "anonymous caller (account " + own + ")", own, agentruntime.ActorAnonymous, ""},
+		"a name that isn't true": {"account:" + other + ":AIDA1", "anonymous caller (account " + own + ")", own, agentruntime.ActorUnknown, ""},
+	} {
+		i := AgentCaseIdentity{IdentityID: unresolvedSubject(ws, uuid.Nil, c.key, "").IdentityID, SubjectName: c.subject,
+			SubjectLabel: AgentAlertLabelUnresolved, PrincipalType: "AWSAccount", resourceAccount: c.resource}
+		if i.setActorKind(ws); i.ActorKind != c.want || i.AccountID != c.account {
+			t.Errorf("%s: %s %q, want %s %q", name, i.ActorKind, i.AccountID, c.want, c.account)
+		}
 	}
 }

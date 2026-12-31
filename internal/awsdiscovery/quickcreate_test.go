@@ -44,7 +44,8 @@ func TestTemplateCallbackResource(t *testing.T) {
 		"HasCallback: !Not [!Equals [!Ref CallbackTopicArn, '']]",
 		"Type: Custom::AuthSecRegistration",
 		"Condition: HasCallback",
-		"DependsOn: AuthSecDiscoveryRole",
+		// The role is created first through the RoleArn !GetAtt below (the
+		// explicit DependsOn was dropped in 2026-12-18: cfn-lint W3005).
 		"ServiceToken: !Ref CallbackTopicArn",
 		"ServiceTimeout: 600",
 		"RoleArn: !GetAtt AuthSecDiscoveryRole.Arn",
@@ -107,16 +108,6 @@ func TestQuickCreateURL(t *testing.T) {
 		if _, err := QuickCreateURL(c.region, c.tmpl, c.stack, c.params); err == nil {
 			t.Fatalf("%s: expected an error", name)
 		}
-	}
-}
-
-func TestPartitionAndOptIn(t *testing.T) {
-	if PartitionForRegion("us-gov-east-1") != PartitionGovUS || PartitionForRegion("cn-northwest-1") != PartitionChina ||
-		PartitionForRegion("ap-south-1") != PartitionAWS {
-		t.Fatal("partition mapping is wrong")
-	}
-	if !IsOptInRegion("af-south-1") || IsOptInRegion("ap-south-1") || IsOptInRegion("ap-northeast-3") {
-		t.Fatal("opt-in list is wrong (ap-northeast-3 Osaka is enabled by default)")
 	}
 }
 

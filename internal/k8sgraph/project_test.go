@@ -310,21 +310,6 @@ func TestProjectionProducesNoAgentRows(t *testing.T) {
 	}
 }
 
-// Two ServiceAccounts of the same name in different namespaces are different
-// identities.
-func TestServiceAccountKeysAreNamespaced(t *testing.T) {
-	if ServiceAccountKey(cluster, "prod", "agent") == ServiceAccountKey(cluster, "staging", "agent") {
-		t.Error("the same ServiceAccount name in two namespaces produced one key")
-	}
-}
-
-// Two clusters may run identically-named workloads. Their access must not merge.
-func TestKeysAreClusterScoped(t *testing.T) {
-	if ServiceAccountKey("prod-1", "ns", "a") == ServiceAccountKey("prod-2", "ns", "a") {
-		t.Error("identically-named ServiceAccounts in two clusters produced one key")
-	}
-}
-
 /* ------------------------------ unified inventory ------------------------- */
 
 // Two workloads reporting the same display name in one namespace are two

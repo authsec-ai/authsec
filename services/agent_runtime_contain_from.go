@@ -94,6 +94,10 @@ type StopScopeOption struct {
 	NotCovered       string   `json:"not_covered"`
 	NeedsWide        bool     `json:"needs_emergency"`
 	InconclusiveWhen string   `json:"inconclusive_when"`
+	// MissingPermission is the permission the person reading lacks to take
+	// this option ("" none), as POST .../stops decides it. The controller
+	// sets it; absent when the caller is not a workspace member.
+	MissingPermission *string `json:"missing_permission,omitempty"`
 }
 
 // StopScopes is GET .../stop-scopes.
@@ -107,11 +111,13 @@ type StopScopes struct {
 	Unknown  []StopScopeUnknown `json:"unresolved"`
 }
 
-// StopScopeUnknown is a cited principal the inventory does not hold.
+// StopScopeUnknown is a cited principal the inventory does not hold: AlertID
+// is the alert that cites it, or EventRef the call a person opened the case on.
 type StopScopeUnknown struct {
-	AlertID      uuid.UUID `json:"alert_id"`
-	PrincipalARN string    `json:"principal_arn"`
-	AccessKeyID  string    `json:"access_key_id,omitempty"`
+	AlertID      *uuid.UUID `json:"alert_id"`
+	EventRef     *uuid.UUID `json:"event_ref,omitempty"`
+	PrincipalARN string     `json:"principal_arn"`
+	AccessKeyID  string     `json:"access_key_id,omitempty"`
 }
 
 // stopSource is what an alert or a case cites, per identity.
@@ -179,13 +185,19 @@ func (s *AgentContain) readStopSource(ctx context.Context, ws uuid.UUID, kind st
 				ws, id, maxStopAlerts).Scan(&rows).Error; err != nil {
 				return err
 			}
+			calls, err := readAgentCasePinnedCalls(tx, ws, id)
+			if err != nil {
+				return err
+			}
+			src.addCalls(calls)
 			cid := id
 			src.caseID = &cid
 		}
 		for _, r := range rows {
 			src.alertIDs = append(src.alertIDs, r.ID)
 			if !r.IdentityKnown || r.SubjectLabel == "unresolved" {
-				src.unknown = append(src.unknown, StopScopeUnknown{AlertID: r.ID, PrincipalARN: r.PrincipalARN, AccessKeyID: r.AccessKeyID})
+				alert := r.ID
+				src.unknown = append(src.unknown, StopScopeUnknown{AlertID: &alert, PrincipalARN: r.PrincipalARN, AccessKeyID: r.AccessKeyID})
 				continue
 			}
 			if src.keys[r.IdentityID] == nil {
@@ -360,8 +372,13 @@ func (s *AgentContain) StopFrom(ctx context.Context, ws, actor uuid.UUID, kind s
 				map[string]any{"identity_ids": ids})
 		}
 		identity = pid
-	} else if len(ids) == 1 {
+	} else if len(ids) == 1 && len(src.unknown) == 0 {
 		identity = ids[0]
+	} else if len(ids) == 1 {
+		// Another caller cited here has no identity in the inventory (an
+		// anonymous one never has): the stop must not fall on the one that has.
+		return nil, govUnprocessable(GovCodeStopIdentityChoose, "This "+kind+" also cites a caller with no identity to stop: name the identity to stop (identity_id).",
+			map[string]any{"identity_ids": ids, "unresolved": src.unknown})
 	} else {
 		return nil, govUnprocessable(GovCodeStopIdentityChoose, "This "+kind+" cites several identities: name one (identity_id).",
 			map[string]any{"identity_ids": ids})

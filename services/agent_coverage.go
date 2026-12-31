@@ -32,8 +32,8 @@ import (
 // agent_event_stream itself (its threshold, receipts and revocation), so the
 // stream view and the heartbeat never disagree.
 //
-// HONESTY: a capability AuthSec does not implement is reported "off" with
-// detail "not implemented" -- never "on" for something nothing reads.
+// HONESTY: a capability AuthSec does not have is reported "off", known as
+// "unsupported" (capNone) -- never "on" for something nothing reads.
 
 // Capabilities (spec §3).
 var CoverageCapabilities = []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
@@ -54,8 +54,6 @@ const (
 	GapNone     = "none"
 	GapDeclared = "declared"
 	GapBroken   = "broken"
-
-	capNotImplemented = "not implemented"
 )
 
 // Coverage alert detection and subject label (agent_alert, migration 170).
@@ -116,7 +114,10 @@ const sourceHeartbeatColumns = `id, source_kind, source_ref, connector_id, last_
 
 func readHeartbeats(tx *gorm.DB, ws uuid.UUID) ([]SourceHeartbeat, error) {
 	var rows []SourceHeartbeat
+	// A removed integration's heartbeats are not a current source
+	// (DECISION PV-3).
 	err := tx.Raw(`SELECT `+sourceHeartbeatColumns+` FROM source_heartbeat WHERE workspace_id = ?
+	               AND `+notRemovedConnectorSQL("source_heartbeat", "connector_id")+`
 	               ORDER BY source_kind, source_ref`, ws).Scan(&rows).Error
 	if rows == nil {
 		rows = []SourceHeartbeat{}
@@ -150,9 +151,14 @@ type coverageStreamRow struct {
 // A revoked stream is not silent (streamSilence), and its heartbeat goes.
 func syncStreamHeartbeats(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
 	var streams []coverageStreamRow
-	if err := tx.Raw(`SELECT connector_id, created_at, rotated_at, revoked_at, last_received_at, last_event_time,
-	                         EXTRACT(EPOCH FROM silent_after)::bigint AS silent_after_seconds
-	                    FROM agent_event_stream WHERE workspace_id = ?`, ws).Scan(&streams).Error; err != nil {
+	// The stream of a removed integration reads revoked (its heartbeat goes).
+	if err := tx.Raw(`SELECT s.connector_id, s.created_at, s.rotated_at,
+	                         COALESCE(s.revoked_at, CASE WHEN c.status = 'revoked' THEN now() END) AS revoked_at,
+	                         s.last_received_at, s.last_event_time,
+	                         EXTRACT(EPOCH FROM s.silent_after)::bigint AS silent_after_seconds
+	                    FROM agent_event_stream s
+	                    LEFT JOIN cloud_connector c ON c.workspace_id = s.workspace_id AND c.id = s.connector_id
+	                   WHERE s.workspace_id = ?`, ws).Scan(&streams).Error; err != nil {
 		return err
 	}
 	for _, st := range streams {
@@ -373,16 +379,19 @@ type coverageScope struct {
 	Provider    string // aws | azure | k8s | ""
 	ConnectorID *uuid.UUID
 
+	// Classified resources: how many a person set the sensitivity of.
+	Classified int64
+
 	// AWS
-	StreamActive, StreamSilent bool
-	StreamSilentSince          *time.Time
-	PolledTrail                bool
-	DataEventsSeen             int64
-	DNSRead, DNSError          bool
-	BrokerRoles                int64
-	EnforcementState           string
+	Stream            awsStreamFacts
+	TrailReading      *models.AWSTrailReading
+	RemediationState  string
+	DataEventsSeen    int64
+	DNSRead, DNSError bool
+	BrokerRoles       int64
+	EnforcementState  string
 	// Azure
-	DiagSecretActive, DiagSilent bool
+	DiagSecretActive, DiagReceived, DiagSilent bool
 	// Kubernetes
 	AuditSeen, AuditSilent bool
 }
@@ -402,52 +411,58 @@ type CapabilityResult struct {
 	State      string
 	Detail     string
 	Fallback   string
+	// Evidence is how the state is known ("" follows the state).
+	Evidence string
+}
+
+func capIs(c, state, detail, fallback string) CapabilityResult {
+	return CapabilityResult{Capability: c, State: state, Detail: detail, Fallback: fallback}
+}
+
+// knownAs is r with its evidence named.
+func (r CapabilityResult) knownAs(evidence string) CapabilityResult {
+	r.Evidence = evidence
+	return r
 }
 
 func capOff(c, detail, fallback string) CapabilityResult {
 	return CapabilityResult{Capability: c, State: CapabilityOff, Detail: detail, Fallback: fallback}
 }
 
+// capNone is a capability AuthSec does not have in this scope.
+func capNone(c, detail, fallback string) CapabilityResult {
+	return capOff(c, detail, fallback).knownAs(EvidenceUnsupported)
+}
+
 // computeScopeCapabilities decides C1..C13 for one scope from its facts.
 // Pure: the unit tests drive it directly.
-func computeScopeCapabilities(s coverageScope, w coverageWorkspace) []CapabilityResult {
+func computeScopeCapabilities(s coverageScope, w coverageWorkspace, now time.Time) []CapabilityResult {
 	out := make([]CapabilityResult, 0, len(CoverageCapabilities))
 	add := func(r CapabilityResult) { out = append(out, r) }
-	pollFallback := "CloudTrail read by LookupEvents during scans (up to 90 days back); a trail-bucket backfill fills the stream's gaps."
 
 	// C1 Streams.
 	switch s.Provider {
 	case models.CloudProviderAWS:
-		switch {
-		case s.StreamActive && !s.StreamSilent:
-			add(CapabilityResult{"C1", CapabilityOn, "Event stream delivering (all management events of the account).", pollFallback})
-		case s.StreamActive && s.StreamSilent:
-			since := ""
-			if s.StreamSilentSince != nil {
-				since = " since " + s.StreamSilentSince.UTC().Format(time.RFC3339)
-			}
-			add(CapabilityResult{"C1", CapabilityPartial, "Event stream silent" + since + ".", pollFallback})
-		case s.PolledTrail:
-			add(CapabilityResult{"C1", CapabilityPartial, "No event stream: events arrive only when a scan polls CloudTrail.", pollFallback})
-		default:
-			add(capOff("C1", "No event stream and no CloudTrail read yet.", "Run a scan, or turn the event stream on."))
-		}
+		add(awsStreamCapability(s.Stream, now))
 	case models.CloudProviderAzure:
 		switch {
-		case s.DiagSecretActive && !s.DiagSilent:
-			add(CapabilityResult{"C1", CapabilityOn, "Diagnostic-settings export delivering.", "Azure discovery's 12-hour aggregates."})
+		case s.DiagSecretActive && s.DiagReceived && !s.DiagSilent:
+			add(capIs("C1", CapabilityOn, "Events are arriving from the diagnostic-settings export. AuthSec can't confirm that every event is exported.", "Azure discovery's 12-hour aggregates."))
+		case s.DiagSecretActive && !s.DiagReceived:
+			add(capIs("C1", CapabilityPartial, "A diagnostic-settings export is set up, but nothing has arrived yet. Azure activity is read as 12-hour aggregates.",
+				"Azure discovery's 12-hour aggregates.").knownAs(EvidenceUnknown))
 		case s.DiagSecretActive:
-			add(CapabilityResult{"C1", CapabilityPartial, "Diagnostic-settings export silent.", "Azure discovery's 12-hour aggregates."})
+			add(capIs("C1", CapabilityPartial, "Diagnostic-settings export silent.", "Azure discovery's 12-hour aggregates.").knownAs(EvidenceStale))
 		default:
-			add(CapabilityResult{"C1", CapabilityPartial, "No diagnostic-settings export connected: Azure activity is polled as 12-hour aggregates.",
-				"Azure discovery's 12-hour aggregates."})
+			add(capIs("C1", CapabilityPartial, "No diagnostic-settings export connected: Azure activity is polled as 12-hour aggregates.",
+				"Azure discovery's 12-hour aggregates."))
 		}
 	case models.ProviderK8s:
 		switch {
 		case s.AuditSeen && !s.AuditSilent:
-			add(CapabilityResult{"C1", CapabilityOn, "Kubernetes audit events delivered by the iga-agent.", "RBAC snapshots and admission sightings."})
+			add(capIs("C1", CapabilityOn, "Kubernetes audit events delivered by the iga-agent.", "RBAC snapshots and admission sightings."))
 		case s.AuditSeen:
-			add(CapabilityResult{"C1", CapabilityPartial, "Kubernetes audit feed silent.", "RBAC snapshots and admission sightings."})
+			add(capIs("C1", CapabilityPartial, "Kubernetes audit feed silent.", "RBAC snapshots and admission sightings.").knownAs(EvidenceStale))
 		default:
 			add(capOff("C1", "Kubernetes audit not forwarded: the iga-agent does not forward audit events yet.", "RBAC snapshots and admission sightings."))
 		}
@@ -455,109 +470,106 @@ func computeScopeCapabilities(s coverageScope, w coverageWorkspace) []Capability
 		add(capOff("C1", "No connected account, subscription or cluster.", "None."))
 	}
 
-	// C2 Data events: AuthSec cannot read a trail's selectors, only what arrives.
+	// C2 Data events.
 	if s.Provider == models.CloudProviderAWS {
-		if s.DataEventsSeen > 0 {
-			add(CapabilityResult{"C2", CapabilityPartial,
-				fmt.Sprintf("%d data events received in the last 7 days; the trail's selectors are not readable by AuthSec, so which kinds are logged is not known.", s.DataEventsSeen),
-				"Management events only for data kinds not logged."})
-		} else {
-			add(capOff("C2", "No data events received in the last 7 days (the trail's selectors are not readable by AuthSec).",
-				"Management events only; add the DataEvents* selectors from the AuthSec stack template."))
-		}
+		add(awsDataEventCapability(s.TrailReading, s.DataEventsSeen, now))
 	} else {
-		add(capOff("C2", capNotImplemented, "Management events only."))
+		add(capNone("C2", "AuthSec doesn't read data events here.", "Management events only."))
 	}
 
 	// C3 DNS lookups.
 	switch {
 	case s.Provider == models.CloudProviderAWS && s.DNSRead && !s.DNSError:
-		add(CapabilityResult{"C3", CapabilityPartial, "Route 53 Resolver query logs read through Logs Insights during scans; lookups are joined, not stored.", "Gateway and provider usage."})
+		add(capIs("C3", CapabilityPartial, "AuthSec reads the Route 53 Resolver query logs during scans to see which model providers workloads look up. It doesn't store the lookups.", "Gateway and provider usage."))
 	case s.Provider == models.CloudProviderAWS && s.DNSRead:
-		add(CapabilityResult{"C3", CapabilityPartial, "Route 53 Resolver query log reads are failing.", "Gateway and provider usage."})
+		add(capIs("C3", CapabilityPartial, "AuthSec couldn't read the Route 53 Resolver query logs.", "Gateway and provider usage.").knownAs(EvidenceUnreadable))
 	case s.Provider == models.CloudProviderAWS:
-		add(capOff("C3", "No Route 53 Resolver query logging read for this account.", "Gateway and provider usage."))
+		add(capOff("C3", "No Route 53 Resolver query log was read in this account.", "Gateway and provider usage."))
 	default:
-		add(capOff("C3", capNotImplemented, "Gateway and provider usage."))
+		add(capNone("C3", "AuthSec doesn't read DNS lookups here.", "Gateway and provider usage."))
 	}
 
 	// C4 Flow logs.
-	add(capOff("C4", capNotImplemented, "DNS lookups and provider usage."))
+	add(capNone("C4", "AuthSec doesn't read network flow logs.", "DNS lookups and provider usage."))
 
 	// C5 Provider usage (workspace-wide).
 	if w.ProviderConnections > 0 {
-		add(CapabilityResult{"C5", CapabilityPartial,
-			fmt.Sprintf("%d model provider organisation(s) connected: hourly usage per key; per-minute buckets and cost not implemented.", w.ProviderConnections),
-			"Hourly aggregates."})
+		add(capIs("C5", CapabilityPartial,
+			fmt.Sprintf("AuthSec reads the hourly usage of each key from %s. It doesn't read cost or usage by the minute.", plural(int(w.ProviderConnections), "model provider account", "model provider accounts")),
+			"Hourly aggregates."))
 	} else {
-		add(capOff("C5", "No model provider organisation connected.", "Model calls seen in CloudTrail (Bedrock) only."))
+		add(capOff("C5", "No model provider account is connected.", "Model calls recorded by CloudTrail, which are Amazon Bedrock's only."))
 	}
 
 	// C6 Gateway (workspace-wide).
 	if w.Gateways > 0 {
-		add(CapabilityResult{"C6", CapabilityOn, fmt.Sprintf("%d agent gateway(s) registered with the PDP.", w.Gateways), "Provider usage and CloudTrail."})
+		add(capIs("C6", CapabilityOn, fmt.Sprintf("%s registered.", plural(int(w.Gateways), "agent gateway", "agent gateways")), "Provider usage and CloudTrail."))
 	} else {
-		add(capOff("C6", "No agent gateway registered.", "Provider usage and CloudTrail."))
+		add(capOff("C6", "No agent gateway is registered.", "Provider usage and CloudTrail."))
 	}
 
 	// C7 Who is behind a call.
 	if s.Provider == models.CloudProviderAWS && s.BrokerRoles > 0 {
-		add(CapabilityResult{"C7", CapabilityPartial,
-			fmt.Sprintf("The broker sets SourceIdentity on brokered sessions of %d role(s); sessions the broker did not open are not attributed to a person.", s.BrokerRoles),
-			"The role or user that made the call."})
+		add(capIs("C7", CapabilityPartial,
+			fmt.Sprintf("Sessions that AuthSec's broker opens name the person, for %s. Other sessions don't.", plural(int(s.BrokerRoles), "role", "roles")),
+			"The role or user that made the call."))
 	} else if s.Provider == models.CloudProviderAWS {
-		add(capOff("C7", "No role opted in to brokered sessions.", "The role or user that made the call."))
+		add(capOff("C7", "No role opens its sessions through AuthSec's broker, so AuthSec can't name the person behind a call.", "The role or user that made the call."))
 	} else {
-		add(capOff("C7", capNotImplemented, "The identity that made the call."))
+		add(capNone("C7", "AuthSec can't name the person behind a call here.", "The identity that made the call."))
 	}
 
 	// C8 Session revocation.
 	switch {
 	case s.Provider == models.CloudProviderAWS && (s.EnforcementState == "verified" || s.EnforcementState == "partial"):
-		add(CapabilityResult{"C8", CapabilityPartial, "Role sessions can be revoked (TokenIssueTime deny, 13 h); IAM users, Entra and Kubernetes are not supported.",
-			"Stop the identity (containment)."})
+		add(capIs("C8", CapabilityPartial, "AuthSec can revoke a role's existing sessions. It can't do that for an IAM user.",
+			"Stop the identity."))
 	case s.Provider == models.CloudProviderAWS:
-		add(capOff("C8", "No verified enforcement binding for this account.", "None until the enforcement stack is deployed."))
+		add(capOff("C8", "Enforcement isn't verified in this account.", "None until enforcement is set up."))
 	default:
-		add(capOff("C8", capNotImplemented, "None."))
+		add(capNone("C8", "AuthSec can't revoke sessions here.", "None."))
 	}
 
 	// C9 Platform stops.
 	if s.Provider == models.CloudProviderAzure {
-		add(capOff("C9", capNotImplemented+": Entra accountEnabled is read only.", "Role assignment holds through Azure access policies."))
+		add(capNone("C9", "AuthSec reads whether an Entra account is enabled. It can't disable one.", "An access policy that removes its role assignments."))
 	} else {
-		add(capOff("C9", capNotImplemented, "None."))
+		add(capNone("C9", "AuthSec can't turn an agent off in the platform that runs it.", "None."))
 	}
 
 	// C10 Directory (workspace-wide).
 	if w.SCIM > 0 {
-		add(CapabilityResult{"C10", CapabilityPartial, "SCIM provisioning active: active and department only; manager, contractor and leave not implemented.", "Workspace members."})
+		add(capIs("C10", CapabilityPartial, "Your directory tells AuthSec who is active and their department. AuthSec doesn't read managers, contractors or leave.", "Workspace members."))
 	} else {
-		add(capOff("C10", "No SCIM connection.", "Workspace members."))
+		add(capOff("C10", "No directory is connected.", "Workspace members."))
 	}
 
 	// C11 Remediation writers.
-	add(capOff("C11", capNotImplemented+": no remediation role; a remediation is a prepared change, never a write.", "Prepared change or IaC pull request."))
+	if s.Provider == models.CloudProviderAWS {
+		add(remediationCapability(s.RemediationState))
+	} else {
+		add(capNone("C11", "AuthSec can't apply fixes here.", "AuthSec prepares the fix, and someone applies it."))
+	}
 
 	// C12 Classification.
-	if s.Provider == models.CloudProviderAWS {
-		add(CapabilityResult{"C12", CapabilityPartial, "Heuristic resource sensitivity only; customer classification not implemented.", "Heuristic sensitivity."})
+	if s.Provider == models.CloudProviderAWS || s.Provider == models.CloudProviderAzure {
+		add(classificationCapability(s.Classified))
 	} else {
-		add(capOff("C12", capNotImplemented, "None."))
+		add(capNone("C12", "AuthSec doesn't classify resources here.", "None."))
 	}
 
 	// C13 Delivery (workspace-wide).
 	var ch []string
 	if w.Slack {
-		ch = append(ch, "Slack (non-interactive)")
+		ch = append(ch, "Slack")
 	}
 	if w.SIEMEndpoints > 0 {
-		ch = append(ch, fmt.Sprintf("%d signed SIEM webhook(s)", w.SIEMEndpoints))
+		ch = append(ch, plural(int(w.SIEMEndpoints), "SIEM endpoint", "SIEM endpoints"))
 	}
 	if len(ch) > 0 {
-		add(CapabilityResult{"C13", CapabilityPartial, strings.Join(ch, " and ") + "; interactive asks, e-mail, ticketing and paging not implemented.", "The console."})
+		add(capIs("C13", CapabilityPartial, "Alerts are sent to "+strings.Join(ch, " and ")+". AuthSec doesn't send email, pages or tickets.", "This console."))
 	} else {
-		add(capOff("C13", "Neither Slack nor a SIEM endpoint configured.", "The console."))
+		add(capOff("C13", "No Slack channel or SIEM endpoint receives alerts.", "This console."))
 	}
 	return out
 }
@@ -633,19 +645,13 @@ func gatherCoverage(tx *gorm.DB, ws uuid.UUID, hbs []SourceHeartbeat, now time.T
 				`SELECT count(*) FROM agent_event_stream WHERE workspace_id = ? AND connector_id = ? AND revoked_at IS NULL`, ws, id); err != nil {
 				return nil, w, err
 			}
-			s.StreamActive = streams > 0
-			if h, ok := hb[agentruntime.DeliveryAWSStream+"|"+HeartbeatRef(id)]; ok && h.State == "silent" {
-				s.StreamSilent, s.StreamSilentSince = true, h.SilentSince
-			}
-			var polled int64
-			if polled, err = countIf(tx, "cloud_trail_cursor",
-				`SELECT count(*) FROM cloud_trail_cursor WHERE workspace_id = ? AND connector_id = ?`, ws, id); err != nil {
+			s.Stream.Active = streams > 0
+			if err := loadAWSEvidence(tx, ws, id, hb, &s, now); err != nil {
 				return nil, w, err
 			}
-			s.PolledTrail = polled > 0
 			if s.DataEventsSeen, err = countIf(tx, "agent_evidence_event",
 				`SELECT count(*) FROM (SELECT 1 FROM agent_evidence_event WHERE workspace_id = ? AND connector_id = ?
-				   AND event_time >= ? AND body->>'event_category' = 'Data' LIMIT 10000) d`, ws, id, now.Add(-coverageDataEventLookback)); err != nil {
+				   AND event_time >= ? AND body->>'event_category' = 'Data' LIMIT ?) d`, ws, id, now.Add(-coverageDataEventLookback), dataEventCountCap); err != nil {
 				return nil, w, err
 			}
 			var dns, dnsErr int64
@@ -693,9 +699,14 @@ func gatherCoverage(tx *gorm.DB, ws uuid.UUID, hbs []SourceHeartbeat, now time.T
 				return nil, w, err
 			}
 			s.DiagSecretActive = secrets > 0
-			if h, ok := hb[agentruntime.DeliveryAzureDiag+"|"+HeartbeatRef(id)]; ok && h.State == "silent" {
-				s.DiagSilent = true
+			if h, ok := hb[agentruntime.DeliveryAzureDiag+"|"+HeartbeatRef(id)]; ok {
+				s.DiagReceived, s.DiagSilent = h.LastReceivedAt != nil, h.State == "silent"
 			}
+		}
+		if s.Classified, err = countIf(tx, "cloud_resource",
+			`SELECT count(*) FROM cloud_resource WHERE workspace_id = ? AND connector_id = ? AND sensitivity_source = ?`,
+			ws, id, models.SensitivityFromCustomer); err != nil {
+			return nil, w, err
 		}
 		scopes = append(scopes, s)
 	}
@@ -729,7 +740,7 @@ func gatherCoverage(tx *gorm.DB, ws uuid.UUID, hbs []SourceHeartbeat, now time.T
 // computeCapabilities writes ws's capability states: one row per scope and
 // capability; since moves only when the state changes; a declaration lapses
 // once the capability is on; scopes no longer connected are removed.
-func computeCapabilities(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
+func computeCapabilities(tx *gorm.DB, ws uuid.UUID, now time.Time, withEvidence bool) error {
 	hbs, err := readHeartbeats(tx, ws)
 	if err != nil {
 		return err
@@ -741,7 +752,7 @@ func computeCapabilities(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
 	var keep []string
 	for _, s := range scopes {
 		keep = append(keep, s.Scope)
-		for _, r := range computeScopeCapabilities(s, w) {
+		for _, r := range computeScopeCapabilities(s, w, now) {
 			gap := GapBroken
 			if r.State == CapabilityOn {
 				gap = GapNone
@@ -766,6 +777,13 @@ func computeCapabilities(tx *gorm.DB, ws uuid.UUID, now time.Time) error {
 			                     computed_at     = EXCLUDED.computed_at`,
 				ws, truncate(s.Scope, 256), s.Kind, s.ConnectorID, r.Capability, r.State, gap, now,
 				truncate(r.Detail, 2000), truncate(r.Fallback, 2000), now).Error; err != nil {
+				return err
+			}
+			if !withEvidence {
+				continue
+			}
+			if err := tx.Exec(`UPDATE agent_capability_state SET evidence = ? WHERE workspace_id = ? AND estate_scope = ? AND capability = ?`,
+				r.evidenceOf(), ws, truncate(s.Scope, 256), r.Capability).Error; err != nil {
 				return err
 			}
 		}
@@ -830,8 +848,10 @@ func (s *AgentCoverageService) EvaluateSources(ctx context.Context, ws uuid.UUID
 // ComputeCapabilities recomputes ws's capability states.
 func (s *AgentCoverageService) ComputeCapabilities(ctx context.Context, ws uuid.UUID) error {
 	now := s.now().UTC()
+	// TENANT-EXEMPT: the 557 schema check reads the Postgres catalog only.
+	withEvidence, _ := coverageEvidenceGate.status(s.db)
 	return tenancy.InWorkspace(ctx, s.db, ws, func(tx *gorm.DB) error {
-		return computeCapabilities(tx, ws, now)
+		return computeCapabilities(tx, ws, now, withEvidence)
 	})
 }
 
@@ -863,6 +883,9 @@ type AgentCapabilityState struct {
 	DeclaredAt     *time.Time `json:"declared_at" gorm:"column:declared_at"`
 	DeclaredReason string     `json:"declared_reason" gorm:"column:declared_reason"`
 	ComputedAt     time.Time  `json:"computed_at" gorm:"column:computed_at"`
+	// Evidence is how the state is known (agent_coverage_evidence.go); absent
+	// for a state computed before it was kept.
+	Evidence string `json:"evidence,omitempty" gorm:"column:evidence"`
 	// PendingDeclaration is the open declare request, if any.
 	PendingDeclaration *AgentCapabilityDeclaration `json:"pending_declaration,omitempty" gorm:"-"`
 }
@@ -906,7 +929,12 @@ func (s *AgentCoverageService) Capabilities(ctx context.Context, ws uuid.UUID, f
 	default:
 		return nil, GovBadParam("state", "state must be on, partial or off.")
 	}
-	q := `SELECT ` + agentCapabilityStateColumns + ` FROM agent_capability_state WHERE workspace_id = ?`
+	columns := agentCapabilityStateColumns
+	// TENANT-EXEMPT: the 557 schema check reads the Postgres catalog only.
+	if ok, _ := coverageEvidenceGate.status(s.db); ok {
+		columns += `, evidence`
+	}
+	q := `SELECT ` + columns + ` FROM agent_capability_state WHERE workspace_id = ?`
 	args := []any{ws}
 	if f.Scope != "" {
 		q += ` AND estate_scope = ?`
@@ -1228,8 +1256,12 @@ func CoverageCapabilitiesBlock(ctx context.Context, db *gorm.DB, ws uuid.UUID) (
 				"connector_id": st.ConnectorID, "capabilities": []map[string]any{}})
 		}
 		caps := scopes[i]["capabilities"].([]map[string]any)
-		scopes[i]["capabilities"] = append(caps, map[string]any{"id": st.ID, "capability": st.Capability, "name": st.Name,
-			"state": st.State, "gap_kind": st.GapKind, "since": st.Since, "detail": st.Detail, "fallback": st.Fallback})
+		c := map[string]any{"id": st.ID, "capability": st.Capability, "name": st.Name,
+			"state": st.State, "gap_kind": st.GapKind, "since": st.Since, "detail": st.Detail, "fallback": st.Fallback}
+		if st.Evidence != "" {
+			c["evidence"] = st.Evidence
+		}
+		scopes[i]["capabilities"] = append(caps, c)
 	}
 	return
 }

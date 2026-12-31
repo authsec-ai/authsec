@@ -88,7 +88,7 @@ func TestAgentAlertRuleVersionsTier3(t *testing.T) {
 		t.Fatalf("loosen: %d %v", code, body)
 	}
 	v2 := digs(body, "change", "version", "id")
-	if l := digl(body, "change", "loosening"); len(l) != 1 || l[0] != "D1: disabled" {
+	if l := digl(body, "change", "loosening"); len(l) != 1 || l[0] != `"Read a secret" is off` {
 		t.Errorf("loosening %v", l)
 	}
 	if code, body := arCall(t, api, http.MethodGet, "/alert-settings", tokAuthor, nil); code != http.StatusOK ||

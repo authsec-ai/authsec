@@ -112,20 +112,26 @@ func TestA4EventStreamEnableRotateSetup(t *testing.T) {
 	if a4SecretHash(t, e, a.ws, a.conn) != h2 {
 		t.Fatal("B's enable changed A's stream")
 	}
-	// The old POST: today's console behaviour (rotates an active stream), deprecated.
+	// The old POST, deprecated: on an active stream it no longer rotates
+	// (DECISION F4-11); it answers like enable.
 	code, body, _, hdr = a4Call(t, e, http.MethodPost, a4StreamPath(a.conn, ""), tok, "", nil)
-	if code != http.StatusOK || dig(body, "data", "rotated") != true || hdr.Get("Deprecation") != "true" || dig(body, "meta", "deprecated") == nil {
+	if code != http.StatusOK || dig(body, "data", "rotated") != false || dig(body, "data", "enabled") != false ||
+		dig(body, "data", "secret") != nil || hdr.Get("Deprecation") != "true" || dig(body, "meta", "deprecated") == nil {
 		t.Fatalf("old POST: %d %v %v", code, body, hdr)
+	}
+	if a4SecretHash(t, e, a.ws, a.conn) != h2 {
+		t.Fatal("the old POST rotated an active stream")
 	}
 
 	// GET: setup stages in order; the fixture's connector has a published
 	// scan; nothing delivered yet.
 	code, body, _, _ = a4Call(t, e, http.MethodGet, a4StreamPath(a.conn, ""), tok, "", nil)
 	stages, _ := dig(body, "data", "setup", "stages").([]any)
-	if code != http.StatusOK || len(stages) != 5 {
+	if code != http.StatusOK || len(stages) != 9 {
 		t.Fatalf("GET setup: %d %v", code, dig(body, "data", "setup"))
 	}
-	want := []string{"role_verified", "first_scan", "graph_published", "stack_launched", "events_received"}
+	want := []string{"role_verified", "first_scan", "graph_published", "stack_launched", "trail_logging", "rule_ready",
+		"destination_ready", "delivery_healthy", "events_received"}
 	for i, s := range stages {
 		m := s.(map[string]any)
 		if m["stage"] != want[i] {
@@ -135,7 +141,9 @@ func TestA4EventStreamEnableRotateSetup(t *testing.T) {
 	if st := stages[1].(map[string]any); st["state"] != "done" || st["ref"] != a.run.String() {
 		t.Fatalf("first scan: %v", st)
 	}
-	if st := stages[4].(map[string]any); st["state"] != "pending" {
+	// Nothing read from AWS here (no probe): the prerequisites are not
+	// verified, so events are blocked, never "wait" (AWS unified onboarding P1).
+	if st := stages[8].(map[string]any); st["state"] != "blocked" || st["reason_code"] != "blocked_by_prerequisite" {
 		t.Fatalf("events before delivery: %v", st)
 	}
 	if code, _, _, _ := a4Call(t, e, http.MethodGet, a4StreamPath(a.conn, ""), tokB, "", nil); code != http.StatusNotFound {

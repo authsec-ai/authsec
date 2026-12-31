@@ -261,26 +261,33 @@ func TestP2ListsCoverageAndStaleRows(t *testing.T) {
 		t.Errorf("/resources coverage with a lagging resource watermark = %q, want %q", got, docsA)
 	}
 
-	/* -------------------------------- revoked ------------------------------- */
+	/* --------------------------- access lost, removed -------------------------- */
 
-	// D-73, D-89: a revoked account in scope is named as a whole ("*"), its
-	// objects stay listed with their stored state, and its account reads as
-	// not connected.
+	// §13: an access-lost account is current inventory, labelled stale -- its
+	// objects stay listed and the account is named as a whole ("*",
+	// access_lost) beside its recorded gaps.
+	if err := l.db.Exec(`UPDATE cloud_connector SET status = 'error', last_error = 'AccessDenied' WHERE workspace_id = ? AND id = ?`, l.ws, b.conn).Error; err != nil {
+		t.Fatalf("B access lost: %v", err)
+	}
+	ids = listsGet(t, api, "/identities"+qs("account", accountB))
+	lost := listsNote(accountB, "*", "access_lost", "all identities of this account: not refreshed while access is lost")
+	if got := strings.Join(listsNotes(ids), ","); got != lost+","+usersB {
+		t.Errorf("/identities of access-lost B coverage = %q, want %q and B's recorded gap", got, lost+","+usersB)
+	}
+	if n := len(digl(ids, "data")); n != 2 {
+		t.Errorf("access-lost B's identities = %d rows, want both still listed", n)
+	}
+	// REVIEW-pr124 P1 #7 (replaces D-89's "a revoked account's objects stay
+	// listed"): a removed account is not current inventory -- no row, no note.
 	if err := l.db.Exec(`UPDATE cloud_connector SET status = 'revoked' WHERE workspace_id = ? AND id = ?`, l.ws, b.conn).Error; err != nil {
 		t.Fatalf("revoke B: %v", err)
 	}
 	ids = listsGet(t, api, "/identities"+qs("account", accountB))
-	revoked := listsNote(accountB, "*", "revoked", "all identities of this account")
-	if got := strings.Join(listsNotes(ids), ","); got != revoked+","+usersB {
-		t.Errorf("/identities of revoked B coverage = %q, want %q and B's recorded gap", got, revoked+","+usersB)
+	if got := listsNotes(ids); len(got) != 0 {
+		t.Errorf("/identities of removed B coverage = %v, want none", got)
 	}
-	if n := len(digl(ids, "data")); n != 2 {
-		t.Errorf("revoked B's identities = %d rows, want both still listed", n)
-	}
-	for _, r := range digl(ids, "data") {
-		if dig(r, "account", "connected") != false || digs(r, "account", "id") != accountB {
-			t.Errorf("%s account = %v, want B, connected false", digs(r, "name"), dig(r, "account"))
-		}
+	if n := len(digl(ids, "data")); n != 0 {
+		t.Errorf("removed B's identities = %d rows, want none", n)
 	}
 	if got := strings.Join(listsNotes(listsGet(t, api, "/identities"+qs("account", accountA))), ","); got != "" {
 		t.Errorf("/identities of A after B's revocation = %q, want none: B is not in scope", got)
@@ -357,14 +364,13 @@ func TestP2ListsResourceCoverageKeepsOtherScannersGaps(t *testing.T) {
 		t.Errorf("/identities account=A coverage = %v, want none", got)
 	}
 
-	// Revoked B: nothing B's policies name is refreshed any more, in any
-	// account -- A's resources included.
+	// Removed B (REVIEW-pr124 P1 #7): its runs are not current inventory, so
+	// neither its gaps nor a note about it bear on A's resources any more.
 	if err := l.db.Exec(`UPDATE cloud_connector SET status = 'revoked' WHERE workspace_id = ? AND id = ?`, l.ws, b.conn).Error; err != nil {
 		t.Fatalf("revoke B: %v", err)
 	}
-	revokedB := listsNote(accountB, "*", "revoked", "resources named by this account's policies")
-	if got := strings.Join(listsNotes(listsGet(t, api, "/resources"+qs("account", accountA))), ","); got != revokedB+","+docsB {
-		t.Errorf("/resources account=A after B's revocation = %q, want %q", got, revokedB+","+docsB)
+	if got := listsNotes(listsGet(t, api, "/resources"+qs("account", accountA))); len(got) != 0 {
+		t.Errorf("/resources account=A after B's removal = %v, want none", got)
 	}
 	if got := listsNotes(listsGet(t, api, "/identities"+qs("account", accountA))); len(got) != 0 {
 		t.Errorf("/identities account=A after B's revocation = %v, want none: B's IAM is not A's", got)

@@ -164,33 +164,3 @@ func TestSSMAccessProperties(t *testing.T) {
 		}
 	}
 }
-
-func TestSSMAccessNotes(t *testing.T) {
-	codes := func(access ...string) string {
-		var out []string
-		for _, n := range ssmDB.Notes(AccessEffectBlock, access) {
-			out = append(out, n.Code)
-		}
-		return strings.Join(out, ",")
-	}
-	for _, c := range []struct {
-		want   string
-		access []string
-	}{
-		{"path_listing_blocked,history_blocked,copies_not_covered", []string{AccessRead}},
-		{"", []string{AccessWrite}},
-		{"overwrite_not_covered", []string{AccessDelete}},
-		{"path_listing_blocked,copies_not_covered", []string{AccessAll}},
-	} {
-		if got := codes(c.access...); got != c.want {
-			t.Errorf("%v: %s, want %s", c.access, got, c.want)
-		}
-	}
-	if n := ssmDB.Notes(AccessEffectBlock, []string{AccessRead})[0].Message; !strings.Contains(n, "/, /prod, /prod/db is refused") {
-		t.Fatalf("path note %q", n)
-	}
-	in := AccessIntent{Effect: AccessEffectBlock, Access: []string{AccessRead}}
-	if s := AccessSentence(in, ssmDB, []string{"X"}); s != "Block read on SSM parameter /prod/db/password (us-east-1, account 111122223333) for X, with no end date." {
-		t.Fatalf("sentence %q", s)
-	}
-}

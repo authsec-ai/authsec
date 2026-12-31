@@ -409,7 +409,7 @@ func (r *cloudWorkloadRepository) UpsertUsage(u *models.CloudUsage) (*models.Clo
 }
 
 func listWorkloads(db *gorm.DB, workspaceID uuid.UUID, f CloudWorkloadFilter) ([]models.CloudWorkload, int64, error) {
-	q := db.Model(&models.CloudWorkload{}).Where("workspace_id = ?", workspaceID)
+	q := db.Model(&models.CloudWorkload{}).Where("workspace_id = ?", workspaceID).Where(liveConnectorSQL("cloud_workload"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}
@@ -431,7 +431,8 @@ func listUsage(db *gorm.DB, workspaceID uuid.UUID, f CloudWorkloadFilter) ([]mod
 	// Access Advisor rows only: the model-call evidence rows (source
 	// cloudtrail) are read by the agent-runtime endpoints, and listed here they
 	// would show every AI identity a second, "bedrock", service.
-	q := db.Model(&models.CloudUsage{}).Where("workspace_id = ? AND source = ?", workspaceID, models.UsageSourceServiceLastAccessed)
+	q := db.Model(&models.CloudUsage{}).Where("workspace_id = ? AND source = ?", workspaceID, models.UsageSourceServiceLastAccessed).
+		Where(liveConnectorSQL("cloud_usage"))
 	if f.IdentityID != nil {
 		q = q.Where("identity_id = ?", *f.IdentityID)
 	}
@@ -471,7 +472,8 @@ type CloudUsageSummaryRow struct {
 func usageSummary(db *gorm.DB, workspaceID uuid.UUID, connectorID *uuid.UUID) ([]CloudUsageSummaryRow, error) {
 	q := db.Model(&models.CloudUsage{}).
 		Select("identity_id, count(*) AS services, count(*) FILTER (WHERE last_used_at IS NULL) AS never_used").
-		Where("workspace_id = ? AND source = ?", workspaceID, models.UsageSourceServiceLastAccessed)
+		Where("workspace_id = ? AND source = ?", workspaceID, models.UsageSourceServiceLastAccessed).
+		Where(liveConnectorSQL("cloud_usage"))
 	if connectorID != nil {
 		q = q.Where("connector_id = ?", *connectorID)
 	}

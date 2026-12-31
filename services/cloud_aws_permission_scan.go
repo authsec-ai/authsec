@@ -80,6 +80,10 @@ type AWSPermissionScanner struct {
 	// tagging is the crown-jewel tag pass's client source (C3,
 	// cloud_aws_resource_tags.go); nil skips the pass.
 	tagging TaggingClientFunc
+
+	// ssmParams is the SSM parameter inventory's client source (AS-306,
+	// cloud_aws_ssm_parameters.go); nil skips the pass.
+	ssmParams SSMParametersClientFunc
 }
 
 // WithEvidence attaches an observation writer for this run.
@@ -220,6 +224,8 @@ type resourcePolicyCandidate struct {
 	// takes a bucket name, not the ARN NativeID carries. Unused for kms_key,
 	// where GetKeyPolicy accepts the ARN directly.
 	Name string
+	// External is set when the ARN names another account.
+	External bool
 }
 
 // ScanFromSnapshot parses the trust policies and policy documents an
@@ -356,6 +362,22 @@ func (s *AWSPermissionScanner) ScanFromSnapshot(
 			log.Printf("aws permission scan: resource tags: %v", tagErr)
 		}
 		out.Surfaces[models.SurfaceResourceTags] = resourceTagsCoverage(tags, tagErr)
+	}
+
+	// SSM parameter inventory (AS-306): bonus evidence like the tags,
+	// after the tag pass and before reconciliation, so a region it could not
+	// list keeps its parameters (cloud_aws_ssm_parameters.go).
+	if s.ssmParams != nil {
+		params, paramErr := s.scanSSMParameters(ctx, workspaceID, snapshot)
+		if errors.Is(paramErr, repositories.ErrScanFenceLost) {
+			return out, paramErr
+		}
+		if paramErr != nil {
+			log.Printf("aws permission scan: ssm parameters: %v", paramErr)
+		}
+		if params == nil || !params.NoClient {
+			out.Surfaces[models.SurfaceSSMParameters] = ssmParametersCoverage(params, paramErr)
+		}
 	}
 
 	if out.Complete {
@@ -1289,7 +1311,7 @@ func (s *AWSPermissionScanner) getOrCreateResource(
 	}
 	if typed.Kind == "s3_bucket" || typed.Kind == "kms_key" {
 		out.resourcePolicyCandidates = append(out.resourcePolicyCandidates, resourcePolicyCandidate{
-			ResourceID: stored.ID, Kind: typed.Kind, NativeID: typed.NativeID, Name: typed.Name,
+			ResourceID: stored.ID, Kind: typed.Kind, NativeID: typed.NativeID, Name: typed.Name, External: external,
 		})
 	}
 	return stored.ID, nil
@@ -1385,9 +1407,8 @@ func (s *AWSPermissionScanner) eksReaderFor(
 
 // resourcePolicyReaderFor mirrors eksReaderFor: an injected client wins, for
 // tests; otherwise real S3/KMS clients are built from the connector's own
-// assumed-role config. Not region-bound the way EKS is -- GetBucketPolicy and
-// GetKeyPolicy both resolve against the resource's own ARN regardless of
-// which region the client itself is signing for.
+// assumed-role config. One reader serves every region: it follows each bucket
+// and key to the region that holds it.
 func (s *AWSPermissionScanner) resourcePolicyReaderFor(
 	ctx context.Context, workspaceID, connectorID uuid.UUID,
 ) (*awsdiscovery.ResourcePolicyReader, error) {
@@ -1419,6 +1440,15 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 	}
 	reader, err := s.resourcePolicyReaderFor(ctx, workspaceID, connectorID)
 	if err != nil {
+		// No reader, no read: each candidate says so (B2), then the surface
+		// reports the error as before.
+		done := map[string]bool{}
+		for _, c := range out.resourcePolicyCandidates {
+			if !done[c.NativeID] {
+				done[c.NativeID] = true
+				s.recordPolicyRead(policyReadFailed(c.Kind, c.NativeID, err))
+			}
+		}
 		return 0, err
 	}
 
@@ -1434,6 +1464,16 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 			continue
 		}
 		seen[c.NativeID] = true
+		if c.External {
+			// KMS gives a key's policy only to its own account: connecting
+			// that account is what would read it.
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseUnsupported, models.RemedySetupChange))
+			continue
+		}
+		if !reader.Reads(c.Kind) {
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseDisabled, models.RemedySetupChange))
+			continue
+		}
 
 		var (
 			policy awsdiscovery.ResourcePolicy
@@ -1447,14 +1487,23 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 		default:
 			continue
 		}
+		if errors.Is(rerr, awsdiscovery.ErrOtherAccountsBucket) {
+			// Not a gap in this account: nothing granted here would read it.
+			log.Printf("aws permission scan: resource policy for %s not read: %v", c.NativeID, rerr)
+			s.recordPolicyRead(policyReadSkipped(c.Kind, c.NativeID, models.PolicyCauseUnsupported, models.RemedySetupChange))
+			continue
+		}
 		reads.Attempt()
 		if rerr != nil {
 			log.Printf("aws permission scan: resource policy for %s: %v", c.NativeID, rerr)
 			reads.Fail(c.NativeID, resourcePolicySourceAPI(c.Kind), rerr)
+			s.recordPolicyRead(policyReadFailed(c.Kind, c.NativeID, rerr))
 			continue
 		}
 		checked++
+		read := policyReadAnswered(c.Kind, c.NativeID, policy)
 		if s.evidence == nil || policy.Document == "" {
+			s.recordPolicyRead(read)
 			continue
 		}
 		if werr := s.evidence.Record(
@@ -1468,9 +1517,20 @@ func (s *AWSPermissionScanner) scanResourcePolicies(
 			},
 		); werr != nil {
 			log.Printf("aws permission scan: resource policy evidence for %s: %v", c.NativeID, werr)
+			// Read, but not recorded: the page cannot show it.
+			read.Cause, read.Remedy = models.PolicyCauseProcessingError, models.RemedyRetry
 		}
+		s.recordPolicyRead(read)
 	}
 	return checked, reads.Err(nil)
+}
+
+// recordPolicyRead keeps one read's outcome (B2). Bonus evidence like the
+// reads themselves: a failed write is logged, never a failed scan.
+func (s *AWSPermissionScanner) recordPolicyRead(r models.CloudResourcePolicyRead) {
+	if err := s.evidence.RecordPolicyRead(r); err != nil {
+		log.Printf("aws permission scan: resource policy read outcome for %s: %v", r.ResourceNativeID, err)
+	}
 }
 
 // resourcePolicySourceAPI names the call each resource kind's policy came

@@ -99,8 +99,9 @@ var inventorySummaryParams = map[string]bool{
 	"subscription": true, "resource_group": true,
 }
 
-// inventorySorts are the sort values: by name (then id), or most recently
-// seen first (then id, descending).
+// inventorySorts are the sort values: by name (then id; an IAM object named in
+// a policy comes after the other resources), or most recently seen first (then
+// id, descending).
 var inventorySorts = []string{"name", "-last_seen"}
 
 var inventoryFacetNames = []string{"provider", "kind", "scope", "subscription", "resource_group"}
@@ -155,6 +156,9 @@ type InventoryRow struct {
 	// observed_at of the Kubernetes sweep that last confirmed a row, the time of
 	// the GitHub scan run that did. null when no confirming reading is recorded.
 	AsOf any `json:"as_of"`
+	// ExecutionRole is the role an AWS workload runs as, in the graph list's
+	// shape (ExecutionRoleOf). Left out on every other row.
+	ExecutionRole map[string]any `json:"execution_role,omitempty"`
 }
 
 // InventoryPublication is the publication state an inventory response carries
@@ -171,6 +175,8 @@ type InventoryPublication struct {
 	// Coverage: the graph lists' AWS notes for the accounts in scope, then one
 	// k8s_sweep note per Kubernetes cluster in scope. [] when there is none.
 	Coverage []InventoryCoverageNote `json:"coverage"`
+	// The inventory state and freshness of every provider (freshness.go).
+	InventoryFreshness
 }
 
 // InventoryCoverageNote is a CoverageNote, plus the sweep time a Kubernetes
@@ -211,12 +217,18 @@ type inventoryRecord struct {
 	LastSeenAt    time.Time
 	ProviderAttrs json.RawMessage
 	AsOf          *time.Time
-	K0            *string `gorm:"column:k0"`
-	K1            *string `gorm:"column:k1"`
-	K2            *string `gorm:"column:k2"`
-	K3            *string `gorm:"column:k3"`
-	K4            *string `gorm:"column:k4"`
-	K5            *string `gorm:"column:k5"`
+	// The workloads list's own (inventoryClass.ownColumns).
+	ExecutionRoleState string
+	ExecutionRoleARN   string `gorm:"column:execution_role_arn"`
+	ExecIdentityID     *uuid.UUID
+	ExecIdentityName   *string
+
+	K0 *string `gorm:"column:k0"`
+	K1 *string `gorm:"column:k1"`
+	K2 *string `gorm:"column:k2"`
+	K3 *string `gorm:"column:k3"`
+	K4 *string `gorm:"column:k4"`
+	K5 *string `gorm:"column:k5"`
 }
 
 func (s inventoryRecord) rowID() uuid.UUID    { return s.ID }
@@ -254,7 +266,12 @@ func (s inventoryRecord) row(refType string, accts *Accounts, rev *Revision) (In
 			graphState, asOf = GraphPublished, T(PublicationTime(rev.PublishedAt))
 		}
 	}
+	var role map[string]any
+	if refType == RefWorkload && s.Provider == models.ProviderAWS {
+		role = ExecutionRoleOf(s.ExecutionRoleState, s.ExecutionRoleARN, s.ExecIdentityID, s.ExecIdentityName)
+	}
 	return InventoryRow{
+		ExecutionRole: role,
 		GraphState:    graphState,
 		AsOf:          asOf,
 		Ref:           R(refType, s.ID),
@@ -295,9 +312,20 @@ type inventoryClass struct {
 	// awsSubScope the AWS region expression ('' when none).
 	awsScope    string
 	awsSubScope string
+	// ownColumns and ownJoin are what only this class's rows read, on the page
+	// query alone: no filter or facet names them.
+	ownColumns, ownJoin string
+	// beforeName are the keys the name sort puts first.
+	beforeName []listsKey
 
 	spec *listsSpec[inventoryRecord]
 }
+
+// inventoryResourceKind is a resource's kind as the list states it. A policy's
+// own text is a pattern when it carries a policy variable as much as when it
+// carries a wildcard ("b1-${aws:username}" names no bucket), though only a
+// wildcard is stored as a selector.
+const inventoryResourceKind = `(CASE WHEN r.provider = 'aws' AND r.display_name LIKE '%${%' THEN 'selector' ELSE r.resource_kind END)`
 
 var (
 	inventoryWorkloads = newInventoryClass(inventoryClass{
@@ -306,6 +334,9 @@ var (
   LEFT JOIN iga_estate_scopes es ON es.workspace_id = w.workspace_id AND es.id = w.estate_scope_id`,
 		kindCol: "w.runtime_kind", supportCol: "workload_id",
 		awsScope: WorkloadAccountSQL, awsSubScope: "w.region",
+		ownColumns: `,
+       w.execution_role_state, w.execution_role_arn, er.identity_id AS exec_identity_id, er.name AS exec_identity_name`,
+		ownJoin: "\n  " + executionLateral,
 	})
 	inventoryIdentities = newInventoryClass(inventoryClass{
 		route: inventoryRouteIdentities, list: listsRouteIdentities, refType: RefIdentity, alias: "ia",
@@ -317,9 +348,12 @@ var (
 	inventoryResources = newInventoryClass(inventoryClass{
 		route: inventoryRouteResources, list: listsRouteResources, refType: RefResource, alias: "r",
 		from:    `iga_resources r`,
-		kindCol: "r.resource_kind", supportCol: "resource_id",
+		kindCol: inventoryResourceKind, supportCol: "resource_id",
 		// What the reference's ARN states (never the scanning connector's).
 		awsScope: ResourceAccountSQL, awsSubScope: ResourceRegionSQL,
+		// An IAM role, user or policy is here only because a policy names it as
+		// a target: it comes after what holds data or runs.
+		beforeName: listsOne(listsRank(`(CASE WHEN r.resource_kind LIKE 'iam\_%' THEN 1 ELSE 0 END)`)),
 	})
 )
 
@@ -334,18 +368,18 @@ func newInventoryClass(c inventoryClass) *inventoryClass {
        ` + c.scopeLabelSQL() + ` AS scope_label,
        ` + c.subScopeSQL() + ` AS sub_scope,
        ` + a + `.lifecycle, ` + a + `.retired_reason, sup.state,
-       ` + a + `.first_seen_at, ` + a + `.last_seen_at, ` + a + `.provider_attrs, asof.as_of`
+       ` + a + `.first_seen_at, ` + a + `.last_seen_at, ` + a + `.provider_attrs, asof.as_of` + c.ownColumns
 	c.spec = &listsSpec[inventoryRecord]{
 		route:   c.route,
 		columns: columns,
 		// SupportLateral is the graph lists' D-1 state: current if any support
 		// row is current, else stale if any is stale. Every listed row has a
 		// non-ended support row, so it is never ended here.
-		from:      c.from + "\n  " + SupportLateral(a, c.supportCol) + "\n  " + c.asOfLateral(),
+		from:      c.from + "\n  " + SupportLateral(a, c.supportCol) + "\n  " + c.asOfLateral() + c.ownJoin,
 		countFrom: c.from,
 		idCol:     a + ".id",
 		keys: map[string][]listsKey{
-			"name":      listsOne(listsText("lower(" + a + ".display_name)")),
+			"name":      listsJoin(c.beforeName, listsOne(listsText("lower("+a+".display_name)"))),
 			"last_seen": listsOne(listsRank("(extract(epoch FROM " + a + ".last_seen_at) * 1000000)::bigint")),
 		},
 		facets: map[string]listsFacet{
@@ -378,7 +412,8 @@ func (c *inventoryClass) asOfLateral() string {
 	          LEFT JOIN iga_scan_runs gr ON gr.workspace_id = s2.workspace_id AND gr.id = s2.last_confirmed_scan_run_id
 	          LEFT JOIN cloud_scan_run cr ON cr.workspace_id = s2.workspace_id AND cr.id = s2.last_confirmed_run_id
 	         WHERE ` + c.alias + `.provider <> 'aws' AND s2.workspace_id = ` + c.alias + `.workspace_id
-	           AND s2.` + c.supportCol + ` = ` + c.alias + `.id AND s2.state <> 'ended') asof ON true`
+	           AND s2.` + c.supportCol + ` = ` + c.alias + `.id AND s2.state <> 'ended'
+	           AND ` + CurrentSourceSQL("s2") + `) asof ON true`
 }
 
 // attr is a provider_attrs text value, ” when absent or null.
@@ -453,7 +488,7 @@ func (c *inventoryClass) readable(ws uuid.UUID) listsFilter {
 	   AND NOT (` + a + `.provider = 'github' AND ` + a + `.source_key = '')
 	   AND EXISTS (SELECT 1 FROM iga_object_support s0
 	                WHERE s0.workspace_id = ` + a + `.workspace_id AND s0.` + c.supportCol + ` = ` + a + `.id
-	                  AND s0.state <> 'ended')`,
+	                  AND s0.state <> 'ended' AND ` + CurrentSourceSQL("s0") + `)`,
 		args: []any{ws, InventoryProviders}}
 }
 
@@ -597,6 +632,13 @@ type inventoryRequest struct {
 func (c *inventoryClass) filters(p *ListParams, ws uuid.UUID) ([]listsFilter, *inventoryRequest, *Error) {
 	fs := []listsFilter{c.readable(ws)}
 	fs = append(fs, listsLifecycle(p, c.alias+".lifecycle")...)
+	// An AWS resource the account deleted (a successful Delete* event marked
+	// its cloud_resource row, migration 430) is not current, though a policy
+	// still names it (DECISION PV-8). lifecycle=all still lists it.
+	if c == inventoryResources && p.Lifecycle != LifecycleAll {
+		fs = append(fs, listsFilter{sql: `NOT (` + c.isAWS() + ` AND EXISTS (SELECT 1 FROM cloud_resource cr
+		        WHERE cr.workspace_id = r.workspace_id AND cr.native_id = ` + c.nativeSQL() + ` AND cr.deleted_at IS NOT NULL))`})
+	}
 	if p.Q != "" {
 		like := "%" + EscapeLike(p.Q) + "%"
 		fs = append(fs, listsFilter{
@@ -860,7 +902,7 @@ const (
 // and the coverage notes. classes and filters are parallel: one entry for a
 // list, the three classes for the summary.
 func inventoryPublication(q *Query, accts *Accounts, req *inventoryRequest, classes []*inventoryClass, filters [][]listsFilter) (InventoryPublication, error) {
-	pub := InventoryPublication{Coverage: []InventoryCoverageNote{}}
+	pub := InventoryPublication{Coverage: []InventoryCoverageNote{}, InventoryFreshness: q.freshnessMeta()}
 	if q.Rev != nil {
 		rev, at := q.Rev.Rev, PublicationTime(q.Rev.PublishedAt)
 		pub.Rev, pub.PublishedAt = &rev, &at

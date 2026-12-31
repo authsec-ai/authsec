@@ -1,12 +1,11 @@
 # Access policies — AWS and Azure
 
-Status (2026-10-23): **AWS and Azure built and in production**, backend and
-console. Azure was verified end to end in production on 2026-10-22: a block on
-a storage account removed the managed identity's Storage Blob Data Reader
-assignment (and nothing else) and End restored it, checked in Azure IAM; the
-admin then ran the console flow. §6 lists what is not verified and the known
-limits. Code is the evidence for what is built; where this file and the code
-differ, §2 says how the build differs from the plan.
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
+>
+> - **Built:** the backend for AWS, Azure and Kubernetes under `/api/iga/v1/policy/access-policies` (migrations `137`–`138`, `144`, `146`). It answers 503 `access_policies_unavailable`, with the reason, until its schema verifies (`services/iga_gov_access_policy.go:163`).
+> - **Block only:** Kubernetes (a block takes ServiceAccounts out of a Role's bindings through the cluster agent, `services/iga_gov_access_k8s.go:1-16`; not described below) and six AWS types (§1).
+> - **Demonstrated once, in production, 2026-10-22:** an Azure block on a storage account removed the managed identity's Storage Blob Data Reader assignment and nothing else; End restored it. Azure Allow and a blocked data-plane read are not verified (§6).
+> - **Not checked here:** the §2 console screens, which are in another repository. Where this file and the code differ, §2 says how the build differs from the plan.
 
 An admin blocks or allows identities on one resource for a window. The admin
 owns everything (decision 2026-10-13): no owner, approver or review step. The
@@ -17,7 +16,7 @@ separate resources screen.
 
 | | AWS | Azure |
 |---|---|---|
-| Resource | an S3 bucket, or a folder (`prefix/`) of it | one ARM resource (storage account, key vault, …) |
+| Resource | an S3 bucket or a folder (`prefix/`) of it, a DynamoDB table, SQS queue, SNS topic or Lambda function; block only: a Secrets Manager secret, SSM parameter, KMS key, Bedrock model or agent, or AgentCore runtime (`internal/igagov/access_target.go:116-162`) | one ARM resource (storage account, key vault, …) |
 | Who | IAM roles | service principals, managed identities, agent identities |
 | Block | AuthSec attaches its own IAM policy with a Deny to each role; the window is written into the policy, so AWS honours it if AuthSec is down | Azure has no customer deny. AuthSec records, then deletes, each of the identity's own role assignments on the resource (or below it) whose role grants the access, and puts them back at the end, on Pause and on End |
 | Allow | an IAM policy with an Allow and the window | a built-in role assignment, deleted at the end by AuthSec's job — Azure assignments have no expiry. The role is the data role where the resource has a data plane (table below), else Reader / Contributor |

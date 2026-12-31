@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,12 +23,14 @@ import (
 //	GET  /cases                     governance:read or discovery:read
 //	     ?state=&severity=&assignee=<uuid>|none&agent=<identity or workload id>&cursor=&limit=
 //	GET  /cases/:id                 governance:read or discovery:read
-//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit= (C5)
+//	GET  /cases/:id/timeline        governance:read or discovery:read  ?cursor=&limit=&scope=evidence (C5; tracking block, AS-317; the case's own calls only, AS-419)
 //	GET  /cases/:id/reach           governance:read or discovery:read  (C5, configured path)
+//	GET  /cases/:id/setup-comparison governance:read or discovery:read (the case's refused setup calls against the setup role's template policy)
 //	GET  /cases/:id/suggestions     governance:read or discovery:read  ?state= (C5, suggested links)
 //	POST /cases/:id/suggestions/:sid/accept  governance:enforce  {reason?}      tier 1
 //	POST /cases/:id/suggestions/:sid/reject  governance:enforce  {reason?}      tier 1
-//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?}       tier 1
+//	POST /cases                     governance:enforce  {alert_ids, title?, exercise_id?} or
+//	                                                   {event_ref, title?, severity?, note?, exercise_id?}  tier 1
 //	POST /cases/:id/assign          governance:enforce  {assignee_user_id|null}                tier 1
 //	POST /cases/:id/notes           governance:enforce  {body}                                 tier 1
 //	POST /cases/:id/split           governance:enforce  {alert_ids, title?}                    tier 1
@@ -84,6 +87,7 @@ func RegisterAgentRuntimeCaseRoutes(g gin.IRoutes, ctl *AgentRuntimeCasesControl
 	g.GET("/cases/:id", read, ctl.requireSchema, ctl.GetCase)
 	g.GET("/cases/:id/timeline", read, ctl.requireSchema, ctl.CaseTimeline)
 	g.GET("/cases/:id/reach", read, ctl.requireSchema, ctl.CaseReach)
+	g.GET("/cases/:id/setup-comparison", read, ctl.requireSchema, ctl.CaseSetupComparison)
 	g.GET("/cases/:id/suggestions", read, ctl.requireSchema, ctl.ListSuggestions)
 	g.POST("/cases/:id/suggestions/:sid/accept", write, ctl.requireSchema, ctl.AcceptSuggestion)
 	g.POST("/cases/:id/suggestions/:sid/reject", write, ctl.requireSchema, ctl.RejectSuggestion)
@@ -193,13 +197,21 @@ func agentCaseBind(c *gin.Context, dst any, shape string) bool {
 	return true
 }
 
-// ListCases handles GET /cases.
+// ListCases handles GET /cases. q finds a case by number, title, an alert's
+// title or a call its alerts cite; meta.searched says so when q was applied.
+// order=priority puts the worst of every case found first (open, severity,
+// last alert); order=consequence compares, within a severity, what each
+// case's evidence shows before its last alert. meta.order says which applied.
+// activity_class keeps one class or several, separated by commas. On a first
+// page and on a filtered one, meta.total counts the cases found and
+// meta.activity_counts each class among the cases the other filters match.
 func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
 		return
 	}
-	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity")}
+	f := services.AgentCaseFilter{State: c.Query("state"), Severity: c.Query("severity"), Q: strings.TrimSpace(c.Query("q")),
+		Activity: c.Query("activity_class"), Order: c.Query("order")}
 	switch v := c.Query("assignee"); v {
 	case "":
 	case "none":
@@ -229,12 +241,22 @@ func (ctl *AgentRuntimeCasesController) ListCases(c *gin.Context) {
 		}
 		limit = n
 	}
-	rows, next, err := ctl.svc().List(c.Request.Context(), ws, f, c.Query("cursor"), limit)
+	page, err := ctl.svc().Page(c.Request.Context(), ws, f, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next}})
+	meta := gin.H{"next_cursor": page.Next}
+	if page.Total != nil {
+		meta["total"], meta["activity_counts"] = *page.Total, page.Activity
+	}
+	if f.Order != "" {
+		meta["order"] = f.Order
+	}
+	if f.Q != "" {
+		meta["searched"] = []string{"number", "title", "alert_titles", "cited_calls"}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": page.Rows, "meta": meta})
 }
 
 // GetCase handles GET /cases/:id.
@@ -258,6 +280,7 @@ func (ctl *AgentRuntimeCasesController) GetCase(c *gin.Context) {
 
 // CaseTimeline handles GET /cases/:id/timeline (C5): the case's §5.1
 // records, oldest first, with each call's result and the rules citing it.
+// ?scope=evidence leaves out what the case's keys did besides its own calls.
 func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 	ws, ok := policyWorkspace(c)
 	if !ok {
@@ -276,12 +299,32 @@ func (ctl *AgentRuntimeCasesController) CaseTimeline(c *gin.Context) {
 		}
 		limit = n
 	}
-	rows, scope, next, err := ctl.svc().Timeline(c.Request.Context(), ws, id, c.Query("cursor"), limit)
+	read := ctl.svc().Timeline
+	switch c.Query("scope") {
+	case "":
+	case "evidence":
+		read = ctl.svc().Evidence
+	default:
+		govErrorOut(c, services.GovBadParam("scope", "scope must be evidence, or left out for every call by the incident's keys and sessions."))
+		return
+	}
+	rows, scope, next, err := read(c.Request.Context(), ws, id, c.Query("cursor"), limit)
 	if err != nil {
 		govErrorOut(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope}})
+	// Tracking (additive): each record's tracked view and access kind, the
+	// case's notes, handoffs and window coverage. Read only; a failure
+	// leaves the timeline as it was.
+	tracked, block, terr := ctl.svc().TimelineTracking(c.Request.Context(), ws, id, rows, scope)
+	if terr != nil {
+		log.Printf("[tracking] workspace %s: case %s timeline tracking: %v", ws, id, terr)
+		reason := "tracking_unavailable"
+		c.JSON(http.StatusOK, gin.H{"data": rows, "meta": gin.H{"next_cursor": next, "scope": scope},
+			"tracking": gin.H{"available": false, "reason": reason}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": tracked, "meta": gin.H{"next_cursor": next, "scope": scope}, "tracking": block})
 }
 
 // CaseReach handles GET /cases/:id/reach (C5): what the case's identities
@@ -296,6 +339,26 @@ func (ctl *AgentRuntimeCasesController) CaseReach(c *gin.Context) {
 		return
 	}
 	v, err := ctl.svc().Reach(c.Request.Context(), ws, id)
+	if err != nil {
+		govErrorOut(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": v})
+}
+
+// CaseSetupComparison handles GET /cases/:id/setup-comparison: what AWS refused
+// AuthSec's setup role in this incident, operation by operation, against the
+// policy AuthSec's template gives that role.
+func (ctl *AgentRuntimeCasesController) CaseSetupComparison(c *gin.Context) {
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	id, ok := agentAlertPathID(c)
+	if !ok {
+		return
+	}
+	v, err := ctl.svc().SetupComparison(c.Request.Context(), ws, id)
 	if err != nil {
 		govErrorOut(c, err)
 		return
@@ -368,7 +431,11 @@ func (ctl *AgentRuntimeCasesController) decideSuggestion(c *gin.Context, accept 
 	} else {
 		sg, err = ctl.svc().ExpectRevision(rev).RejectSuggestion(c.Request.Context(), ws, id, sid, actor, body.Reason)
 	}
-	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, map[string]any{"suggestion_id": sid, "reason": body.Reason}, err)
+	audit := map[string]any{"suggestion_id": sid, "reason": body.Reason}
+	if sg != nil {
+		audit["alert_id"] = sg.AlertID // which alert was decided on: the record names nothing else
+	}
+	ctl.done(c, ws, action, id.String(), http.StatusOK, sg, audit, err)
 }
 
 func (ctl *AgentRuntimeCasesController) done(c *gin.Context, ws uuid.UUID, action, id string, status int, data, audit any, err error) {
@@ -388,7 +455,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	}
 	var body services.AgentCaseCreate
 	if err := c.ShouldBindJSON(&body); err != nil {
-		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"}."))
+		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {\"alert_ids\": [...], \"title\": \"...\"} or {\"event_ref\": \"<uuid>\"}."))
 		return
 	}
 	cs, err := ctl.svc().Create(c.Request.Context(), ws, actor, body)
@@ -396,7 +463,7 @@ func (ctl *AgentRuntimeCasesController) CreateCase(c *gin.Context) {
 	if cs != nil {
 		id = cs.ID.String()
 	}
-	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs}, err)
+	ctl.done(c, ws, "agent_case.create", id, http.StatusCreated, cs, map[string]any{"alert_ids": body.AlertIDs, "event_ref": body.EventRef}, err)
 }
 
 type agentCaseAssignBody struct {
@@ -544,7 +611,7 @@ func (ctl *AgentRuntimeCasesController) CloseCase(c *gin.Context) {
 			"revision": res.Case.Revision, "expected_revision": rev, "alert_ids": res.Changed.AlertIDs,
 			"alert_outcome": res.Changed.AlertOutcome, "ask_ids": res.Changed.AskIDs})
 	agentCaseETag(c, res.Case)
-	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact})
+	c.JSON(http.StatusOK, gin.H{"data": res.Case, "changed": res.Changed, "impact": res.Impact, "held_stops": res.HeldStops})
 }
 
 type agentCaseReasonBody struct {

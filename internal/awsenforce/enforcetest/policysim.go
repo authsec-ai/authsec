@@ -15,7 +15,10 @@ type Statement struct {
 	Action    []string
 	NotAction []string
 	Resource  []string
-	Condition map[string]map[string][]string
+	// NotResource: the statement applies to every resource but these
+	// (AuthSec's protections exclude its split-role path this way).
+	NotResource []string
+	Condition   map[string]map[string][]string
 }
 
 // Policy is a list of statements.
@@ -53,6 +56,12 @@ func PolicyFromDocument(doc any) (Policy, error) {
 		if st.Resource, err = stringList(sm["Resource"]); err != nil {
 			return Policy{}, fmt.Errorf("statement %q Resource: %w", st.Sid, err)
 		}
+		if st.NotResource, err = stringList(sm["NotResource"]); err != nil {
+			return Policy{}, fmt.Errorf("statement %q NotResource: %w", st.Sid, err)
+		}
+		if (len(st.Resource) > 0) == (len(st.NotResource) > 0) {
+			return Policy{}, fmt.Errorf("statement %q needs exactly one of Resource and NotResource", st.Sid)
+		}
 		if c, ok := sm["Condition"].(map[string]any); ok {
 			for op, kv := range c {
 				kvm, ok := kv.(map[string]any)
@@ -73,7 +82,7 @@ func PolicyFromDocument(doc any) (Policy, error) {
 		}
 		for k := range sm {
 			switch k {
-			case "Sid", "Effect", "Action", "NotAction", "Resource", "Condition":
+			case "Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition":
 			default:
 				return Policy{}, fmt.Errorf("statement %q has unsupported element %s", st.Sid, k)
 			}
@@ -157,12 +166,22 @@ func (st Statement) matches(r Request) bool {
 	if len(st.Action) == 0 && len(st.NotAction) == 0 {
 		return false
 	}
-	if !anyGlob(st.Resource, r.Resource, false) {
+	if len(st.NotResource) > 0 {
+		if anyGlob(st.NotResource, r.Resource, false) {
+			return false
+		}
+	} else if !anyGlob(st.Resource, r.Resource, false) {
 		return false
 	}
 	for op, kv := range st.Condition {
 		for key, vals := range kv {
 			got, present := r.Context[key]
+			if op == "Null" {
+				if !nullHolds(present, vals) {
+					return false
+				}
+				continue
+			}
 			if !present {
 				// IAM: a negated operator, and a ForAllValues set
 				// operator, hold on a key absent from the request. Every
@@ -181,15 +200,35 @@ func (st Statement) matches(r Request) bool {
 }
 
 // absentHolds reports the operators that hold when their key is absent from
-// the request (ArnNotLike, ForAllValues:StringLike). Only the operators the
-// remediation template uses are modelled; the enforcement templates use
-// neither, so their simulated decisions are unchanged.
+// the request (ArnNotLike, ArnNotEquals, ForAllValues:StringLike). Only the
+// operators the remediation template uses are modelled; the enforcement
+// templates use none of them, so their simulated decisions are unchanged.
+// Null is decided in matches (it is about presence, not a value).
 func absentHolds(op string) bool {
-	return op == "ArnNotLike" || op == "ForAllValues:StringLike"
+	return op == "ArnNotLike" || op == "ArnNotEquals" || op == "ForAllValues:StringLike"
+}
+
+// nullHolds is IAM's Null operator: "true" holds when the key is absent from
+// the request, "false" when it is present.
+func nullHolds(present bool, vals []string) bool {
+	for _, v := range vals {
+		if (v == "true" && !present) || (v == "false" && present) {
+			return true
+		}
+	}
+	return false
 }
 
 func conditionHolds(op, got string, vals []string) bool {
 	switch op {
+	case "ArnNotEquals":
+		// Holds when the value equals none of the values.
+		for _, v := range vals {
+			if got == v {
+				return false
+			}
+		}
+		return true
 	case "ArnNotLike":
 		// Holds when the value matches none of the patterns.
 		for _, v := range vals {

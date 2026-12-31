@@ -1,15 +1,19 @@
 # SPEC: AWS Agent Discovery
 
-> **Status:** AWS domain reference — what the provider's objects and documents
-> mean. Delivery sequencing, schema and acceptance live in
-> [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md); the phase in flight is
-> [SPEC-iga-phase1-collect.md](SPEC-iga-phase1-collect.md).
+> **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
 >
-> Use the roadmap's coverage manifest to determine which APIs are actually
-> collected; the wider AWS examples here do not promise implemented collection.
+> - **What this is:** a domain reference (what AWS's objects and documents mean), not a build plan.
+> - **Built:** the HMAC ExternalId, the read-only role with hard Denies, the IAM scan, and the workload, Bedrock, AgentCore, EKS, Access Advisor and CloudTrail reads (`internal/awsdiscovery/`; routes at `routes/routes.go:1764-1888`).
+> - **Differs from Parts 3–4:** AWS writes `cloud_*` rows and `cloud_observation`, not `iga_source_objects`/`iga_observations`; trust edges are `cloud_assume_edge`.
+> - **Not built:** the `required_to_connect`/`optional_capability` split, a `degraded` connector state, `last_attempted_at`. Runtime blocking (Part 7 §3) is out of scope by decision.
+>
+> Delivery sequencing, schema and acceptance live in
+> [SPEC-iga-roadmap.md](SPEC-iga-roadmap.md); Phase 1 collection is
+> [SPEC-iga-phase1-collect.md](SPEC-iga-phase1-collect.md). The wider AWS
+> examples here do not promise implemented collection.
 >
 > **Product:** [Agentic IGA](SPEC-agentic-access-management.md).
-> **Lab:** [AWS discovery lab](AuthSec-AWS-Discovery-Lab-Team-Brief.md).
+> **Lab:** [AWS IGA lab](../../labs/aws-iga/README.md).
 
 *Parts 0–2 teach AWS and the scan. Parts 3–7 follow one Lambda function from an API
 response to a row a reviewer acts on.*
@@ -222,7 +226,8 @@ Permissions: AWS's managed **`SecurityAudit`** is the read-only baseline. Add
 All reads. **The discovery role can never write** — changing anything needs a separate
 role and separate consent (Part 7).
 
-The branch adds something worth keeping: **hard Denies** on
+The discovery role template carries **hard Denies**
+(`AuthSecCloudDiscoveryHardDenies` in `internal/awsdiscovery/authsec-aws-discovery-role.yaml`) on
 `secretsmanager:GetSecretValue`, `ssm:GetParameter*`, `kms:Decrypt`, `sts:AssumeRole*`
 in the discovery session. Even if AWS widens `SecurityAudit` under us, those classes
 stay unreachable. Because `SecurityAudit` is AWS-owned and can change without our
@@ -245,11 +250,13 @@ Order is forced by dependencies — everything resolves against identities.
 **3. Policies, per identity.** Four calls each: `ListAttachedRolePolicies` →
 `GetPolicy` + `GetPolicyVersion`; `ListRolePolicies` → `GetRolePolicy`.
 
-> **Also required, and currently missing:** `ListGroupsForUser` plus the group's
+> **Also required:** group membership plus the group's
 > managed and inline policies. IAM users inherit from groups, so
 > `machine-user → admins → AdministratorAccess` looks like a user with no permissions
 > if you read only what is attached directly. This matters most for access-key
-> identities, which is exactly where legacy group permissions live.
+> identities, which is exactly where legacy group permissions live. The scan reads
+> membership and group policies from `GetAccountAuthorizationDetails`
+> (`internal/awsdiscovery/authdetails.go:63`).
 
 > **Strategy decision, not an open question.** `iam:GetAccountAuthorizationDetails`
 > returns users, groups, roles and policies **with their relationships** in one
@@ -810,10 +817,10 @@ CREATE TABLE iga_assume_edges (
 
 # Part 6 — API design
 
-The AWS source implements the interface that already exists —
-`services/iga_provider.go:33` — with `iga_github_provider.go` as the working
-reference. AWS maps `ListScopes` → account + regions; `ListNativeAgents` → Bedrock;
-`ListIdentities` → roles, users, keys; `ListGrants` → policy statements.
+The AWS source does not implement the `IGAProvider` interface
+(`services/iga_provider.go:34`); only GitHub does (`iga_github_provider.go`). AWS
+scans run in their own worker (`services/cloud_aws_scan_worker.go`) and write
+`cloud_*` rows.
 
 The merged code shipped these under the existing discovery group with
 `discovery:admin` / `discovery:read`, not under `/authsec/iga`. We adopt the shipped
@@ -822,12 +829,12 @@ paths (integration plan, D3). Shipped rows are marked ✔; the rest are additive
 | Method | Path | Does |
 |---|---|---|
 | ✔ `GET` | `/authsec/discovery/aws/onboarding` | Mints the ExternalId, returns the CloudFormation template |
-| ✔ `POST` | `/authsec/discovery/aws/connectors` | Assumes the role, probes `GetCallerIdentity`, writes `cloud_connector`. **Change:** reject only on `required_to_connect`; an optional-family denial connects as `degraded` with that coverage `not_configured` |
+| ✔ `POST` | `/authsec/discovery/aws/connectors` | Assumes the role, probes `GetCallerIdentity`, writes `cloud_connector`. **Proposed, not built:** reject only on `required_to_connect`; an optional-family denial connects as `degraded` with that coverage `not_configured` |
 | ✔ `POST` | `/authsec/discovery/aws/connectors/:id/verify` | Re-runs the probe |
-| ✔ `POST` | `/authsec/discovery/aws/connectors/:id/scan` | `202`; today a fire-and-forget goroutine. **Change:** creates a `cloud_scan_run` row and returns its id; `409` if one is running |
-| `GET` | `/authsec/discovery/aws/scan-runs/:run_id` | Run state, per-surface coverage, Access Advisor job state |
-| `GET` | `/authsec/discovery/aws/connectors/:id/coverage` | Per-scope coverage with reason and last success — never one percentage |
-| ✔ `GET` | `/authsec/discovery/aws/{identities,secrets,assume-edges,permissions,resources}` | Read views over `cloud_*` |
+| ✔ `POST` | `/authsec/discovery/aws/connectors/:id/scan` | `202`; queues a `cloud_scan_run` row and returns its id; `409` if one is running |
+| ✔ `GET` | `/authsec/discovery/aws/scan-runs/:id` | Run state. Per-surface coverage is on the connector's coverage blob |
+| `GET` | `/authsec/discovery/aws/connectors/:id/coverage` | Not registered. Per-scope coverage with reason and last success — never one percentage |
+| ✔ `GET` | `/authsec/discovery/aws/{identities,secrets,assume-edges,permissions,resources,workloads,usage,observations}` | Read views over `cloud_*`. `identities` and `secrets` have no provider filter: Azure and GCP rows appear unless `connector_id` is passed |
 | `GET` | `/api/iga/v1/agents/:agent_id/access-paths` | Already exists for GitHub; lights up for AWS once the projection (plan, W2) writes `iga_access_edges` |
 | `GET` | `/api/iga/v1/agents/:agent_id/evidence` | Canonical → correlation → observation → source object |
 

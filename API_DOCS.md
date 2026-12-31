@@ -1,5 +1,7 @@
 # AuthSec API Documentation
 
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** covers the identity routes under `/authsec/uflow`, `/authsec/webauthn`, `/authsec/hmgr`, `/authsec/oocmgr`, `/authsec/authz`, `/authsec/auth/token`, `/authsec/exsvc`, `/authsec/migration`, the embedded SPIRE routes (`/authsec/spire`, `/authsec/spiresvc`) and root OIDC discovery. It does not cover `/oauth/*`, `/authsec/applications`, `/authsec/resource-servers`, `/authsec/discovery`, `/authsec/connectors`, `/authsec/governance` or `/api/iga/v1`.
+
 **Version:** 5.0.0  
 **Base URL:** `https://<host>/authsec`  
 **Default Port:** `7468`
@@ -34,11 +36,9 @@
    - [Agent Action Guard](#agent-action-guard)
    - [Delegation Policies](#delegation-policies)
    - [AI Agent Management](#ai-agent-management)
-   - [Client Management (clientms)](#client-management-clientms)
    - [Hydra Manager (hmgr)](#hydra-manager-hmgr)
    - [OIDC Config Manager (oocmgr)](#oidc-config-manager-oocmgr)
    - [Auth Manager (authmgr)](#auth-manager-authmgr)
-   - [SDK Manager (sdkmgr)](#sdk-manager-sdkmgr)
    - [SPIRE Headless (spire)](#spire-headless-spire)
    - [SPIRE Identity Service (spiresvc)](#spire-identity-service-spiresvc)
    - [External Services (exsvc)](#external-services-exsvc)
@@ -46,7 +46,6 @@
    - [HubSpot Integration](#hubspot-integration)
    - [Health Checks](#health-checks)
    - [Legacy Routes (uflow)](#legacy-routes-uflow)
-   - [Purge Utility](#purge-utility)
    - [Metrics](#metrics)
 8. [Data Models](#data-models)
 9. [Unregistered Controller Methods (Not Active)](#unregistered-controller-methods-not-active)
@@ -61,17 +60,13 @@ AuthSec is a unified authentication and identity platform delivered as a single 
 |---|---|
 | user-flow | `/authsec/uflow/*` |
 | webauthn-service | `/authsec/webauthn/*` |
-| clients-microservice | `/authsec/clientms/*` |
 | hydra-service | `/authsec/hmgr/*` |
 | oath_oidc_configuration_manager | `/authsec/oocmgr/*` |
-| auth-manager | `/authsec/authmgr/*` |
-| sdk-manager | `/authsec/sdkmgr/*` |
-| spire-headless | `/authsec/spire/*` |
-| authsec-spire | `/authsec/spiresvc/*` |
+| auth-manager | `/authsec/authz/*`, `/authsec/auth/token/*` |
+| spire-headless | `/authsec/spire/*` (only with `ENABLE_EMBEDDED_SPIRE=true`) |
+| authsec-spire | `/authsec/spiresvc/*` (only with `ENABLE_EMBEDDED_SPIRE=true`) |
 | external-service / mcp-service | `/authsec/exsvc/*` |
 | authsec-migration | `/authsec/migration/*` |
-
-A backward-compatibility alias exists at the bare root `/sdkmgr/*` for legacy SDK clients.
 
 ### Tenant to Workspace Migration Contract
 
@@ -82,18 +77,13 @@ until it is removed in Phase 8.
 
 UI and SDK clients do not need an immediate Phase 5 change, but all clients
 must migrate to `workspace_id` before Phase 8. Existing path names are not all
-renamed during this phase; the legacy MFA URL families
-`/authsec/uflow/auth/workspace/totp/*` and
-`/authsec/uflow/auth/workspace/ciba/*` remain valid exceptions.
+renamed during this phase (for example `/authsec/uflow/admin/tenants`). The
+workspace MFA URL families are `/authsec/uflow/auth/workspace/totp/*` and
+`/authsec/uflow/auth/workspace/ciba/*`.
 
-### Single-Tenant vs Multi-Tenant Mode
+### Workspaces and the Database
 
-authsec operates in **single-tenant mode** by default — one admin, one master database. Multi-tenant support is provided by the **mt-plugin** gRPC microservice. When `MT_PLUGIN_GRPC_ADDR` is configured and mt-plugin is reachable, authsec enables multi-tenant admin registration and delegates tenant database management to mt-plugin.
-
-| Mode | `MT_PLUGIN_GRPC_ADDR` | Second admin registration |
-| --- | --- | --- |
-| Single-tenant | Not set / unreachable | HTTP 409 Conflict |
-| Multi-tenant | Set and reachable | Allowed; mt-plugin creates tenant DB |
+authsec serves many workspaces from one master PostgreSQL database. Workspace rows are scoped by `workspace_id`; there are no per-workspace databases and no mt-plugin client in this service. Sign-up creates a workspace; a second sign-up with the same e-mail or workspace domain gets HTTP 409.
 
 ---
 
@@ -101,17 +91,15 @@ authsec operates in **single-tenant mode** by default — one admin, one master 
 
 ```
 Client → CORS/Rate-limit → Auth Middleware → Controller → config.DB (master)
-                                                        ↘ mt-plugin (gRPC, optional)
 ```
 
 **Key components:**
 
 - **Gin** HTTP framework
 - **PostgreSQL** master DB — admin users, tenants, audit log, all operations
-- **mt-plugin** (optional) — separate gRPC service for multi-tenant DB management
 - **Vault** (optional) — secret storage via `internal/vault`
 - **Redis** (optional) — caching
-- **SPIRE** — workload identity and JWT-SVIDs
+- **SPIRE** — workload identity and JWT-SVIDs (embedded control plane only with `ENABLE_EMBEDDED_SPIRE=true`)
 - **Hydra** (Ory) — OAuth2/OIDC federation
 
 ---
@@ -178,8 +166,9 @@ All timestamps are **Unix epoch (seconds)** unless noted otherwise.
 | `DB_USER` | Yes | PostgreSQL user |
 | `DB_PASSWORD` | Yes | PostgreSQL password |
 | `DB_NAME` | Yes | Master database name |
-| `DB_SSLMODE` | No | SSL mode (`disable`, `require`, etc.) |
-| `MT_PLUGIN_GRPC_ADDR` | No | mt-plugin gRPC address (e.g. `localhost:7469`); omit for single-tenant mode |
+| `DB_SSL_MODE` | No | SSL mode (`disable`, `require`, etc.; default `disable`) |
+| `JWT_DEF_SECRET` | Yes | Default JWT signing secret; the auth middleware panics without it |
+| `JWT_SDK_SECRET` | Yes | SDK JWT signing secret; the auth middleware panics without it |
 | `WEBAUTHN_RP_NAME` | Yes | Relying party display name |
 | `WEBAUTHN_RP_ID` | Yes | Relying party domain (e.g. `example.com`) |
 | `WEBAUTHN_ORIGIN` | Yes | Allowed origin (e.g. `https://example.com`) |
@@ -196,12 +185,12 @@ All timestamps are **Unix epoch (seconds)** unless noted otherwise.
 
 ### OIDC Discovery
 
-Public OIDC well-known endpoints (RFC 8414).
+Public OIDC well-known endpoints (RFC 8414), served at the root, not under `/authsec`.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/authsec/.well-known/openid-configuration` | OIDC provider metadata |
-| GET | `/authsec/.well-known/jwks.json` | JSON Web Key Set |
+| GET | `/.well-known/openid-configuration` | OIDC provider metadata |
+| GET | `/oauth/jwks` | JSON Web Key Set |
 
 ---
 
@@ -313,14 +302,6 @@ Authenticate an admin user with email and password.
 
 ---
 
-#### `POST /login-hybrid`
-
-Login with hybrid flow (password + passkey/MFA).
-
-**Request body** — same as `/login`
-
----
-
 #### `POST /register`
 
 Register a new admin user (requires invite or open registration).
@@ -383,6 +364,30 @@ Set a new password after OTP verification.
 
 ---
 
+#### `POST /forgot-password/complete`
+
+Set a new password with the emailed code, in one step. New clients use this
+instead of `verify-otp` then `reset`: the code is used once, in the transaction
+that changes the password, and the account's sessions end. Second factors stay.
+
+**Request body** (`workspace_domain` is needed only when the email is an admin
+in more than one workspace; send the same one to `/forgot-password`)
+```json
+{
+  "email": "admin@example.com",
+  "otp": "123456",
+  "new_password": "New-password-123",
+  "workspace_domain": "acme.example.com"
+}
+```
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 401 | `reset_code_invalid` | The code is wrong, expired, used or locked after too many tries, or there is no one account for the email. Never says which |
+| 422 | `password_policy` | The password does not meet `password_policy`; the code is still usable |
+
+---
+
 ### End-User Authentication
 
 **Base:** `/authsec/uflow/auth/enduser`  
@@ -392,30 +397,17 @@ Set a new password after OTP verification.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/challenge` | Get anti-replay challenge |
-| POST | `/initiate-registration` | Start end-user registration flow |
-| POST | `/verify-otp` | Verify OTP and complete registration |
-| POST | `/login/precheck` | Pre-check user existence before login |
 | POST | `/webauthn-callback` | Complete WebAuthn login callback |
-| POST | `/delegate-svid` | Delegate a SPIFFE JWT-SVID |
+| POST | `/delegate-svid` | Delegate a SPIFFE JWT-SVID (deprecated; `Sunset` header 2026-12-31, successor `/oauth/token`) |
 
 ### Auth Notifications
 
 **Base:** `/authsec/uflow/auth/notify`  
-**Auth:** JWT + `ValidateTenantFromToken`
+**Auth:** JWT + `ValidateWorkspaceFromToken`
 
 | Method | Path                     | Description                                        |
 |--------|--------------------------|----------------------------------------------------|
 | POST   | `/new-user-registration` | Notify tenant owner of a new end-user registration |
-
-#### `POST /login/precheck`
-
-**Request body**
-```json
-{
-  "email": "user@example.com",
-  "tenant_domain": "example.com"
-}
-```
 
 ---
 
@@ -436,15 +428,13 @@ Set a new password after OTP verification.
 | POST | `/forgot-password/verify-otp` | Public | Verify reset OTP |
 | POST | `/forgot-password/reset` | Public | Set new password |
 | POST | `/oidc/login` | Public | OIDC-initiated login |
-| POST | `/clients/register` | JWT | Register OAuth client |
-| GET | `/clients` | JWT | List user's clients |
-| GET | `/enduser/:tenant_id/:user_id` | JWT | Get end-user profile |
-| PUT | `/enduser/:tenant_id/:user_id` | JWT | Update end-user profile |
-| PUT | `/enduser/:tenant_id/:user_id/status` | JWT | Enable/disable user |
-| POST | `/enduser/delete` | JWT | Delete end-user |
-| DELETE | `/enduser/:tenant_id/:user_id` | JWT + `users:delete` | Delete end-user |
-| POST | `/admin/change-password` | JWT | Admin changes user password |
-| POST | `/admin/reset-password` | JWT | Admin resets user password |
+| GET | `/enduser/:workspace_id/:user_id` | JWT + owner/admin | Get end-user profile |
+| PUT | `/enduser/:workspace_id/:user_id` | JWT + owner/admin | Update end-user profile |
+| PUT | `/enduser/:workspace_id/:user_id/status` | JWT + owner/admin | Enable/disable user |
+| POST | `/enduser/delete` | JWT + owner/admin | Delete end-user |
+| DELETE | `/enduser/:workspace_id/:user_id` | JWT + owner/admin + `users:delete` | Delete end-user |
+| POST | `/admin/change-password` | JWT + owner/admin | Admin changes user password |
+| POST | `/admin/reset-password` | JWT + owner/admin | Admin resets user password |
 
 ---
 
@@ -460,7 +450,7 @@ Set a new password after OTP verification.
 | POST | `/verify` | Public | Verify user_code pre-login |
 | POST | `/authorize` | JWT | Approve or deny device |
 | POST | `/authorize-oidc` | Public | Authorize via OIDC code exchange |
-| GET | `/activate` | Public | Activation page (HTML) |
+| GET | `/authsec/uflow/activate` (full path) | Public | Activation page (HTML) |
 
 #### `POST /code`
 
@@ -668,7 +658,7 @@ Poll for access token (RFC 8628 §3.4).
 
 **Base:** `/authsec/uflow/auth/workspace/totp`
 
-Same flow as Admin TOTP but scoped to a specific tenant via `client_id`. All authenticated routes require JWT + `ValidateTenantFromToken`.
+Same flow as Admin TOTP but scoped to a specific tenant via `client_id`. All authenticated routes require JWT + `ValidateWorkspaceFromToken`.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
@@ -698,6 +688,7 @@ Same flow as Admin TOTP but scoped to a specific tenant via `client_id`. All aut
 Client-Initiated Backchannel Authentication (CIBA). Mobile push notification-based auth.
 
 **Base:** `/authsec/uflow/auth/ciba`
+**Deprecated:** responses carry `Deprecation` and a `Sunset` date of 2026-12-31; the successor is `/authsec/uflow/auth/workspace/ciba`.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
@@ -818,7 +809,7 @@ Client-Initiated Backchannel Authentication (CIBA). Mobile push notification-bas
 
 #### End-User WebAuthn — `/authsec/webauthn/enduser`
 
-Same endpoints as admin but scoped to tenant-specific databases.
+Same endpoints as admin but for end users.
 
 | Method | Path | Description |
 |---|---|---|
@@ -865,21 +856,20 @@ Same endpoints as admin but scoped to tenant-specific databases.
 ### Admin Management
 
 **Base:** `/authsec/uflow/admin`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 #### Tenant Management
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/tenants` | List all tenants |
-| POST | `/tenants` | Create a new tenant |
-| PUT | `/tenants/:tenant_id` | Update tenant |
-| DELETE | `/tenants/:tenant_id` | Delete tenant (requires `tenants:delete`) |
-| GET | `/tenants/:tenant_id/users` | List users in a tenant |
+| PUT | `/tenants/:workspace_id` | Update tenant |
+| DELETE | `/tenants/:workspace_id` | Delete tenant (requires `tenants:delete`) |
+| GET | `/tenants/:workspace_id/users` | Answers 503; per-workspace user listing is not implemented |
 
 #### Domain Management
 
-**Base:** `/admin/tenants/:tenant_id/domains`
+**Base:** `/admin/tenants/:workspace_id/domains`
 
 | Method | Path | Description |
 |---|---|---|
@@ -919,11 +909,11 @@ Same endpoints as admin but scoped to tenant-specific databases.
 | POST | `/groups/map` | Map groups to client |
 | POST | `/groups/list` | List tenant groups |
 | DELETE | `/groups/map` | Remove groups from client |
-| GET | `/groups/:tenant_id` | Get user-defined groups |
+| GET | `/groups/:workspace_id` | Get user-defined groups |
 | PUT | `/groups/:id` | Update group |
 | DELETE | `/groups` | Delete groups |
-| POST | `/groups/:tenant_id/users/bulk` | Add users to group |
-| DELETE | `/groups/:tenant_id/users/bulk` | Remove users from group |
+| POST | `/groups/:workspace_id/users/bulk` | Add users to group |
+| DELETE | `/groups/:workspace_id/users/bulk` | Remove users from group |
 
 #### OIDC Provider Management (Admin)
 
@@ -931,13 +921,6 @@ Same endpoints as admin but scoped to tenant-specific databases.
 |---|---|---|
 | GET | `/oidc/providers` | List all OIDC providers |
 | PUT | `/oidc/providers/:provider` | Update OIDC provider config |
-
-#### Projects
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/projects` | Create project |
-| GET | `/projects` | List projects |
 
 #### Active Directory / Entra ID Sync
 
@@ -966,14 +949,14 @@ Same endpoints as admin but scoped to tenant-specific databases.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/admin/scim/generate-token` | JWT+Tenant | Generate SCIM bearer token |
+| POST | `/scim/generate-token` | JWT + owner/admin | Generate SCIM bearer token |
 
 ---
 
 ### RBAC (Admin)
 
 **Base:** `/authsec/uflow/admin`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 #### Roles
 
@@ -1002,26 +985,6 @@ Same endpoints as admin but scoped to tenant-specific databases.
 | DELETE | `/permissions` | Delete permission by body |
 | GET | `/permissions/resources` | Show available resources |
 
-#### Scopes
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/scopes` | List admin scopes |
-| GET | `/scopes/mappings` | Get scope-resource mappings |
-| POST | `/scopes` | Add scope |
-| PUT | `/scopes/:scope_name` | Edit scope |
-| DELETE | `/scopes/:scope_name` | Delete scope |
-
-#### API Scopes
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/api_scopes` | Create API scope |
-| GET | `/api_scopes` | List API scopes |
-| GET | `/api_scopes/:scope_id` | Get API scope |
-| PUT | `/api_scopes/:scope_id` | Update API scope |
-| DELETE | `/api_scopes/:scope_id` | Delete API scope |
-
 #### Policy Check
 
 | Method | Path | Description |
@@ -1033,58 +996,44 @@ Same endpoints as admin but scoped to tenant-specific databases.
 ### RBAC (End-User)
 
 **Base:** `/authsec/uflow/user`  
-**Auth:** JWT + `ValidateTenantFromToken`
+**Auth:** JWT + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/rbac/roles` | Create role |
+| POST | `/rbac/roles` | Refused with 403 (use `/authsec/uflow/admin`) |
 | GET | `/rbac/roles` | List roles |
-| PUT | `/rbac/roles/:role_id` | Update role |
-| DELETE | `/rbac/roles/:role_id` | Delete role |
-| POST | `/rbac/bindings` | Assign role binding |
+| PUT | `/rbac/roles/:role_id` | Refused with 403 |
+| DELETE | `/rbac/roles/:role_id` | Refused with 403 |
+| POST | `/rbac/bindings` | Refused with 403 |
 | GET | `/rbac/bindings` | List role bindings |
 | GET | `/rbac/permissions` | List permissions |
-| POST | `/rbac/permissions` | Register permission |
-| DELETE | `/rbac/permissions/:id` | Delete permission |
-| DELETE | `/rbac/permissions` | Delete permission by body |
+| POST | `/rbac/permissions` | Refused with 403 |
+| DELETE | `/rbac/permissions/:id` | Refused with 403 |
+| DELETE | `/rbac/permissions` | Refused with 403 |
 | GET | `/rbac/permissions/resources` | Show resources |
 | POST | `/rbac/policy/check` | PDP check (end-user) |
 | GET | `/permissions` | Get my permissions |
 | GET | `/permissions/effective` | Get my effective permissions |
 | GET | `/permissions/check` | Check specific permission |
-| GET | `/scopes` | List user scopes |
-| GET | `/scopes/mappings` | Get scope mappings |
-| POST | `/scopes` | Add user scope |
-| PUT | `/scopes/:scope_name` | Edit scope |
-| DELETE | `/scopes/:scope_name` | Delete scope |
-| POST | `/api_scopes` | Create API scope |
-| GET | `/api_scopes` | List API scopes |
-| GET | `/api_scopes/:scope_id` | Get API scope |
-| PUT | `/api_scopes/:scope_id` | Update API scope |
-| DELETE | `/api_scopes/:scope_id` | Delete API scope |
-| POST | `/groups/users/add` | Add self to groups |
-| POST | `/groups/users/remove` | Remove self from groups |
+| POST | `/groups/users/add` | Add users to groups (owner/admin) |
+| POST | `/groups/users/remove` | Remove users from groups (owner/admin) |
 | GET | `/groups/users` | Get my groups |
-| GET | `/groups/:tenant_id/:group_id/users` | Get group members |
+| GET | `/groups/:workspace_id/:group_id/users` | Get group members (owner/admin) |
 
 ---
 
 ### End-User Self-Service
 
 **Base:** `/authsec/uflow/user` (authenticated section)  
-**Auth:** JWT + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/clients/register` | Register OAuth client |
-| GET | `/clients` | Get user's clients |
-| POST | `/clients/get` | Get clients (POST filter) |
 | GET | `/enduser/list` | List end-users |
 | POST | `/enduser/list` | List end-users (POST filter) |
-| GET | `/enduser/databases` | Get tenant databases |
-| PUT | `/enduser/:tenant_id/:user_id/status` | Update user status |
+| PUT | `/enduser/:workspace_id/:user_id/status` | Update user status |
 | POST | `/enduser/active` | Activate/deactivate end-user |
-| DELETE | `/enduser/delete_all/:tenant_id/:user_id` | Delete user + all data |
+| DELETE | `/enduser/delete_all/:workspace_id/:user_id` | Delete user + all data (also needs `users:delete`) |
 
 ---
 
@@ -1108,7 +1057,7 @@ Same endpoints as admin but scoped to tenant-specific databases.
 
 #### Authenticated OIDC Endpoints
 
-**Auth:** JWT + `ValidateTenantFromToken`
+**Auth:** JWT + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1132,8 +1081,8 @@ Same endpoints as admin but scoped to tenant-specific databases.
 
 #### End-User Provisioning
 
-**Base:** `/authsec/uflow/scim/v2/:client_id/:project_id`  
-**Auth:** JWT + `ValidateTenantFromToken`
+**Base:** `/authsec/uflow/scim/v2/c/:scim_connection_id`
+**Auth:** Bearer token of the SCIM connection (`SCIMConnectionAuth`); the workspace comes from the connection
 
 | Method | Path | Description |
 |---|---|---|
@@ -1153,7 +1102,7 @@ Same endpoints as admin but scoped to tenant-specific databases.
 #### Admin SCIM Provisioning
 
 **Base:** `/authsec/uflow/scim/v2/admin`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1185,7 +1134,7 @@ Human-in-the-loop approval system for AI agents.
 #### Risk Policy Admin
 
 **Base:** `/authsec/uflow/admin/risk-policies`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1197,7 +1146,7 @@ Human-in-the-loop approval system for AI agents.
 #### Agent Guard Settings
 
 **Base:** `/authsec/uflow/admin/agent-guard`  
-**Auth:** JWT + `admin:access`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1207,7 +1156,7 @@ Human-in-the-loop approval system for AI agents.
 #### Agent Audit Log
 
 **Base:** `/authsec/uflow/admin/agent-audit`  
-**Auth:** JWT + `admin:access`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1218,7 +1167,7 @@ Human-in-the-loop approval system for AI agents.
 ### Delegation Policies
 
 **Base:** `/authsec/uflow/delegation-policies`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1228,18 +1177,18 @@ Human-in-the-loop approval system for AI agents.
 | PUT | `/:id` | Update delegation policy |
 | DELETE | `/:id` | Delete delegation policy |
 
-#### SDK Delegation Token (Public)
+#### SDK Delegation Token
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/authsec/uflow/sdk/delegation-token` | Public (client_id) | Get delegation token for SDK |
+| GET | `/authsec/uflow/sdk/delegation-token` | JWT | Get delegation token for SDK |
 
 ---
 
 ### AI Agent Management
 
 **Base:** `/authsec/uflow/admin/agents`  
-**Auth:** JWT + `admin:access` + `ValidateTenantFromToken`
+**Auth:** JWT + workspace `owner`/`admin` role + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1258,45 +1207,6 @@ Human-in-the-loop approval system for AI agents.
 
 ---
 
-### Client Management (clientms)
-
-**Base:** `/authsec/clientms`  
-**Auth:** JWT (all API routes)
-
-#### Health
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Service health check |
-
-#### Tenant Clients
-
-**Base:** `/clientms/tenants/:tenantId/clients`
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/getClients` | List clients for tenant |
-| POST | `/getClients` | List clients with filters |
-| GET | `/:id` | Get client by ID |
-| GET | `/platform-selectors` | Get platform selector keys for UI |
-| POST | `/create` | Register a new client |
-| PUT | `/:id` | Update client (full replace) |
-| PATCH | `/:id` | Edit client (partial update) |
-| PATCH | `/:id/soft-delete` | Soft-delete client |
-| DELETE | `/:id` | Hard-delete client |
-| POST | `/delete-complete` | Delete client + all associated data |
-| PATCH | `/:id/activate` | Activate client |
-| PATCH | `/:id/deactivate` | Deactivate client |
-| POST | `/set-status` | Set client status |
-
-#### Admin Cross-Tenant
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/admin/clients/` | JWT + `clients:admin` | List all clients across tenants |
-
----
-
 ### Hydra Manager (hmgr)
 
 **Base:** `/authsec/hmgr`
@@ -1307,23 +1217,23 @@ Human-in-the-loop approval system for AI agents.
 |---|---|---|---|
 | GET | `/login/page-data` | Public | Get login page data |
 | POST | `/auth/initiate/:provider` | Public | Initiate OIDC auth with provider |
-| POST | `/auth/callback` | Public | Handle OIDC callback |
 | POST | `/auth/exchange-token` | Public | Exchange token |
 | POST | `/pkce/store` | Public | Store PKCE verifier |
 | POST | `/saml/initiate/:provider` | Public | Initiate SAML auth |
 | POST | `/saml/acs` | Public | SAML ACS handler |
-| POST | `/saml/acs/:tenant_id/:client_id` | Public | SAML ACS (client-specific) |
-| GET | `/saml/metadata/:tenant_id/:client_id` | Public | SAML SP metadata |
-| POST | `/saml/test-provider` | Public | Test SAML provider |
+| POST | `/saml/acs/:workspace_id` | Public | SAML ACS (workspace-specific) |
+| GET | `/saml/metadata/:workspace_id` | Public | SAML SP metadata |
 | GET | `/login` | Public | Login redirect |
 | GET | `/consent` | Public | Consent handler |
+| POST | `/consent` | Public | Consent handler |
+| POST | `/login/complete-local` | Public | Complete local login |
 | GET | `/health` | Public | Health check |
 | GET | `/challenge` | Public | Login challenge |
 
 #### Admin Endpoints
 
 **Base:** `/hmgr/admin`  
-**Auth:** JWT + `admin:manage`
+**Auth:** JWT + `admin:manage` (`/profile` needs only JWT)
 
 | Method | Path | Description |
 |---|---|---|
@@ -1335,10 +1245,6 @@ Human-in-the-loop approval system for AI agents.
 | POST | `/tenants` | Create tenant |
 | PUT | `/tenants/:id` | Update tenant |
 | DELETE | `/tenants/:id` | Delete tenant |
-| GET | `/saml-providers` | List SAML providers |
-| POST | `/saml-providers` | Create SAML provider |
-| PUT | `/saml-providers/:id` | Update SAML provider |
-| DELETE | `/saml-providers/:id` | Delete SAML provider |
 | GET | `/roles` | List roles |
 | POST | `/roles` | Create role |
 | PUT | `/roles/:id` | Update role |
@@ -1359,53 +1265,22 @@ Human-in-the-loop approval system for AI agents.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/health` | Public | Health check |
-| POST | `/configure-complete-oidc` | — | Full OIDC configuration |
-| POST | `/tenant/create-base-client` | — | Create base tenant client |
-| POST | `/tenant/check-exists` | — | Check if tenant exists |
-| POST | `/tenant/list-all` | — | List all tenants |
-| POST | `/tenant/delete-complete` | — | Delete tenant + config |
-| POST | `/tenant/update-complete` | — | Update tenant config |
-| POST | `/tenant/login-page-data` | — | Get login page data |
-| POST | `/config/edit` | — | Edit OIDC config |
-| POST | `/oidc/add-provider` | — | Add OIDC provider to tenant |
-| POST | `/oidc/get-config` | — | Get tenant OIDC config |
-| POST | `/oidc/get-provider` | — | Get OIDC provider |
-| POST | `/oidc/get-provider-secret` | — | Get provider secret |
-| POST | `/oidc/update-provider` | — | Update OIDC provider |
-| POST | `/oidc/delete-provider` | — | Delete OIDC provider |
-| POST | `/oidc/templates` | — | Get provider templates |
-| POST | `/oidc/validate` | — | Validate OIDC config |
-| GET | `/oidc/show-auth-providers` | — | Show auth providers |
-| POST | `/oidc/show-auth-providers` | — | Show auth providers (POST) |
-| POST | `/oidc/raw-hydra-dump` | JWT | Dump raw Hydra data |
-| POST | `/oidc/edit-client-auth-provider` | — | Edit client auth provider |
-| POST | `/saml/add-provider` | — | Add SAML provider |
-| POST | `/saml/list-providers` | — | List SAML providers |
-| POST | `/saml/get-provider` | — | Get SAML provider |
-| POST | `/saml/update-provider` | — | Update SAML provider |
-| POST | `/saml/delete-provider` | — | Delete SAML provider |
-| POST | `/saml/templates` | — | Get SAML templates |
-| POST | `/hydra-clients/list` | — | List Hydra clients |
-| POST | `/hydra-clients/get-by-tenant` | — | Get Hydra clients by tenant |
-| POST | `/hydra-clients/sync` | — | Sync Hydra clients |
-| POST | `/test/oidc-flow` | Public | Test OIDC flow |
-| POST | `/stats/tenant` | — | Get tenant stats |
-| POST | `/clients/getClients` | — | Get clients by tenant |
+| POST | `/hydra-clients/sync` | JWT + owner/admin | Sync Hydra clients |
+
+Identity provider configuration is at `/authsec/identity-providers`.
 
 ---
 
 ### Auth Manager (authmgr)
 
-**Base:** `/authsec/authmgr`
+**Base:** `/authsec/auth` (token endpoints) and `/authsec/authz` (checks and groups)
 
-#### Public Endpoints
+#### Token Endpoints
 
-| Method | Path | Description |
-|---|---|---|
-| GET | `/health` | Health check |
-| POST | `/token/verify` | Verify JWT token |
-| POST | `/token/generate` | Generate JWT token |
-| POST | `/token/oidc` | Generate OIDC token |
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/token/verify` | Public | Verify JWT token |
+| POST | `/token/generate` | JWT | Generate JWT token |
 
 #### `POST /token/generate`
 
@@ -1428,10 +1303,10 @@ Human-in-the-loop approval system for AI agents.
 }
 ```
 
-#### Admin Endpoints
+#### Authorization Endpoints
 
-**Base:** `/authmgr/admin`  
-**Auth:** JWT
+**Base:** `/authsec/authz`
+**Auth:** JWT; group writes also need the workspace `owner` or `admin` role
 
 | Method | Path | Description |
 |---|---|---|
@@ -1458,123 +1333,10 @@ Human-in-the-loop approval system for AI agents.
 
 ---
 
-### SDK Manager (sdkmgr)
-
-**Base:** `/authsec/sdkmgr` (also aliased at `/sdkmgr` for backward compatibility)
-
-#### MCP Auth
-
-**Base:** `/sdkmgr/mcp-auth`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Health check |
-| POST | `/start` | Public | Start MCP auth session |
-| POST | `/authenticate` | Public | Authenticate with MCP |
-| POST | `/callback` | Public | Auth callback (JSON) |
-| GET | `/callback` | Public | Auth callback (HTML) |
-| GET | `/status/:session_id` | Public | Get session status |
-| GET | `/sessions/status` | Public | Get all sessions status |
-| POST | `/logout` | Public | Logout |
-| POST | `/tools/list` | Public | List available MCP tools |
-| POST | `/tools/call/:tool_name` | Public | Call an MCP tool |
-| POST | `/protect-tool` | Public | Protect a tool with auth |
-| POST | `/cleanup-sessions` | Public | Cleanup expired sessions |
-
-#### Services
-
-**Base:** `/sdkmgr/services`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Health check |
-| POST | `/credentials` | Public | Get service credentials |
-| POST | `/user-details` | Public | Get user details |
-
-#### SPIRE Proxy
-
-**Base:** `/sdkmgr/spire`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Health check |
-| POST | `/workload/initialize` | Public | Initialize workload identity |
-| POST | `/workload/renew` | Public | Renew workload certificate |
-| POST | `/workload/status` | Public | Get workload status |
-| GET | `/validate-agent-connection` | Public | Validate SPIRE agent connection |
-
-#### Dashboard
-
-**Base:** `/sdkmgr/dashboard`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Health check |
-| POST | `/sessions` | Public | Get sessions |
-| POST | `/statistics` | JWT | Get statistics |
-| POST | `/users` | Public | Get users |
-| POST | `/admin-users` | JWT | Get admin users |
-
-#### MCP OAuth
-
-**Base:** `/sdkmgr/playground/oauth`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/check-requirements` | Public | Check OAuth requirements |
-| GET | `/authorize` | Public | Authorize OAuth flow |
-| GET | `/callback` | Public | OAuth callback |
-| POST | `/refresh` | Public | Refresh OAuth token |
-
-#### MCP Playground
-
-**Base:** `/sdkmgr/playground`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | Public | Health check |
-| POST | `/conversations` | Public | Create conversation |
-| GET | `/conversations` | Public | List conversations |
-| GET | `/conversations/:id` | Public | Get conversation |
-| PATCH | `/conversations/:id` | Public | Update conversation |
-| DELETE | `/conversations/:id` | Public | Delete conversation |
-| GET | `/conversations/:id/messages` | Public | Get conversation messages |
-| POST | `/conversations/:id/chat` | Public | Send chat message |
-| POST | `/chat/stream` | Public | Stream chat response |
-| POST | `/conversations/:id/mcp-servers` | Public | Add MCP server |
-| GET | `/conversations/:id/mcp-servers` | Public | List MCP servers |
-| POST | `/conversations/:id/mcp-servers/:sid/disconnect` | Public | Disconnect MCP server |
-| POST | `/conversations/:id/mcp-servers/:sid/reconnect` | Public | Reconnect MCP server |
-| DELETE | `/conversations/:id/mcp-servers/:sid` | Public | Remove MCP server |
-| GET | `/conversations/:id/mcp-servers/:sid/tools` | Public | Get MCP server tools |
-| GET | `/conversations/:id/tools` | Public | Get all conversation tools |
-
-#### Voice Client
-
-**Base:** `/sdkmgr/voice`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/interact` | Public | Voice interaction |
-| POST | `/poll` | Public | Poll voice response |
-| POST | `/tts` | Public | Text-to-speech |
-
-#### Dev Server
-
-**Base:** `/sdkmgr/playground/dev-server`  
-**Auth:** JWT
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/start` | Start dev server |
-| POST | `/stop` | Stop dev server |
-| GET | `/status` | Get dev server status |
-
----
-
 ### SPIRE Headless (spire)
 
 **Base:** `/authsec/spire`
+Mounted only when `ENABLE_EMBEDDED_SPIRE=true`.
 
 #### Discovery (Public)
 
@@ -1588,47 +1350,49 @@ Human-in-the-loop approval system for AI agents.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/registry/workloads` | — | Register workload |
-| PUT | `/registry/workloads/:id` | — | Update workload |
-| DELETE | `/registry/workloads/:id` | — | Delete workload |
-| GET | `/registry/workloads` | — | List workloads |
+| POST | `/registry/workloads` | JWT + owner/admin | Register workload |
+| PUT | `/registry/workloads/:id` | JWT + owner/admin | Update workload |
+| DELETE | `/registry/workloads/:id` | JWT + owner/admin | Delete workload |
+| GET | `/registry/workloads` | JWT | List workloads |
 
 #### OIDC Token Operations
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/oidc/token` | — | Exchange OIDC token |
-| POST | `/oidc/introspect` | — | Introspect token |
-| POST | `/oidc/revoke` | — | Revoke token |
-| POST | `/oidc/exchange/spiffe` | — | Exchange for SPIFFE token |
-| POST | `/oidc/issue/jwt-svid` | — | Issue JWT-SVID |
-| POST | `/oidc/exchange/cloud` | — | Exchange for cloud token |
-| POST | `/oidc/exchange/aws` | — | Exchange for AWS credentials |
-| POST | `/oidc/exchange/azure` | — | Exchange for Azure credentials |
-| POST | `/oidc/exchange/gcp` | — | Exchange for GCP credentials |
+| POST | `/oidc/token` | JWT | Exchange OIDC token |
+| POST | `/oidc/introspect` | JWT | Introspect token |
+| POST | `/oidc/revoke` | JWT | Revoke token |
+| POST | `/oidc/exchange/spiffe` | JWT | Exchange for SPIFFE token |
+| POST | `/oidc/issue/jwt-svid` | JWT + owner/admin | Issue JWT-SVID |
+| POST | `/oidc/exchange/cloud` | JWT | Exchange for cloud token |
+| POST | `/oidc/exchange/aws` | JWT | Exchange for AWS credentials |
+| POST | `/oidc/exchange/azure` | JWT | Exchange for Azure credentials |
+| POST | `/oidc/exchange/gcp` | JWT | Exchange for GCP credentials |
 
 #### Policy Engine
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/policy` | — | Create policy |
-| GET | `/policy` | — | List policies |
-| GET | `/policy/:id` | — | Get policy |
-| PUT | `/policy/:id` | — | Update policy |
-| DELETE | `/policy/:id` | — | Delete policy |
-| POST | `/policy/evaluate` | — | Evaluate policy |
-| POST | `/policy/batch-evaluate` | — | Batch evaluate policies |
-| POST | `/policy/test` | — | Test policy |
+| POST | `/policy` | JWT + owner/admin | Create policy |
+| GET | `/policy` | JWT | List policies |
+| GET | `/policy/:id` | JWT | Get policy |
+| PUT | `/policy/:id` | JWT + owner/admin | Update policy |
+| DELETE | `/policy/:id` | JWT + owner/admin | Delete policy |
+| POST | `/policy/evaluate` | JWT | Evaluate policy |
+| POST | `/policy/batch-evaluate` | JWT | Batch evaluate policies |
+| POST | `/policy/test` | JWT | Test policy |
 
 #### Role Bindings
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/roles/bind` | — | Bind role |
-| POST | `/roles/unbind` | — | Unbind role |
-| GET | `/roles/bindings` | — | List role bindings |
+| POST | `/roles/bind` | JWT + owner/admin | Bind role |
+| POST | `/roles/unbind` | JWT + owner/admin | Unbind role |
+| GET | `/roles/bindings` | JWT | List role bindings |
 
 #### Audit
+
+**Auth:** JWT + owner/admin
 
 | Method | Path | Description |
 |---|---|---|
@@ -1640,7 +1404,7 @@ Human-in-the-loop approval system for AI agents.
 ### SPIRE Identity Service (spiresvc)
 
 **Base:** `/authsec/spiresvc`  
-Available only when SPIRE is bootstrapped successfully at startup (requires master DB).
+Mounted only when `ENABLE_EMBEDDED_SPIRE=true`, and only works when SPIRE is bootstrapped successfully at startup (requires master DB).
 
 #### Public / Bootstrap Endpoints
 
@@ -1650,13 +1414,10 @@ Rate-limited. No authentication required — the node attests itself during boot
 |---|---|---|
 | GET | `/health` | Health check |
 | POST | `/v1/node/attest` | Node attestation (bootstrap rate-limited) |
-| POST | `/v1/agent/renew` | Renew agent certificate (bootstrap rate-limited) |
 | GET | `/bundle/:tenant` | Get trust bundle for a tenant |
 | GET | `/v1/jwt/bundle` | Get JWT signing bundle |
 | POST | `/v1/jwt/validate` | Validate a JWT-SVID (sensitive rate-limited) |
 | POST | `/v1/jwt/renew` | Renew a JWT-SVID (sensitive rate-limited) |
-| POST | `/admin/pki/provision` | Provision PKI for default tenant (sensitive rate-limited) |
-| POST | `/admin/pki/provision/:tenant_id` | Provision PKI for specific tenant (sensitive rate-limited) |
 
 #### Agent-Certificate Protected (`/v1`)
 
@@ -1664,13 +1425,14 @@ Requires a valid agent mTLS certificate.
 
 | Method | Path | Description |
 |---|---|---|
+| POST | `/v1/agent/renew` | Renew agent certificate |
 | GET | `/v1/entries/by-parent` | List workload entries by parent SPIFFE ID |
 | POST | `/v1/workload/attest` | Attest a workload and receive SVID |
 | POST | `/v1/workload/revoke` | Revoke a workload SVID |
 
 #### JWT Protected (`/v1`)
 
-**Auth:** JWT (standard auth-manager token)
+**Auth:** JWT (standard auth-manager token); writes and `/admin/*` also need the workspace `owner` or `admin` role
 
 | Method | Path | Description |
 |---|---|---|
@@ -1682,6 +1444,10 @@ Requires a valid agent mTLS certificate.
 | DELETE | `/v1/entries/:id` | Delete workload entry |
 | POST | `/v1/entries/agent` | Create agent-level workload entry |
 | POST | `/v1/jwt/issue-delegated` | Issue delegated JWT-SVID on behalf of user |
+| POST | `/admin/pki/provision` | Provision PKI for the caller's workspace (sensitive rate-limited) |
+| POST | `/admin/pki/provision/:workspace_id` | Provision PKI for a workspace (sensitive rate-limited) |
+| POST/GET | `/v1/join-tokens` | Create / list node join tokens |
+| DELETE | `/v1/join-tokens/:id` | Revoke a join token |
 
 #### mTLS Protected (`/v1`)
 
@@ -1702,14 +1468,11 @@ Requires a valid agent mTLS certificate.
 
 Manages service-to-service authentication credentials.
 
-#### Debug (authenticated)
+#### Health
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/health` | Public | Health check |
-| GET | `/debug/auth` | JWT | Debug auth headers |
-| GET | `/debug/test` | JWT | Auth test |
-| GET | `/debug/token` | JWT | Inspect token claims |
 
 #### Service Registry
 
@@ -1730,33 +1493,22 @@ Manages service-to-service authentication credentials.
 ### Migration API
 
 **Base:** `/authsec/migration`  
-**Auth:** JWT
+**Auth:** JWT + workspace `owner`/`admin` role
+
+Migrations run at startup; no route runs them.
 
 #### Master Migrations
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/migrations/master/run` | Run master database migrations |
 | GET | `/migrations/master/status` | Get master migration status |
-
-#### Tenant Migrations
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/tenants` | List tenants |
-| POST | `/tenants/create-db` | Create tenant database |
-| POST | `/tenants/create-from-template` | Create tenant from template (fast clone) |
-| GET | `/tenants/template-status` | Check template readiness |
-| POST | `/tenants/migrate-all` | Run migrations on all tenant DBs |
-| POST | `/tenants/:tenant_id/migrations/run` | Run migrations for specific tenant |
-| GET | `/tenants/:tenant_id/migrations/status` | Get tenant migration status |
 
 ---
 
 ### HubSpot Integration
 
 **Base:** `/authsec/uflow/hubspot`  
-**Auth:** JWT + `ValidateTenantFromToken`
+**Auth:** JWT + `ValidateWorkspaceFromToken`
 
 | Method | Path | Description |
 |---|---|---|
@@ -1769,19 +1521,14 @@ Manages service-to-service authentication credentials.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/authsec/uflow/health` | Public | Comprehensive system health |
-| GET | `/authsec/uflow/health/tenant/:tenant_id` | Public | Single tenant DB health |
-| GET | `/authsec/uflow/health/tenants` | Public | All tenant DBs health |
+| GET | `/authsec/uflow/health/tenant/:workspace_id` | Public | Returns `"status": "delegated"`; no per-workspace database is checked |
+| GET | `/authsec/uflow/health/tenants` | Public | Returns `"status": "delegated"`; no per-workspace database is checked |
+| GET | `/authsec/healthz` | Public | Liveness |
+| GET | `/authsec/readyz` | Public | Readiness (database ping) |
 | GET | `/authsec/webauthn/health` | Public | WebAuthn service health |
-| GET | `/authsec/clientms/health` | Public | Client management health |
 | GET | `/authsec/hmgr/health` | Public | Hydra manager health |
 | GET | `/authsec/oocmgr/health` | Public | OIDC config manager health |
-| GET | `/authsec/authmgr/health` | Public | Auth manager health |
-| GET | `/authsec/sdkmgr/mcp-auth/health` | Public | MCP auth health |
-| GET | `/authsec/sdkmgr/services/health` | Public | Services health |
-| GET | `/authsec/sdkmgr/spire/health` | Public | SPIRE proxy health |
-| GET | `/authsec/sdkmgr/dashboard/health` | Public | Dashboard health |
-| GET | `/authsec/sdkmgr/playground/health` | Public | Playground health |
-| GET | `/authsec/spire/health` | Public | SPIRE headless health |
+| GET | `/authsec/spire/health` | Public | SPIRE headless health (only with `ENABLE_EMBEDDED_SPIRE=true`) |
 | GET | `/authsec/exsvc/health` | Public | External services health |
 
 ---
@@ -1806,44 +1553,6 @@ These legacy routes exist at the top level of `/authsec/uflow` for backward comp
 | POST   | `/login`                    | Legacy admin/user login                  |
 | POST   | `/login/webauthn-callback`  | Legacy WebAuthn login callback           |
 | POST   | `/register/verify`          | Legacy OTP verification + registration   |
-
----
-
-### Purge Utility
-
-> **Warning:** This endpoint is intentionally unauthenticated. It is a dev/ops utility and **must be removed or gated behind a proper permission before production**.
-
-**Base:** `/authsec/admin/purge`
-
-| Method | Path    | Auth   | Description                                                    |
-|--------|---------|--------|----------------------------------------------------------------|
-| DELETE | `/user` | Public | Completely purge a user and all associated data by email       |
-
-What is purged (in order):
-
-1. Hydra OAuth clients linked to the tenant
-2. Vault PKI secrets engine mount for tenant domain
-3. Vault KV secrets under tenant path
-4. Tenant database (`DROP DATABASE`)
-5. Master DB rows: `tenant_hydra_clients`, `tenant_mappings`, `clients`, `projects`, `role_bindings`, `users`, `tenants`, `pending_registrations`
-
-Request body:
-```json
-{ "email": "user@example.com" }
-```
-
-Response 200:
-```json
-{
-  "email": "user@example.com",
-  "steps": ["found user=... tenant=... db=...", "deleted hydra client ...", "..."],
-  "errors": [],
-  "success": true,
-  "purged_at": "2026-04-21T12:00:00Z"
-}
-```
-
-Response is `206 Partial Content` if some steps failed, `500` if the initial lookup failed.
 
 ---
 
@@ -2009,7 +1718,7 @@ The following methods exist in `controllers/platform/token_controller.go` with S
 | `POST /auth/logout`    | `Logout`         | Revoke all tokens for the authenticated user      |
 | `POST /auth/blacklist` | `BlacklistToken` | Immediately blacklist an access token (emergency) |
 
-These will become active if registered in a future `routes.go` change.
+These will become active if registered in a future `routes.go` change. `POST /authsec/auth/logout` is registered, but it is served by `middlewares.Logout` (ends the presented session), not by this controller.
 
 ---
 

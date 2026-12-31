@@ -78,9 +78,14 @@ const (
 	RemediationApplying         = "applying"
 	RemediationApplied          = "applied"
 	RemediationProven           = "proven"
-	RemediationFailed           = "failed"
-	RemediationPROpen           = "pr_open"
-	RemediationPRMerged         = "pr_merged"
+	// RemediationProofFailed: it was proven, and a later check found its
+	// settings changed or what it stopped happening again (AS-207). The first
+	// proof and proven_at stay. A check that proves it again returns it to
+	// proven; nothing is written to AWS either way.
+	RemediationProofFailed = "proof_failed"
+	RemediationFailed      = "failed"
+	RemediationPROpen      = "pr_open"
+	RemediationPRMerged    = "pr_merged"
 	// RemediationPRClosed: the pull request was closed unmerged; the
 	// decision is open again (apply opens a new one, or cancel).
 	RemediationPRClosed  = "pr_closed"
@@ -134,25 +139,30 @@ const (
 
 // Event names (category remediation).
 const (
-	GovCatRemediation                  = "remediation"
-	GovObjRemediation                  = "remediation"
-	GovEventRemediationRequested       = "remediation.requested"
-	GovEventRemediationApplyRequested  = "remediation.apply_requested"
-	GovEventRemediationApproved        = "remediation.approved"
-	GovEventRemediationBreakGlass      = "remediation.break_glass"
-	GovEventRemediationApplied         = "remediation.applied"
-	GovEventRemediationStepApplied     = "remediation.step_applied"
-	GovEventRemediationFailed          = "remediation.failed"
-	GovEventRemediationProven          = "remediation.proven"
-	GovEventRemediationCancelled       = "remediation.cancelled"
-	GovEventRemediationAskNeeded       = "remediation.ask_needed"
-	GovEventRemediationPROpened        = "remediation.pr_opened"
-	GovEventRemediationPRMerged        = "remediation.pr_merged"
-	GovEventRemediationPRClosed        = "remediation.pr_closed"
-	GovEventRemediationBindingCreated  = "remediation_binding.created"
-	GovEventRemediationBindingVerified = "remediation_binding.verified"
-	GovEventRemediationBindingFailed   = "remediation_binding.failed"
-	GovEventRemediationBindingRevoked  = "remediation_binding.revoked"
+	GovCatRemediation                 = "remediation"
+	GovObjRemediation                 = "remediation"
+	GovEventRemediationRequested      = "remediation.requested"
+	GovEventRemediationApplyRequested = "remediation.apply_requested"
+	GovEventRemediationApproved       = "remediation.approved"
+	GovEventRemediationBreakGlass     = "remediation.break_glass"
+	GovEventRemediationApplied        = "remediation.applied"
+	GovEventRemediationStepApplied    = "remediation.step_applied"
+	// SecOps F1: a time-scheduled step refused, an old key's delete asked.
+	GovEventRemediationTimerRefused          = "remediation.timer_refused"
+	GovEventRemediationOldKeyDeleteRequested = "remediation.old_key_delete_requested"
+	GovEventRemediationFailed                = "remediation.failed"
+	GovEventRemediationProven                = "remediation.proven"
+	GovEventRemediationProofFailed           = "remediation.proof_failed"
+	GovEventRemediationProofRestored         = "remediation.proof_restored"
+	GovEventRemediationCancelled             = "remediation.cancelled"
+	GovEventRemediationAskNeeded             = "remediation.ask_needed"
+	GovEventRemediationPROpened              = "remediation.pr_opened"
+	GovEventRemediationPRMerged              = "remediation.pr_merged"
+	GovEventRemediationPRClosed              = "remediation.pr_closed"
+	GovEventRemediationBindingCreated        = "remediation_binding.created"
+	GovEventRemediationBindingVerified       = "remediation_binding.verified"
+	GovEventRemediationBindingFailed         = "remediation_binding.failed"
+	GovEventRemediationBindingRevoked        = "remediation_binding.revoked"
 )
 
 var remediationVocabulary = []GovEventKind{
@@ -161,9 +171,13 @@ var remediationVocabulary = []GovEventKind{
 	{GovEventRemediationApproved, GovCatRemediation, GovObjRemediation, "A second person approved a remediation's write; it runs now."},
 	{GovEventRemediationBreakGlass, GovCatRemediation, GovObjRemediation, "A remediation was applied without a second person (no other approver); a review is due within 24 hours."},
 	{GovEventRemediationApplied, GovCatRemediation, GovObjRemediation, "A remediation's writes were made and read back (proof may still miss the change event)."},
-	{GovEventRemediationStepApplied, GovCatRemediation, GovObjRemediation, "A deferred remediation step ran (an old access key deactivated after its grace)."},
+	{GovEventRemediationStepApplied, GovCatRemediation, GovObjRemediation, "A held remediation step ran on an explicit request (an old access key deactivated or deleted); never by time."},
+	{GovEventRemediationTimerRefused, GovCatRemediation, GovObjRemediation, "A step scheduled to run by time (a rotation's old-key deactivation written before F1) was refused and held for an explicit action (DECISION F1-2)."},
+	{GovEventRemediationOldKeyDeleteRequested, GovCatRemediation, GovObjRemediation, "Deleting a rotation's old access key was requested; a second person must approve it (no break-glass)."},
 	{GovEventRemediationFailed, GovCatRemediation, GovObjRemediation, "A remediation step was refused or failed; the steps before it stay applied with their before-state."},
 	{GovEventRemediationProven, GovCatRemediation, GovObjRemediation, "A remediation is proven: every change event was received and a read shows the end state."},
+	{GovEventRemediationProofFailed, GovCatRemediation, GovObjRemediation, "A proven remediation no longer holds: a later check found its settings changed, or what it stopped happening again."},
+	{GovEventRemediationProofRestored, GovCatRemediation, GovObjRemediation, "A remediation that no longer held was checked again and holds."},
 	{GovEventRemediationCancelled, GovCatRemediation, GovObjRemediation, "A remediation was cancelled before it changed anything."},
 	{GovEventRemediationAskNeeded, GovCatRemediation, GovObjRemediation, "A person must act on a remediation (code owners, a provider console step, a closed pull request); an ask once W4 lands."},
 	{GovEventRemediationPROpened, GovCatRemediation, GovObjRemediation, "A remediation of a resource managed as code was opened as a pull request for its code owners."},
@@ -178,14 +192,14 @@ var remediationVocabulary = []GovEventKind{
 func init() { GovEventVocabulary = append(GovEventVocabulary, remediationVocabulary...) }
 
 // RemediationSchemaHead is the migration remediation needs (341: steps in
-// flight and their reconcile).
-const RemediationSchemaHead = "341"
+// flight and their reconcile; 571: what each check of a fix found).
+const RemediationSchemaHead = "571"
 
 var remediationGate = &agentSchemaGate{head: RemediationSchemaHead, relations: []string{
-	"cloud_remediation_binding", "agent_remediation", "agent_remediation_step", "pending_change"},
+	"cloud_remediation_binding", "agent_remediation", "agent_remediation_step", "agent_remediation_check", "pending_change"},
 	columns: [][2]string{{"agent_remediation", "lease_until"}, {"agent_remediation_step", "intent"}, {"agent_remediation_step", "reconcile"}}}
 
-// RemediationStatus is whether remediation can run (migrations 230, 341).
+// RemediationStatus is whether remediation can run (migrations 230, 341, 571).
 func RemediationStatus(db *gorm.DB) (bool, string) { return remediationGate.status(db) }
 
 // RequireRemediation is nil while remediation can run, else the 503.
@@ -200,7 +214,12 @@ func RequireRemediation(db *gorm.DB) error {
 // RemediationCapabilities is /capabilities' remediation block.
 func RemediationCapabilities(db *gorm.DB) map[string]any {
 	ok, reason := RemediationStatus(db)
-	return map[string]any{"available": ok, "reason": nullable(reason), "kinds": RemediationKinds, "writers": RemediationWriters}
+	kw, kwReason := KeyWorkflowStatus(db)
+	return map[string]any{"available": ok, "reason": nullable(reason), "kinds": RemediationKinds, "writers": RemediationWriters,
+		// SecOps F1: a rotation's old key is never deactivated or deleted by
+		// time; both are explicit, the deletion with a second person.
+		"old_key": map[string]any{"available": ok && kw, "reason": nullable(kwReason), "timers": false, "deactivate": "explicit",
+			"delete": "explicit_second_person", "key_reactivation": "refused"}}
 }
 
 /* ---------------------------------- types ---------------------------------- */
@@ -282,6 +301,9 @@ type RemediationStepView struct {
 	InFlightAt *time.Time      `json:"in_flight_at"`
 	Attempts   int             `json:"attempts"`
 	Reconcile  json.RawMessage `json:"reconcile"`
+	// Retry: when the step is tried next, and whether at all (N4-8,
+	// step_retry.go; null for a finished or not yet started step).
+	Retry *StepRetry `json:"retry"`
 }
 
 // RemediationPR is a remediation's pull request.
@@ -292,11 +314,24 @@ type RemediationPR struct {
 	State  string `json:"state"`
 }
 
+// RemediationApproval is how the request to apply a fix stands. The fix's own
+// state stays awaiting_approval after its request was rejected or expired, and
+// the approvals inbox lists waiting requests only: without this a reader can't
+// tell the two apart, or either from a request approved a moment ago (AS-477).
+type RemediationApproval struct {
+	State       string     `json:"state"` // pending, applied (approved), rejected or expired
+	RequestedAt time.Time  `json:"requested_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	DecidedAt   *time.Time `json:"decided_at"` // approved, rejected or expired then; null while it waits
+	Reason      string     `json:"reason"`     // given with the decision; "" when none was
+}
+
 // RemediationView is a remediation as the API shows it.
 type RemediationView struct {
 	ID              uuid.UUID             `json:"id"`
 	Kind            string                `json:"kind"`
 	Target          RemediationTarget     `json:"target"`
+	TargetName      string                `json:"target_name"` // as the finding that names it does; "" when none does
 	TargetKind      string                `json:"target_kind"`
 	ConnectorID     *uuid.UUID            `json:"connector_id"`
 	AgentID         *uuid.UUID            `json:"agent_id"`
@@ -309,6 +344,7 @@ type RemediationView struct {
 	RequestedBy     uuid.UUID             `json:"requested_by"`
 	ApprovedBy      *uuid.UUID            `json:"approved_by"`
 	PendingChangeID *uuid.UUID            `json:"pending_change_id"`
+	Approval        *RemediationApproval  `json:"approval_request"` // null when none was made
 	BreakGlass      bool                  `json:"break_glass"`
 	Collateral      json.RawMessage       `json:"collateral"`
 	Prepared        json.RawMessage       `json:"prepared"`
@@ -323,7 +359,10 @@ type RemediationView struct {
 	ApplyRequested  *time.Time            `json:"apply_requested_at"`
 	AppliedAt       *time.Time            `json:"applied_at"`
 	ProvenAt        *time.Time            `json:"proven_at"`
+	Finding         *RemediationFinding   `json:"finding"` // the finding it answers, as it is now; null when there is none
 	CancelledAt     *time.Time            `json:"cancelled_at"`
+	LastCheck       *RemediationCheck     `json:"last_check"`       // null: never checked, or before checks were kept
+	Checks          []RemediationCheck    `json:"checks,omitempty"` // newest first; GET /remediations/:id only
 	Steps           []RemediationStepView `json:"steps,omitempty"`
 	// Progress: the steps' outcome (§5.4 item 8); with steps only.
 	Progress *RemediationProgress `json:"progress,omitempty"`
@@ -340,6 +379,7 @@ type remediationRow struct {
 	TargetProvider  string     `gorm:"column:target_provider"`
 	TargetKind      string     `gorm:"column:target_kind"`
 	TargetRef       string     `gorm:"column:target_ref"`
+	TargetName      string     `gorm:"column:target_name"`
 	TargetDetail    string     `gorm:"column:target_detail"`
 	ConnectorID     *uuid.UUID `gorm:"column:connector_id"`
 	AgentID         *uuid.UUID `gorm:"column:agent_id"`
@@ -352,6 +392,7 @@ type remediationRow struct {
 	RequestedBy     uuid.UUID  `gorm:"column:requested_by"`
 	ApprovedBy      *uuid.UUID `gorm:"column:approved_by"`
 	PendingChangeID *uuid.UUID `gorm:"column:pending_change_id"`
+	Approval        string     `gorm:"column:approval"`
 	BreakGlass      bool       `gorm:"column:break_glass"`
 	Collateral      string     `gorm:"column:collateral"`
 	Prepared        string     `gorm:"column:prepared"`
@@ -379,7 +420,26 @@ const remediationCols = `id, kind, target_provider, target_kind, target_ref, tar
 	agent_id, case_id, state, state_reason, mode, mode_reason, reason, requested_by, approved_by, pending_change_id, break_glass,
 	collateral::text AS collateral, prepared::text AS prepared, iac::text AS iac, proof::text AS proof, error, session_name,
 	plan_hash, iac_source_id, pr_number, pr_url, pr_branch, pr_state, pr_count, asks::text AS asks, apply_requested_at,
-	applied_at, proven_at, cancelled_at, created_at, updated_at`
+	applied_at, proven_at, cancelled_at, created_at, updated_at,
+	COALESCE(` + remediationTargetName + `, '') AS target_name,
+	COALESCE(` + remediationApproval + `, '') AS approval`
+
+// remediationTargetName is the name a finding gives a fix's target: an identity
+// pool's reference is an id that says nothing.
+const remediationTargetName = `(SELECT x.resource_name FROM exposure x WHERE x.workspace_id = agent_remediation.workspace_id
+	  AND x.resource_ref = agent_remediation.target_ref AND x.resource_name <> '' ORDER BY x.last_seen_at DESC LIMIT 1)`
+
+// remediationApproval is the fix's request as it stands now: one past its
+// expiry is expired before anything marks it so (expireIfDue). A request ended
+// early (its integration was removed) ended when it was marked.
+const remediationApproval = `(SELECT json_build_object(
+	    'state', CASE WHEN p.state = 'pending' AND p.expires_at <= now() THEN 'expired' ELSE p.state END,
+	    'requested_at', p.requested_at, 'expires_at', p.expires_at,
+	    'decided_at', CASE WHEN p.state = 'expired' THEN LEAST(p.updated_at, p.expires_at)
+	                       WHEN p.state = 'pending' AND p.expires_at <= now() THEN p.expires_at
+	                       ELSE COALESCE(p.approved_at, p.rejected_at, p.applied_at) END,
+	    'reason', p.decision_reason)::text
+	  FROM pending_change p WHERE p.workspace_id = agent_remediation.workspace_id AND p.id = agent_remediation.pending_change_id)`
 
 type remediationStepRow struct {
 	ID          uuid.UUID  `gorm:"column:id"`
@@ -413,8 +473,13 @@ func rawOr(s, d string) json.RawMessage {
 	return json.RawMessage(s)
 }
 
+// applied: its writes were made, whether or not they still hold.
+func (r remediationRow) applied() bool {
+	return r.State == RemediationApplied || r.State == RemediationProven || r.State == RemediationProofFailed
+}
+
 func (r remediationRow) view() RemediationView {
-	v := RemediationView{ID: r.ID, Kind: r.Kind, TargetKind: r.TargetKind, ConnectorID: r.ConnectorID, AgentID: r.AgentID,
+	v := RemediationView{ID: r.ID, Kind: r.Kind, TargetName: r.TargetName, TargetKind: r.TargetKind, ConnectorID: r.ConnectorID, AgentID: r.AgentID,
 		CaseID: r.CaseID, State: r.State, StateReason: r.StateReason, Mode: r.Mode, ModeReason: r.ModeReason, Reason: r.Reason,
 		RequestedBy: r.RequestedBy, ApprovedBy: r.ApprovedBy, PendingChangeID: r.PendingChangeID, BreakGlass: r.BreakGlass,
 		Collateral: rawOr(r.Collateral, "{}"), Prepared: rawOr(r.Prepared, "{}"), IaC: rawOr(r.IaC, "{}"), Proof: rawOr(r.Proof, "{}"),
@@ -422,6 +487,12 @@ func (r remediationRow) view() RemediationView {
 		ApplyRequested: utcPtr(r.ApplyRequested), AppliedAt: utcPtr(r.AppliedAt), ProvenAt: utcPtr(r.ProvenAt), CancelledAt: utcPtr(r.CancelledAt)}
 	v.Target = RemediationTarget{Provider: r.TargetProvider, Ref: r.TargetRef}
 	_ = json.Unmarshal([]byte(r.TargetDetail), &v.Target.Detail)
+	if r.Approval != "" {
+		var a RemediationApproval
+		if json.Unmarshal([]byte(r.Approval), &a) == nil {
+			v.Approval = &a
+		}
+	}
 	if r.PRNumber != nil {
 		v.PR = &RemediationPR{Number: *r.PRNumber, URL: r.PRURL, Branch: r.PRBranch, State: r.PRState}
 	}
@@ -493,6 +564,9 @@ func (s *RemediationService) WithClock(now func() time.Time) *RemediationService
 	return s
 }
 
+// remediationEndedStates are the states a fix ends in.
+var remediationEndedStates = []string{"applied", "proven", "proof_failed", "failed", "pr_merged", "pr_closed", "cancelled"}
+
 // RemediationFilter narrows GET /remediations.
 type RemediationFilter struct {
 	State, Kind string
@@ -512,13 +586,20 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 	if f.Limit <= 0 || f.Limit > MaxGovPage {
 		f.Limit = 50
 	}
-	var rows []remediationRow
+	out := []RemediationView{}
 	err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
 		q := `SELECT ` + remediationCols + ` FROM agent_remediation WHERE workspace_id = ?`
 		args := []any{ws}
 		if f.State != "" {
 			q += ` AND state = ?`
 			args = append(args, f.State)
+		}
+		// DECISION PV-3: a removed integration's fixes are history, listed
+		// only when an ended state is asked for.
+		if historyStatesOnly([]string{f.State}, remediationEndedStates...) {
+			q += ` AND ` + notPurgedConnectorSQL("agent_remediation", "connector_id")
+		} else {
+			q += ` AND ` + notRemovedConnectorSQL("agent_remediation", "connector_id")
 		}
 		if f.Kind != "" {
 			q += ` AND kind = ?`
@@ -530,14 +611,28 @@ func (s *RemediationService) List(ctx context.Context, ws uuid.UUID, f Remediati
 		}
 		q += ` ORDER BY created_at DESC, id LIMIT ?`
 		args = append(args, f.Limit)
-		return tx.Raw(q, args...).Scan(&rows).Error
+		var rows []remediationRow
+		if err := tx.Raw(q, args...).Scan(&rows).Error; err != nil {
+			return err
+		}
+		ids := make([]uuid.UUID, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, r.view())
+			ids = append(ids, r.ID)
+		}
+		checks, err := lastRemediationChecks(tx, ws, ids)
+		if err != nil {
+			return err
+		}
+		for i := range out {
+			if c, ok := checks[out[i].ID]; ok {
+				out[i].LastCheck = &c
+			}
+		}
+		return setRemediationFindings(tx, ws, out)
 	})
 	if err != nil {
 		return nil, err
-	}
-	out := make([]RemediationView, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, r.view())
 	}
 	return out, nil
 }
@@ -554,7 +649,17 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 		if err != nil {
 			return err
 		}
-		v = r.view()
+		one := []RemediationView{r.view()}
+		if err := setRemediationFindings(tx, ws, one); err != nil {
+			return err
+		}
+		v = one[0]
+		if v.Checks, err = readRemediationChecks(tx, ws, id); err != nil {
+			return err
+		}
+		if len(v.Checks) > 0 {
+			v.LastCheck = &v.Checks[0]
+		}
 		steps, err := readRemediationSteps(tx, ws, id)
 		if err != nil {
 			return err
@@ -565,6 +670,11 @@ func (s *RemediationService) Get(ctx context.Context, ws, id uuid.UUID) (*Remedi
 		}
 		decorateRemediation(&v)
 		attachRemediationRevision(ws, &v, r.PlanHash, s.now())
+		lease, err := loadRemediationLease(tx, ws, id)
+		if err != nil {
+			return err
+		}
+		decorateRemediationRetry(&v, lease, s.now())
 		return nil
 	})
 	if err != nil {
@@ -605,6 +715,9 @@ type remPlan struct {
 	mode, modeReason    string
 	iacSourceID         *uuid.UUID
 	previousFingerprint string
+	// keyRotationOptIn: the user to rotate is tagged authsec:key-rotation=true
+	// (DECISION F3-4).
+	keyRotationOptIn bool
 }
 
 // remIdentity is a cloud_identity row.
@@ -844,7 +957,7 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		}
 		var asks []map[string]any
 		for _, st := range p.steps {
-			stepState := "pending"
+			stepState := remStepInitialState(p.kind, st)
 			if ask, ok := p.askSteps[st.Seq]; ok {
 				ask.RemediationID, ask.CaseID, ask.RequestedBy = p.id, req.CaseID, actor
 				ref, err := remediationAsks().CreateAsk(tx, ws, ask)
@@ -886,6 +999,26 @@ func (s *RemediationService) Create(ctx context.Context, ws, actor uuid.UUID, re
 		return nil
 	})
 	return out, err
+}
+
+// remStepInitialState is a planned step's first state: a rotation's
+// old-key deactivation and deletion are held for an explicit action
+// (DECISION F1-1); a deactivation of a key already Inactive when planned is
+// skipped (a key stop got there first).
+func remStepInitialState(kind string, st awsremediate.Step) string {
+	if kind != RemediationRotateIAMKey {
+		return "pending"
+	}
+	switch st.Op {
+	case awsremediate.OpDeactivateAccessKey:
+		if st.Before["active"] == false {
+			return "skipped"
+		}
+		return RemStepHeld
+	case awsremediate.OpDeleteAccessKey:
+		return RemStepHeld
+	}
+	return "pending"
 }
 
 func insertRemediationStep(tx *gorm.DB, ws, id uuid.UUID, st awsremediate.Step, state string) error {
@@ -985,6 +1118,11 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 		p.collateral.Notes = append(p.collateral.Notes, "Consumers of the secret must read it from Secrets Manager (not a cached copy) to pick up the rotated value.")
 		return nil
 	case RemediationRotateIAMKey:
+		// Its old-key steps are held (migration 310): fail closed before it.
+		// TENANT-EXEMPT: not a statement here: the schema gate reads the Postgres catalog only.
+		if err := RequireKeyWorkflow(s.db); err != nil {
+			return err
+		}
 		id, err := remIdentityByARN(tx, ws, p.targetRef)
 		if err != nil {
 			return err
@@ -997,6 +1135,7 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 			return GovNotFound()
 		}
 		p.targetKind = "iam_user"
+		p.keyRotationOptIn = keyRotationOptedIn(id)
 		if detailString(p.detail, "access_key_id") == "" {
 			return GovBadParam("target.detail.access_key_id", "target.detail.access_key_id is required: the key to replace.")
 		}
@@ -1005,6 +1144,9 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 				return GovBadParam("target.detail.handover_secret_arn", "The handover secret must be a Secrets Manager secret in the user's account.")
 			}
 		}
+		// grace_hours is still validated (today's console sends it) but no
+		// longer schedules anything: the old key is deactivated only by an
+		// explicit action (DECISION F1-1).
 		if g, ok := detailInt(p.detail, "grace_hours", remediationDefaultGraceHours); !ok || g < 1 || g > 168 {
 			return GovBadParam("target.detail.grace_hours", "grace_hours must be 1..168.")
 		}
@@ -1014,7 +1156,9 @@ func (s *RemediationService) planDB(ctx context.Context, tx *gorm.DB, ws uuid.UU
 		}
 		p.collateral.Workloads, p.collateral.Agents = nonNilWL(wls), nonNilIDs(agents)
 		p.collateral.Notes = append(p.collateral.Notes,
-			"Every consumer of the old key must switch to the new one (read from the handover secret) before the old key is deactivated.")
+			"Every consumer of the old key must switch to the new one (read from the handover secret) before the old key is deactivated.",
+			"The old key is never deactivated by time: AuthSec offers its deactivation once the new key is seen in use and the old one is not "+
+				"(POST /remediations/:id/old-key/deactivate), and its deletion once it has stayed Inactive with no successful use (a second person approves).")
 		return nil
 	}
 	return nil
@@ -1604,7 +1748,6 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 		pr, _ := awsremediate.PrincipalOf(p.targetRef)
 		old := detailString(p.detail, "access_key_id")
 		handover := detailString(p.detail, "handover_secret_arn")
-		grace, _ := detailInt(p.detail, "grace_hours", remediationDefaultGraceHours)
 		var keys []awsremediate.AccessKey
 		if r != nil {
 			k, err := r.ListAccessKeys(ctx, pr.Name)
@@ -1641,10 +1784,25 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 			p.notes = append(p.notes, "Name a Secrets Manager secret (tagged "+awsdiscovery.RemediationKeyHandoverTag+"=true) as handover_secret_arn: "+
 				"AuthSec hands a new key over only through a secret store, never in a response.")
 		}
+		if !p.keyRotationOptIn && p.forcePrepared == "" {
+			// DECISION F3-4: the remediation role creates keys only for users
+			// the customer opted in.
+			p.forcePrepared = RemReasonKeyRotationNotEnabled
+			p.notes = append(p.notes, "Tag the user "+awsdiscovery.RemediationKeyRotationTag+"=true to let AuthSec create its new key "+
+				"(the remediation role creates keys only for users you opted in); AuthSec sees the tag after the next discovery scan.")
+		}
 		rot := awsremediate.RotateKeyStep(pr, old, handover, keys)
-		rot.Before["grace_hours"] = grace
-		p.steps = append(p.steps, rot, awsremediate.DeactivateKeyStep(pr, old, nil))
-		p.collateral.Summary = fmt.Sprintf("Key %s of %s is replaced; the old key stops working %d hour(s) after the new one is handed over.", old, pr.Name, grace)
+		oldActive := true
+		for _, k := range keys {
+			if k.ID == old {
+				oldActive = k.Active
+			}
+		}
+		// The old key's deactivation and deletion are HELD steps: each runs
+		// only on an explicit request (DECISION F1-1), never by time.
+		p.steps = append(p.steps, rot, awsremediate.DeactivateKeyStep(pr, old, oldActive), awsremediate.DeleteKeyStep(pr, old))
+		p.collateral.Summary = fmt.Sprintf("Key %s of %s is replaced by a new key handed over through the secret store. The old key stays as it is "+
+			"until you deactivate it (offered once the new key is seen in use and the old one is not), then delete it (a second person approves).", old, pr.Name)
 		return nil
 	case RemediationRetireAgent:
 		users := remStrings(p.detail["_users"])
@@ -1665,7 +1823,7 @@ func (s *RemediationService) planLive(ctx context.Context, ws uuid.UUID, p *remP
 			}
 			for _, k := range keys {
 				if k.Active {
-					keySteps = append(keySteps, awsremediate.DeactivateKeyStep(pr, k.ID, nil))
+					keySteps = append(keySteps, awsremediate.DeactivateKeyStep(pr, k.ID, true))
 				}
 			}
 		}
@@ -1845,6 +2003,7 @@ func (s *RemediationService) decideMode(ctx context.Context, ws uuid.UUID, p *re
 		return nil
 	}
 	p.mode = RemediationModeWrite
+	leastPrivilegeMode(ctx, remReader(ctx, ws, p.connectorID), p, b)
 	exposureFixMode(p, b)
 	return nil
 }

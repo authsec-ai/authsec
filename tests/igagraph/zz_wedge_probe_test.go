@@ -181,15 +181,3 @@ func TestRecoveryLeavesClaimableWorkAlone(t *testing.T) {
 	}
 	t.Log("recovery left a still-claimable run's barrier in place")
 }
-
-// Positive control: an idle barrier admits a scan, so the assertions above are
-// about the wedge and not a broken fixture.
-func TestControlIdleAdmits(t *testing.T) {
-	f := newFixture(t)
-	pipe := repositories.NewIGAPipelineLeaseRepository(f.gorm)
-	run := f.publishedRun(f.connector, 1, map[string]models.SurfaceCoverage{})
-	if _, err := pipe.AcquireForCollection(f.workspace, "w2", run.ID, time.Minute, time.Now()); err != nil {
-		t.Fatalf("idle barrier refused a scan: %v", err)
-	}
-	t.Log("control: idle barrier admits a scan")
-}

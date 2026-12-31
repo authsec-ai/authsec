@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/authsec-ai/authsec/database"
+	"github.com/authsec-ai/authsec/controllers/shared"
 	"github.com/authsec-ai/authsec/services"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -182,6 +183,12 @@ func (dc *DomainController) CreateDomain(c *gin.Context) {
 	var req CreateDomainRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// The console host, the platform's hosts and reserved labels under the
+	// workspace suffix are not a workspace's to claim (F4).
+	if shared.RefuseReservedCustomDomain(c, req.Domain) {
 		return
 	}
 
