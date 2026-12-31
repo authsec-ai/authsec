@@ -15,7 +15,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/authsec-ai/authsec/internal/tenancy"
-	"github.com/authsec-ai/authsec/models"
 )
 
 // The audit report (GET /api/iga/v1/reports/audit): one document for an
@@ -224,7 +223,7 @@ func (s *HistoryService) AuditReport(ctx context.Context, ws uuid.UUID, from, to
 	}
 	out.Records = pop.Kinds
 	err = tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) error {
-		if err := tx.Raw(`SELECT name FROM workspaces WHERE id = ?`, ws).Scan(&out.WorkspaceName).Error; err != nil {
+		if out.WorkspaceName, err = auditWorkspaceName(tx, ws); err != nil {
 			return err
 		}
 		probe := newSchemaProbe(tx)
@@ -290,31 +289,6 @@ func (s *HistoryService) AuditReport(ctx context.Context, ws uuid.UUID, from, to
 	sections[auditSecApprovals] = auditEvidence(known, changes)
 	out.Controls = controlsWith(sections)
 	return out, nil
-}
-
-// auditReviews reads the campaigns open at some time in w; drafts never ran.
-func auditReviews(tx *gorm.DB, ws uuid.UUID, p SchemaProbe, w MetricWindow, now time.Time, out *AuditAccessReviews) error {
-	out.Campaigns = []AuditReviewCampaign{}
-	if !p.Has("certification_campaigns", "generated_at", "closed_at") || !p.Has("certification_items", "revocation_executed_at") {
-		out.Status = AuditEvidenceNotAvailable
-		return nil
-	}
-	const in = ` FROM certification_campaigns c
-		WHERE c.workspace_id = ? AND c.status <> 'draft' AND COALESCE(c.generated_at, c.created_at) < ?
-		  AND (c.closed_at IS NULL OR c.closed_at >= ?)`
-	if err := tx.Raw(`SELECT count(*)`+in, ws, w.To, w.From).Scan(&out.Total).Error; err != nil {
-		return err
-	}
-	err := tx.Raw(`SELECT c.id, c.name, c.status, COALESCE(c.generated_at, c.created_at) AS opened_at, c.due_at, c.closed_at,
-		       c.items_total AS items, c.items_decided AS decided, c.items_kept AS kept, c.items_revoked AS revoked,
-		       (SELECT count(*) FROM certification_items i WHERE i.workspace_id = c.workspace_id AND i.campaign_id = c.id
-		           AND i.decision = ? AND i.revocation_executed_at IS NULL) AS revocations_open`+in+
-		` ORDER BY opened_at DESC, c.id LIMIT ?`, models.DecisionRevoke, ws, w.To, w.From, auditReportCampaigns).Scan(&out.Campaigns).Error
-	for i, c := range out.Campaigns {
-		out.Campaigns[i].Overdue = c.Status == models.CampaignStatusActive && c.DueAt != nil && c.DueAt.Before(now) && c.Decided < c.Items
-	}
-	out.Status = auditEvidence(true, out.Total)
-	return err
 }
 
 // auditIGAApprovals are the second-person records of the history and of
