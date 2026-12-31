@@ -74,7 +74,7 @@ func calendarEvents(in map[string]interface{}) (string, error) {
 	case "":
 		id = "primary"
 	case ".", "..":
-		return "", fmt.Errorf("calendar_id is not a calendar")
+		return "", inputErrorf("calendar_id is not a calendar")
 	}
 	return "https://www.googleapis.com/calendar/v3/calendars/" + url.PathEscape(id) + "/events", nil
 }
@@ -89,12 +89,12 @@ func timeRange(in map[string]interface{}, from, to string) (string, string, erro
 			return "", "", err
 		}
 		if at[i], err = time.Parse(time.RFC3339, v); err != nil {
-			return "", "", fmt.Errorf("%s must be an RFC 3339 time with an offset, such as 2027-01-15T10:00:00Z", k)
+			return "", "", inputErrorf("%s must be an RFC 3339 time with an offset, such as 2027-01-15T10:00:00Z", k)
 		}
 		out[i] = v
 	}
 	if !at[1].After(at[0]) {
-		return "", "", fmt.Errorf("%s must be after %s", to, from)
+		return "", "", inputErrorf("%s must be after %s", to, from)
 	}
 	return out[0], out[1], nil
 }
@@ -108,14 +108,14 @@ func gmailMessage(in map[string]interface{}) (string, error) {
 	}
 	// Only a bare address: what the constraint saw is what the header says.
 	if addr, perr := mail.ParseAddress(to); perr != nil || addr.Address != to {
-		return "", fmt.Errorf("to must be one email address")
+		return "", inputErrorf("to must be one email address")
 	}
 	subject, err := requiredString(in, "subject")
 	if err != nil {
 		return "", err
 	}
 	if strings.ContainsAny(subject, "\r\n") {
-		return "", fmt.Errorf("subject must be one line")
+		return "", inputErrorf("subject must be one line")
 	}
 	text, err := requiredString(in, "text")
 	if err != nil {

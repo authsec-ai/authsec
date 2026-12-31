@@ -27,7 +27,7 @@ func (a *hubspotAdapter) Execute(ctx context.Context, cred Credential, req Reque
 		return nil, err
 	}
 	if addr, perr := mail.ParseAddress(email); perr != nil || addr.Address != email {
-		return nil, fmt.Errorf("email must be one email address")
+		return nil, inputErrorf("email must be one email address")
 	}
 	if req.ActionKey == "getContact" {
 		return doJSON(ctx, http.MethodGet, hubspotContacts+"/"+url.PathEscape(email)+"?idProperty=email", cred, nil)

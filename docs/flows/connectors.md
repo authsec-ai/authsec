@@ -45,6 +45,29 @@ An assignment without an action key covers every action of the provider, those
 added later too. Name the action, and bound its input with `input_constraints`
 (for example `{"to": {"glob": "*@example.com"}}` on `sendEmail`).
 
+## Retries and limits
+
+- **`Idempotency-Key`** (optional, 1 to 255 visible ASCII characters) on an action
+  that writes: the action runs once per key. A repeat within 24 hours gets the
+  first answer with `Idempotent-Replayed: true`, and the provider is not called.
+  The key belongs to the client, the subject, the connector and the action.
+  A read, and that includes a search, takes no notice of it and runs again.
+  - `422`: the key was used with another input.
+  - `409`: an earlier call with the key has no recorded outcome. It is still
+    running, or its process died. Check at the provider before using a new key.
+  - A refusal releases the key: a provider 4xx other than 408, a Slack `ok: false` whose error
+    means nothing was posted, or input the adapter refuses before sending
+    (`400`). A 5xx, a lost connection or any other error does not, because the
+    provider may have acted: the repeat gets the same answer.
+  - A repeat of a finished call is answered also when the connection has been
+    revoked since or the limit is used up. It still needs a valid token and the
+    assignment.
+- **Limit**: 120 actions a minute per client and connector, over all replicas
+  (`CONNECTOR_ACTIONS_PER_MINUTE`, `0` for none). Above it: `429` with `Retry-After`.
+- A provider's own `Retry-After` is passed on as `result.retry_after`.
+- `services/connector_call_guard.go`; tables `connector_call_result` (holds the
+  provider's answers, up to 256 KiB each) and `connector_call_window`.
+
 ## The Connector Broker Resource Server
 
 One AuthSec-managed RS **per workspace** (`EnsureBrokerResourceServer`):

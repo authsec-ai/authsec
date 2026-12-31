@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/mail"
@@ -135,6 +136,46 @@ func TestSlackRefusalIsNotSuccess(t *testing.T) {
 		_, res, err := call(t, "slack", "postMessage", `{"channel":"C1","text":"hi"}`, answer)
 		if err != nil || res.OK != want {
 			t.Errorf("%s: %+v %v", answer, res, err)
+		}
+	}
+}
+
+// Slack says in a 200 whether it posted. Only an error that means it did not
+// marks the result refused.
+func TestSlackRefused(t *testing.T) {
+	for answer, refused := range map[string]bool{
+		`{"ok":true}`:                                false,
+		`{"ok":false,"error":"not_in_channel"}`:      true,
+		`{"ok":false,"error":"token_revoked"}`:       true,
+		`{"ok":false,"error":"internal_error"}`:      false,
+		`{"ok":false,"error":"service_unavailable"}`: false,
+		`{"ok":false,"error":"something_new"}`:       false,
+		`{"ok":false}`:                               false,
+		`<html>`:                                     false,
+	} {
+		_, res, err := call(t, "slack", "postMessage", `{"channel":"C1","text":"a"}`, answer)
+		if err != nil || res.Refused != refused {
+			t.Errorf("%s: refused %v, %v", answer, res != nil && res.Refused, err)
+		}
+	}
+}
+
+func TestInputRefusedBeforeSending(t *testing.T) {
+	for _, c := range []struct{ adapter, action, input string }{
+		{"slack", "postMessage", `{"channel":"C1"}`},
+		{"github", "createIssue", `{"owner":"a/b","repo":"r","title":"t"}`},
+		{"google", "sendEmail", `{"to":"a@example.com, b@example.com","subject":"s","text":"t"}`},
+		{"google", "listEvents", `{"from":"tomorrow","to":"2027-01-16T00:00:00Z"}`},
+		{"hubspot", "getContact", `{"email":"nobody"}`},
+		{"jira", "searchIssues", `{"cloud_id":"x","jql":"a"}`},
+		{"notion", "search", `{"query":"a","page_size":500}`},
+		{"notion", "createPage", `{"parent_page_id":"x","title":"t"}`},
+		{"slack", "postMessage", `{"channel":"C1","text":"` + strings.Repeat("a", maxRequestBodyBytes) + `"}`},
+	} {
+		got, _, err := call(t, c.adapter, c.action, c.input, `{}`)
+		var bad *InputError
+		if got != nil || !errors.As(err, &bad) {
+			t.Errorf("%s %s: sent %v, %v", c.adapter, c.action, got != nil, err)
 		}
 	}
 }
