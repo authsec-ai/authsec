@@ -12,7 +12,8 @@ import (
 // the workspace's name and the access reviews.
 
 func auditWorkspaceName(tx *gorm.DB, ws uuid.UUID) (name string, err error) {
-	return name, tx.Raw(`SELECT name FROM workspaces WHERE id = ?`, ws).Scan(&name).Error
+	err = tx.Raw(`SELECT name FROM workspaces WHERE id = ?`, ws).Scan(&name).Error
+	return name, err
 }
 
 // auditReviews reads the campaigns open at some time in w; drafts never ran.

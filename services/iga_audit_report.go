@@ -312,6 +312,12 @@ var auditIGAApprovals = []auditApprovalSource{
 		query: `SELECT state, count(*) AS n, count(*) AS changes, count(*) AS break_glass, count(*) AS unreviewed
 		          FROM iga_gov_deployment WHERE workspace_id = ? AND created_at >= ? AND created_at < ? AND emergency_by IS NOT NULL
 		         GROUP BY state`},
+	// One that belongs to an access policy needs no second person; any other
+	// one cannot be decided by whoever asked for it (iga_gov_tg_sod_chk).
+	{kind: "temporary_access", label: "Temporary access grants",
+		table: "iga_gov_temp_grant", cols: []string{"state", "policy_id", "created_at"},
+		query: `SELECT state, count(*) AS n, count(*) AS changes
+		          FROM iga_gov_temp_grant WHERE workspace_id = ? AND created_at >= ? AND created_at < ? AND policy_id IS NULL GROUP BY state`},
 	{kind: "session_revocation", label: "Session revocations", noReview: true,
 		table: "iga_gov_session_revocation", cols: []string{"emergency", "state", "created_at"},
 		query: `SELECT state, count(*) AS n, count(*) AS changes, count(*) FILTER (WHERE emergency) AS break_glass,
