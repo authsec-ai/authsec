@@ -347,18 +347,27 @@ Verify the OTP sent during password reset.
 }
 ```
 
+**Response** — `reset_token` is also set as an HttpOnly cookie
+```json
+{
+  "message": "OTP verified successfully",
+  "reset_token": "2f1c0f0e-..."
+}
+```
+
 ---
 
 #### `POST /forgot-password/reset`
 
-Set a new password after OTP verification.
+Set a new password after OTP verification. The request must carry the
+`reset_token` from `verify-otp`, in the body or as its cookie.
 
 **Request body**
 ```json
 {
   "email": "admin@example.com",
-  "otp": "123456",
-  "new_password": "newpassword123"
+  "new_password": "newpassword123",
+  "reset_token": "2f1c0f0e-..."
 }
 ```
 

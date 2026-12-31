@@ -142,9 +142,10 @@ func (or *OTPRepository) GetValidOTP(scope OTPScope, email, otpCode string) (*mo
 	return otp, err
 }
 
-// GetVerifiedOTP retrieves a verified, unexpired OTP of scope for an email
-func (or *OTPRepository) GetVerifiedOTP(scope OTPScope, email string) (*models.OTPEntry, error) {
-	otp, err := or.getOTP(scope, email, "verified = true AND expires_at > $2", time.Now())
+// GetVerifiedOTP retrieves the verified, unexpired OTP of scope for an email
+// that proof names: the id the row got when its code was verified.
+func (or *OTPRepository) GetVerifiedOTP(scope OTPScope, email string, proof uuid.UUID) (*models.OTPEntry, error) {
+	otp, err := or.getOTP(scope, email, "verified = true AND expires_at > $2 AND id = $3", time.Now(), proof)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("verified OTP not found")
 	}

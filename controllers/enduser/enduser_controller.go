@@ -873,6 +873,20 @@ func (euc *EndUserController) OIDCLogin(c *gin.Context) {
 	// It is NOT a user-identity predicate; user identity is (workspace_id, LOWER(email)).
 	clientID := introspection.ClientID
 
+	// A token issued to an MCP client is for that client's resource server,
+	// which holds it: it must not buy an AuthSec session.
+	resource, err := issuedForResource(introspection)
+	if err != nil {
+		log.Printf("OIDC login: client lookup failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
+		return
+	}
+	if resource {
+		log.Printf("OIDC login refused: the token was issued for a resource server, oauth_client: %s", clientID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "This token cannot be used to sign in"})
+		return
+	}
+
 	// Parse workspace UUID before user lookup so it can be used as a WHERE predicate.
 	workspaceIDUUID, err := uuid.Parse(workspaceID)
 	if err != nil {
@@ -978,6 +992,26 @@ func (euc *EndUserController) OIDCLogin(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// loginUIClientID is AuthSec's own hosted sign-in page. It is seeded among the
+// MCP clients (001_bootstrap.sql), but its tokens are for signing in.
+const loginUIClientID = "authsec-login-ui"
+
+// issuedForResource reports whether a token was issued to a client of the MCP
+// authorization server, or without naming a client. MCP consent puts
+// resource_server_id in its tokens, also when the client was deleted since.
+func issuedForResource(in *sharedmodels.Introspection) (bool, error) {
+	if in.ClientID == loginUIClientID {
+		return false, nil
+	}
+	if _, ok := in.Ext["resource_server_id"]; ok || in.ClientID == "" {
+		return true, nil
+	}
+	var n int64
+	err := config.DB.Unscoped().Model(&models.MCPOAuthClient{}).
+		Where("hydra_client_id = ? OR client_id = ?", in.ClientID, in.ClientID).Count(&n).Error
+	return n > 0, err
+}
+
 // validateOIDCToken validates the OIDC token against Ory Hydra's introspection endpoint
 func (tc *EndUserController) validateOIDCToken(token string) (*sharedmodels.Introspection, error) {
 	// Initialize Ory Hydra client
@@ -1008,11 +1042,16 @@ func (tc *EndUserController) validateOIDCToken(token string) (*sharedmodels.Intr
 		return nil, errors.New("token introspection failed with status: " + httpResp.Status)
 	}
 
+	// Hydra introspects refresh tokens too; only an access token signs in.
+	if resp.GetTokenUse() == "refresh_token" {
+		return nil, errors.New("not an access token")
+	}
+
 	// Convert the response to IntrospectionResponse
 	introspection := &sharedmodels.Introspection{
 		Active:   &resp.Active,
-		Scope:    *resp.Scope, // Dereference the pointer to get the string value
-		ClientID: *resp.ClientId,
+		Scope:    resp.GetScope(), // absent when the token is not active
+		ClientID: resp.GetClientId(),
 		Ext:      resp.Ext,
 	}
 
@@ -1562,18 +1601,27 @@ func (euc *EndUserController) CustomVerifyPasswordResetOTP(c *gin.Context) {
 		return
 	}
 
-	// Mark OTP as verified
-	if err := config.DB.Model(&otpEntry).Update("verified", true).Error; err != nil {
-		log.Printf("Failed to mark OTP as verified: %v", err)
+	// Mark the OTP as verified, under a new id: the proof the reset must carry.
+	proof := uuid.New()
+	res := config.DB.Model(&models.OTPEntry{}).Where("id = ? AND verified = ?", otpEntry.ID, false).
+		Updates(map[string]interface{}{"id": proof, "verified": true})
+	if res.Error != nil {
+		log.Printf("Failed to mark OTP as verified: %v", res.Error)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify OTP"})
 		return
 	}
+	if res.RowsAffected != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid or expired OTP"})
+		return
+	}
+	shared.SetResetProof(c, shared.EndUserResetProof, proof)
 
 	log.Printf("Password reset OTP verified for custom login user: %s", input.Email)
 
 	c.JSON(http.StatusOK, models.CustomVerifyPasswordResetOTPResponse{
-		Message: "OTP verified successfully. You can now reset your password",
-		Email:   input.Email,
+		Message:    "OTP verified successfully. You can now reset your password",
+		Email:      input.Email,
+		ResetToken: proof.String(),
 	})
 }
 
@@ -1603,10 +1651,9 @@ func (euc *EndUserController) CustomResetPassword(c *gin.Context) {
 		return
 	}
 
-	// Check if OTP was verified (following tenant controller pattern)
-	var otpEntry models.OTPEntry
-	if err := config.DB.Where("email = ? AND verified = ? AND expires_at > ? AND purpose = ?",
-		input.Email, true, time.Now(), database.OTPPurposeEndUserPasswordReset).First(&otpEntry).Error; err != nil {
+	// The caller must be the one who verified the OTP, not only know the email.
+	proof, ok := shared.ResetProof(c, shared.EndUserResetProof, input.ResetToken)
+	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "OTP not verified or expired. Please request a new OTP"})
 		return
 	}
@@ -1620,8 +1667,9 @@ func (euc *EndUserController) CustomResetPassword(c *gin.Context) {
 	}
 
 	// The verified code must have been issued for this workspace (AS-038).
-	if err := config.DB.Where("email = ? AND verified = ? AND expires_at > ? AND purpose = ? AND workspace_id = ?",
-		input.Email, true, time.Now(), database.OTPPurposeEndUserPasswordReset, workspaceID).First(&otpEntry).Error; err != nil {
+	var otpEntry models.OTPEntry
+	if err := config.DB.Where("id = ? AND email = ? AND verified = ? AND expires_at > ? AND purpose = ? AND workspace_id = ?",
+		proof, input.Email, true, time.Now(), database.OTPPurposeEndUserPasswordReset, workspaceID).First(&otpEntry).Error; err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "OTP not verified or expired. Please request a new OTP"})
 		return
 	}
@@ -1691,6 +1739,7 @@ func (euc *EndUserController) CustomResetPassword(c *gin.Context) {
 		return
 	}
 
+	shared.ClearResetProof(c, shared.EndUserResetProof)
 	log.Printf("Password reset completed successfully for custom login user: %s", input.Email)
 
 	c.JSON(http.StatusOK, models.CustomResetPasswordResponse{

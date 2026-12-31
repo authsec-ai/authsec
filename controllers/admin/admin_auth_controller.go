@@ -55,6 +55,8 @@ type ForgotPasswordInput struct {
 type ResetPasswordInput struct {
 	Email       string `json:"email" binding:"required,email"`
 	NewPassword string `json:"new_password" binding:"required,min=6"`
+	// ResetToken is the verify step's reset_token. Browsers send its cookie.
+	ResetToken string `json:"reset_token,omitempty"`
 	// WorkspaceDomain names the workspace when the email is an admin in more
 	// than one (AS-038). Optional otherwise.
 	WorkspaceDomain string `json:"workspace_domain,omitempty"`
@@ -644,7 +646,7 @@ func (aac *AdminAuthController) AdminVerifyOTP(c *gin.Context) {
 	floor := time.Now().Add(time.Second)
 	defer func() { time.Sleep(time.Until(floor)) }()
 
-	err := aac.passwordReset.VerifyCode(c.Request.Context(), input.Email, input.OTP)
+	proof, err := aac.passwordReset.VerifyCode(c.Request.Context(), input.Email, input.OTP)
 	if errors.Is(err, services.ErrResetCodeInvalid) {
 		log.Printf("AdminVerifyOTP: OTP validation failed for %s", input.Email)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired OTP"})
@@ -657,7 +659,8 @@ func (aac *AdminAuthController) AdminVerifyOTP(c *gin.Context) {
 	}
 
 	log.Printf("AdminVerifyOTP: OTP verified successfully for %s", input.Email)
-	c.JSON(http.StatusOK, gin.H{"message": "OTP verified successfully"})
+	shared.SetResetProof(c, shared.AdminResetProof, proof)
+	c.JSON(http.StatusOK, gin.H{"message": "OTP verified successfully", "reset_token": proof.String()})
 }
 
 // AdminResetPassword handles admin password reset
@@ -680,9 +683,13 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 
 	input.Email = strings.ToLower(input.Email)
 
-	// Check if there's a verified OTP for this email
-	_, err := aac.otpRepo.GetVerifiedOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset, AnyWorkspace: true}, input.Email)
-	if err != nil {
+	// The caller must be the one who verified the code, not only know the email.
+	proof, ok := shared.ResetProof(c, shared.AdminResetProof, input.ResetToken)
+	if ok {
+		_, err := aac.otpRepo.GetVerifiedOTP(database.OTPScope{Purpose: database.OTPPurposeAdminPasswordReset, AnyWorkspace: true}, input.Email, proof)
+		ok = err == nil
+	}
+	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "No verified reset code found. Please request a new password reset"})
 		return
 	}
@@ -701,7 +708,7 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 
 	// The verified code must be this account's, not the same email's in
 	// another workspace.
-	if _, err := aac.otpRepo.GetVerifiedOTP(adminResetScope(adminUser), input.Email); err != nil {
+	if _, err := aac.otpRepo.GetVerifiedOTP(adminResetScope(adminUser), input.Email, proof); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "No verified reset code found. Please request a new password reset"})
 		return
 	}
@@ -733,6 +740,7 @@ func (aac *AdminAuthController) AdminResetPassword(c *gin.Context) {
 	if err := aac.otpRepo.DeleteOTPsByEmail(adminResetScope(adminUser), input.Email); err != nil {
 		log.Printf("AdminResetPassword: failed to delete the used code: %v", err)
 	}
+	shared.ClearResetProof(c, shared.AdminResetProof)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Password reset successfully"})
 }

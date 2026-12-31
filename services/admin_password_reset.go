@@ -138,50 +138,52 @@ func (s *AdminPasswordReset) Complete(ctx context.Context, email, domain, code, 
 
 // VerifyCode marks a live code of email verified for the older two-step reset
 // (POST /forgot-password/verify-otp, then /reset), and counts wrong tries
-// against the same limit as Complete.
-func (s *AdminPasswordReset) VerifyCode(ctx context.Context, email, code string) error {
+// against the same limit as Complete. It returns the proof the second step must
+// present: the row's new id. The id from before is not secret (it is logged).
+func (s *AdminPasswordReset) VerifyCode(ctx context.Context, email, code string) (uuid.UUID, error) {
 	// TENANT-EXEMPT: pre-auth; the workspaces this email's live codes are for.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT workspace_id FROM otp_entries
 		 WHERE purpose = $1 AND email = $2 AND verified = false AND expires_at > now() AND workspace_id IS NOT NULL`,
 		database.OTPPurposeAdminPasswordReset, email)
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	defer rows.Close()
 	var issued []uuid.UUID
 	for rows.Next() {
 		var ws uuid.UUID
 		if err := rows.Scan(&ws); err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		issued = append(issued, ws)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	for _, ws := range issued {
 		ok, err := s.attempt(ctx, ws, email)
 		if err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		if !ok {
 			continue
 		}
+		proof := uuid.New()
 		res, err := tenancy.ExecContext(wsCtx(ctx, ws), s.db, `
-			UPDATE otp_entries SET verified = true, updated_at = now()
+			UPDATE otp_entries SET verified = true, id = $5, updated_at = now()
 			 WHERE workspace_id = $1 AND purpose = $2 AND email = $3 AND otp = $4
 			   AND verified = false AND expires_at > now()`,
-			database.OTPPurposeAdminPasswordReset, email, code)
+			database.OTPPurposeAdminPasswordReset, email, code, proof)
 		if err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		if n, err := res.RowsAffected(); err != nil {
-			return err
+			return uuid.Nil, err
 		} else if n > 0 {
 			s.proved(ctx, ws, lockout.OTP, resetAttempts(email))
-			return nil
+			return proof, nil
 		}
 	}
-	return ErrResetCodeInvalid
+	return uuid.Nil, ErrResetCodeInvalid
 }
