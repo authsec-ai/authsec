@@ -28,6 +28,9 @@ type LoginSubject struct {
 	Ticket string
 	// Realm is the ticket's realm (empty for a Bearer session).
 	Realm string
+	// FirstFactor is the ticket's first factor ("password", "oidc",
+	// "invitation", ...); empty for a Bearer session.
+	FirstFactor string
 }
 
 const loginSubjectKey = "login_subject"
@@ -53,6 +56,26 @@ var identityFields = []string{"email", "user_email", "workspace_id", "tenant_id"
 // the ticket as having passed its second factor; registration and setup
 // routes must not set it.
 func RequireLoginSubject(realm string, markMFA bool) gin.HandlerFunc {
+	return requireLoginSubject(realm, markMFA, false)
+}
+
+// RequireLoginEnrolment is RequireLoginSubject for the routes that ENROL a
+// second factor (WebAuthn registration, TOTP, SMS and biometric setup). A
+// console ticket whose first factor was an external identity provider may
+// verify a factor the account already has but never enrol one: whoever holds
+// the provider account must not be able to add their own second factor to
+// an administrator (AS-517). Such a request is refused with 403
+// mfa_enrol_requires_password; a password or invitation ticket, and a
+// session, enrol as before.
+func RequireLoginEnrolment(realm string) gin.HandlerFunc {
+	return requireLoginSubject(realm, false, true)
+}
+
+// MFAEnrolRequiresPasswordCode is the refusal code of an enrolment step on a
+// console ticket from an external identity provider.
+const MFAEnrolRequiresPasswordCode = "mfa_enrol_requires_password"
+
+func requireLoginSubject(realm string, markMFA, enrolment bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		subject, err := resolveLoginSubject(c, realm)
 		if err != nil {
@@ -74,6 +97,14 @@ func RequireLoginSubject(realm string, markMFA bool) gin.HandlerFunc {
 		// the second factor stops the sign-in here (AS-250).
 		if subject.Ticket != "" && subject.Realm == logintickets.RealmAdmin {
 			if !operatorStillEligible(c, subject) {
+				return
+			}
+			if enrolment && subject.FirstFactor == logintickets.FirstFactorOIDC {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "A second factor can only be added after signing in with your password. " +
+						"Sign in with your email and password to set one up, then use Google or Microsoft next time.",
+					"code": MFAEnrolRequiresPasswordCode,
+				})
 				return
 			}
 		}
@@ -153,6 +184,7 @@ func resolveLoginSubject(c *gin.Context, realm string) (*LoginSubject, error) {
 		Email:       t.Email,
 		Ticket:      value,
 		Realm:       t.Realm,
+		FirstFactor: t.FirstFactor,
 	}, nil
 }
 
