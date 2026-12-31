@@ -65,7 +65,8 @@ type rawRecord struct {
 	RequestParameters  map[string]json.RawMessage `json:"requestParameters"`
 	ResponseElements   map[string]json.RawMessage `json:"responseElements"`
 	VPCEndpointID      string                     `json:"vpcEndpointId"`
-	// AdditionalEventData is read for cognito-idp's userPoolId only.
+	// AdditionalEventData is read for cognito-idp's userPoolId and s3's
+	// AuthenticationMethod only.
 	AdditionalEventData map[string]json.RawMessage `json:"additionalEventData"`
 	Resources           []struct {
 		ARN string `json:"ARN"`
@@ -192,6 +193,9 @@ func ParseCloudTrailRecord(raw []byte) (Event, error) {
 			pool = rawString(r.AdditionalEventData["userPoolId"])
 		}
 		setFact(&e, FactUserPoolID, pool)
+	}
+	if e.EventSource == "s3.amazonaws.com" {
+		setFact(&e, FactAuthMethod, rawString(r.AdditionalEventData["AuthenticationMethod"]))
 	}
 	// The operation's one target, before redaction (target.go). The error
 	// message is read here only; it is never kept.

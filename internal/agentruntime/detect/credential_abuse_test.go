@@ -181,6 +181,13 @@ func TestSessionTwoPlaces(t *testing.T) {
 		{"GitHub Actions", EvalContext{}, []agentruntime.Event{first, second(func(e *agentruntime.Event) {
 			e.WebIDProvider = "arn:aws:iam::111111111111:oidc-provider/" + GitHubOIDCProvider
 		})}, 0},
+		{"an object read signed in its header", EvalContext{}, []agentruntime.Event{first, second(object("AuthHeader"))}, 1},
+		{"a presigned URL a browser opens", EvalContext{}, []agentruntime.Event{first, second(object("QueryString"))}, 0},
+		{"an object call that does not say how it was signed", EvalContext{}, []agentruntime.Event{first, second(object(""))}, 0},
+		{"a presigned URL is not remembered", EvalContext{}, []agentruntime.Event{second(object("QueryString")), first}, 0},
+		{"EKS or Vault signing a workload in", EvalContext{}, []agentruntime.Event{first, second(func(e *agentruntime.Event) {
+			e.EventSource, e.EventName = "sts.amazonaws.com", "GetCallerIdentity"
+		})}, 0},
 		{"a left-out call is not remembered", EvalContext{}, []agentruntime.Event{second(func(e *agentruntime.Event) { e.VPCEndpointID = "vpce-1" }), first}, 0},
 		{"AuthSec's own role", EvalContext{AuthSecOwn: true, AuthSecActuator: false}, []agentruntime.Event{cdenied(first), cdenied(second())}, 0},
 		// Own roles' unexpected calls are evaluated, and still not reported here.
@@ -271,4 +278,14 @@ func akia(e *agentruntime.Event) { e.AccessKeyID = dormKey }
 
 func named(n string) func(*agentruntime.Event) {
 	return func(e *agentruntime.Event) { e.EventName = n }
+}
+
+// object is an s3 object read signed by method ("": the record does not say).
+func object(method string) func(*agentruntime.Event) {
+	return func(e *agentruntime.Event) {
+		e.EventName, e.EventCategory = "GetObject", "Data"
+		if method != "" {
+			*e = cfacts(*e, agentruntime.FactAuthMethod, method)
+		}
+	}
 }

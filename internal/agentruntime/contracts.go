@@ -186,10 +186,14 @@ const (
 	// Typed facts of the evidence contract (SPEC-authsec-iga-backend §5.1.3,
 	// parse_facts.go). Free text is never kept: a log search keeps the CLASS
 	// of its pattern, never the pattern.
-	FactQueryClass        = "query_class"         // logs search: QueryClass*
-	FactLimit             = "limit"               // logs search limit
-	FactLogGroup          = "log_group"           // logs group name(s) or ARN(s), comma-joined
-	FactObjectKey         = "object_key"          // s3 object key (redacted)
+	FactQueryClass = "query_class" // logs search: QueryClass*
+	FactLimit      = "limit"       // logs search limit
+	FactLogGroup   = "log_group"   // logs group name(s) or ARN(s), comma-joined
+	FactObjectKey  = "object_key"  // s3 object key (redacted)
+	// FactAuthMethod is how an s3 object call was signed ("AuthHeader";
+	// "QueryString": a presigned URL, which whoever holds it sends). Detection
+	// only, never part of the evidence record.
+	FactAuthMethod        = "auth_method"
 	FactUserPoolID        = "user_pool_id"        // cognito-idp userPoolId
 	FactClientID          = "client_id"           // cognito-idp app clientId
 	FactIdentityPoolID    = "identity_pool_id"    // cognito-identity identityPoolId

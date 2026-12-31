@@ -1242,6 +1242,20 @@ func (r *ruleRun) dormantKey() {
 		outcomeWord(e), k, api(e), int(r.at.Sub(used)/(24*time.Hour)), used.UTC().Format("2006-01-02")))
 }
 
+// sentByOthers reports a request its key's holder may have signed for somebody
+// else to send, whose address and client are then the sender's: an S3 object
+// call that is not known to be signed in its header (a presigned URL a browser
+// opens), and sts:GetCallerIdentity (how EKS and Vault sign a workload in).
+func sentByOthers(e agentruntime.Event) bool {
+	switch e.EventSource {
+	case "s3.amazonaws.com":
+		return e.EventCategory == "Data" && e.RequestFacts[agentruntime.FactAuthMethod] != "AuthHeader"
+	case "sts.amazonaws.com":
+		return e.EventName == "GetCallerIdentity"
+	}
+	return false
+}
+
 // SessionPlacesWindow is how close two calls of one temporary key from two
 // places must be for R-SESSION-TWO-PLACES: too short for one client to move.
 const SessionPlacesWindow = 15 * time.Minute
@@ -1262,13 +1276,14 @@ const maxPlaceEntries = 32
 // Left out, and never remembered: calls an AWS service made (invokedBy, or a
 // service name as address or client), calls through a VPC endpoint (private
 // addresses), console sessions (the console calls from AWS's own addresses),
-// GitHub Actions sessions (R-FAST-PIVOT's DECISION L2-5) and AuthSec's roles.
+// GitHub Actions sessions (R-FAST-PIVOT's DECISION L2-5), AuthSec's roles and
+// requests signed for somebody else to send (sentByOthers).
 // A call R-FAST-PIVOT or R-OFF-AWS-ROLE-CREDS already raised (raised) is
 // remembered and not reported again.
 func (r *ruleRun) sessionPlaces(raised []Finding) {
 	e := r.e
 	if !e.IsAPICall() || !r.self || !strings.HasPrefix(e.AccessKeyID, "ASIA") || e.FromConsole || e.VPCEndpointID != "" ||
-		r.x.AuthSecOwn || IsGitHubActionsOIDC(e) {
+		r.x.AuthSecOwn || IsGitHubActionsOIDC(e) || sentByOthers(e) {
 		return
 	}
 	// A service name in sourceIPAddress has no network.
