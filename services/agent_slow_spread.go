@@ -36,6 +36,7 @@ import (
 // region doesn't count, and a shorter break is not noticed. Where a scan's read
 // of CloudTrail is known to have left part of that time out, what it did bring
 // proves nothing: only what the stream delivered counts.
+// A workload that moves here from a region AuthSec doesn't read still looks new.
 //
 // Nor is what AuthSec has deleted: with a retention shorter than the read, an
 // ordinary call from before it is gone while rarer, longer-kept ones remain, so
@@ -202,7 +203,7 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 		Region      string
 	}
 	if err := tx.Raw(`SELECT connector_id, region FROM cloud_trail_cursor
-	                   WHERE workspace_id = ? AND stream = 'general' AND partial AND covered_from > ?`, ws, from).Scan(&cut).Error; err != nil {
+	                   WHERE workspace_id = ? AND stream = 'general' AND partial AND covered_from > ? AND window_from < ?`, ws, from, start).Scan(&cut).Error; err != nil {
 		return nil, err
 	}
 	unread := map[place]bool{}

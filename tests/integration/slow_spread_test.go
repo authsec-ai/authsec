@@ -118,7 +118,7 @@ func TestSlowSpreadAlerts(t *testing.T) {
 	for arn, want := range map[string]int{
 		"arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef": 0,
 		"arn:aws:iam::111111111111:role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS":              0,
-		"arn:aws:iam::111111111111:role/service/reserved-sso": 1,
+		"arn:aws:iam::111111111111:role/service/reserved-sso":                                                 1,
 	} {
 		n++
 		w := liveSeed(t, db, fmt.Sprintf("sl-role-%d", n))
@@ -131,26 +131,31 @@ func TestSlowSpreadAlerts(t *testing.T) {
 	}
 	// A scan's read of CloudTrail left out part of the 30 days: its events do
 	// not show what the role called then. The stream's do.
-	cut := func(w *liveWorld, covered time.Time) {
+	cut := func(w *liveWorld, from, covered time.Time) {
 		arExec(t, db, `INSERT INTO cloud_trail_cursor (workspace_id, connector_id, region, stream, window_from, covered_from, read_to, partial)
-		               VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?, true)`, w.g.ws, w.g.conn, ago(80), covered, now)
+		               VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?, true)`, w.g.ws, w.g.conn, from, covered, now)
 	}
 	w, _ = world("sl-cut", 30, nil)
-	cut(w, ago(30))
+	cut(w, ago(80), ago(30))
 	if got := run(w); got != 0 {
 		t.Errorf("CloudTrail was not read to the end: %+v", alerts(w))
 	}
 	delivery = agentruntime.DeliveryAWSStream
 	w, _ = world("sl-cut-stream", 30, nil)
-	cut(w, ago(30))
+	cut(w, ago(80), ago(30))
 	if got := run(w); got != 1 {
 		t.Errorf("CloudTrail was not read to the end, the stream sent everything: raised %d", got)
 	}
 	delivery = agentruntime.DeliveryCloudTrailPoll
 	w, _ = world("sl-cut-before", 30, nil)
-	cut(w, ago(60))
+	cut(w, ago(80), ago(60))
 	if got := run(w); got != 1 {
 		t.Errorf("only what is older than the 44 days was not read: raised %d", got)
+	}
+	w, _ = world("sl-cut-after", 30, nil)
+	cut(w, ago(2), ago(1))
+	if got := run(w); got != 1 {
+		t.Errorf("only part of the last days was not read: raised %d", got)
 	}
 	// The connection sent everything only from 20 days before the window on.
 	if w, _ := world("sl-narrow", 20, nil); run(w) != 0 {
