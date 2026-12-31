@@ -641,6 +641,19 @@ func parseTokenResponse(body []byte) (*tokenResp, error) {
 	}, nil
 }
 
+// refreshSlots limits how many refreshes run at once in this process. Each one
+// keeps a database connection for its lock and needs a second for its queries,
+// so without a limit well below the pool size they could take every connection
+// and wait for each other forever.
+var refreshSlots = make(chan struct{}, 20)
+
+// refreshSlotWait bounds the wait for a slot, so that a slow provider does not
+// collect requests without end. It is longer than one call to a provider.
+var refreshSlotWait = 20 * time.Second
+
+// ErrRefreshBusy: no slot came free in time. Nothing was done; try again.
+var ErrRefreshBusy = errors.New("too many token refreshes are running; try again")
+
 // Refresh performs an on-demand refresh of a connection's OAuth token, guarded
 // against a thundering herd: N concurrent executes on an expiring token would
 // otherwise all refresh at once and race refresh-token rotation. We take a
@@ -648,15 +661,24 @@ func parseTokenResponse(body []byte) (*tokenResp, error) {
 // worker holds it, we skip (that worker is refreshing) and re-read the row so
 // the caller uses the freshly-rotated token. Inside the lock we re-check via a
 // version CAS so a lock winner that already refreshed isn't refreshed again.
-func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error {
+func (s *ConnectorOAuthService) Refresh(ctx context.Context, conn *models.ConnectorConnection) error {
 	if !conn.RefreshTokenPresent || conn.VaultPath == "" {
 		return errors.New("no refresh token available")
 	}
 
+	wait, cancel := context.WithTimeout(ctx, refreshSlotWait)
+	defer cancel()
+	select {
+	case refreshSlots <- struct{}{}:
+	case <-wait.Done():
+		return fmt.Errorf("%w: %w", ErrRefreshBusy, wait.Err())
+	}
+	defer func() { <-refreshSlots }()
+
 	// Advisory lock key derived from the connection UUID (stable per connection).
 	lockKey := int64(conn.ID.ID()) // low 32 bits of the UUID → int; fine for lock keying
-	var got bool
-	if err := s.db.Raw("SELECT pg_try_advisory_lock(?)", lockKey).Scan(&got).Error; err != nil {
+	release, got, err := tryAdvisoryLock(context.Background(), s.db, lockKey)
+	if err != nil {
 		return fmt.Errorf("acquire refresh lock: %w", err)
 	}
 	if !got {
@@ -668,7 +690,7 @@ func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error 
 		}
 		return nil
 	}
-	defer s.db.Exec("SELECT pg_advisory_unlock(?)", lockKey)
+	defer release()
 
 	// Version CAS: re-read under the lock; if the stored version advanced past
 	// what we hold, another worker already refreshed — adopt their row and stop.

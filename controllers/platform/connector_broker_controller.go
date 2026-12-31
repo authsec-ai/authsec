@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -309,7 +310,11 @@ func (ctl *ConnectorBrokerController) runAction(c *gin.Context, authCtx *service
 	}
 	if connectionNeedsRefresh(resolved.Connection) {
 		oauthSvc := services.NewConnectorOAuthService(ctl.db, vaultClient)
-		if err := oauthSvc.Refresh(resolved.Connection); err != nil {
+		if err := oauthSvc.Refresh(c.Request.Context(), resolved.Connection); err != nil {
+			if errors.Is(err, services.ErrRefreshBusy) {
+				c.Header("Retry-After", "5")
+				return deny(http.StatusServiceUnavailable, "refresh not started: "+err.Error(), "connection busy; retry later")
+			}
 			return deny(http.StatusFailedDependency, "refresh failed: "+err.Error(), "connection unavailable")
 		}
 		if resolved, err = mgr.ResolveActionCredential(conn.ID, subjectUserID); err != nil {
