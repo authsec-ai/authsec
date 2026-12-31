@@ -33,7 +33,9 @@ import (
 // a sign that every management event reached AuthSec all that time
 // (ForwardAllManagementEvents, a scan or a backfill). Without this check,
 // turning the forwarding on would make every service new for everybody. A quiet
-// region doesn't count, and a shorter break is not noticed.
+// region doesn't count, and a shorter break is not noticed. Where a scan's read
+// of CloudTrail is known to have left part of that time out, what it did bring
+// proves nothing: only what the stream delivered counts.
 //
 // Nor is what AuthSec has deleted: with a retention shorter than the read, an
 // ordinary call from before it is gone while rarer, longer-kept ones remain, so
@@ -52,6 +54,8 @@ const (
 	// slowSpreadMaxGap is in calendar days (UTC): Friday to Monday is 3.
 	slowSpreadMaxGap = 3
 	slowSpreadEvery  = 24 * time.Hour
+	// slowSpreadKeep is how many days of ordinary events the read needs.
+	slowSpreadKeep = int((detect.SlowSpreadHistory + detect.SlowSpreadWindow) / (24 * time.Hour))
 	// slowSpreadStartDelay keeps the read out of a restart's first minutes.
 	slowSpreadStartDelay = 10 * time.Minute
 )
@@ -73,6 +77,30 @@ func (s *SlowSpreadService) WithClock(now func() time.Time) *SlowSpreadService {
 	return s
 }
 
+// slowSpreadKept is how many days ws keeps ordinary events.
+func slowSpreadKept(tx *gorm.DB, ws uuid.UUID) (int, error) {
+	keep, err := readEvidenceRetention(tx, ws)
+	return keep.Days[EvidenceClassDefault], err
+}
+
+func historyAnalysisDisabled() bool { return os.Getenv("AUTHSEC_DISABLE_HISTORY_ANALYSIS") == "true" }
+
+// historyNeed is the state of detect.NeedHistory: whether the analysis can say
+// anything about ws.
+func historyNeed(tx *gorm.DB, ws uuid.UUID) (string, string, error) {
+	if historyAnalysisDisabled() {
+		return detect.CoverageUnavailable, "The daily analysis of stored events is switched off on this server (AUTHSEC_DISABLE_HISTORY_ANALYSIS).", nil
+	}
+	kept, err := slowSpreadKept(tx, ws)
+	if err != nil {
+		return "", "", err
+	}
+	if kept < slowSpreadKeep {
+		return detect.CoverageUnavailable, fmt.Sprintf("Ordinary events are kept for %d days; the rule reads the last %d.", kept, slowSpreadKeep), nil
+	}
+	return detect.CoverageAvailable, "", nil
+}
+
 type slowSpreadCandidate struct {
 	connector uuid.UUID
 	principal string
@@ -91,7 +119,9 @@ func (s *SlowSpreadService) Run(ctx context.Context, ws uuid.UUID) (int, error) 
 	if ok, reason := AgentAlertsStatus(s.db); !ok {
 		agentAlertsGate.logWait("history analysis", reason)
 		return 0, nil
-	} else if ok, reason := AgentEvidenceStatus(s.db); !ok {
+	}
+	// TENANT-EXEMPT: as above.
+	if ok, reason := AgentEvidenceStatus(s.db); !ok {
 		agentEvidenceGate.logWait("history analysis", reason)
 		return 0, nil
 	}
@@ -107,8 +137,7 @@ func (s *SlowSpreadService) Run(ctx context.Context, ws uuid.UUID) (int, error) 
 		if st, err = readAgentAlertSettings(tx, ws); err != nil || !st.DetectConfig().Enabled(detect.RSlowSpread) {
 			return err
 		}
-		keep, err := readEvidenceRetention(tx, ws)
-		if err != nil || time.Duration(keep.Days[EvidenceClassDefault])*24*time.Hour < detect.SlowSpreadHistory+detect.SlowSpreadWindow {
+		if kept, err := slowSpreadKept(tx, ws); err != nil || kept < slowSpreadKeep {
 			return err
 		}
 		found, err = slowSpreadCandidates(tx, ws, now)
@@ -155,22 +184,36 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 		ConnectorID uuid.UUID
 		Region      string
 		Day         time.Time
+		Streamed    bool
 	}
-	if err := tx.Raw(`SELECT DISTINCT connector_id, region, (event_time AT TIME ZONE 'UTC')::date AS day FROM agent_evidence_event
+	if err := tx.Raw(`SELECT DISTINCT connector_id, region, (event_time AT TIME ZONE 'UTC')::date AS day, source = ? AS streamed FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND provider = 'aws' AND connector_id IS NOT NULL AND event_time >= ? AND event_time < ?
 	                     AND record_class = 'default' AND `+notRemovedConnectorSQL("agent_evidence_event", "connector_id")+` AND NOT `+sel+`
 	                   ORDER BY 1, 2, 3`,
-		append([]any{ws, from, start}, args...)...).Scan(&seen).Error; err != nil {
+		append([]any{agentruntime.DeliveryAWSStream, ws, from, start}, args...)...).Scan(&seen).Error; err != nil {
 		return nil, err
 	}
 	type place struct {
 		connector uuid.UUID
 		region    string
 	}
+	var cut []struct {
+		ConnectorID uuid.UUID
+		Region      string
+	}
+	if err := tx.Raw(`SELECT connector_id, region FROM cloud_trail_cursor
+	                   WHERE workspace_id = ? AND stream = 'general' AND partial AND covered_from > ?`, ws, from).Scan(&cut).Error; err != nil {
+		return nil, err
+	}
+	unread := map[place]bool{}
+	for _, x := range cut {
+		unread[place{x.ConnectorID, x.Region}] = true
+	}
 	days := map[place][]time.Time{}
 	for _, x := range seen {
-		k := place{x.ConnectorID, x.Region}
-		days[k] = append(days[k], x.Day)
+		if k := (place{x.ConnectorID, x.Region}); x.Streamed || !unread[k] {
+			days[k] = append(days[k], x.Day)
+		}
 	}
 	visible := map[place]bool{}
 	connectors := map[uuid.UUID]bool{}
@@ -313,7 +356,7 @@ func slowSpreadCall(tx *gorm.DB, ws uuid.UUID, c slowSpreadCandidate, f detect.S
 // own timer: runs don't overlap, and a repeated one raises nothing new.
 // AUTHSEC_DISABLE_HISTORY_ANALYSIS=true turns it off.
 func RunSlowSpreadWorker(ctx context.Context, db *gorm.DB) {
-	if os.Getenv("AUTHSEC_DISABLE_HISTORY_ANALYSIS") == "true" {
+	if historyAnalysisDisabled() {
 		log.Printf("[history-analysis] worker not started: AUTHSEC_DISABLE_HISTORY_ANALYSIS=true")
 		return
 	}

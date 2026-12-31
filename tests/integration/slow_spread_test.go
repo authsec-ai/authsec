@@ -32,10 +32,11 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		return e
 	}
 	spread := []string{"ec2", "rds", "dynamodb", "lambda", "ecs", "redshift"}
-	// world seeds ordinary use on each of the last days before the window,
+	// world seeds a role, and fill its ordinary use on each of the last days before the window,
 	// then the spread, each call passed through change (nil: as it is).
-	world := func(name string, days int, change func(*agentruntime.Event)) (*liveWorld, []agentruntime.Event) {
-		w := liveSeed(t, db, name)
+	delivery := agentruntime.DeliveryCloudTrailPoll
+	fill := func(w *liveWorld, days int, change func(*agentruntime.Event)) []agentruntime.Event {
+		t.Helper()
 		var evs, slow []agentruntime.Event
 		for d := 0; d < days; d++ {
 			evs = append(evs, call(w, "s3", "ListBuckets", ago(14+days-d)))
@@ -50,10 +51,16 @@ func TestSlowSpreadAlerts(t *testing.T) {
 			}
 			slow = append(slow, e)
 		}
+		ctx := agentruntime.WithDelivery(ctx, agentruntime.Delivery{Kind: delivery})
 		if err := sink.Process(ctx, w.g.ws, w.g.conn, append(evs, slow...)); err != nil {
 			t.Fatal(err)
 		}
-		return w, slow
+		return slow
+	}
+	world := func(name string, days int, change func(*agentruntime.Event)) (*liveWorld, []agentruntime.Event) {
+		t.Helper()
+		w := liveSeed(t, db, name)
+		return w, fill(w, days, change)
 	}
 	type alert struct{ Severity, Title, Evidence, State string }
 	alerts := func(w *liveWorld) (out []alert) {
@@ -100,14 +107,50 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		"aws-made": func(e *agentruntime.Event) { e.InvokedBy = "cloudformation.amazonaws.com" },
 		"console":  func(e *agentruntime.Event) { e.FromConsole = true },
 		"service":  func(e *agentruntime.Event) { e.EventType = "AwsServiceEvent" },
-		"person": func(e *agentruntime.Event) {
-			e.SessionIssuerARN = "arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef"
-		},
 	} {
 		w, _ := world("sl-"+name, 30, change)
 		if got := run(w); got != 0 {
 			t.Errorf("%s: raised %+v", name, alerts(w))
 		}
+	}
+	// Roles that are not a program's own, known to the inventory and with a
+	// history; the last shows that the name alone makes the difference.
+	for arn, want := range map[string]int{
+		"arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef": 0,
+		"arn:aws:iam::111111111111:role/aws-service-role/ecs.amazonaws.com/AWSServiceRoleForECS":              0,
+		"arn:aws:iam::111111111111:role/service/reserved-sso": 1,
+	} {
+		n++
+		w := liveSeed(t, db, fmt.Sprintf("sl-role-%d", n))
+		w.roleARN = arn
+		arExec(t, db, `UPDATE cloud_identity SET native_id = ? WHERE id = ?`, arn, w.role)
+		fill(w, 30, nil)
+		if got := run(w); got != want {
+			t.Errorf("%s: raised %d, want %d", arn, got, want)
+		}
+	}
+	// A scan's read of CloudTrail left out part of the 30 days: its events do
+	// not show what the role called then. The stream's do.
+	cut := func(w *liveWorld, covered time.Time) {
+		arExec(t, db, `INSERT INTO cloud_trail_cursor (workspace_id, connector_id, region, stream, window_from, covered_from, read_to, partial)
+		               VALUES (?, ?, 'us-east-1', 'general', ?, ?, ?, true)`, w.g.ws, w.g.conn, ago(80), covered, now)
+	}
+	w, _ = world("sl-cut", 30, nil)
+	cut(w, ago(30))
+	if got := run(w); got != 0 {
+		t.Errorf("CloudTrail was not read to the end: %+v", alerts(w))
+	}
+	delivery = agentruntime.DeliveryAWSStream
+	w, _ = world("sl-cut-stream", 30, nil)
+	cut(w, ago(30))
+	if got := run(w); got != 1 {
+		t.Errorf("CloudTrail was not read to the end, the stream sent everything: raised %d", got)
+	}
+	delivery = agentruntime.DeliveryCloudTrailPoll
+	w, _ = world("sl-cut-before", 30, nil)
+	cut(w, ago(60))
+	if got := run(w); got != 1 {
+		t.Errorf("only what is older than the 44 days was not read: raised %d", got)
 	}
 	// The connection sent everything only from 20 days before the window on.
 	if w, _ := world("sl-narrow", 20, nil); run(w) != 0 {
@@ -157,10 +200,34 @@ func TestSlowSpreadAlerts(t *testing.T) {
 	if got := run(w); got != 0 {
 		t.Errorf("events kept for 30 days: %+v", alerts(w))
 	}
+	coverage := func(w *liveWorld) string {
+		t.Helper()
+		rules, err := services.RuleCoverageList(ctx, db, w.g.ws, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rules {
+			if r.ID == "R-SLOW-SPREAD" {
+				return r.State + ": " + r.Reason
+			}
+		}
+		return "missing"
+	}
+	if got := coverage(w); got != "unavailable: Ordinary events are kept for 30 days; the rule reads the last 44." {
+		t.Errorf("coverage with events kept for 30 days: %q", got)
+	}
 	arExec(t, db, `UPDATE agent_evidence_retention SET retention_days = 44 WHERE workspace_id = ?`, w.g.ws)
 	if got := run(w); got != 1 {
 		t.Errorf("events kept for 44 days: raised %d", got)
 	}
+	if got := coverage(w); got != "available: " {
+		t.Errorf("coverage with events kept for 44 days: %q", got)
+	}
+	t.Setenv("AUTHSEC_DISABLE_HISTORY_ANALYSIS", "true")
+	if got := coverage(w); !strings.HasPrefix(got, "unavailable: The daily analysis") {
+		t.Errorf("coverage with the analysis switched off: %q", got)
+	}
+	t.Setenv("AUTHSEC_DISABLE_HISTORY_ANALYSIS", "")
 	// Declared automation.
 	w, slow = world("sl-declared", 30, nil)
 	arExec(t, db, `INSERT INTO agent_automation_identity (workspace_id, kind, principal_pattern, d3_effect, reason, requested_by, approved_by)

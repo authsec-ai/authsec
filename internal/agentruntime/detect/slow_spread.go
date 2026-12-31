@@ -87,6 +87,8 @@ func SlowSpreadDetail(fresh []ServiceFirst) string {
 	if len(names) > 20 {
 		more, names = fmt.Sprintf(" and %d more", len(names)-20), names[:20]
 	}
-	days := int(fresh[len(fresh)-1].First.Sub(fresh[0].First)/(24*time.Hour)) + 1
+	// Calendar days (UTC), as they are counted.
+	day := func(t time.Time) time.Time { return t.UTC().Truncate(24 * time.Hour) }
+	days := int(day(fresh[len(fresh)-1].First).Sub(day(fresh[0].First))/(24*time.Hour)) + 1
 	return fmt.Sprintf("%d services not called in the 30 days before, one after another over %d days: %s%s", len(fresh), days, strings.Join(names, ", "), more)
 }

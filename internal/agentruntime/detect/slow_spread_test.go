@@ -56,6 +56,11 @@ func TestSlowSpread(t *testing.T) {
 	if got[0].Service != "new5.amazonaws.com" || d != "6 services not called in the 30 days before, one after another over 11 days: new5, new4, new3, new2, new1, new0" {
 		t.Errorf("detail %q", d)
 	}
+	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.UTC) }
+	short := []ServiceFirst{{"a", at(20, 23, 58)}, {"b", at(20, 23, 59)}, {"c", at(21, 12, 0)}, {"d", at(21, 13, 0)}, {"e", at(22, 0, 1)}, {"f", at(22, 0, 2)}}
+	if got := SlowSpread(append(short, known...), now, time.Time{}); len(got) != 6 || !strings.Contains(SlowSpreadDetail(got), "over 3 days") {
+		t.Errorf("three days in a little over 24 hours: %v", got)
+	}
 	var many []ServiceFirst
 	for i := 0; i < 30; i++ {
 		many = append(many, ServiceFirst{fmt.Sprintf("s%02d.amazonaws.com", i), ago(float64(13) - float64(i)/3)})
