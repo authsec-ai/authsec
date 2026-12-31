@@ -19948,3 +19948,12 @@ BEGIN
         PERFORM public.tenancy_enable_rls('public.agent_poll_pending_event');
     END IF;
 END $$;
+
+-- >>> 573: console sign-in with Google and Microsoft (AS-514..AS-518)
+ALTER TABLE public.oidc_states ADD COLUMN IF NOT EXISTS redirect_uri text;
+COMMENT ON COLUMN public.oidc_states.redirect_uri IS
+    'The redirect_uri sent to the provider at authorization; the token exchange sends the same value.';
+
+ALTER TABLE public.login_tickets ADD COLUMN IF NOT EXISTS pending_identity jsonb;
+COMMENT ON COLUMN public.login_tickets.pending_identity IS
+    'A provider identity the first factor verified, linked to the account only when the session is issued after MFA.';
