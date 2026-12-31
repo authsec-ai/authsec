@@ -57,12 +57,14 @@ func Test_OTP_ScopedByWorkspaceAndPurpose(t *testing.T) {
 	env.Do("POST", "/authsec/uflow/user/register/initiate", map[string]string{
 		"email": email, "password": other, "workspace_id": wsB.WorkspaceID.String()}, "")
 
-	assertStatus(t, env.Do("POST", "/authsec/uflow/user/forgot-password/verify-otp", map[string]string{
-		"email": email, "otp": otpA}, ""), http.StatusOK)
+	v := env.Do("POST", "/authsec/uflow/user/forgot-password/verify-otp", map[string]string{
+		"email": email, "otp": otpA}, "")
+	assertStatus(t, v, http.StatusOK)
+	token := resetToken(t, v)
 
 	// The code was verified for A: resetting B's password with it fails.
 	w := env.Do("POST", "/authsec/uflow/user/forgot-password/reset", map[string]string{
-		"email": email, "new_password": "Attacker" + n + "Pass1!", "workspace_id": wsB.WorkspaceID.String()}, "")
+		"email": email, "new_password": "Attacker" + n + "Pass1!", "workspace_id": wsB.WorkspaceID.String(), "reset_token": token}, "")
 	assertStatus(t, w, http.StatusBadRequest)
 	if hashOf(userB) != beforeB {
 		t.Fatalf("workspace B's password was reset with a code issued for workspace A")
@@ -70,7 +72,7 @@ func Test_OTP_ScopedByWorkspaceAndPurpose(t *testing.T) {
 
 	// It does reset A's.
 	assertStatus(t, env.Do("POST", "/authsec/uflow/user/forgot-password/reset", map[string]string{
-		"email": email, "new_password": "Owner" + n + "Pass1!", "workspace_id": wsA.WorkspaceID.String()}, ""), http.StatusOK)
+		"email": email, "new_password": "Owner" + n + "Pass1!", "workspace_id": wsA.WorkspaceID.String(), "reset_token": token}, ""), http.StatusOK)
 }
 
 // AS-038: AuthMiddleware's email fallback resolves a user only inside the

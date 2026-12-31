@@ -194,7 +194,7 @@ func Test_AdminPasswordReset_LimitsGuesses(t *testing.T) {
 	for i := range 6 {
 		var err error
 		if i%2 == 0 {
-			err = svc.VerifyCode(ctx, email, wrongCode(code))
+			_, err = svc.VerifyCode(ctx, email, wrongCode(code))
 		} else {
 			_, err = svc.Complete(ctx, email, "", wrongCode(code), resetPass)
 		}
@@ -205,11 +205,35 @@ func Test_AdminPasswordReset_LimitsGuesses(t *testing.T) {
 	if _, err := svc.Complete(ctx, email, "", code, resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
 		t.Errorf("the right code after the limit: %v", err)
 	}
-	if err := svc.VerifyCode(ctx, email, code); !errors.Is(err, services.ErrResetCodeInvalid) {
+	if _, err := svc.VerifyCode(ctx, email, code); !errors.Is(err, services.ErrResetCodeInvalid) {
 		t.Errorf("the older step after the limit: %v", err)
 	}
 	if adminHash(t, ws.AdminUserID) != before {
 		t.Error("the password changed while locked")
+	}
+}
+
+// The last try of the limit may be the right one; the count starts again then.
+func Test_AdminPasswordReset_LastTryCounts(t *testing.T) {
+	testsupport.Get(t)
+	ws := seedWorkspace(t, emailSafeNonce())
+	code := requestResetCode(t, ws)
+	svc := services.NewAdminPasswordReset(config.GetDatabase())
+	ctx, email := context.Background(), strings.ToLower(ws.AdminEmail)
+	for i := range 4 {
+		if _, err := svc.Complete(ctx, email, "", wrongCode(code), resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
+			t.Fatalf("guess %d: %v", i, err)
+		}
+	}
+	if _, err := svc.Complete(ctx, email, "", code, resetPass); err != nil {
+		t.Fatalf("the right code on the fifth try: %v", err)
+	}
+	code = requestResetCode(t, ws)
+	if _, err := svc.Complete(ctx, email, "", wrongCode(code), resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Complete(ctx, email, "", code, resetPass); err != nil {
+		t.Errorf("after a reset the count did not start again: %v", err)
 	}
 }
 
@@ -219,8 +243,20 @@ func Test_AdminPasswordReset_OlderStepsStillWork(t *testing.T) {
 	ws := seedWorkspace(t, emailSafeNonce())
 	code := requestResetCode(t, ws)
 	before := adminHash(t, ws.AdminUserID)
-	assertStatus(t, env.Do("POST", resetBase+"/verify-otp", map[string]string{"email": ws.AdminEmail, "otp": code}, ""), http.StatusOK)
+	w := env.Do("POST", resetBase+"/verify-otp", map[string]string{"email": ws.AdminEmail, "otp": code}, "")
+	assertStatus(t, w, http.StatusOK)
 	reset := map[string]string{"email": ws.AdminEmail, "new_password": resetPass}
+
+	// Knowing the email of someone who just verified a code is not enough.
+	for _, token := range []string{"", uuid.NewString()} {
+		reset["reset_token"] = token
+		assertStatus(t, env.Do("POST", resetBase+"/reset", reset, ""), http.StatusUnauthorized)
+	}
+	if adminHash(t, ws.AdminUserID) != before {
+		t.Fatal("the password was reset without the proof")
+	}
+
+	reset["reset_token"] = resetToken(t, w)
 	assertStatus(t, env.Do("POST", resetBase+"/reset", reset, ""), http.StatusOK)
 	if adminHash(t, ws.AdminUserID) == before {
 		t.Error("the password was not reset")

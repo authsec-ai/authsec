@@ -39,28 +39,21 @@ type ResetAdmin struct {
 	UserID      uuid.UUID
 }
 
-// resetAttempts is the lockout subject that counts wrong codes for email,
-// apart from the counter of the sign-in codes.
-func resetAttempts(email string) string { return "admin_password_reset:" + email }
+// resetAttempts is the lockout subject that counts wrong codes of one reset
+// flow (its otp purpose) for email, apart from the counter of the sign-in codes.
+func resetAttempts(purpose, email string) string { return purpose + ":" + email }
 
-// attempt counts one try of a code for email in ws before the code is looked
-// at, so that parallel guesses cannot all pass the check first. It reports
-// false once the account's tries are used up; a refused try does not extend
-// the lock. The per-address request limit does not bound guesses that come
-// from many addresses: this does.
-func (s *AdminPasswordReset) attempt(ctx context.Context, ws uuid.UUID, email string) (bool, error) {
-	locked, _, err := lockout.Locked(ctx, s.db, ws, lockout.OTP, resetAttempts(email))
-	if err != nil || locked {
-		return false, err
-	}
-	locked, _, err = lockout.Fail(ctx, s.db, ws, lockout.OTP, resetAttempts(email))
-	return err == nil && !locked, err
+// attempt counts one try of a code for email in ws and reports whether the
+// code may be looked at. The per-address request limit does not bound guesses
+// that come from many addresses: this does.
+func attempt(ctx context.Context, db *sql.DB, ws uuid.UUID, subject string) (bool, error) {
+	return lockout.Attempt(ctx, db, ws, lockout.OTP, subject)
 }
 
 // proved clears what earlier wrong tries counted.
-func (s *AdminPasswordReset) proved(ctx context.Context, ws uuid.UUID, kind lockout.Kind, subject string) {
-	if err := lockout.Succeed(ctx, s.db, ws, kind, subject); err != nil {
-		log.Printf("admin password reset: failed to clear a counter: %v", err)
+func proved(ctx context.Context, db *sql.DB, ws uuid.UUID, kind lockout.Kind, subject string) {
+	if err := lockout.Succeed(ctx, db, ws, kind, subject); err != nil {
+		log.Printf("password reset: failed to clear a counter: %v", err)
 	}
 }
 
@@ -88,7 +81,8 @@ func (s *AdminPasswordReset) Complete(ctx context.Context, email, domain, code, 
 		return nil, fmt.Errorf("admin %s has no workspace", admin.ID)
 	}
 	ws := *admin.WorkspaceID
-	ok, err := s.attempt(ctx, ws, email)
+	attempts := resetAttempts(database.OTPPurposeAdminPasswordReset, email)
+	ok, err := attempt(ctx, s.db, ws, attempts)
 	if err != nil {
 		return nil, err
 	}
@@ -130,58 +124,71 @@ func (s *AdminPasswordReset) Complete(ctx context.Context, email, domain, code, 
 	if err != nil {
 		return nil, err
 	}
-	s.proved(ctx, ws, lockout.OTP, resetAttempts(email))
+	proved(ctx, s.db, ws, lockout.OTP, attempts)
 	// Forgetting a password usually locks its counter first.
-	s.proved(ctx, ws, lockout.AdminPassword, email)
+	proved(ctx, s.db, ws, lockout.AdminPassword, email)
 	return &ResetAdmin{WorkspaceID: ws, UserID: admin.ID}, nil
 }
 
 // VerifyCode marks a live code of email verified for the older two-step reset
 // (POST /forgot-password/verify-otp, then /reset), and counts wrong tries
-// against the same limit as Complete.
-func (s *AdminPasswordReset) VerifyCode(ctx context.Context, email, code string) error {
+// against the same limit as Complete. It returns the proof the second step must
+// present: the row's new id. The id from before is not secret (it is logged).
+func (s *AdminPasswordReset) VerifyCode(ctx context.Context, email, code string) (uuid.UUID, error) {
+	return verifyResetCode(ctx, s.db, database.OTPPurposeAdminPasswordReset, email, code)
+}
+
+// VerifyEndUserResetCode is VerifyCode for an end user's forgotten password,
+// with the same limit on wrong codes.
+func VerifyEndUserResetCode(ctx context.Context, db *sql.DB, email, code string) (uuid.UUID, error) {
+	return verifyResetCode(ctx, db, database.OTPPurposeEndUserPasswordReset, email, code)
+}
+
+func verifyResetCode(ctx context.Context, db *sql.DB, purpose, email, code string) (uuid.UUID, error) {
+	attempts := resetAttempts(purpose, email)
 	// TENANT-EXEMPT: pre-auth; the workspaces this email's live codes are for.
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := db.QueryContext(ctx, `
 		SELECT DISTINCT workspace_id FROM otp_entries
 		 WHERE purpose = $1 AND email = $2 AND verified = false AND expires_at > now() AND workspace_id IS NOT NULL`,
-		database.OTPPurposeAdminPasswordReset, email)
+		purpose, email)
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	defer rows.Close()
 	var issued []uuid.UUID
 	for rows.Next() {
 		var ws uuid.UUID
 		if err := rows.Scan(&ws); err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		issued = append(issued, ws)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	for _, ws := range issued {
-		ok, err := s.attempt(ctx, ws, email)
+		ok, err := attempt(ctx, db, ws, attempts)
 		if err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		if !ok {
 			continue
 		}
-		res, err := tenancy.ExecContext(wsCtx(ctx, ws), s.db, `
-			UPDATE otp_entries SET verified = true, updated_at = now()
+		proof := uuid.New()
+		res, err := tenancy.ExecContext(wsCtx(ctx, ws), db, `
+			UPDATE otp_entries SET verified = true, id = $5, updated_at = now()
 			 WHERE workspace_id = $1 AND purpose = $2 AND email = $3 AND otp = $4
 			   AND verified = false AND expires_at > now()`,
-			database.OTPPurposeAdminPasswordReset, email, code)
+			purpose, email, code, proof)
 		if err != nil {
-			return err
+			return uuid.Nil, err
 		}
 		if n, err := res.RowsAffected(); err != nil {
-			return err
+			return uuid.Nil, err
 		} else if n > 0 {
-			s.proved(ctx, ws, lockout.OTP, resetAttempts(email))
-			return nil
+			proved(ctx, db, ws, lockout.OTP, attempts)
+			return proof, nil
 		}
 	}
-	return ErrResetCodeInvalid
+	return uuid.Nil, ErrResetCodeInvalid
 }

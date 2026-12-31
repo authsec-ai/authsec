@@ -90,8 +90,32 @@ func Locked(ctx context.Context, db *sql.DB, ws uuid.UUID, kind Kind, subject st
 // Fail records one failed attempt and reports whether the account is now
 // locked, and until when.
 func Fail(ctx context.Context, db *sql.DB, ws uuid.UUID, kind Kind, subject string) (bool, time.Time, error) {
+	_, until, err := fail(ctx, db, ws, kind, subject)
+	if err != nil || !until.After(time.Now()) {
+		return false, time.Time{}, err
+	}
+	return true, until, nil
+}
+
+// Attempt counts a try before its credential is checked, so that parallel
+// guesses cannot all pass a check of the lock first, and reports whether the
+// credential may be checked. The last try of the limit still may, though it
+// locks the account: call Succeed when it was right. A try while the account
+// is locked is refused and does not extend the lock.
+func Attempt(ctx context.Context, db *sql.DB, ws uuid.UUID, kind Kind, subject string) (bool, error) {
+	locked, _, err := Locked(ctx, db, ws, kind, subject)
+	if err != nil || locked {
+		return false, err
+	}
+	n, _, err := fail(ctx, db, ws, kind, subject)
+	return err == nil && n <= CurrentPolicy().MaxFailures, err
+}
+
+// fail counts a failure and returns the count, and until when the account is
+// locked, if it is.
+func fail(ctx context.Context, db *sql.DB, ws uuid.UUID, kind Kind, subject string) (int, time.Time, error) {
 	if db == nil || ws == uuid.Nil || subject == "" {
-		return false, time.Time{}, nil
+		return 0, time.Time{}, nil
 	}
 	p := CurrentPolicy()
 	var failures int
@@ -120,13 +144,7 @@ func Fail(ctx context.Context, db *sql.DB, ws uuid.UUID, kind Kind, subject stri
 		RETURNING failures, locked_until`,
 		[]interface{}{string(kind), Subject(subject), p.MaxFailures, p.Duration.Seconds(), p.Window.Seconds()},
 		&failures, &until)
-	if err != nil {
-		return false, time.Time{}, err
-	}
-	if until.Valid && until.Time.After(time.Now()) {
-		return true, until.Time, nil
-	}
-	return false, time.Time{}, nil
+	return failures, until.Time, err
 }
 
 // Succeed clears the account's counter.

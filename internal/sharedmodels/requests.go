@@ -103,6 +103,8 @@ type CustomVerifyPasswordResetOTPInput struct {
 type CustomVerifyPasswordResetOTPResponse struct {
 	Message string `json:"message"`
 	Email   string `json:"email"`
+	// ResetToken must come back with the new password (also set as a cookie).
+	ResetToken string `json:"reset_token"`
 }
 
 type CustomResetPasswordInput struct {
@@ -112,6 +114,8 @@ type CustomResetPasswordInput struct {
 	ClientID    string `json:"client_id"`
 	Email       string `json:"email" binding:"required"`
 	NewPassword string `json:"new_password" binding:"required"`
+	// ResetToken is the verify step's reset_token. Browsers send its cookie.
+	ResetToken string `json:"reset_token,omitempty"`
 }
 
 type CustomResetPasswordResponse struct {

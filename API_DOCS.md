@@ -347,18 +347,27 @@ Verify the OTP sent during password reset.
 }
 ```
 
+**Response** — `reset_token` is also set as an HttpOnly cookie
+```json
+{
+  "message": "OTP verified successfully",
+  "reset_token": "2f1c0f0e-..."
+}
+```
+
 ---
 
 #### `POST /forgot-password/reset`
 
-Set a new password after OTP verification.
+Set a new password after OTP verification. The request must carry the
+`reset_token` from `verify-otp`, in the body or as its cookie.
 
 **Request body**
 ```json
 {
   "email": "admin@example.com",
-  "otp": "123456",
-  "new_password": "newpassword123"
+  "new_password": "newpassword123",
+  "reset_token": "2f1c0f0e-..."
 }
 ```
 
@@ -425,8 +434,8 @@ in more than one workspace; send the same one to `/forgot-password`)
 | POST | `/register/complete` | Public | Complete registration |
 | POST | `/register` | Public | Full registration (single step) |
 | POST | `/forgot-password` | Public | Initiate password reset |
-| POST | `/forgot-password/verify-otp` | Public | Verify reset OTP |
-| POST | `/forgot-password/reset` | Public | Set new password |
+| POST | `/forgot-password/verify-otp` | Public | Verify reset OTP; wrong codes are limited per account, as in the admin reset. Returns `reset_token`, also as an HttpOnly cookie |
+| POST | `/forgot-password/reset` | Public | Set new password; needs the cookie or `reset_token` of the verify step, else 400 |
 | POST | `/oidc/login` | Public | OIDC-initiated login |
 | GET | `/enduser/:workspace_id/:user_id` | JWT + owner/admin | Get end-user profile |
 | PUT | `/enduser/:workspace_id/:user_id` | JWT + owner/admin | Update end-user profile |

@@ -19,7 +19,7 @@ func Test_Isolation_AdminPasswordResetNeedsTheWorkspace(t *testing.T) {
 	env := testsupport.Get(t)
 	email := a.WS.AdminEmail
 
-	twin := uuid.New()
+	twin, proof := uuid.New(), uuid.New()
 	for _, q := range []struct {
 		what string
 		sql  string
@@ -33,8 +33,8 @@ func Test_Isolation_AdminPasswordResetNeedsTheWorkspace(t *testing.T) {
 		{"twin membership", `INSERT INTO workspace_memberships (id, workspace_id, user_id, role_id, status, source, created_at, updated_at)
 			VALUES (?, ?, ?, ?, 'active', 'signup', NOW(), NOW())`,
 			[]interface{}{uuid.New(), b.WS.WorkspaceID, twin, b.WS.AdminRoleID}},
-		{"verified otp", `INSERT INTO otp_entries (email, otp, expires_at, verified, purpose, workspace_id) VALUES (LOWER(?), '123456', NOW() + INTERVAL '10 minutes', true, 'admin_password_reset', ?)`,
-			[]interface{}{email, a.WS.WorkspaceID}},
+		{"verified otp", `INSERT INTO otp_entries (id, email, otp, expires_at, verified, purpose, workspace_id) VALUES (?, LOWER(?), '123456', NOW() + INTERVAL '10 minutes', true, 'admin_password_reset', ?)`,
+			[]interface{}{proof, email, a.WS.WorkspaceID}},
 	} {
 		if err := config.DB.Exec(q.sql, q.args...).Error; err != nil {
 			t.Fatalf("seed %s: %v", q.what, err)
@@ -43,7 +43,7 @@ func Test_Isolation_AdminPasswordResetNeedsTheWorkspace(t *testing.T) {
 	hashA := columnValue(t, "users", "password_hash", "id = ?", a.WS.AdminUserID)
 
 	w := env.Do("POST", "/authsec/uflow/auth/admin/forgot-password/reset",
-		map[string]interface{}{"email": email, "new_password": "Brand-new-pass-1"}, "")
+		map[string]interface{}{"email": email, "new_password": "Brand-new-pass-1", "reset_token": proof.String()}, "")
 	if w.Code != http.StatusConflict {
 		t.Fatalf("ambiguous reset: got %d, want 409 (%s)", w.Code, w.Body.String())
 	}
@@ -53,7 +53,7 @@ func Test_Isolation_AdminPasswordResetNeedsTheWorkspace(t *testing.T) {
 	}
 
 	w = env.Do("POST", "/authsec/uflow/auth/admin/forgot-password/reset",
-		map[string]interface{}{"email": email, "new_password": "Brand-new-pass-1", "workspace_domain": a.WS.WorkspaceDomain}, "")
+		map[string]interface{}{"email": email, "new_password": "Brand-new-pass-1", "reset_token": proof.String(), "workspace_domain": a.WS.WorkspaceDomain}, "")
 	assertStatus(t, w, http.StatusOK)
 	if columnValue(t, "users", "password_hash", "id = ?", a.WS.AdminUserID) == hashA {
 		t.Errorf("A's admin password was not reset")
