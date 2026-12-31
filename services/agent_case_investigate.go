@@ -843,9 +843,6 @@ func agentCaseReachTargets(tx *gorm.DB, ws, id uuid.UUID) ([]agentCaseReachTarge
 		arns[s.Issuer] = true
 	}
 	var targets []agentCaseReachTarget
-	for _, k := range sc.AccessKeys {
-		targets = append(targets, agentCaseReachTarget{kind: "access_key", ref: k})
-	}
 	list := make([]string, 0, len(arns))
 	for a := range arns {
 		list = append(list, a)
@@ -867,7 +864,32 @@ func agentCaseReachTargets(tx *gorm.DB, ws, id uuid.UUID) ([]agentCaseReachTarge
 		}
 		targets = append(targets, t)
 	}
-	return targets, stops, alerts, nil
+	for _, k := range sc.AccessKeys {
+		targets = append(targets, agentCaseReachTarget{kind: "access_key", ref: k})
+	}
+	return orderAgentCaseReachTargets(targets), stops, alerts, nil
+}
+
+// orderAgentCaseReachTargets puts what reach can walk first: long-term keys
+// (a key walks its user, which is then not walked twice), then identities,
+// then temporary session keys (whose reach is their role's, shown under the
+// role). The answer walks at most
+// agentCaseReachMaxSubjects: a case citing many session keys of one role
+// must not cut the role itself off (AS-530: a Lambda's 50 session keys hid
+// its role, and the console read "no matching identity").
+func orderAgentCaseReachTargets(targets []agentCaseReachTarget) []agentCaseReachTarget {
+	rank := func(t agentCaseReachTarget) int {
+		switch {
+		case t.kind == "access_key" && strings.HasPrefix(t.ref, "AKIA"):
+			return 0
+		case t.kind == "identity":
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(targets, func(i, j int) bool { return rank(targets[i]) < rank(targets[j]) })
+	return targets
 }
 
 // Reach is GET /cases/:id/reach: C3 reach (configured path) for the case's
