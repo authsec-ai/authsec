@@ -489,7 +489,9 @@ func (s *OAuthASService) UpsertAccessRequest(
 	// Attempt atomic upsert: insert a new pending row OR refresh an existing
 	// pending row (partial-unique index on status='pending'), refreshing the
 	// structured payload too.
-	var reqID uuid.UUID
+	// Read into a struct: gorm cannot fill a bare uuid.UUID. It saved the row
+	// and then failed, so callers handed out an all-zero request id.
+	var saved struct{ ID uuid.UUID }
 	err := tenancy.GormRaw(inWorkspace(ctx, workspaceID), config.DB, `
 		INSERT INTO access_requests
 			(id, workspace_id, resource_server_id, subject_type, subject_id,
@@ -509,11 +511,11 @@ func (s *OAuthASService) UpsertAccessRequest(
 		rsID, subjectType, subjectID,
 		requestedByClient, requestedScopes, rarID, authDetails,
 		now, now, expires,
-	).Scan(&reqID).Error
+	).Scan(&saved).Error
 	if err != nil {
-		return uuid.Nil, err
+		return uuid.Nil, fmt.Errorf("save access request: %w", err)
 	}
-	return reqID, nil
+	return saved.ID, nil
 }
 
 // ConnectionSubjectScopeGap reports the subjects on open access_requests for a
