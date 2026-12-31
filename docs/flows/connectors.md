@@ -50,7 +50,8 @@ native AuthSec token (aud = workspace Connector Broker RS)
   → connector enabled AND agent_accessible            (else 404, obscured)
   → connector_assignments allows (ClientID, connector, action)   (else 403)
   → matching Connection (user-bound by token.sub when delegated; else workspace)
-  → refresh-under-lock → typed adapter injects credential → provider call
+  → refresh-under-lock (no slot free in 20s: 503 with Retry-After)
+  → typed adapter injects credential → provider call
   → redacted result + action-audit
 ```
 

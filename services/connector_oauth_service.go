@@ -647,6 +647,13 @@ func parseTokenResponse(body []byte) (*tokenResp, error) {
 // and wait for each other forever.
 var refreshSlots = make(chan struct{}, 20)
 
+// refreshSlotWait bounds the wait for a slot, so that a slow provider does not
+// collect requests without end. It is longer than one call to a provider.
+var refreshSlotWait = 20 * time.Second
+
+// ErrRefreshBusy: no slot came free in time. Nothing was done; try again.
+var ErrRefreshBusy = errors.New("too many token refreshes are running; try again")
+
 // Refresh performs an on-demand refresh of a connection's OAuth token, guarded
 // against a thundering herd: N concurrent executes on an expiring token would
 // otherwise all refresh at once and race refresh-token rotation. We take a
@@ -654,12 +661,18 @@ var refreshSlots = make(chan struct{}, 20)
 // worker holds it, we skip (that worker is refreshing) and re-read the row so
 // the caller uses the freshly-rotated token. Inside the lock we re-check via a
 // version CAS so a lock winner that already refreshed isn't refreshed again.
-func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error {
+func (s *ConnectorOAuthService) Refresh(ctx context.Context, conn *models.ConnectorConnection) error {
 	if !conn.RefreshTokenPresent || conn.VaultPath == "" {
 		return errors.New("no refresh token available")
 	}
 
-	refreshSlots <- struct{}{}
+	wait, cancel := context.WithTimeout(ctx, refreshSlotWait)
+	defer cancel()
+	select {
+	case refreshSlots <- struct{}{}:
+	case <-wait.Done():
+		return fmt.Errorf("%w: %w", ErrRefreshBusy, wait.Err())
+	}
 	defer func() { <-refreshSlots }()
 
 	// Advisory lock key derived from the connection UUID (stable per connection).

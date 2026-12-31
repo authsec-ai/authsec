@@ -3,6 +3,7 @@
 package flows
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -23,8 +24,9 @@ func Test_ConnectorRefresh_ReleasesItsLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := pool.Stats().MaxOpenConnections
 	pool.SetMaxOpenConns(30)
-	defer pool.SetMaxOpenConns(0)
+	defer pool.SetMaxOpenConns(before)
 	svc := services.NewConnectorOAuthService(config.DB, nil)
 	keys := make([]int64, 200)
 	var wg sync.WaitGroup
@@ -36,7 +38,7 @@ func Test_ConnectorRefresh_ReleasesItsLock(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := svc.Refresh(conn); err == nil {
+			if err := svc.Refresh(context.Background(), conn); err == nil {
 				t.Error("a refresh without a provider succeeded")
 			}
 		}()
