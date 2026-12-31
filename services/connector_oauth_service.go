@@ -149,15 +149,15 @@ func (s *ConnectorOAuthService) startConnect(workspaceID, connectorID uuid.UUID,
 	q.Set("client_id", clientID)
 	q.Set("redirect_uri", redirectURI)
 	q.Set("state", state)
-	q.Set("code_challenge", challenge)
-	q.Set("code_challenge_method", "S256")
+	if providerPKCE(provider.Key) {
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", "S256")
+	}
 	if len(requested) > 0 {
 		q.Set("scope", strings.Join(requested, " "))
 	}
-	// Providers that need explicit offline consent to return a refresh token.
-	if provider.Key == "google" {
-		q.Set("access_type", "offline")
-		q.Set("prompt", "consent")
+	for k, v := range authorizeParams[provider.Key] {
+		q.Set(k, v)
 	}
 
 	sep := "?"
@@ -291,21 +291,68 @@ type tokenResp struct {
 	Error        string `json:"error"`
 }
 
-func (s *ConnectorOAuthService) exchangeCode(provider *models.ConnectorProvider, clientID, clientSecret, redirectURI, code, verifier string) (*tokenResp, error) {
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	form.Set("redirect_uri", redirectURI)
-	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
-	form.Set("code_verifier", verifier)
+// authorizeParams are the extra authorize parameters a provider documents.
+var authorizeParams = map[string]map[string]string{
+	// Explicit offline consent, or Google returns no refresh token.
+	"google": {"access_type": "offline", "prompt": "consent"},
+	// https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/
+	"jira": {"audience": "api.atlassian.com", "prompt": "consent"},
+	// https://developers.notion.com/guides/authorization/overview
+	"notion": {"owner": "user"},
+}
 
-	req, err := http.NewRequest(http.MethodPost, provider.OAuthTokenURL, strings.NewReader(form.Encode()))
+// providerPKCE is false for the providers whose token endpoint does not
+// document PKCE. They authenticate the client with its secret, and the state
+// is bound to the browser either way.
+func providerPKCE(key string) bool { return key != "jira" && key != "notion" }
+
+// newTokenRequest builds a token endpoint request the way the provider takes
+// it: a form with the client credentials in it, except for Atlassian (JSON)
+// and Notion (JSON, credentials in HTTP Basic).
+func newTokenRequest(provider *models.ConnectorProvider, clientID, clientSecret string, fields map[string]string) (*http.Request, error) {
+	asJSON := provider.Key == "jira" || provider.Key == "notion"
+	basic := provider.Key == "notion"
+	form := url.Values{}
+	for k, v := range fields {
+		form.Set(k, v)
+	}
+	if !basic {
+		form.Set("client_id", clientID)
+		form.Set("client_secret", clientSecret)
+	}
+	body, contentType := form.Encode(), "application/x-www-form-urlencoded"
+	if asJSON {
+		m := map[string]string{}
+		for k := range form {
+			m[k] = form.Get(k)
+		}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		body, contentType = string(raw), "application/json"
+	}
+	req, err := http.NewRequest(http.MethodPost, provider.OAuthTokenURL, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
+	if basic {
+		req.SetBasicAuth(clientID, clientSecret)
+	}
+	return req, nil
+}
+
+func (s *ConnectorOAuthService) exchangeCode(provider *models.ConnectorProvider, clientID, clientSecret, redirectURI, code, verifier string) (*tokenResp, error) {
+	fields := map[string]string{"grant_type": "authorization_code", "code": code, "redirect_uri": redirectURI}
+	if providerPKCE(provider.Key) {
+		fields["code_verifier"] = verifier
+	}
+	req, err := newTokenRequest(provider, clientID, clientSecret, fields)
+	if err != nil {
+		return nil, err
+	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
@@ -701,18 +748,11 @@ func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error 
 		return errors.New("stored refresh token empty")
 	}
 
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshTok)
-	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
-
-	req, err := http.NewRequest(http.MethodPost, provider.OAuthTokenURL, strings.NewReader(form.Encode()))
+	req, err := newTokenRequest(provider, clientID, clientSecret,
+		map[string]string{"grant_type": "refresh_token", "refresh_token": refreshTok})
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

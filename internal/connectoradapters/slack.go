@@ -2,6 +2,7 @@ package connectoradapters
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -24,10 +25,19 @@ func (a *slackAdapter) Execute(ctx context.Context, cred Credential, req Request
 			return nil, err
 		}
 		// Fixed Slack Web API endpoint; token injected as Bearer.
-		return doJSON(ctx, "POST", "https://slack.com/api/chat.postMessage", cred, map[string]interface{}{
+		res, err := doJSON(ctx, "POST", "https://slack.com/api/chat.postMessage", cred, map[string]interface{}{
 			"channel": channel,
 			"text":    text,
 		})
+		if err != nil {
+			return nil, err
+		}
+		// Slack answers 200 to a refused message too; "ok" is the outcome.
+		var body struct {
+			OK bool `json:"ok"`
+		}
+		res.OK = res.OK && json.Unmarshal(res.Body, &body) == nil && body.OK
+		return res, nil
 	default:
 		return nil, fmt.Errorf("unknown slack action %q", req.ActionKey)
 	}

@@ -1,6 +1,6 @@
 # Flow: Connectors — identity-aware outbound action broker
 
-> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** both planes are served (`routes/routes.go:1438`, `:2161`); typed actions have adapters for Slack and GitHub only (`internal/connectoradapters/`; GitHub via OAuth or GitHub App installation tokens).
+> **Status (checked 2026-12-22 against authsec-staging 87e3ee00):** both planes are served (`routes/routes.go:1438`, `:2161`); typed actions have adapters for Slack, GitHub, Google, HubSpot, Notion and Jira (the last four are not yet tried against a live account) (`internal/connectoradapters/`; GitHub via OAuth or GitHub App installation tokens).
 
 > AuthSec is an outbound **action broker** for AI agents. A caller authenticates,
 > names a connector + a typed action, and AuthSec — after authorizing on
@@ -29,6 +29,21 @@
   The broker controller verifies the token itself (no standard auth middleware)
   via the shared `services.VerifyProtectedResourceToken` and runs the policy
   chain.
+
+## Actions
+
+| Provider | Actions |
+|---|---|
+| Slack | `postMessage` |
+| GitHub | `createIssue`, `listCommits` |
+| Google | `sendEmail` (one recipient), `createEvent`, `listEvents` |
+| HubSpot | `getContact`, `createContact` |
+| Notion | `search`, `createPage` |
+| Jira | `listSites`, `searchIssues`, `createIssue` (both take a `cloud_id` from `listSites`) |
+
+An assignment without an action key covers every action of the provider, those
+added later too. Name the action, and bound its input with `input_constraints`
+(for example `{"to": {"glob": "*@example.com"}}` on `sendEmail`).
 
 ## The Connector Broker Resource Server
 
