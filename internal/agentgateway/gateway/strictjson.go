@@ -71,7 +71,9 @@ func checkUnambiguousJSON(b []byte) error {
 			}
 		case string:
 			if top != nil && top.keys != nil && top.expectKey {
-				k := strings.ToLower(t)
+				// Upper then lower also folds letters such as U+017F (long
+				// s), which encoding/json matches with "s".
+				k := strings.ToLower(strings.ToUpper(t))
 				if top.keys[k] {
 					return fmt.Errorf("%w: the key %q appears more than once (keys are compared ignoring case)", errAmbiguousJSON, t)
 				}

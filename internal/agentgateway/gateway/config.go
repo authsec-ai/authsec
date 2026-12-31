@@ -214,7 +214,8 @@ type MCPServer struct {
 	Pins map[string]string `yaml:"pins"`
 	// ToolScan is what to do with a tool whose definition looks poisoned:
 	// report (default: log it), block (remove it from tools/list and refuse
-	// calls) or off. A definition whose hash is in Pins is trusted.
+	// calls) or off. A definition whose hash is in Pins, or was approved on the
+	// admin API, is trusted.
 	ToolScan string `yaml:"tool_scan"`
 }
 
