@@ -108,6 +108,8 @@ func Test_ConnectorCall_KeepsUnknownOutcomes(t *testing.T) {
 		runAgain bool
 	}{
 		{"refused", services.ConnectorCallOutcome{HTTPStatus: 200, Result: &connectoradapters.Result{StatusCode: 403}}, true},
+		{"refused with a 200", services.ConnectorCallOutcome{HTTPStatus: 200, Result: &connectoradapters.Result{StatusCode: 200, Refused: true}}, true},
+		{"failed with a 200", services.ConnectorCallOutcome{HTTPStatus: 200, Result: &connectoradapters.Result{StatusCode: 200}}, false},
 		{"rate limited", services.ConnectorCallOutcome{HTTPStatus: 200, Result: &connectoradapters.Result{StatusCode: 429}}, true},
 		{"provider error", services.ConnectorCallOutcome{HTTPStatus: 200, Result: &connectoradapters.Result{StatusCode: 503}}, false},
 		{"connection failed", services.ConnectorCallOutcome{HTTPStatus: 502}, false},

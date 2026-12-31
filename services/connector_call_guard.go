@@ -96,16 +96,60 @@ func (g *ConnectorCallGuard) Allow(ctx context.Context, ws, connector uuid.UUID,
 	return row.Calls <= limit, max(row.Wait, 1), nil
 }
 
+type connectorCallRow struct {
+	RequestHash string
+	HTTPStatus  *int
+	Response    []byte
+}
+
+func (r connectorCallRow) outcome() (*ConnectorCallOutcome, error) {
+	out := &ConnectorCallOutcome{HTTPStatus: *r.HTTPStatus}
+	if len(r.Response) > 0 {
+		return out, json.Unmarshal(r.Response, &out.Result)
+	}
+	return out, nil
+}
+
+func inputHash(input map[string]interface{}) (string, error) {
+	raw, err := json.Marshal(input) // map keys are sorted
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Finished returns what an earlier call with the key got, or nil when none has
+// finished. It takes nothing, so a retry can be answered before anything that a
+// new call needs: its share of the limit, a working connection.
+func (g *ConnectorCallGuard) Finished(ctx context.Context, k ConnectorCall, input map[string]interface{}) (*ConnectorCallOutcome, error) {
+	hash, err := inputHash(input)
+	if err != nil {
+		return nil, err
+	}
+	where, args := k.where()
+	var row connectorCallRow
+	err = tenancy.InWorkspace(ctx, g.db, k.WorkspaceID, func(tx *gorm.DB) error {
+		return tx.Raw(`SELECT request_hash, http_status, response FROM connector_call_result`+where+
+			` AND http_status IS NOT NULL AND expires_at >= now()`, args...).Scan(&row).Error
+	})
+	switch {
+	case err != nil || row.HTTPStatus == nil:
+		return nil, err
+	case row.RequestHash != hash:
+		return nil, ErrConnectorCallMismatch
+	}
+	return row.outcome()
+}
+
 // Begin takes the key for a call that is about to run. A nil outcome means the
 // caller runs the action and must then call Finish. A non-nil one is what the
 // first call with the key got: the action must not run again.
 func (g *ConnectorCallGuard) Begin(ctx context.Context, k ConnectorCall, input map[string]interface{}) (*ConnectorCallOutcome, error) {
-	raw, err := json.Marshal(input) // map keys are sorted
+	hash, err := inputHash(input)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(raw)
-	hash := hex.EncodeToString(sum[:])
 	where, args := k.where()
 	var out *ConnectorCallOutcome
 	err = tenancy.InWorkspace(ctx, g.db, k.WorkspaceID, func(tx *gorm.DB) error {
@@ -118,11 +162,7 @@ func (g *ConnectorCallGuard) Begin(ctx context.Context, k ConnectorCall, input m
 		if ins.Error != nil || ins.RowsAffected == 1 {
 			return ins.Error
 		}
-		var row struct {
-			RequestHash string
-			HTTPStatus  *int
-			Response    []byte
-		}
+		var row connectorCallRow
 		res := tx.Raw(`SELECT request_hash, http_status, response FROM connector_call_result`+where, args...).Scan(&row)
 		if res.Error != nil {
 			return res.Error
@@ -136,11 +176,8 @@ func (g *ConnectorCallGuard) Begin(ctx context.Context, k ConnectorCall, input m
 		if row.HTTPStatus == nil {
 			return ErrConnectorCallRunning
 		}
-		out = &ConnectorCallOutcome{HTTPStatus: *row.HTTPStatus}
-		if len(row.Response) > 0 {
-			return json.Unmarshal(row.Response, &out.Result)
-		}
-		return nil
+		out, err = row.outcome()
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -148,8 +185,8 @@ func (g *ConnectorCallGuard) Begin(ctx context.Context, k ConnectorCall, input m
 	return out, nil
 }
 
-// Finish records what the call returned. A call the provider refused did
-// nothing, so its key is released and can be used again. Every other outcome
+// Finish records what the call returned. A call that was refused (by the
+// provider, or for its input before it was sent) did nothing, so its key is released and can be used again. Every other outcome
 // is kept, also a failed connection: the provider may have acted on it.
 func (g *ConnectorCallGuard) Finish(ctx context.Context, k ConnectorCall, o ConnectorCallOutcome) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -157,7 +194,7 @@ func (g *ConnectorCallGuard) Finish(ctx context.Context, k ConnectorCall, o Conn
 	where, args := k.where()
 	var response []byte
 	if r := o.Result; r != nil {
-		if r.StatusCode >= 400 && r.StatusCode < 500 && r.StatusCode != http.StatusRequestTimeout {
+		if r.Refused || (r.StatusCode >= 400 && r.StatusCode < 500 && r.StatusCode != http.StatusRequestTimeout) {
 			return tenancy.InWorkspace(ctx, g.db, k.WorkspaceID, func(tx *gorm.DB) error {
 				return tx.Exec(`DELETE FROM connector_call_result`+where, args...).Error
 			})

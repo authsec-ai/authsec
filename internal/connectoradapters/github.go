@@ -35,10 +35,10 @@ func (a *githubAdapter) Execute(ctx context.Context, cred Credential, req Reques
 			return nil, err
 		}
 		if err := validatePathSegment(owner); err != nil {
-			return nil, fmt.Errorf("owner: %w", err)
+			return nil, inputErrorf("owner: %w", err)
 		}
 		if err := validatePathSegment(repo); err != nil {
-			return nil, fmt.Errorf("repo: %w", err)
+			return nil, inputErrorf("repo: %w", err)
 		}
 		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues", owner, repo)
 		payload := map[string]interface{}{"title": title}
@@ -56,10 +56,10 @@ func (a *githubAdapter) Execute(ctx context.Context, cred Credential, req Reques
 			return nil, err
 		}
 		if err := validatePathSegment(owner); err != nil {
-			return nil, fmt.Errorf("owner: %w", err)
+			return nil, inputErrorf("owner: %w", err)
 		}
 		if err := validatePathSegment(repo); err != nil {
-			return nil, fmt.Errorf("repo: %w", err)
+			return nil, inputErrorf("repo: %w", err)
 		}
 		perPage, err := optionalInt(req.Input, "per_page", defaultCommitsPerPage, maxCommitsPerPage)
 		if err != nil {

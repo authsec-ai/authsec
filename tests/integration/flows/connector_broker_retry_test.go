@@ -122,6 +122,9 @@ func Test_ConnectorBroker_RetryAndLimit(t *testing.T) {
 	expect("read", call(read, "k1", `{}`), 200, 4, `"message":4`)
 	expect("read again", call(read, "k1", `{}`), 200, 5, `"message":5`)
 	expect("bad key", call(send, "has space", `{}`), 400, 5, "Idempotency-Key")
+	// Input the adapter refuses sends nothing, so it does not use up the key.
+	expect("refused input", call("postMessage", "k4", `{"channel":"C1"}`), 400, 5, `"text\"`)
+	expect("the key is free", call("postMessage", "k4", `{"text":"a"}`), 400, 5, `"channel\"`)
 
 	provider.fail.Store(true)
 	expect("connection lost", call(send, "k3", `{}`), 502, 6, "provider call failed")
@@ -139,4 +142,19 @@ func Test_ConnectorBroker_RetryAndLimit(t *testing.T) {
 	if w.Header().Get("Retry-After") == "" {
 		t.Fatal("no Retry-After")
 	}
+
+	// A finished call is answered again although no new one could run now.
+	expect("retry over the limit", call(send, "k1", `{"text":"a"}`), 200, before, `"message":1`)
+	t.Setenv("CONNECTOR_ACTIONS_PER_MINUTE", "0")
+	mustExec(t, `UPDATE connector_connections SET status = 'revoked' WHERE connector_id = ?`, connector)
+	expect("new call without a connection", call(send, "k5", `{}`), 424, before, "connection unavailable")
+	w = call(send, "k1", `{"text":"a"}`)
+	expect("retry without a connection", w, 200, before, `"message":1`)
+	if w.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatal("the retry does not say it is one")
+	}
+	expect("other input without a connection", call(send, "k1", `{"text":"b"}`), 422, before, "different input")
+	// But not to who may no longer run the action.
+	mustExec(t, `DELETE FROM connector_assignments WHERE connector_id = ?`, connector)
+	expect("retry without the assignment", call(send, "k1", `{"text":"a"}`), 403, before, "forbidden")
 }

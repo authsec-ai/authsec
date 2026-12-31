@@ -305,6 +305,48 @@ func (ctl *ConnectorBrokerController) runAction(c *gin.Context, authCtx *service
 		return deny(http.StatusBadRequest, "invalid Idempotency-Key", "Idempotency-Key must be 1 to 255 visible ASCII characters")
 	}
 	guard := services.NewConnectorCallGuard(ctl.db)
+	// An action that writes runs once per Idempotency-Key. Reads just run again.
+	// A finished key is answered here: after the checks above, so only for who may
+	// still run the action, and before the limit and the connection, which the
+	// retry of a finished call does not use.
+	keyed := idemKey != "" && action.HTTPMethod != http.MethodGet
+	call := services.ConnectorCall{WorkspaceID: authCtx.Principal.WorkspaceID, ConnectorID: conn.ID, SubjectID: authCtx.Principal.SubjectID,
+		ClientID: authCtx.ClientID, ActionKey: actionKey, Key: idemKey}
+	keyRefused := func(gErr error) (*connectoradapters.Result, int, string) {
+		switch {
+		case errors.Is(gErr, services.ErrConnectorCallMismatch):
+			return deny(http.StatusUnprocessableEntity, gErr.Error(), gErr.Error())
+		case errors.Is(gErr, services.ErrConnectorCallRunning):
+			return deny(http.StatusConflict, gErr.Error(), gErr.Error())
+		}
+		return deny(http.StatusInternalServerError, "idempotency record: "+gErr.Error(), "internal error")
+	}
+	replay := func(earlier *services.ConnectorCallOutcome) (*connectoradapters.Result, int, string) {
+		c.Header("Idempotent-Replayed", "true")
+		outcome := models.ActionOutcomeProviderError
+		if earlier.Result != nil && earlier.Result.OK {
+			outcome = models.ActionOutcomeSuccess
+		}
+		ctl.auditAction(c, authCtx, connID.String(), actionKey, actionAudit{
+			authzOutcome:  "allow",
+			brokerStatus:  earlier.HTTPStatus,
+			actionOutcome: outcome,
+			denyReason:    "answer of an earlier call with the same Idempotency-Key; the provider was not called",
+		})
+		if earlier.HTTPStatus != http.StatusOK {
+			return nil, earlier.HTTPStatus, "provider call failed"
+		}
+		return earlier.Result, http.StatusOK, ""
+	}
+	if keyed {
+		earlier, gErr := guard.Finished(c.Request.Context(), call, input)
+		switch {
+		case gErr != nil:
+			return keyRefused(gErr)
+		case earlier != nil:
+			return replay(earlier)
+		}
+	}
 	within, retryAfter, err := guard.Allow(c.Request.Context(), authCtx.Principal.WorkspaceID, conn.ID, authCtx.ClientID)
 	if err != nil {
 		return deny(http.StatusInternalServerError, "rate limit unavailable: "+err.Error(), "internal error")
@@ -350,35 +392,14 @@ func (ctl *ConnectorBrokerController) runAction(c *gin.Context, authCtx *service
 			TokenType:   firstSecretString(resolved.Secret, "token_type"),
 		}
 	}
-	// An action that writes runs once per Idempotency-Key. Reads just run again.
 	finish := func(int, *connectoradapters.Result) {}
-	if idemKey != "" && action.HTTPMethod != http.MethodGet {
-		call := services.ConnectorCall{WorkspaceID: authCtx.Principal.WorkspaceID, ConnectorID: conn.ID, SubjectID: authCtx.Principal.SubjectID,
-			ClientID: authCtx.ClientID, ActionKey: actionKey, Key: idemKey}
+	if keyed {
 		earlier, gErr := guard.Begin(c.Request.Context(), call, input)
 		switch {
-		case errors.Is(gErr, services.ErrConnectorCallMismatch):
-			return deny(http.StatusUnprocessableEntity, gErr.Error(), gErr.Error())
-		case errors.Is(gErr, services.ErrConnectorCallRunning):
-			return deny(http.StatusConflict, gErr.Error(), gErr.Error())
 		case gErr != nil:
-			return deny(http.StatusInternalServerError, "idempotency record: "+gErr.Error(), "internal error")
+			return keyRefused(gErr)
 		case earlier != nil:
-			c.Header("Idempotent-Replayed", "true")
-			outcome := models.ActionOutcomeProviderError
-			if earlier.Result != nil && earlier.Result.OK {
-				outcome = models.ActionOutcomeSuccess
-			}
-			ctl.auditAction(c, authCtx, connID.String(), actionKey, actionAudit{
-				authzOutcome:  "allow",
-				brokerStatus:  earlier.HTTPStatus,
-				actionOutcome: outcome,
-				denyReason:    "answer of an earlier call with the same Idempotency-Key; the provider was not called",
-			})
-			if earlier.HTTPStatus != http.StatusOK {
-				return nil, earlier.HTTPStatus, "provider call failed"
-			}
-			return earlier.Result, http.StatusOK, ""
+			return replay(earlier)
 		}
 		finish = func(status int, r *connectoradapters.Result) {
 			if fErr := guard.Finish(c.Request.Context(), call, services.ConnectorCallOutcome{HTTPStatus: status, Result: r}); fErr != nil {
@@ -388,6 +409,18 @@ func (ctl *ConnectorBrokerController) runAction(c *gin.Context, authCtx *service
 	}
 
 	result, err := adapter.Execute(c.Request.Context(), cred, connectoradapters.Request{ActionKey: actionKey, Input: input})
+	var badInput *connectoradapters.InputError
+	if errors.As(err, &badInput) {
+		// Nothing was sent: the key is free for the corrected input.
+		finish(http.StatusBadRequest, &connectoradapters.Result{Refused: true})
+		ctl.auditAction(c, authCtx, connID.String(), actionKey, actionAudit{
+			authzOutcome:  "allow",
+			brokerStatus:  http.StatusBadRequest,
+			actionOutcome: models.ActionOutcomeProviderError,
+			denyReason:    "input refused, nothing sent: " + err.Error(),
+		})
+		return nil, http.StatusBadRequest, badInput.Error()
+	}
 	if err != nil {
 		finish(http.StatusBadGateway, nil)
 		// The broker authorized the attempt but the provider call itself errored

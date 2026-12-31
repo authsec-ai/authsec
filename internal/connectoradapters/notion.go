@@ -37,7 +37,7 @@ func (a *notionAdapter) Execute(ctx context.Context, cred Credential, req Reques
 			return nil, err
 		}
 		if _, err := uuid.Parse(parent); err != nil {
-			return nil, fmt.Errorf("parent_page_id must be a page id")
+			return nil, inputErrorf("parent_page_id must be a page id")
 		}
 		title, err := requiredString(req.Input, "title")
 		if err != nil {

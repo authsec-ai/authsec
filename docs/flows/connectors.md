@@ -54,8 +54,13 @@ added later too. Name the action, and bound its input with `input_constraints`
   - `422`: the key was used with another input.
   - `409`: an earlier call with the key has no recorded outcome. It is still
     running, or its process died. Check at the provider before using a new key.
-  - A provider refusal (4xx) releases the key. A 5xx or a lost connection does
-    not, because the provider may have acted: the repeat gets the same error.
+  - A refusal releases the key: a provider 4xx, a Slack `ok: false` whose error
+    means nothing was posted, or input the adapter refuses before sending
+    (`400`). A 5xx, a lost connection or any other error does not, because the
+    provider may have acted: the repeat gets the same answer.
+  - A repeat of a finished call is answered also when the connection has been
+    revoked since or the limit is used up. It still needs a valid token and the
+    assignment.
 - **Limit**: 120 actions a minute per client and connector, over all replicas
   (`CONNECTOR_ACTIONS_PER_MINUTE`, `0` for none). Above it: `429` with `Retry-After`.
 - A provider's own `Retry-After` is passed on as `result.retry_after`.

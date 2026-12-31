@@ -33,7 +33,7 @@ func (a *jiraAdapter) Execute(ctx context.Context, cred Credential, req Request)
 	}
 	site, err := uuid.Parse(cloud)
 	if err != nil {
-		return nil, fmt.Errorf("cloud_id must be a site id from listSites")
+		return nil, inputErrorf("cloud_id must be a site id from listSites")
 	}
 	base := "https://api.atlassian.com/ex/jira/" + site.String() + "/rest/api/3/"
 	if req.ActionKey == "searchIssues" {
@@ -53,14 +53,14 @@ func (a *jiraAdapter) Execute(ctx context.Context, cred Credential, req Request)
 		return nil, err
 	}
 	if !jiraProjectKey.MatchString(project) {
-		return nil, fmt.Errorf("project_key is not a Jira project key")
+		return nil, inputErrorf("project_key is not a Jira project key")
 	}
 	summary, err := requiredString(req.Input, "summary")
 	if err != nil {
 		return nil, err
 	}
 	if strings.ContainsAny(summary, "\r\n") {
-		return nil, fmt.Errorf("summary must be one line")
+		return nil, inputErrorf("summary must be one line")
 	}
 	issueType := optionalString(req.Input, "issue_type")
 	if issueType == "" {

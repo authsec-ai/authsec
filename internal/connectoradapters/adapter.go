@@ -49,7 +49,18 @@ type Result struct {
 	Note       string          `json:"note,omitempty"`
 	// RetryAfter is the provider's Retry-After header on a refusal.
 	RetryAfter string `json:"retry_after,omitempty"`
+	// Refused: the provider answered that it did nothing. For a provider that
+	// says so without a 4xx status.
+	Refused bool `json:"-"`
 }
+
+// InputError: the adapter refused the input before anything was sent.
+type InputError struct{ err error }
+
+func (e *InputError) Error() string { return e.err.Error() }
+func (e *InputError) Unwrap() error { return e.err }
+
+func inputErrorf(format string, args ...any) error { return &InputError{fmt.Errorf(format, args...)} }
 
 // Adapter implements a provider's action set. Implementations must NOT accept a
 // caller-supplied URL; the endpoint + method are fixed per action.
@@ -90,7 +101,7 @@ func doJSONWith(ctx context.Context, method, endpoint string, cred Credential, p
 			return nil, fmt.Errorf("marshal request: %w", err)
 		}
 		if len(b) > maxRequestBodyBytes {
-			return nil, fmt.Errorf("request body exceeds cap")
+			return nil, inputErrorf("request body exceeds cap")
 		}
 		bodyReader = bytes.NewReader(b)
 	}
@@ -139,11 +150,11 @@ func doJSONWith(ctx context.Context, method, endpoint string, cred Credential, p
 func requiredString(in map[string]interface{}, key string) (string, error) {
 	v, ok := in[key]
 	if !ok {
-		return "", fmt.Errorf("missing required field %q", key)
+		return "", inputErrorf("missing required field %q", key)
 	}
 	s, ok := v.(string)
 	if !ok || s == "" {
-		return "", fmt.Errorf("field %q must be a non-empty string", key)
+		return "", inputErrorf("field %q must be a non-empty string", key)
 	}
 	return s, nil
 }
@@ -156,7 +167,7 @@ func optionalInt(in map[string]interface{}, key string, def, limit int) (int, er
 	}
 	n, ok := raw.(float64) // JSON numbers decode as float64
 	if !ok || n != float64(int(n)) || n < 1 || n > float64(limit) {
-		return 0, fmt.Errorf("%s must be an integer between 1 and %d", key, limit)
+		return 0, inputErrorf("%s must be an integer between 1 and %d", key, limit)
 	}
 	return int(n), nil
 }
