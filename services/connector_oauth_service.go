@@ -641,6 +641,12 @@ func parseTokenResponse(body []byte) (*tokenResp, error) {
 	}, nil
 }
 
+// refreshSlots limits how many refreshes run at once in this process. Each one
+// keeps a database connection for its lock and needs a second for its queries,
+// so without a limit well below the pool size they could take every connection
+// and wait for each other forever.
+var refreshSlots = make(chan struct{}, 20)
+
 // Refresh performs an on-demand refresh of a connection's OAuth token, guarded
 // against a thundering herd: N concurrent executes on an expiring token would
 // otherwise all refresh at once and race refresh-token rotation. We take a
@@ -653,10 +659,13 @@ func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error 
 		return errors.New("no refresh token available")
 	}
 
+	refreshSlots <- struct{}{}
+	defer func() { <-refreshSlots }()
+
 	// Advisory lock key derived from the connection UUID (stable per connection).
 	lockKey := int64(conn.ID.ID()) // low 32 bits of the UUID → int; fine for lock keying
-	var got bool
-	if err := s.db.Raw("SELECT pg_try_advisory_lock(?)", lockKey).Scan(&got).Error; err != nil {
+	release, got, err := tryAdvisoryLock(context.Background(), s.db, lockKey)
+	if err != nil {
 		return fmt.Errorf("acquire refresh lock: %w", err)
 	}
 	if !got {
@@ -668,7 +677,7 @@ func (s *ConnectorOAuthService) Refresh(conn *models.ConnectorConnection) error 
 		}
 		return nil
 	}
-	defer s.db.Exec("SELECT pg_advisory_unlock(?)", lockKey)
+	defer release()
 
 	// Version CAS: re-read under the lock; if the stored version advanced past
 	// what we hold, another worker already refreshed — adopt their row and stop.
