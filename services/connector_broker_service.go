@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/authsec-ai/authsec/models"
@@ -97,15 +98,19 @@ func ensureBrokerExecuteScope(db *gorm.DB, workspaceID, rsID uuid.UUID) error {
 	}
 
 	// Link to the global connector:execute permission (workspace_id IS NULL).
-	var permID uuid.UUID
-	if err := db.Table("permissions").
+	// Read into a struct: gorm cannot fill a bare uuid.UUID, and the failure
+	// used to be swallowed here, so no broker token could ever be granted.
+	var perm struct{ ID uuid.UUID }
+	if err := db.Table("permissions").Select("id").
 		Where("workspace_id IS NULL AND resource = 'connector' AND action = 'execute'").
-		Limit(1).Pluck("id", &permID).Error; err != nil || permID == uuid.Nil {
-		// Permission missing (not seeded) — nothing to link; scope still exists.
-		return nil
+		Limit(1).Scan(&perm).Error; err != nil {
+		return fmt.Errorf("find the connector:execute permission: %w", err)
 	}
-	link := models.OAuthScopePermission{ScopeID: scope.ID, PermissionID: permID}
-	if err := db.Where("scope_id = ? AND permission_id = ?", scope.ID, permID).
+	if perm.ID == uuid.Nil {
+		return errors.New("the connector:execute permission is not seeded")
+	}
+	link := models.OAuthScopePermission{ScopeID: scope.ID, PermissionID: perm.ID}
+	if err := db.Where("scope_id = ? AND permission_id = ?", scope.ID, perm.ID).
 		FirstOrCreate(&link).Error; err != nil {
 		return fmt.Errorf("link execute scope to permission: %w", err)
 	}
