@@ -75,9 +75,15 @@ func (env *agentDetectEnv) setupRole(e agentruntime.Event) *awsManagedResource {
 	return nil
 }
 
-// allows reports whether r's template gives it action.
+// allows reports whether r's template gives it action: the stack's own
+// version when the registry verifies it (a 2026-12-24 setup role lacked
+// three reads 2026-12-31 grants, AS-513), else this build's.
 func (r *awsManagedResource) allows(action string) bool {
-	return slices.ContainsFunc(r.expected().PolicyActions, func(p string) bool { return awsactions.Matches(p, action) })
+	match := func(p string) bool { return awsactions.Matches(p, action) }
+	if grants, err := awsdiscovery.ManagedRoleGrantsAt(r.TemplateVersion, r.LogicalID); err == nil {
+		return slices.ContainsFunc(grants, func(g awsdiscovery.ManagedRoleGrant) bool { return slices.ContainsFunc(g.Actions, match) })
+	}
+	return slices.ContainsFunc(r.expected().PolicyActions, match)
 }
 
 // setupRefusal reports whether e is AWS refusing AuthSec's setup role a read
