@@ -114,7 +114,9 @@ func TestAuthSecOwnActivityIsOperationalNotBehavioural(t *testing.T) {
 		id := "arn:aws:cloudformation:us-east-1:" + opAcct + ":stack/AuthSec-EventStream-" + g.conn.String()[:8] + "/a"
 		reader.mu.Lock()
 		reader.stacks[g.conn] = []awsdiscovery.EventStreamStack{{Region: "us-east-1", StackID: id, StackName: "AuthSec-EventStream-" + g.conn.String()[:8],
-			StackStatus: "CREATE_IN_PROGRESS", CreatedAt: created, TemplateVersion: awsdiscovery.AgentEventStreamTemplateVersion}}
+			StackStatus: "CREATE_IN_PROGRESS", CreatedAt: created,
+			// 2026-12-24: the setup role's policy lacked these reads (granted from 2026-12-31, AS-513).
+			TemplateVersion: "2026-12-24"}}
 		reader.res[id] = []awsdiscovery.StackResource{{LogicalID: "AuthSecStackSetExecutionRole", Type: "AWS::IAM::Role", PhysicalID: execRole(g), Status: "CREATE_COMPLETE"}}
 		reader.mu.Unlock()
 	}

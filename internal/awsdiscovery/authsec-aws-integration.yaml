@@ -55,10 +55,15 @@ Description: >-
 # Monitoring moves to 2026-12-24 (the event stream forwards DynamoDB's
 # events, data events included, AS-412). Discovery stays at 2026-12-21,
 # Enforcement and Remediation at 2026-12-18.
+#
+# VERSION 2026-12-31: Monitoring moves to 2026-12-31 (the event stream's
+# StackSet execution role may read its rules' tags and list its invoke
+# role's policies, calls CloudFormation makes on update and delete).
+# Discovery stays at 2026-12-21, Enforcement and Remediation at 2026-12-18.
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-24'
+    TemplateVersion: '2026-12-31'
     Kind: integration
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -417,12 +422,12 @@ Resources:
           ignore_checks:
             - W3005
     Properties:
-      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream-stackset.yaml'
+      TemplateURL: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-31/authsec-agent-event-stream-stackset.yaml'
       Parameters:
         EndpointUrl: !Ref EndpointUrl
         EventSecret: !Ref EventSecret
         ConnectorId: !Ref ConnectorId
-        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-24/authsec-agent-event-stream.yaml'
+        MemberTemplateUrl: !Sub '${TemplateBaseUrl}/aws/agent-runtime/2026-12-31/authsec-agent-event-stream.yaml'
         Regions: !Ref MonitoringRegions
         CreateTrail: !If [TrailConsentCond, !GetAtt Discovery.Outputs.CreateTrail, 'false']
         EnableGuardDutyDetector: !If [DetectorConsentCond, !GetAtt Discovery.Outputs.EnableGuardDutyDetector, 'false']
@@ -463,7 +468,7 @@ Outputs:
 
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-24'
+    Value: '2026-12-31'
 
   RootStackId:
     Description: This stack's id, as AuthSec records it.

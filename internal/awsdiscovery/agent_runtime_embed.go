@@ -49,7 +49,12 @@ const AgentRuntimeTemplateVersion = "2026-11-05"
 // (GetItem, PutItem, Query... when the trail logs them), in the low-volume
 // pair with the same invokedBy exclusion. The StackSet launcher is unchanged
 // but for its version.
-const AgentEventStreamTemplateVersion = "2026-12-24"
+// 2026-12-31 (AS-513): the StackSet launcher's execution role may also call
+// events:ListTagsForResource on the rules and iam:ListRolePolicies /
+// iam:ListAttachedRolePolicies on the invoke role (same resources), which
+// CloudFormation calls on update and before deleting the role. The region
+// template is unchanged but for its version.
+const AgentEventStreamTemplateVersion = "2026-12-31"
 
 // AgentEventStreamTemplate is the CloudFormation stack that streams the
 // CloudTrail events of one account and region to the AuthSec ingest endpoint

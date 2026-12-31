@@ -65,6 +65,15 @@ Description: >-
 # logs them. This stack is unchanged but for its version: update it with
 # MemberTemplateUrl pointing at the 2026-12-24 region template.
 #
+# VERSION 2026-12-31. The StackSet execution role may also read a rule's
+# tags (events:ListTagsForResource) and list its invoke role's policies
+# (iam:ListRolePolicies, iam:ListAttachedRolePolicies), on the same
+# resources as before: CloudFormation makes those calls when it updates the
+# region stack (AWS refused them on a GuardDuty forwarding update, which
+# still completed) and before it deletes the invoke role. Update this stack
+# with MemberTemplateUrl pointing at the 2026-12-31 region template, which
+# is unchanged but for its version.
+#
 # DELIVERY TIME. AuthSec measures how long events take to arrive, per region
 # (Coverage). This template promises no delivery time.
 #
@@ -75,7 +84,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-24'
+    TemplateVersion: '2026-12-31'
     Kind: agent-event-stream-stackset
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -594,6 +603,8 @@ Resources:
                   - events:PutTargets
                   - events:RemoveTargets
                   - events:ListTargetsByRule
+                  # CloudFormation reads a rule's tags on every update (2026-12-31).
+                  - events:ListTagsForResource
                   - events:TagResource
                   - events:UntagResource
                 Resource:
@@ -649,6 +660,10 @@ Resources:
                   - iam:PutRolePolicy
                   - iam:DeleteRolePolicy
                   - iam:GetRolePolicy
+                  # CloudFormation lists the role's policies on update and before
+                  # deleting it (2026-12-31).
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
                   - iam:TagRole
                   - iam:UntagRole
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/StackSet-AuthSecEventStream-*'
@@ -807,7 +822,7 @@ Resources:
       RootStackId: !Ref RootStackId
       ConnectorId: !Ref ConnectorId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-12-24'
+      TemplateVersion: '2026-12-31'
       Regions: !GetAtt AuthSecStreamRegionPlan.Regions
       StackSetId: !Ref AuthSecEventStreamStackSet
       StackSetArn: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stackset/${AuthSecEventStreamStackSet}'
@@ -825,7 +840,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-24'
+    Value: '2026-12-31'
   StackSetId:
     Description: The StackSet deploying the event stream to every region.
     Value: !Ref AuthSecEventStreamStackSet
