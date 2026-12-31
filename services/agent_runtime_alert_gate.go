@@ -10,6 +10,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 	repositories "github.com/authsec-ai/authsec/repository"
 )
 
@@ -24,8 +25,9 @@ const (
 	// C4's detections for every principal (271) and GuardDuty findings and
 	// the indicator feed (272), automation declarations (335), scoped
 	// suppressions and the cap for every rule (336, L2), and historical and
-	// recurring alerts (390), and one alert per workload pattern (555).
-	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555"
+	// recurring alerts (390), one alert per workload pattern (555), and
+	// R-UNUSUAL-ACTION (578).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
@@ -77,7 +79,9 @@ var (
 			{"agent_alert", "coverage_state"}, {"agent_alert", "over_cap_count"}, {"agent_alert", "automation_id"},
 			{"agent_alert_suppression", "principal_pattern"}, {"agent_alert_suppression", "hit_count"},
 			{"agent_alert", "historical"}, {"agent_alert", "recurrence_count"}, {"agent_alert", "recurrence_key"},
-			{"agent_alert", "grouped_by"}, {"agent_alert", "group_key"}, {"agent_alert", "grouped_runs"}}}
+			{"agent_alert", "grouped_by"}, {"agent_alert", "group_key"}, {"agent_alert", "grouped_runs"}},
+		checks: [][3]string{{"agent_alert", "agent_alert_detection_chk", string(detect.RUnusualAction)},
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RUnusualAction)}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
 			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},

@@ -612,6 +612,8 @@ type ruleRun struct {
 	// learnPlaces' answers: whether this call's action, resource,
 	// user-agent family and network were new for the identity.
 	newAction, newResource, newUA, newNet bool
+	// newService: the identity never called this action's service.
+	newService bool
 
 	// sweepQuiet: set to the secrets_sync declaration that makes this
 	// event's R-SECRET-SWEEP finding quiet (EvaluateCtx's add reads it).
@@ -625,6 +627,7 @@ func (r *ruleRun) learnPlaces() {
 	if !r.success || !r.self {
 		return
 	}
+	r.newService = !b.SeenService(service(e))
 	r.newAction = b.learn(KindAction, api(e), at)
 	if res := resourceKey(e); res != "" {
 		r.newResource = b.learn(KindResource, res, at)
@@ -1323,6 +1326,62 @@ func (r *ruleRun) modelThenAct() {
 	r.cite(RModelThenAct, Entry{T: w.ModelAt * 1000, ID: w.ModelEv}, entryOf(e, r.at, ""))
 	r.add(RModelThenAct, SeverityHigh, fmt.Sprintf("succeeded: model call, then %s (%s, never seen for this identity) %ds later",
 		api(e), class, gap))
+}
+
+// UnusualActionLearning is how long AuthSec must have observed an agent before
+// R-UNUSUAL-ACTION speaks: a working week and its weekend.
+const UnusualActionLearning = 7 * 24 * time.Hour
+
+// unusualAction is R-UNUSUAL-ACTION: an agent AuthSec has observed for a week
+// succeeds in an action it never took before, when that action changes
+// permissions, handles credentials or deletes, or writes in a service it never
+// used. Everything an agent did is in its action baseline (learnPlaces),
+// whenever it did it.
+//
+// What stays quiet, so that a new version of an agent does not flood:
+//   - reads, and a new write in a service the agent already uses;
+//   - model calls (D6) and calls a service made for the agent;
+//   - a call another rule already reports as harm (raised): one alert, one call;
+//   - identities a workspace declared as automation, and AuthSec's own setup.
+//
+// A plain parameter read is configuration, not a credential (SecretRead).
+func (r *ruleRun) unusualAction(raised []Finding) {
+	e := r.e
+	if !r.x.AI || !r.success || !r.self || !r.newAction || e.IsModelCall() {
+		return
+	}
+	if r.b.ObservedSince.IsZero() || r.now.Sub(r.b.ObservedSince) < UnusualActionLearning {
+		return
+	}
+	if r.x.ownProvisioning(e) || r.x.ownRoleOpened(e) || DeclaredAny(r.x.Automations, e) {
+		return
+	}
+	for _, f := range raised {
+		if HarmfulOnSuccess(f.Detection) {
+			return
+		}
+	}
+	class := classifierOf(r.x).ClassOf(e.EventSource, e.EventName)
+	what := ""
+	switch class {
+	case ClassPermissions, ClassDelete:
+		what = class
+	case ClassCredentials:
+		if e.EventSource == "ssm.amazonaws.com" {
+			return
+		}
+		what = class
+	case ClassWrite:
+		if !r.newService {
+			return
+		}
+		what = "its first call to this service, a write"
+	default:
+		return
+	}
+	days := int(r.now.Sub(r.b.ObservedSince) / (24 * time.Hour))
+	r.add(RUnusualAction, SeverityMedium, fmt.Sprintf("succeeded: %s (%s), never done by this agent in the %d days AuthSec has observed it",
+		api(e), what, days))
 }
 
 // cognitoChain is R-COGNITO-CHAIN. DECISION L2-6 (replaces C4-10, which

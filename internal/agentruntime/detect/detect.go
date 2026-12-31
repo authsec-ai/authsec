@@ -32,7 +32,9 @@
 // caller knows is an administrator (EvalContext.AdminRole, AS-447): the first
 // day is no reason to miss that one. A sign-in through an identity provider has
 // no identity to learn, so D7 reads it for administrator roles alone
-// (EvalContext.FederatedAdmin, AS-458).
+// (EvalContext.FederatedAdmin, AS-458). R-UNUSUAL-ACTION waits longer, seven
+// days (UnusualActionLearning): it is about what an agent usually does, and a
+// day does not show that.
 package detect
 
 import (
@@ -86,6 +88,7 @@ const (
 	ROffAWSRoleCreds ID = "R-OFF-AWS-ROLE-CREDS"
 	RXAccount        ID = "R-XACCOUNT"
 	RModelThenAct    ID = "R-MODEL-THEN-ACT"
+	RUnusualAction   ID = "R-UNUSUAL-ACTION"
 	RIndicator       ID = "R-INDICATOR"
 	// RGuardDuty is raised by the GuardDuty ingest
 	// (services/agent_guardduty.go), never by Evaluate; it is in All so the
@@ -96,11 +99,11 @@ const (
 // All lists every detection the rule settings range over, in order.
 var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain,
 	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
-	RIndicator, RGuardDuty}
+	RUnusualAction, RIndicator, RGuardDuty}
 
 // AIOnly reports whether id runs only for AI-labelled subjects (D6, D8:
-// model use). D1 runs for every principal (DECISION N1-5).
-func AIOnly(id ID) bool { return id == D6 || id == D8 }
+// model use; R-UNUSUAL-ACTION: an agent leaving its pattern). D1 runs for every principal (DECISION N1-5).
+func AIOnly(id ID) bool { return id == D6 || id == D8 || id == RUnusualAction }
 
 // Valid reports whether id is a known detection.
 func Valid(id ID) bool {
@@ -227,6 +230,8 @@ func Name(id ID) string {
 		return "Cross-account access"
 	case RModelThenAct:
 		return "Model call followed by a new sensitive action"
+	case RUnusualAction:
+		return "Agent acted outside its usual pattern"
 	case RIndicator:
 		return "Matched a known attacker indicator"
 	case RGuardDuty:
@@ -807,6 +812,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 
 	// The C4 rules (rules.go).
 	r.run()
+	r.unusualAction(out)
 	r.attachCites(out)
 	return out
 }
