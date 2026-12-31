@@ -128,6 +128,9 @@ type agentDetectEnv struct {
 	// alert on activity before it is historical. Zero: unknown (nothing is
 	// historical).
 	monitoringSince time.Time
+	// trailReads are the connector's CloudTrail read marks, one per region
+	// (R-DORMANT-KEY; loaded with the batch's env alone).
+	trailReads []agentTrailRead
 	// principalARN / principalAccount: AuthSec's own AWS principal (the one
 	// every customer's discovery role trusts), from
 	// AUTHSEC_AWS_DISCOVERY_PRINCIPAL_ARN; "" when not configured.
@@ -331,6 +334,36 @@ func (env *agentDetectEnv) historical(e agentruntime.Event) bool {
 		e.EventTime.Before(env.monitoringSince.Add(-agentHistoryGrace))
 }
 
+// agentTrailRead is one region's general cloud_trail_cursor row (147):
+// CloudTrail up to ReadTo was asked for, and a partial read left what is
+// before CoveredFrom unread.
+type agentTrailRead struct {
+	CoveredFrom, ReadTo time.Time
+	Partial             bool
+}
+
+func loadAgentTrailReads(tx *gorm.DB, ws, connector uuid.UUID) (out []agentTrailRead, err error) {
+	if ok, err := relExists(tx, "cloud_trail_cursor"); err != nil || !ok {
+		return nil, err
+	}
+	err = tx.Raw(`SELECT covered_from, read_to, partial FROM cloud_trail_cursor
+	               WHERE workspace_id = ? AND connector_id = ? AND stream = 'general'`, ws, connector).Scan(&out).Error
+	return out, err
+}
+
+// unread reports whether part of CloudTrail since from is known not to have
+// been read for the connector: a read is still behind or was cut short after
+// from, or a region was last read before from. A connector with no mark (no
+// scan has read it) says nothing either way.
+func (env *agentDetectEnv) unread(from time.Time) bool {
+	for _, r := range env.trailReads {
+		if r.ReadTo.Before(from) || (r.Partial && r.CoveredFrom.After(from)) {
+			return true
+		}
+	}
+	return false
+}
+
 // evalContext is the detect context for one subject.
 func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator bool) detect.EvalContext {
 	x := detect.EvalContext{AI: AgentAlertLabels[subj.Label] || subj.DormantAI, Compute: len(subj.WorkloadIDs) > 0, AuthSecOwn: own,
@@ -339,7 +372,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	if env == nil {
 		return x
 	}
-	x.DiscoveryAssume = env.discoveryAssume
+	x.DiscoveryAssume, x.Unread = env.discoveryAssume, env.unread
 	if len(env.connectorActuators) > 0 {
 		x.ConnectorRoleAssume = env.connectorRoleAssume
 	}
@@ -529,7 +562,10 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 		if env.automations, err = loadAgentAutomations(tx, ws); err != nil {
 			return err
 		}
-		env.suppressions, err = loadAgentSuppressions(tx, ws, now)
+		if env.suppressions, err = loadAgentSuppressions(tx, ws, now); err != nil {
+			return err
+		}
+		env.trailReads, err = loadAgentTrailReads(tx, ws, connectorID)
 		return err
 	})
 	if err != nil {

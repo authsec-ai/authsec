@@ -89,6 +89,8 @@ const (
 	RXAccount        ID = "R-XACCOUNT"
 	RModelThenAct    ID = "R-MODEL-THEN-ACT"
 	RUnusualAction   ID = "R-UNUSUAL-ACTION"
+	RDormantKey      ID = "R-DORMANT-KEY"
+	RSessionPlaces   ID = "R-SESSION-TWO-PLACES"
 	RIndicator       ID = "R-INDICATOR"
 	// RGuardDuty is raised by the GuardDuty ingest
 	// (services/agent_guardduty.go), never by Evaluate; it is in All so the
@@ -99,7 +101,7 @@ const (
 // All lists every detection the rule settings range over, in order.
 var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain,
 	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
-	RUnusualAction, RIndicator, RGuardDuty}
+	RUnusualAction, RDormantKey, RSessionPlaces, RIndicator, RGuardDuty}
 
 // AIOnly reports whether id runs only for AI-labelled subjects (D6, D8:
 // model use; R-UNUSUAL-ACTION: an agent leaving its pattern). D1 runs for every principal (DECISION N1-5).
@@ -232,6 +234,10 @@ func Name(id ID) string {
 		return "Model call followed by a new sensitive action"
 	case RUnusualAction:
 		return "Agent acted outside its usual pattern"
+	case RDormantKey:
+		return "Unused access key active again"
+	case RSessionPlaces:
+		return "Temporary credential used from two places"
 	case RIndicator:
 		return "Matched a known attacker indicator"
 	case RGuardDuty:
@@ -396,8 +402,10 @@ const (
 	KindUA       = "ua"
 	// Per long-term key ("AKIA..|<value>"): network and user-agent family,
 	// and when AuthSec first observed the key (key = the key id).
-	KindKeyNet      = "key_net"
-	KindKeyUA       = "key_ua"
+	KindKeyNet = "key_net"
+	KindKeyUA  = "key_ua"
+	// A key_observed row "AKIA..|woke" (keyWokeSuffix) is R-DORMANT-KEY's mark:
+	// its last_seen is the latest call the unused key made.
 	KindKeyObserved = "key_observed"
 	// KindXAccount: other accounts this identity reached ("assume:<acct>",
 	// "from:<acct>", "into:<acct>") for R-XACCOUNT.
@@ -438,6 +446,9 @@ type Baseline struct {
 
 	// keyObserved: when AuthSec first observed each long-term key.
 	keyObserved map[string]time.Time
+	// keyUsed: each long-term key's latest successful use, by event time;
+	// keyWoke: the latest call of a key while it was unused (R-DORMANT-KEY).
+	keyUsed, keyWoke map[string]time.Time
 	// windows: the R-* rules' state per key or session (SessionKey) and for
 	// the identity as a whole ("*"); dirty marks the ones to persist.
 	windows map[string]*Window
@@ -449,12 +460,39 @@ type Baseline struct {
 func NewBaseline(observedSince time.Time) *Baseline {
 	return &Baseline{ObservedSince: observedSince, seen: map[string]map[string]bool{},
 		hourly: map[int64]int{}, denied: map[int64]int{}, changes: map[[2]string]*Change{},
-		keyObserved: map[string]time.Time{}, windows: map[string]*Window{}, dirty: map[string]bool{}}
+		keyObserved: map[string]time.Time{}, keyUsed: map[string]time.Time{}, keyWoke: map[string]time.Time{}, windows: map[string]*Window{}, dirty: map[string]bool{}}
 }
 
 // KnowKey records when a long-term key was first observed (stored
 // key_observed row).
 func (b *Baseline) KnowKey(key string, first time.Time) { b.keyObserved[key] = first }
+
+// keyWokeSuffix ends the key_observed row that holds R-DORMANT-KEY's mark.
+const keyWokeSuffix = "|woke"
+
+// KnowKeyRow records what a stored key_net, key_ua or key_observed row says
+// about its key: a successful use (the latest of the key's key_net and key_ua
+// rows; the plain key_observed row's last_seen is not moved by later uses) or
+// R-DORMANT-KEY's mark.
+func (b *Baseline) KnowKeyRow(kind, row string, first, last time.Time) {
+	key, rest, _ := strings.Cut(row, "|")
+	switch {
+	case kind == KindKeyNet || kind == KindKeyUA:
+		later(b.keyUsed, key, last)
+		b.Know(kind, row)
+	case "|"+rest == keyWokeSuffix:
+		later(b.keyWoke, key, last)
+	default:
+		b.KnowKey(row, first)
+	}
+}
+
+// later moves m[key] forward to at, never back.
+func later(m map[string]time.Time, key string, at time.Time) {
+	if at.After(m[key]) {
+		m[key] = at
+	}
+}
 
 // keyLearning reports whether key is in its learning period at now, noting
 // its first observation when it is new.
@@ -812,6 +850,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 
 	// The C4 rules (rules.go).
 	r.run()
+	r.sessionPlaces(out)
 	r.unusualAction(out)
 	r.attachCites(out)
 	return out

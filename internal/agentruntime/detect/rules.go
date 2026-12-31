@@ -88,6 +88,10 @@ type EvalContext struct {
 	// Outside reports whether a source address is outside AWS (ok false when
 	// it cannot tell: no ranges loaded). nil: R-OFF-AWS-ROLE-CREDS is off.
 	Outside func(sourceIP string) (outside, ok bool)
+	// Unread reports whether part of CloudTrail since from was not read for
+	// the event's connector, so silence since then proves nothing
+	// (R-DORMANT-KEY). nil: nothing is known to be missing.
+	Unread func(from time.Time) bool
 	// Chain is the workspace's issuance and Cognito sign-up state (nil: none).
 	Chain *Chain
 	// ProfileRoles resolves an EC2 instance profile (ARN or name) in account
@@ -170,6 +174,9 @@ type Window struct {
 	// from a place it never succeeded from ("n:<network>", "u:<family>" ->
 	// last attempt); never a baseline (DECISION F2-4).
 	Tried map[string]int64 `json:"k,omitempty"`
+	// Places: R-SESSION-TWO-PLACES' calls of a temporary key, K = "<network>
+	// <client family>", thinned (insertPlace).
+	Places []Entry `json:"pl,omitempty"`
 }
 
 // Rhythm is R-RHYTHM's state.
@@ -763,6 +770,7 @@ func (r *ruleRun) run() {
 	r.rhythm()
 	r.fastPivot()
 	r.keyNewPlace()
+	r.dormantKey()
 	r.offAWSRoleCreds()
 	r.xAccount()
 	r.modelThenAct()
@@ -1189,6 +1197,132 @@ func (r *ruleRun) keyNewPlace() {
 	if len(why) > 0 && !learning {
 		r.add(RKeyNewPlace, SeverityMedium, fmt.Sprintf("%s: long-term key %s used from new %s (%s)", outcomeWord(e), k, strings.Join(why, " and "), api(e)))
 	}
+}
+
+// DormantKeyAfter is how long a long-term key must have had no successful use
+// for R-DORMANT-KEY to speak: past a monthly job's gap, with room for a late
+// run. A constant, not a ParamSpecs threshold: those are minutes and counts
+// where a shorter window matches less, and here a shorter period matches more.
+const DormantKeyAfter = 45 * 24 * time.Hour
+
+// dormantKey is R-DORMANT-KEY: a long-term key (AKIA) makes a call, succeeded
+// or refused, DormantKeyAfter or more after its latest successful use that
+// AuthSec saw. All times are the events' own. A key with no known use says
+// nothing, an event older than the latest use says nothing, and a stretch
+// AuthSec did not read (Unread) is not silence.
+//
+// Once per awakening: the success that follows moves the latest use, and a
+// run of refused calls, which does not, is held by a mark stored with the
+// baseline (not a window: those expire after a day, and a probe every other
+// day would raise the rule every time). The rule speaks again only when the
+// key has also not been tried for DormantKeyAfter.
+func (r *ruleRun) dormantKey() {
+	e, b := r.e, r.b
+	k := e.AccessKeyID
+	if !r.self || !strings.HasPrefix(k, "AKIA") {
+		return
+	}
+	used, known := b.keyUsed[k]
+	if r.success {
+		later(b.keyUsed, k, r.at)
+	}
+	if !known || r.at.Sub(used) < DormantKeyAfter {
+		return
+	}
+	if r.x.Unread != nil && r.x.Unread(r.at.Add(-DormantKeyAfter)) {
+		return
+	}
+	woke, tried := b.keyWoke[k]
+	later(b.keyWoke, k, r.at)
+	b.note(KindKeyObserved, k+keyWokeSuffix, r.at)
+	if tried && r.at.Sub(woke) < DormantKeyAfter {
+		return
+	}
+	r.add(RDormantKey, SeverityMedium, fmt.Sprintf("%s: long-term key %s called %s after %d days with no successful use AuthSec saw (last one %s)",
+		outcomeWord(e), k, api(e), int(r.at.Sub(used)/(24*time.Hour)), used.UTC().Format("2006-01-02")))
+}
+
+// sentByOthers reports a request its key's holder may have signed for somebody
+// else to send, whose address and client are then the sender's: an S3 object
+// call that is not known to be signed in its header (a presigned URL a browser
+// opens), and sts:GetCallerIdentity (how EKS and Vault sign a workload in).
+func sentByOthers(e agentruntime.Event) bool {
+	switch e.EventSource {
+	case "s3.amazonaws.com":
+		return e.EventCategory == "Data" && e.RequestFacts[agentruntime.FactAuthMethod] != "AuthHeader"
+	case "sts.amazonaws.com":
+		return e.EventName == "GetCallerIdentity"
+	}
+	return false
+}
+
+// SessionPlacesWindow is how close two calls of one temporary key from two
+// places must be for R-SESSION-TWO-PLACES: too short for one client to move.
+const SessionPlacesWindow = 15 * time.Minute
+
+// maxPlaceEntries bounds Window.Places: thinned, one place needs at most two
+// entries per half hour, so this is hours of one client and leaves the window's
+// budget to the other rules.
+const maxPlaceEntries = 32
+
+// sessionPlaces is R-SESSION-TWO-PLACES: one temporary key (ASIA) makes calls
+// from two networks (NetworkOf) with two client families (UAFamily) within
+// SessionPlacesWindow, by event time, in either order of arrival. Both must
+// differ: a new network alone is a NAT pool or a VPN, a new client alone an
+// SDK beside a CLI. An IPv4 and an IPv6 network are not compared: one host can
+// have both. Once per key; both calls are cited. Medium: a proxy pool with
+// several exits looks the same.
+//
+// Left out, and never remembered: calls an AWS service made (invokedBy, or a
+// service name as address or client), calls through a VPC endpoint (private
+// addresses), console sessions (the console calls from AWS's own addresses),
+// GitHub Actions sessions (R-FAST-PIVOT's DECISION L2-5), AuthSec's roles and
+// requests signed for somebody else to send (sentByOthers).
+// A call R-FAST-PIVOT or R-OFF-AWS-ROLE-CREDS already raised (raised) is
+// remembered and not reported again.
+func (r *ruleRun) sessionPlaces(raised []Finding) {
+	e := r.e
+	if !e.IsAPICall() || !r.self || !strings.HasPrefix(e.AccessKeyID, "ASIA") || e.FromConsole || e.VPCEndpointID != "" ||
+		r.x.AuthSecOwn || IsGitHubActionsOIDC(e) || sentByOthers(e) {
+		return
+	}
+	// A service name in sourceIPAddress has no network.
+	net, fam := NetworkOf(e.SourceIP), UAFamily(e.UserAgent)
+	if net == "" || fam == "" || fam == "aws internal" || strings.HasSuffix(fam, ".amazonaws.com") {
+		return
+	}
+	w := r.b.window(SessionKey(e))
+	if _, done := w.Fired[string(RSessionPlaces)]; done {
+		return
+	}
+	t := r.at.UnixMilli()
+	var other *Entry
+	for _, x := range w.Places {
+		n, f, _ := strings.Cut(x.K, " ")
+		if n == net || f == fam || strings.Contains(n, ":") != strings.Contains(net, ":") || abs64(x.T-t) > SessionPlacesWindow.Milliseconds() {
+			continue
+		}
+		if other == nil || abs64(x.T-t) < abs64(other.T-t) {
+			other = &x
+		}
+	}
+	w.Places = capEntries(insertPlace(w.Places, entryOf(e, r.at, net+" "+fam)), maxPlaceEntries)
+	if other == nil {
+		return
+	}
+	for _, f := range raised {
+		if f.Detection == RFastPivot || f.Detection == ROffAWSRoleCreds {
+			return
+		}
+	}
+	if w.Fired == nil {
+		w.Fired = map[string]int64{}
+	}
+	w.Fired[string(RSessionPlaces)], w.Places = r.at.Unix(), nil
+	n, f, _ := strings.Cut(other.K, " ")
+	r.cite(RSessionPlaces, *other, entryOf(e, r.at, ""))
+	r.add(RSessionPlaces, SeverityMedium, fmt.Sprintf("%s: temporary credential %s used from network %s (IP %s) with client %s, and %ds apart from network %s with client %s (%s)",
+		outcomeWord(e), e.AccessKeyID, net, strings.TrimSpace(e.SourceIP), fam, abs64(other.T-t)/1000, n, f, api(e)))
 }
 
 var (

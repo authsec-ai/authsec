@@ -413,7 +413,8 @@ func Observe(e agentruntime.Event, b *detect.Baseline, x detect.EvalContext, sub
 // Detection groups of rule.secret .. rule.intel (55-63).
 var ruleGroups = [][]detect.ID{
 	{detect.D1, detect.RSecretSweep, detect.RLogSecretSearch},
-	{detect.D2, detect.RCognitoChain, detect.ROffAWSRoleCreds, detect.RKeyNewPlace},
+	{detect.D2, detect.RCognitoChain, detect.ROffAWSRoleCreds, detect.RKeyNewPlace,
+		detect.RDormantKey, detect.RSessionPlaces},
 	{detect.D3},
 	{detect.D4},
 	{detect.D5, detect.RRefusedSweep},
