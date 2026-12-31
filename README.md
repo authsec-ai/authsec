@@ -274,6 +274,8 @@ The server starts on port **7468** by default.
 | `REACT_APP_URL` | Frontend app URL for redirects |
 | `IDENTITY_PROVIDER_URL` | Identity provider base URL |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | SMTP for email notifications |
+| `CONSOLE_SSO_GOOGLE_CLIENT_ID` | Console "Sign in with Google": the platform Google app's client id; with `GOOGLE_CLIENT_SECRET`, creates or updates the platform provider at boot (unset: unchanged) |
+| `CONSOLE_SSO_MICROSOFT_CLIENT_ID` | Console "Sign in with Microsoft": the platform multi-tenant Entra app's client id; with `MICROSOFT_CLIENT_SECRET` (app needs the ID-token optional claims `email` and `xms_edov`) |
 | `GOOGLE_CLIENT_SECRET` | Google OIDC client secret (fallback if Vault unavailable) |
 | `GITHUB_CLIENT_SECRET` | GitHub OIDC client secret |
 | `MICROSOFT_CLIENT_SECRET` | Microsoft OIDC client secret |

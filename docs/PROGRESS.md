@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-31 — Console sign-in with Google and Microsoft (AS-514..AS-518)
+
+Branch `feat/console-sso` from `authsec-staging` `4fc1098c`. Migration 573 (two nullable columns; expand only).
+
+- Providers come from the environment at boot (`CONSOLE_SSO_GOOGLE_CLIENT_ID`, `CONSOLE_SSO_MICROSOFT_CLIENT_ID` + the client secrets); unset changes nothing.
+- The console's providers prove the person with a verified id_token alone (AS-514). Microsoft is keyed on tenant + object id; its email counts only with `xms_edov`.
+- No workspace named: eligible console operators only, linked identity first, then the verified email (AS-516). The link waits on the login ticket and is written when the session is issued after MFA.
+- A provider ticket verifies an existing second factor and never enrols one (AS-517); an administrator without one is told to sign in with the password once.
+- The service keeps no request state; a console sign-in returns to `<IGA_UI_ORIGIN>/sign-in/callback`, and the exchange sends the same redirect_uri (AS-515).
+- Password sign-in, invitations and MFA enrolment on password and invitation tickets are unchanged.
+- Open: workspace-owned providers still read unverified claims (AS-518). Not tried against real Google or Microsoft.
+
 ## 2026-12-30 — Events a scan could not finish, and fixes that stop holding (AS-482, AS-207)
 
 Branch `fix/iga-poll-redelivery-and-fix-proof` from `authsec-staging` `81e720ef`. Migration 572 (one table, two columns, two wider checks; expand only).
