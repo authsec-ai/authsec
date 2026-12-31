@@ -3,6 +3,7 @@ package detect
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,5 +217,18 @@ func TestN1RhythmPollingVersusBackoff(t *testing.T) {
 	}
 	if count(crun(settled(), EvalContext{}, at(lin...)...)) != 0 {
 		t.Error("linear backoff fired")
+	}
+}
+
+// A burst whose entries share one second (CloudTrail's times are whole seconds)
+// loses only what has to go.
+func TestN1BoundABurstInOneSecond(t *testing.T) {
+	w := &Window{Reads: map[string]int64{}}
+	for i := range 400 {
+		w.Reads[fmt.Sprintf("parameter-%03d-%s", i, strings.Repeat("x", 40))] = c4Now.Unix()
+	}
+	dropped := w.Bound(WindowBudget)
+	if dropped == 0 || len(w.Reads) < 100 || dropped+len(w.Reads) != 400 {
+		t.Fatalf("dropped %d, kept %d", dropped, len(w.Reads))
 	}
 }
