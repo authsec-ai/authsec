@@ -167,6 +167,8 @@ func TestSessionTwoPlaces(t *testing.T) {
 		{"a new network alone", EvalContext{}, []agentruntime.Event{first, place(away, cli, time.Minute)}, 0},
 		{"a new client alone", EvalContext{}, []agentruntime.Event{first, place(home, sdk, time.Minute)}, 0},
 		{"the same /24", EvalContext{}, []agentruntime.Event{first, place("192.0.2.200", sdk, time.Minute)}, 0},
+		{"one host with IPv4 and IPv6", EvalContext{}, []agentruntime.Event{first, place("2001:db8:1::7", sdk, time.Minute)}, 0},
+		{"two IPv6 networks", EvalContext{}, []agentruntime.Event{place("2001:db8:1::7", cli, 0), place("2001:db8:2::7", sdk, time.Minute)}, 1},
 		{"two keys", EvalContext{}, []agentruntime.Event{first, second(func(e *agentruntime.Event) { e.AccessKeyID = "ASIAOTHER00000000001" })}, 0},
 		{"a long-term key", EvalContext{}, []agentruntime.Event{place(home, cli, 0, akia), second(akia)}, 0},
 		{"made by a service", EvalContext{}, []agentruntime.Event{first, second(func(e *agentruntime.Event) { e.InvokedBy = "athena.amazonaws.com" })}, 0},
@@ -191,7 +193,7 @@ func TestSessionTwoPlaces(t *testing.T) {
 	}
 
 	fs := crun(NewBaseline(c4Now), EvalContext{}, second(), first)
-	if len(fs) != 1 || fs[0].Severity != SeverityHigh || len(fs[0].Cites) != 2 || fs[0].Cites[0].EventID != first.EventID ||
+	if len(fs) != 1 || fs[0].Severity != SeverityMedium || len(fs[0].Cites) != 2 || fs[0].Cites[0].EventID != first.EventID ||
 		fs[0].Cites[1].EventID != second().EventID {
 		t.Fatalf("%+v", fs)
 	}

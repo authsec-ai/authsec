@@ -149,7 +149,7 @@ func ValidSeverity(s string) bool { return SeverityRank(s) > 0 }
 func DefaultSeverity(id ID) string {
 	switch id {
 	case D1, D2, D3, D4, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain, RFastPivot,
-		ROffAWSRoleCreds, RXAccount, RModelThenAct, RSessionPlaces, RIndicator, RGuardDuty:
+		ROffAWSRoleCreds, RXAccount, RModelThenAct, RIndicator, RGuardDuty:
 		return SeverityHigh
 	}
 	return SeverityMedium

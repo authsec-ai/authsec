@@ -1255,7 +1255,9 @@ const maxPlaceEntries = 32
 // from two networks (NetworkOf) with two client families (UAFamily) within
 // SessionPlacesWindow, by event time, in either order of arrival. Both must
 // differ: a new network alone is a NAT pool or a VPN, a new client alone an
-// SDK beside a CLI. Once per key; both calls are cited.
+// SDK beside a CLI. An IPv4 and an IPv6 network are not compared: one host can
+// have both. Once per key; both calls are cited. Medium: a proxy pool with
+// several exits looks the same.
 //
 // Left out, and never remembered: calls an AWS service made (invokedBy, or a
 // service name as address or client), calls through a VPC endpoint (private
@@ -1282,7 +1284,7 @@ func (r *ruleRun) sessionPlaces(raised []Finding) {
 	var other *Entry
 	for _, x := range w.Places {
 		n, f, _ := strings.Cut(x.K, " ")
-		if n == net || f == fam || abs64(x.T-t) > SessionPlacesWindow.Milliseconds() {
+		if n == net || f == fam || strings.Contains(n, ":") != strings.Contains(net, ":") || abs64(x.T-t) > SessionPlacesWindow.Milliseconds() {
 			continue
 		}
 		if other == nil || abs64(x.T-t) < abs64(other.T-t) {
@@ -1304,7 +1306,7 @@ func (r *ruleRun) sessionPlaces(raised []Finding) {
 	w.Fired[string(RSessionPlaces)], w.Places = r.at.Unix(), nil
 	n, f, _ := strings.Cut(other.K, " ")
 	r.cite(RSessionPlaces, *other, entryOf(e, r.at, ""))
-	r.add(RSessionPlaces, SeverityHigh, fmt.Sprintf("%s: temporary credential %s used from network %s (IP %s) with client %s, and %ds apart from network %s with client %s (%s)",
+	r.add(RSessionPlaces, SeverityMedium, fmt.Sprintf("%s: temporary credential %s used from network %s (IP %s) with client %s, and %ds apart from network %s with client %s (%s)",
 		outcomeWord(e), e.AccessKeyID, net, strings.TrimSpace(e.SourceIP), fam, abs64(other.T-t)/1000, n, f, api(e)))
 }
 

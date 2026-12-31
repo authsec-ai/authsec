@@ -116,7 +116,7 @@ func TestCredentialAbuseAlerts(t *testing.T) {
 	send(fresh, session("cr-s-3", "198.51.100.9", "Boto3/1.34", now.Add(-30*time.Second)))
 	send(fresh, session("cr-s-4", "203.0.113.30", "aws-cli/2.15", now.Add(-20*time.Second)))
 	two := alerts(fresh, "R-SESSION-TWO-PLACES")
-	if len(two) != 1 || two[0].Severity != "high" || !strings.Contains(two[0].Title, "from another network and client") ||
+	if len(two) != 1 || two[0].Severity != "medium" || !strings.Contains(two[0].Title, "from another network and client") ||
 		!strings.Contains(two[0].Evidence, "cr-s-1") || !strings.Contains(two[0].Evidence, "cr-s-2") ||
 		strings.Contains(two[0].Evidence, "cr-s-3") {
 		t.Fatalf("two places: %+v", two)
