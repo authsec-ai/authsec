@@ -32,8 +32,10 @@ const (
 	ReasonDefaultDeny           = "default_deny"
 	ReasonToolDefinitionChanged = "tool_definition_changed"
 	ReasonToolNotPinned         = "tool_not_pinned"
-	ReasonPDPUnavailable        = "pdp_unavailable"
-	ReasonUpstreamCompleted     = "upstream_completed"
+	// ReasonToolDefinitionSuspicious: the definition matched a poisoning rule.
+	ReasonToolDefinitionSuspicious = "tool_definition_suspicious"
+	ReasonPDPUnavailable           = "pdp_unavailable"
+	ReasonUpstreamCompleted        = "upstream_completed"
 )
 
 // Limits on a policy.

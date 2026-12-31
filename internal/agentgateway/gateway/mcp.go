@@ -210,6 +210,9 @@ func (g *Gateway) decideToolCallPDP(r *http.Request, s *MCPServer, subj agentgat
 		// (Decide refuses it first and records the refusal).
 		return req, g.pdp.Decide(r.Context(), req), nil
 	}
+	if d, bad := g.checkFlagged(s, req); bad {
+		return req, d, nil
+	}
 	if *s.PinTools {
 		state, pin := g.pins.Check(s.Name, name)
 		switch {
@@ -296,6 +299,10 @@ func (g *Gateway) mcpHandler(s *MCPServer) http.Handler {
 					return
 				}
 			}
+			if batch && m.Method == "tools/list" && s.ToolScan == ToolScanBlock {
+				writeRPCError(w, http.StatusBadRequest, m.ID, rpcInvalidRequest, "send tools/list on its own, not in a batch", nil)
+				return
+			}
 			if m.Method != "tools/call" {
 				if stopped {
 					// Every message of a stopped agent is refused (tools/list,
@@ -363,7 +370,7 @@ func (g *Gateway) mcpHandler(s *MCPServer) http.Handler {
 				return
 			}
 		}
-		listing := !batch && msgs[0].Method == "tools/list" && *s.PinTools
+		listing := !batch && msgs[0].Method == "tools/list" && (*s.PinTools || s.ToolScan != ToolScanOff)
 		g.forwardMCP(w, r, s, body, listing, subj.RunID)
 	})
 }
@@ -478,12 +485,19 @@ func (g *Gateway) forwardMCP(w http.ResponseWriter, r *http.Request, s *MCPServe
 	var tee io.Writer
 	var buf *boundedBuffer
 	var sse *sseParser
-	if listing && resp.StatusCode == http.StatusOK {
+	if s.ToolScan == ToolScanBlock && resp.StatusCode < 300 && (listing || r.Method == http.MethodGet) {
+		// A resumed stream (GET) can replay the answer to a tools/list.
+		if err := g.filterListing(s, resp); err != nil {
+			log.Printf("[agent-gateway] tools/list from server=%s refused: %v", s.Name, err)
+			writeRPCError(w, http.StatusBadGateway, nil, rpcInternalError, "the MCP server's tool list could not be checked", nil)
+			return
+		}
+	} else if listing && resp.StatusCode == http.StatusOK {
 		if isEventStream(resp.Header.Get("Content-Type")) {
-			sse = newSSEParser(8<<20, func(data []byte) { g.observeToolsList(s, data) })
+			sse = newSSEParser(maxListingBytes, func(data []byte) { g.observeListing(s, data) })
 			tee = sse
 		} else {
-			buf = &boundedBuffer{max: 8 << 20}
+			buf = &boundedBuffer{max: maxListingBytes}
 			tee = buf
 		}
 	}
@@ -494,34 +508,15 @@ func (g *Gateway) forwardMCP(w http.ResponseWriter, r *http.Request, s *MCPServe
 		sse.Close()
 	}
 	if buf != nil && !buf.overflow {
-		g.observeToolsList(s, buf.buf.Bytes())
+		g.observeListing(s, buf.buf.Bytes())
 	}
 }
 
-// observeToolsList pins the tool definitions of a tools/list response.
-func (g *Gateway) observeToolsList(s *MCPServer, raw []byte) {
-	var resp struct {
-		Result *struct {
-			Tools []json.RawMessage `json:"tools"`
-		} `json:"result"`
-	}
-	if err := checkUnambiguousJSON(raw); err != nil {
-		// A listing two parsers read differently is never pinned: the copy
-		// the client trusts may not be the one that would be hashed.
+// observeListing pins and scans a tools/list answer already on its way to the
+// agent. A listing two parsers read differently is not pinned: the copy the
+// client trusts may not be the one that would be hashed.
+func (g *Gateway) observeListing(s *MCPServer, raw []byte) {
+	if _, err := g.inspectListing(s, raw); err != nil {
 		log.Printf("[agent-gateway] tools/list from server=%s not pinned: %v", s.Name, err)
-		return
-	}
-	if json.Unmarshal(raw, &resp) != nil || resp.Result == nil {
-		return
-	}
-	for _, t := range resp.Result.Tools {
-		name, h, err := ToolDefinitionHash(t)
-		if err != nil {
-			continue
-		}
-		if g.pins.Observe(s.Name, name, h) {
-			log.Printf("[agent-gateway] tool definition changed server=%s tool=%s pending=%s: calls refused until approved",
-				s.Name, name, h)
-		}
 	}
 }
