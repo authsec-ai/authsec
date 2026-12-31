@@ -309,7 +309,7 @@ func (ctl *ConnectorBrokerController) runAction(c *gin.Context, authCtx *service
 	// A finished key is answered here: after the checks above, so only for who may
 	// still run the action, and before the limit and the connection, which the
 	// retry of a finished call does not use.
-	keyed := idemKey != "" && action.HTTPMethod != http.MethodGet
+	keyed := idemKey != "" && action.Writes()
 	call := services.ConnectorCall{WorkspaceID: authCtx.Principal.WorkspaceID, ConnectorID: conn.ID, SubjectID: authCtx.Principal.SubjectID,
 		ClientID: authCtx.ClientID, ActionKey: actionKey, Key: idemKey}
 	keyRefused := func(gErr error) (*connectoradapters.Result, int, string) {

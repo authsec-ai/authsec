@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -152,6 +153,15 @@ type ConnectorAction struct {
 }
 
 func (ConnectorAction) TableName() string { return "connector_actions" }
+
+// connectorReadsByPost are the actions that only read, though the provider
+// takes them as a POST.
+var connectorReadsByPost = map[string]bool{"notion.search": true, "jira.searchIssues": true}
+
+// Writes reports whether the action may change something at the provider.
+func (a ConnectorAction) Writes() bool {
+	return a.HTTPMethod != http.MethodGet && !connectorReadsByPost[a.ProviderKey+"."+a.ActionKey]
+}
 
 // ConnectorOAuthState is short-lived CSRF/PKCE state for the connect-once OAuth
 // flow: created at oauth/start, consumed once at oauth/callback. (P3.)

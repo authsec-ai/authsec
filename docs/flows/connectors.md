@@ -51,10 +51,11 @@ added later too. Name the action, and bound its input with `input_constraints`
   that writes: the action runs once per key. A repeat within 24 hours gets the
   first answer with `Idempotent-Replayed: true`, and the provider is not called.
   The key belongs to the client, the subject, the connector and the action.
+  A read, and that includes a search, takes no notice of it and runs again.
   - `422`: the key was used with another input.
   - `409`: an earlier call with the key has no recorded outcome. It is still
     running, or its process died. Check at the provider before using a new key.
-  - A refusal releases the key: a provider 4xx, a Slack `ok: false` whose error
+  - A refusal releases the key: a provider 4xx other than 408, a Slack `ok: false` whose error
     means nothing was posted, or input the adapter refuses before sending
     (`400`). A 5xx, a lost connection or any other error does not, because the
     provider may have acted: the repeat gets the same answer.
