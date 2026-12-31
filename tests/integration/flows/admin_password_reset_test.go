@@ -213,6 +213,30 @@ func Test_AdminPasswordReset_LimitsGuesses(t *testing.T) {
 	}
 }
 
+// The last try of the limit may be the right one; the count starts again then.
+func Test_AdminPasswordReset_LastTryCounts(t *testing.T) {
+	testsupport.Get(t)
+	ws := seedWorkspace(t, emailSafeNonce())
+	code := requestResetCode(t, ws)
+	svc := services.NewAdminPasswordReset(config.GetDatabase())
+	ctx, email := context.Background(), strings.ToLower(ws.AdminEmail)
+	for i := range 4 {
+		if _, err := svc.Complete(ctx, email, "", wrongCode(code), resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
+			t.Fatalf("guess %d: %v", i, err)
+		}
+	}
+	if _, err := svc.Complete(ctx, email, "", code, resetPass); err != nil {
+		t.Fatalf("the right code on the fifth try: %v", err)
+	}
+	code = requestResetCode(t, ws)
+	if _, err := svc.Complete(ctx, email, "", wrongCode(code), resetPass); !errors.Is(err, services.ErrResetCodeInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := svc.Complete(ctx, email, "", code, resetPass); err != nil {
+		t.Errorf("after a reset the count did not start again: %v", err)
+	}
+}
+
 // The older three-step reset still works for the console that uses it.
 func Test_AdminPasswordReset_OlderStepsStillWork(t *testing.T) {
 	env := testsupport.Get(t)

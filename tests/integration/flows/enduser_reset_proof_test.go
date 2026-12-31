@@ -108,9 +108,10 @@ func Test_EndUserPasswordReset_LimitsWrongCodes(t *testing.T) {
 			t.Fatalf("after five wrong codes: %d %s", w.Code, w.Body)
 		}
 	}
-	// Another account is not affected, and a right code clears its count.
+	// Another account is not affected, the right code counts up to the last try
+	// of the limit, and it clears the count.
 	for range 2 {
-		for range 3 {
+		for range 4 {
 			assertStatus(t, verify(other, "nope"), http.StatusBadRequest)
 		}
 		assertStatus(t, verify(other, otherCode), http.StatusOK)

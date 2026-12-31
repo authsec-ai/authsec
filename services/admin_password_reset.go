@@ -43,18 +43,11 @@ type ResetAdmin struct {
 // flow (its otp purpose) for email, apart from the counter of the sign-in codes.
 func resetAttempts(purpose, email string) string { return purpose + ":" + email }
 
-// attempt counts one try of a code for email in ws before the code is looked
-// at, so that parallel guesses cannot all pass the check first. It reports
-// false once the account's tries are used up; a refused try does not extend
-// the lock. The per-address request limit does not bound guesses that come
-// from many addresses: this does.
+// attempt counts one try of a code for email in ws and reports whether the
+// code may be looked at. The per-address request limit does not bound guesses
+// that come from many addresses: this does.
 func attempt(ctx context.Context, db *sql.DB, ws uuid.UUID, subject string) (bool, error) {
-	locked, _, err := lockout.Locked(ctx, db, ws, lockout.OTP, subject)
-	if err != nil || locked {
-		return false, err
-	}
-	locked, _, err = lockout.Fail(ctx, db, ws, lockout.OTP, subject)
-	return err == nil && !locked, err
+	return lockout.Attempt(ctx, db, ws, lockout.OTP, subject)
 }
 
 // proved clears what earlier wrong tries counted.

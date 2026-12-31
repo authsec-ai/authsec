@@ -75,7 +75,6 @@
 | `workspace_ciba_service.go` | Workspace-plane CIBA (native M2M + XAA path) |
 | `device_auth_service.go` | OAuth device flow (RFC 8628) |
 | `authmanager_token_service.go` | Auth manager token handling |
-| `authmgr_service.go` | Auth manager business logic |
 | `clients_auth_service.go` | Client-facing auth service |
 | `totp_service.go` | TOTP / 2FA |
 | `workspace_totp_service.go` | Workspace-plane TOTP (admin login) |
