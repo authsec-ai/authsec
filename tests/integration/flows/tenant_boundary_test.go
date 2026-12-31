@@ -496,6 +496,8 @@ func Test_OIDCAdminLogin_ScopedToStateWorkspace(t *testing.T) {
 	wsA, wsB, n := seedTwoWorkspaces(t)
 	shared := "owner-" + n + "@shared.test"
 	mustExec(t, `UPDATE users SET email = $1 WHERE id IN ($2, $3)`, shared, wsA.AdminUserID, wsB.AdminUserID)
+	// A provider sign-in only verifies a second factor the account has (AS-517).
+	mustExec(t, `UPDATE users SET mfa_default_method = 'totp' WHERE id IN ($1, $2)`, wsA.AdminUserID, wsB.AdminUserID)
 
 	idp := newFakeIdP(t, shared, "sub-"+n)
 	provider := "plogin" + n
