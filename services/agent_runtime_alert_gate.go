@@ -26,8 +26,8 @@ const (
 	// the indicator feed (272), automation declarations (335), scoped
 	// suppressions and the cap for every rule (336, L2), and historical and
 	// recurring alerts (390), one alert per workload pattern (555), and
-	// R-UNUSUAL-ACTION (578).
-	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578"
+	// R-UNUSUAL-ACTION (578), and the credential abuse rules (579).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578, 579"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
@@ -81,7 +81,11 @@ var (
 			{"agent_alert", "historical"}, {"agent_alert", "recurrence_count"}, {"agent_alert", "recurrence_key"},
 			{"agent_alert", "grouped_by"}, {"agent_alert", "group_key"}, {"agent_alert", "grouped_runs"}},
 		checks: [][3]string{{"agent_alert", "agent_alert_detection_chk", string(detect.RUnusualAction)},
-			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RUnusualAction)}}}
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RUnusualAction)},
+			{"agent_alert", "agent_alert_detection_chk", string(detect.RDormantKey)},
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RDormantKey)},
+			{"agent_alert", "agent_alert_detection_chk", string(detect.RSessionPlaces)},
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RSessionPlaces)}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
 			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},

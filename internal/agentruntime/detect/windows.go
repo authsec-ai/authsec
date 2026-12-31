@@ -92,6 +92,36 @@ func capEntries(list []Entry, max int) []Entry {
 	return append([]Entry(nil), list[len(list)-max:]...)
 }
 
+// insertPlace is insertEntry for Window.Places: of one item's entries, one
+// with a neighbour of the same item on each side, no more than two
+// SessionPlacesWindows apart, is dropped. Every moment within the window of a
+// dropped entry is still within the window of one that is kept.
+func insertPlace(list []Entry, en Entry) []Entry {
+	list = insertEntry(list, en)
+	var same []int
+	for i, x := range list {
+		if x.K == en.K {
+			same = append(same, i)
+		}
+	}
+	drop := map[int]bool{}
+	last := 0 // index in same of the last entry kept
+	for j := 1; j+1 < len(same); j++ {
+		if list[same[j+1]].T-list[same[last]].T <= 2*SessionPlacesWindow.Milliseconds() {
+			drop[same[j]] = true
+		} else {
+			last = j
+		}
+	}
+	kept := list[:0]
+	for i, x := range list {
+		if !drop[i] {
+			kept = append(kept, x)
+		}
+	}
+	return kept
+}
+
 // span is the entries with lo <= T <= hi.
 func span(list []Entry, lo, hi int64) []Entry {
 	var out []Entry
@@ -199,7 +229,7 @@ func (w *Window) upgrade() {
 }
 
 func (w *Window) lists() []*[]Entry {
-	return []*[]Entry{&w.Refused, &w.Lists, &w.Secrets, &w.Objects, &w.Calls, &w.Denials}
+	return []*[]Entry{&w.Refused, &w.Lists, &w.Secrets, &w.Objects, &w.Calls, &w.Denials, &w.Places}
 }
 
 // pruneEntries drops entries older than cut (unix seconds).

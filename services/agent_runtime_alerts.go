@@ -971,6 +971,7 @@ type agentAlertBaselineRow struct {
 	Kind      string
 	Key       string
 	FirstSeen time.Time
+	LastSeen  time.Time
 	Count     int
 }
 
@@ -981,7 +982,7 @@ func loadAgentAlertBaseline(tx *gorm.DB, ws, identity uuid.UUID, earliest, now t
 	var rows []agentAlertBaselineRow
 	hourlySince := earliest.Add(-time.Duration(detect.BaselineHours+1) * time.Hour)
 	deniedSince := earliest.Add(-25 * time.Hour)
-	if err := tx.Raw(`SELECT kind, key, first_seen, count FROM agent_alert_baseline
+	if err := tx.Raw(`SELECT kind, key, first_seen, last_seen, count FROM agent_alert_baseline
 	                   WHERE workspace_id = ? AND identity_id = ?
 	                     AND (kind IN ('model', 'role', 'ip', 'region', 'observed', 'action', 'resource', 'dest', 'ip_any',
 	                                   'net', 'ua', 'key_net', 'key_ua', 'key_observed', 'xacct', 'passrole')
@@ -1002,8 +1003,8 @@ func loadAgentAlertBaseline(tx *gorm.DB, ws, identity uuid.UUID, earliest, now t
 		case detect.KindHourly, detect.KindDenied:
 			b.LoadBucket(r.Kind, r.Key, r.Count)
 		case detect.KindObserved:
-		case detect.KindKeyObserved:
-			b.KnowKey(r.Key, r.FirstSeen)
+		case detect.KindKeyNet, detect.KindKeyUA, detect.KindKeyObserved:
+			b.KnowKeyRow(r.Kind, r.Key, r.FirstSeen, r.LastSeen)
 		default:
 			b.Know(r.Kind, r.Key)
 		}

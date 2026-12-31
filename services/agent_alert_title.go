@@ -564,6 +564,10 @@ func agentTitlePredicate(in agentTitleInput) string {
 		base += " right after a model call, the first such action for this identity"
 	case detect.RUnusualAction:
 		base += ", which this agent had not done before"
+	case detect.RDormantKey:
+		base += " with an access key unused for 45 days or more"
+	case detect.RSessionPlaces:
+		base += " with temporary credentials also in use from another network and client"
 	case detect.RCognitoChain:
 		base += " with identity-pool credentials of a new Cognito sign-up"
 	case detect.RIndicator:

@@ -240,6 +240,8 @@ fields it reads, and its coverage state when something is missing.**
 | R-XACCOUNT | same | same | Management events | target account, resource policy facts | No trail → unavailable |
 | R-MODEL-THEN-ACT | same | same | Management events, plus Bedrock data events for agents runtime | model call, then action class (§6.3) | No model events → degraded |
 | R-UNUSUAL-ACTION | same | same | Management events | event, outcome, principal, action class (§6.3) | No trail → unavailable |
+| R-DORMANT-KEY | same | same | Management events | event time, outcome, key | No trail → unavailable |
+| R-SESSION-TWO-PLACES | same | same | Management events | event time, key, source IP, user agent | No trail → unavailable |
 | R-INDICATOR | same | same | Management events | user agent, source IP | Indicator list older than its stated age → degraded |
 | R-GUARDDUTY | GuardDuty through a **separate** EventBridge rule | `GuardDuty Finding`, source `aws.guardduty` | GuardDuty enabled in the region (or in the delegated admin account) | finding type, severity, `resource.accessKeyDetails`, instance or role | GuardDuty off or rule absent → unavailable |
 
@@ -462,6 +464,8 @@ The IGA console is a new, IGA-only app in its own repository, with its own deplo
 | R-XACCOUNT | `AssumeRole` into another account; a resource shared to an external account | high |
 | R-MODEL-THEN-ACT | A compute role calls a model, then within 10 min takes a never-seen `permissions`, `credentials` or `delete` action | high |
 | R-UNUSUAL-ACTION | An agent observed for ≥ 7 days succeeds in a `permissions`, `credentials` or `delete` action it never took, or in a first write to a service it never used, that no other rule reports | medium |
+| R-DORMANT-KEY | A long-term key succeeds or is refused ≥ 45 days after its latest successful use AuthSec saw; a stretch of CloudTrail not read is not counted as silence; once per awakening | medium |
+| R-SESSION-TWO-PLACES | One temporary key calls from two networks with two client families within 15 min; not service, VPC endpoint, console, GitHub Actions or AuthSec calls; once per key | high |
 | R-INDICATOR | User agent or IP matches the indicator list, stored as data and updated without a deploy | high |
 | R-GUARDDUTY | A GuardDuty finding, attached to the identity by key or role | finding's |
 
