@@ -45,6 +45,23 @@ An assignment without an action key covers every action of the provider, those
 added later too. Name the action, and bound its input with `input_constraints`
 (for example `{"to": {"glob": "*@example.com"}}` on `sendEmail`).
 
+## Retries and limits
+
+- **`Idempotency-Key`** (optional, 1 to 255 visible ASCII characters) on an action
+  that writes: the action runs once per key. A repeat within 24 hours gets the
+  first answer with `Idempotent-Replayed: true`, and the provider is not called.
+  The key belongs to the client, the subject, the connector and the action.
+  - `422`: the key was used with another input.
+  - `409`: an earlier call with the key has no recorded outcome. It is still
+    running, or its process died. Check at the provider before using a new key.
+  - A provider refusal (4xx) releases the key. A 5xx or a lost connection does
+    not, because the provider may have acted: the repeat gets the same error.
+- **Limit**: 120 actions a minute per client and connector, over all replicas
+  (`CONNECTOR_ACTIONS_PER_MINUTE`, `0` for none). Above it: `429` with `Retry-After`.
+- A provider's own `Retry-After` is passed on as `result.retry_after`.
+- `services/connector_call_guard.go`; tables `connector_call_result` (holds the
+  provider's answers, up to 256 KiB each) and `connector_call_window`.
+
 ## The Connector Broker Resource Server
 
 One AuthSec-managed RS **per workspace** (`EnsureBrokerResourceServer`):

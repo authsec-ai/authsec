@@ -205,6 +205,8 @@ var IntegrationPurgeRules = map[string]string{
 	// connector_id that names something else.
 	"connector_action_audit": "other: the OAuth connectors product (connectors), not an AWS integration",
 	"connector_assignments":  "other: the OAuth connectors product (connectors), not an AWS integration",
+	"connector_call_result":  "other: the OAuth connectors product (connectors), not an AWS integration",
+	"connector_call_window":  "other: the OAuth connectors product (connectors), not an AWS integration",
 	"connector_connections":  "other: the OAuth connectors product (connectors), not an AWS integration",
 	"connector_oauth_states": "other: the OAuth connectors product (connectors), not an AWS integration",
 }

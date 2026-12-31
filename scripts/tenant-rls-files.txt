@@ -342,3 +342,4 @@ services/exposure_queue.go
 services/exposure_reading.go
 services/exposure_reassess.go
 services/exposure_resolution.go
+services/connector_call_guard.go

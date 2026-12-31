@@ -47,6 +47,8 @@ type Result struct {
 	OK         bool            `json:"ok"`
 	Body       json.RawMessage `json:"body,omitempty"`
 	Note       string          `json:"note,omitempty"`
+	// RetryAfter is the provider's Retry-After header on a refusal.
+	RetryAfter string `json:"retry_after,omitempty"`
 }
 
 // Adapter implements a provider's action set. Implementations must NOT accept a
@@ -122,6 +124,9 @@ func doJSONWith(ctx context.Context, method, endpoint string, cred Credential, p
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	result := &Result{StatusCode: resp.StatusCode, OK: resp.StatusCode < 400}
+	if !result.OK {
+		result.RetryAfter = resp.Header.Get("Retry-After")
+	}
 	if json.Valid(raw) {
 		result.Body = raw
 	} else if len(raw) > 0 {

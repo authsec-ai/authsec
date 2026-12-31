@@ -2,8 +2,8 @@
 
 > **Status** (checked 2026-12-22 against `authsec-staging` 87e3ee00)
 >
-> - **Built:** the control plane `/authsec/connectors/*` (`routes/routes.go:1438`), the broker `/broker/connectors/*` and `/broker/mcp/*` (`routes/routes.go:2161-2175`), the Slack, GitHub, Google, HubSpot, Notion and Jira adapters, the R0.1 connection schema, R0.5 refresh under a lock (`services/connector_oauth_service.go`) and the R4 user connect routes.
-> - **Not built:** R0.2 (a secret update still overwrites the whole Vault entry), R0.4 (`connector_assignments.client_id` is plain text), R1 (idempotency, rate limits, the GA4 action) and the R3 refresh worker. The R2 screens are in another repository and were not checked.
+> - **Built:** the control plane `/authsec/connectors/*` (`routes/routes.go:1438`), the broker `/broker/connectors/*` and `/broker/mcp/*` (`routes/routes.go:2161-2175`), the Slack, GitHub, Google, HubSpot, Notion and Jira adapters, the R0.1 connection schema, R0.5 refresh under a lock (`services/connector_oauth_service.go`), R1.7 idempotency (the key is optional, so existing callers keep working) and the R1.10 limit per client and connector (`services/connector_call_guard.go`) and the R4 user connect routes.
+> - **Not built:** R0.2 (a secret update still overwrites the whole Vault entry), R0.4 (`connector_assignments.client_id` is plain text), R1 (a concurrency cap per connection, the GA4 action) and the R3 refresh worker. The R2 screens are in another repository and were not checked.
 > - **Demonstrated once, 2026-07-06** (recorded below): one agent ran `github.listCommits` through the broker end to end.
 
 > **Product-boundary note:** These are AuthSec **Action Connectors**. They execute

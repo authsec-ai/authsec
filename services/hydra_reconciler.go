@@ -154,12 +154,14 @@ func (r *HydraReconciler) MarkStaleDCRClients(ctx context.Context, staleDays int
 }
 
 // replayPruneTables are replay-guard and revocation tables whose rows are
-// only meaningful until the underlying token expires (AS-096).
+// only meaningful until the underlying token expires (AS-096), and the kept
+// answers of connector actions.
 var replayPruneTables = []string{
 	"client_assertion_replay_cache",
 	"id_jag_replay_cache",
 	"revoked_tokens",
 	"revoked_session_tokens",
+	"connector_call_result",
 }
 
 // replayPruneGrace keeps rows past expires_at for clock skew between this
