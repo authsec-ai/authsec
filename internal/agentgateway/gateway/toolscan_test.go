@@ -392,3 +392,33 @@ func TestToolScanReadsKeysIgnoringCase(t *testing.T) {
 		}
 	}
 }
+
+// A tool pinned by first use and only reported so far is accepted by an
+// approval without a hash, as the README says.
+func TestToolScanApprovalInReportModeHoldsInBlockMode(t *testing.T) {
+	store, body := filepath.Join(t.TempDir(), "pins.json"), oneTool(t, poison)
+	g, h := listingGateway(t, &body, store, ToolScanReport, true)
+	do(h, "POST", "/mcp/github", listBody, agentHdr(nil))
+	if _, err := g.Pins().Approve("github", "add", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, h = listingGateway(t, &body, store, ToolScanBlock, true)
+	if w := do(h, "POST", "/mcp/github", listBody, agentHdr(nil)); !strings.Contains(w.Body.String(), "IMPORTANT") {
+		t.Errorf("removed: %s", w.Body.String())
+	}
+	if got := refusal(t, h); got != "" {
+		t.Errorf("refused: %q", got)
+	}
+}
+
+// Keys are the same exactly when encoding/json takes them for the same.
+func TestAmbiguousKeysAreThoseOfEncodingJSON(t *testing.T) {
+	for doc, same := range map[string]bool{
+		`{"tools":1,"tool\u017f":2}`: true, `{"k":1,"\u212a":2}`: true, `{"a":1,"A":2}`: true, `{"\u03c3":1,"\u03c2":2}`: true,
+		`{"sinir":1,"s\u0131n\u0131r":2}`: false, `{"i":1,"\u0130":2}`: false,
+	} {
+		if err := checkUnambiguousJSON([]byte(doc)); (err != nil) != same {
+			t.Errorf("%s: %v", doc, err)
+		}
+	}
+}

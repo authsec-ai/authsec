@@ -231,8 +231,8 @@ func (s *PinStore) Check(server, tool string) (string, Pin) {
 	return PinOK, *p
 }
 
-// Approve pins hash (default: the pending one, else the flagged one) as the
-// tool's definition. The scan trusts it from then on.
+// Approve pins hash (default: the pending one, else the pinned one, which
+// first use took without a review) as the tool's definition. The scan trusts it from then on.
 func (s *PinStore) Approve(server, tool, hash string) (Pin, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -243,7 +243,7 @@ func (s *PinStore) Approve(server, tool, hash string) (Pin, error) {
 	if hash == "" {
 		hash = p.Pending
 	}
-	if hash == "" && p.Flagged != "" {
+	if hash == "" {
 		hash = p.Hash
 	}
 	if hash == "" {

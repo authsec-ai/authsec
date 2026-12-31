@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 )
 
 // errAmbiguousJSON refuses a body that two JSON parsers could read
@@ -71,9 +72,7 @@ func checkUnambiguousJSON(b []byte) error {
 			}
 		case string:
 			if top != nil && top.keys != nil && top.expectKey {
-				// Upper then lower also folds letters such as U+017F (long
-				// s), which encoding/json matches with "s".
-				k := strings.ToLower(strings.ToUpper(t))
+				k := strings.Map(foldRune, t)
 				if top.keys[k] {
 					return fmt.Errorf("%w: the key %q appears more than once (keys are compared ignoring case)", errAmbiguousJSON, t)
 				}
@@ -91,4 +90,16 @@ func checkUnambiguousJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// foldRune maps the letters encoding/json and strings.EqualFold take for the
+// same one, such as s, S and U+017F (long s), to one of them.
+func foldRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
 }
