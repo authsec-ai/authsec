@@ -210,7 +210,7 @@ func TestP3T314SlackOwnerReview(t *testing.T) {
 			t.Fatalf("transient failure: state %s, want failed (retried)", state(id))
 		}
 		app.fake.SetPostErr(&slackapp.APIError{Method: "chat.postMessage", Code: "channel_not_found"})
-		p3exec(t, db, `UPDATE iga_gov_job SET run_after = now() WHERE workspace_id = ? AND dedupe_key = ?`, g.ws, "notification:"+id.String())
+		p3exec(t, db, `UPDATE iga_gov_job SET run_after = now() - interval '1 second' WHERE workspace_id = ? AND dedupe_key = ?`, g.ws, "notification:"+id.String())
 		p3exec(t, db, `UPDATE iga_gov_notification SET available_at = now() WHERE id = ?`, id)
 		p3Drain(t, w)
 		if state(id) != "dead" {
