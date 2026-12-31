@@ -36,7 +36,7 @@ type DiscoveryRepository interface {
 	UpdateSource(s *models.DiscoverySource) error
 	// DeleteSource removes a source, its integration, and its findings, and
 	// revokes (never deletes) the ingest tokens bound to it. Returns a secrets-store path to purge when this was the workspace's last
-	// GitHub organisation, or "" when there is nothing to purge.
+	// GitHub organisation or a Salesforce org, or "" when there is nothing to purge.
 	DeleteSource(workspaceID, id uuid.UUID) (string, error)
 
 	// UpsertSelfRegistration records a heartbeat from a deployed agent as ONE
@@ -367,6 +367,10 @@ func (r *discoveryRepository) DeleteSource(workspaceID, id uuid.UUID) (string, e
 					return derr
 				}
 			}
+		}
+
+		if src.Kind == models.DiscoverySourceSalesforce {
+			purgePath = models.SalesforceSecretPath(workspaceID, id)
 		}
 
 		// Removing the LAST GitHub organisation also forgets the workspace's

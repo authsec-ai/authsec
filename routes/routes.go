@@ -1965,6 +1965,10 @@ func SetupRoutes(
 			// controllers/platform/cloud_azure_controller.go,
 			// services/azure_onboarding_service.go and
 			// docs/flows/azure-onboarding.md.
+			// Salesforce orgs: their Agentforce agents. Listed, edited and deleted
+			// as any other source (/sources).
+			platformCtrl.MountSalesforceDiscoveryRoutes(discovery, discoveryController, middlewares.Require)
+
 			cloudAzure := platformCtrl.NewCloudAzureController(config.DB)
 			discovery.GET("/azure/oauth/status", middlewares.Require("discovery", "read"), cloudAzure.OAuthStatus)
 			discovery.POST("/azure/oauth/start", middlewares.Require("discovery", "admin"), cloudAzure.StartOAuth)

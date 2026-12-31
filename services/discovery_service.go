@@ -246,6 +246,9 @@ func (m *discoveryManager) CreateSource(workspaceID uuid.UUID, createdBy string,
 	if !containsString(models.ValidDiscoverySourceKinds(), in.Kind) {
 		return nil, fmt.Errorf("unknown discovery source kind %q", in.Kind)
 	}
+	if in.Kind == models.DiscoverySourceSalesforce {
+		return nil, errors.New("connect a Salesforce org with POST /authsec/discovery/salesforce/orgs: it needs a credential")
+	}
 
 	configJSON, err := marshalDiscoveryConfig(in.Config)
 	if err != nil {

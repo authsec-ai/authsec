@@ -472,6 +472,12 @@ func main() {
 	services.SetAzureAccessDeps(azureSvc.AccessDeps())
 	go azureSvc.RunScheduler(context.Background(), services.AzureDiscoveryIntervalFromEnv())
 
+	// Salesforce scheduled discovery: lists the Agentforce agents of every
+	// connected org again after SALESFORCE_DISCOVERY_INTERVAL (default 12h;
+	// "0" turns it off), on one replica at a time.
+	go services.NewSalesforceDiscovery(config.DB, azureVault).
+		RunScheduler(context.Background(), services.SalesforceDiscoveryIntervalFromEnv())
+
 	// AWS Quick Create callback worker: drains the SQS queue that every
 	// regional callback topic delivers to, and connects the account a stack
 	// launched from AuthSec reports back.

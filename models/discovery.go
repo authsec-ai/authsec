@@ -26,7 +26,15 @@ const (
 	// own processes, so no node can vouch for absence (ReconcileManifest
 	// refuses them).
 	DiscoverySourceK8sNode = "k8s_node"
+	// DiscoverySourceSalesforce is a Salesforce org whose Agentforce agents are
+	// listed over its API (services/salesforce_discovery.go).
+	DiscoverySourceSalesforce = "salesforce"
 )
+
+// SalesforceSecretPath is where a Salesforce source's credential is kept.
+func SalesforceSecretPath(workspaceID, sourceID uuid.UUID) string {
+	return "kv/data/secret/workspaces/" + workspaceID.String() + "/discovery/salesforce-" + sourceID.String()
+}
 
 // Evidence modes. These are not confidence levels and not a ranking; they are
 // three different KINDS of knowledge, and staleness means the opposite thing in
@@ -168,7 +176,7 @@ func ValidDiscoverySourceKinds() []string {
 	return []string{
 		DiscoverySourceK8sWebhook, DiscoverySourceAWS, DiscoverySourceAzure,
 		DiscoverySourceGCP, DiscoverySourceVMSensor, DiscoverySourceRepoScan,
-		DiscoverySourceK8sNode,
+		DiscoverySourceK8sNode, DiscoverySourceSalesforce,
 	}
 }
 

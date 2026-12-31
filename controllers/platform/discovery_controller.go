@@ -519,7 +519,7 @@ func (ctl *DiscoveryController) vaultClient() (vault.VaultClient, error) {
 // the GitHub App registration goes with it and its private key is purged from
 // the secrets store, so nothing GitHub-related is left behind with nothing using
 // it. The App itself remains on github.com -- only its owner can remove it
-// there.
+// there. A Salesforce org's credential is purged the same way.
 //
 // The one exception is the source's ingest tokens: they are revoked, not
 // deleted, and kept as history (source_bound, no source) -- see
@@ -548,18 +548,18 @@ func (ctl *DiscoveryController) DeleteDiscoverySource(c *gin.Context) {
 	// 500 would tell them it had not.
 	if purgePath != "" {
 		if vc, verr := ctl.vaultClient(); verr == nil {
-			if derr := vc.DeleteSecret(purgePath); derr != nil {
-				log.Printf("[discovery] deleted source %s but could not purge GitHub App key at %s: %v",
+			if derr := services.PurgeDiscoverySecret(vc, purgePath); derr != nil {
+				log.Printf("[discovery] deleted source %s but could not purge its secret at %s: %v",
 					id, purgePath, derr)
 			}
 		} else {
-			log.Printf("[discovery] deleted source %s but Vault is unreachable, GitHub App key at %s not purged: %v",
+			log.Printf("[discovery] deleted source %s but Vault is unreachable, its secret at %s not purged: %v",
 				id, purgePath, verr)
 		}
 	}
 
 	auditAdminMutation(c, wsID.String(), "delete", "discovery_source", id.String(),
-		http.StatusNoContent, nil, gin.H{"github_app_key_purged": purgePath != ""})
+		http.StatusNoContent, nil, gin.H{"secret_purged": purgePath != ""})
 	c.Status(http.StatusNoContent)
 }
 
