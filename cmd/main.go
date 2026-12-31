@@ -386,6 +386,9 @@ func main() {
 	// SecOps W1: source heartbeats and COV-01, capability states, evidence
 	// retention (AUTHSEC_DISABLE_AGENT_COVERAGE_WORKER=true turns it off).
 	go services.RunAgentCoverageWorker(context.Background(), config.DB)
+	// Daily analysis over weeks of stored events: R-SLOW-SPREAD
+	// (AUTHSEC_DISABLE_HISTORY_ANALYSIS=true turns it off).
+	go services.RunSlowSpreadWorker(context.Background(), config.DB)
 	// Agent runtime cases (W3): places alerts the sink left out of a case and
 	// backfills alerts raised before migration 186.
 	go services.RunAgentCaseClusterWorker(context.Background(), config.DB)

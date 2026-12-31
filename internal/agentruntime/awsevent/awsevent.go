@@ -417,7 +417,7 @@ var ruleGroups = [][]detect.ID{
 		detect.RDormantKey, detect.RSessionPlaces},
 	{detect.D3},
 	{detect.D4},
-	{detect.D5, detect.RRefusedSweep},
+	{detect.D5, detect.RRefusedSweep, detect.RSlowSpread},
 	{detect.D6, detect.D8, detect.RModelThenAct},
 	{detect.D7, detect.RXAccount, detect.RAnonS3},
 	{detect.RWriteDelete, detect.RRhythm, detect.RFastPivot, detect.RUnusualAction},

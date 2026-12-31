@@ -289,6 +289,11 @@ func ruleCoverageNeedsWith(tx *gorm.DB, ws uuid.UUID, conns []awsSourceConnector
 	f.set(detect.NeedGuardDuty, gs, gr)
 	st, reason := awsranges.State(now)
 	f.set(detect.NeedAWSRanges, st, reason)
+	st, reason, err = historyNeed(tx, ws)
+	if err != nil {
+		return f, err
+	}
+	f.set(detect.NeedHistory, st, reason)
 	return f, nil
 }
 

@@ -35,6 +35,7 @@ const (
 	NeedModelCalls  = "model_calls" // Bedrock model-call events
 	NeedIndicators  = "indicators"  // the indicator feed, within its stated age
 	NeedGuardDuty   = "guardduty"   // GuardDuty findings through their own rule
+	NeedHistory     = "history"     // the daily analysis runs and evidence is kept long enough for it
 )
 
 // Telemetry is one rule's row of the contract.
@@ -219,6 +220,10 @@ var TelemetryContract = []Telemetry{
 	{Rules: []ID{RSessionPlaces}, Producer: producerTrail, DetailType: detailAPICall,
 		Selectors: "Management events", Fields: []string{"event time", "key", "source IP", "user agent"},
 		Needs: []string{NeedTrail}, MissingState: CoverageUnavailable, Verification: "unverified",
+		Events: []EventNeed{evAnyCall}},
+	{Rules: []ID{RSlowSpread}, Producer: producerTrail, DetailType: detailAPICall,
+		Selectors: "Management events", Fields: []string{"event time", "principal", "service"},
+		Needs: []string{NeedTrail, NeedHistory}, MissingState: CoverageUnavailable, Verification: "unverified",
 		Events: []EventNeed{evAnyCall}},
 	{Rules: []ID{RIndicator}, Producer: producerTrail, DetailType: detailAPICall,
 		Selectors: "Management events", Fields: []string{"user agent", "source IP"},

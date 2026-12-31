@@ -568,6 +568,10 @@ func agentTitlePredicate(in agentTitleInput) string {
 		base += " with an access key unused for 45 days or more"
 	case detect.RSessionPlaces:
 		base += " with temporary credentials also in use from another network and client"
+	case detect.RSlowSpread:
+		if n, _, ok := strings.Cut(detail, " services not called in the 30 days before"); ok {
+			base += ", the latest of " + n + " services it had not called in the 30 days before, tried over several days"
+		}
 	case detect.RCognitoChain:
 		base += " with identity-pool credentials of a new Cognito sign-up"
 	case detect.RIndicator:
