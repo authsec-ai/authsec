@@ -20,6 +20,9 @@ const (
 	maxRequestBodyBytes = 1 << 20
 )
 
+// httpClient makes the provider calls (tests replace it).
+var httpClient = http.DefaultClient
+
 // Credential is the resolved secret material the broker injects. Adapters read
 // only what they need (e.g. an OAuth access token). It is never logged or
 // returned to the caller.
@@ -73,6 +76,11 @@ func Get(key string) (Adapter, bool) {
 // JSON body, returning a redacted Result. The endpoint is adapter-fixed — this
 // helper never takes a caller URL.
 func doJSON(ctx context.Context, method, endpoint string, cred Credential, payload interface{}) (*Result, error) {
+	return doJSONWith(ctx, method, endpoint, cred, payload, nil)
+}
+
+// doJSONWith is doJSON with extra adapter-fixed request headers.
+func doJSONWith(ctx context.Context, method, endpoint string, cred Credential, payload interface{}, headers map[string]string) (*Result, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -102,7 +110,11 @@ func doJSON(ctx context.Context, method, endpoint string, cred Credential, paylo
 		req.Header.Set("Authorization", tokenType+" "+cred.AccessToken)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("provider call: %w", err)
 	}
@@ -129,6 +141,19 @@ func requiredString(in map[string]interface{}, key string) (string, error) {
 		return "", fmt.Errorf("field %q must be a non-empty string", key)
 	}
 	return s, nil
+}
+
+// optionalInt pulls an optional whole number between 1 and limit (def if absent).
+func optionalInt(in map[string]interface{}, key string, def, limit int) (int, error) {
+	raw, ok := in[key]
+	if !ok {
+		return def, nil
+	}
+	n, ok := raw.(float64) // JSON numbers decode as float64
+	if !ok || n != float64(int(n)) || n < 1 || n > float64(limit) {
+		return 0, fmt.Errorf("%s must be an integer between 1 and %d", key, limit)
+	}
+	return int(n), nil
 }
 
 // optionalString pulls an optional string field (empty if absent).
