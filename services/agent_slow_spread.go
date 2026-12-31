@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,15 +27,18 @@ import (
 // it had not called in SlowSpreadHistory. The alert is written as every other rule's
 // (upsertAgentAlert): settings, suppressions, cases and delivery apply.
 //
-// What AuthSec could not see is not new. A connection counts only when, before
-// the window, it brought events that the stream's selection leaves out, on
-// slowSpreadVisibleDays different days, the last at most slowSpreadVisibleGap
-// before it: every management event reached AuthSec then (ForwardAllManagementEvents, a scan or a backfill). Without this check,
-// turning the forwarding on would make every service new for everybody.
+// What AuthSec could not see is not new. A region of a connection counts only
+// when, from the start of the read to the window, it brought ordinary events
+// that the stream's selection leaves out with no break over slowSpreadMaxGap:
+// a sign that every management event reached AuthSec all that time
+// (ForwardAllManagementEvents, a scan or a backfill). Without this check,
+// turning the forwarding on would make every service new for everybody. A quiet
+// region doesn't count, and a shorter break is not noticed.
 //
 // Nor is what AuthSec has deleted: with a retention shorter than the read, an
 // ordinary call from before it is gone while rarer, longer-kept ones remain, so
-// the workspace is skipped.
+// the workspace is skipped. After the retention is raised, the deleted days are
+// a break as above.
 //
 // Left out: calls AWS makes for an identity (invokedBy), service-linked roles,
 // console sessions, IAM Identity Center roles, declared automation and AuthSec's
@@ -44,9 +49,9 @@ import (
 // only what came after it.
 
 const (
-	slowSpreadVisibleDays = 10
-	slowSpreadVisibleGap  = 3 * 24 * time.Hour
-	slowSpreadEvery       = 24 * time.Hour
+	// slowSpreadMaxGap is in calendar days (UTC): Friday to Monday is 3.
+	slowSpreadMaxGap = 3
+	slowSpreadEvery  = 24 * time.Hour
 	// slowSpreadStartDelay keeps the read out of a restart's first minutes.
 	slowSpreadStartDelay = 10 * time.Minute
 )
@@ -146,30 +151,60 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 		return nil, errors.New("the event stream's selection cannot be read")
 	}
 	from, start := now.Add(-detect.SlowSpreadHistory-detect.SlowSpreadWindow), now.Add(-detect.SlowSpreadWindow)
-	var visible []uuid.UUID
-	if err := tx.Raw(`SELECT connector_id FROM agent_evidence_event
+	var seen []struct {
+		ConnectorID uuid.UUID
+		Region      string
+		Day         time.Time
+	}
+	if err := tx.Raw(`SELECT DISTINCT connector_id, region, (event_time AT TIME ZONE 'UTC')::date AS day FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND provider = 'aws' AND connector_id IS NOT NULL AND event_time >= ? AND event_time < ?
-	                     AND `+notRemovedConnectorSQL("agent_evidence_event", "connector_id")+` AND NOT `+sel+`
-	                   GROUP BY connector_id HAVING count(DISTINCT (event_time AT TIME ZONE 'UTC')::date) >= ? AND max(event_time) >= ?`,
-		append(append([]any{ws, from, start}, args...), slowSpreadVisibleDays, start.Add(-slowSpreadVisibleGap))...).Scan(&visible).Error; err != nil || len(visible) == 0 {
+	                     AND record_class = 'default' AND `+notRemovedConnectorSQL("agent_evidence_event", "connector_id")+` AND NOT `+sel+`
+	                   ORDER BY 1, 2, 3`,
+		append([]any{ws, from, start}, args...)...).Scan(&seen).Error; err != nil {
 		return nil, err
+	}
+	type place struct {
+		connector uuid.UUID
+		region    string
+	}
+	days := map[place][]time.Time{}
+	for _, x := range seen {
+		k := place{x.ConnectorID, x.Region}
+		days[k] = append(days[k], x.Day)
+	}
+	visible := map[place]bool{}
+	connectors := map[uuid.UUID]bool{}
+	for k, d := range days {
+		if slowSpreadUnbroken(d, from, start) {
+			visible[k], connectors[k.connector] = true, true
+		}
+	}
+	if len(visible) == 0 {
+		return nil, nil
 	}
 	var rows []struct {
 		ConnectorID uuid.UUID
 		Principal   string
 		EventSource string
+		Region      string
 		First       time.Time
 	}
-	if err := tx.Raw(`SELECT connector_id, principal, event_source, min(event_time) AS first FROM agent_evidence_event
+	// The first call to each service wherever it was, then where that was: one
+	// from a region that doesn't count says nothing about what is new.
+	if err := tx.Raw(`SELECT DISTINCT ON (connector_id, principal, event_source) connector_id, principal, event_source, region, event_time AS first
+	                   FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND connector_id IN ? AND event_time >= ? AND event_time <= ? AND event_source <> ''
 	                     AND `+slowSpreadCallsSQL+`
-	                   GROUP BY 1, 2, 3 ORDER BY 1, 2`, ws, visible, from, now).Scan(&rows).Error; err != nil {
+	                   ORDER BY connector_id, principal, event_source, event_time, region`, ws, slices.Collect(maps.Keys(connectors)), from, now).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var out []slowSpreadCandidate
 	for i := 0; i < len(rows); {
 		c := slowSpreadCandidate{connector: rows[i].ConnectorID, principal: rows[i].Principal}
 		for ; i < len(rows) && rows[i].ConnectorID == c.connector && rows[i].Principal == c.principal; i++ {
+			if !rows[i].First.Before(start) && !visible[place{c.connector, rows[i].Region}] {
+				continue
+			}
 			c.firsts = append(c.firsts, detect.ServiceFirst{Service: rows[i].EventSource, First: rows[i].First})
 		}
 		if detect.SlowSpread(c.firsts, now, time.Time{}) != nil {
@@ -177,6 +212,19 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 		}
 	}
 	return out, nil
+}
+
+// slowSpreadUnbroken reports whether the days (UTC, ascending) reach from from
+// to start with no break over slowSpreadMaxGap.
+func slowSpreadUnbroken(days []time.Time, from, start time.Time) bool {
+	last := from.UTC().Truncate(24 * time.Hour)
+	for _, d := range append(slices.Clone(days), start.UTC().Truncate(24*time.Hour)) {
+		if d.Sub(last) > slowSpreadMaxGap*24*time.Hour {
+			return false
+		}
+		last = d
+	}
+	return true
 }
 
 // raise writes c's alert unless an earlier one already counted its services.
@@ -261,7 +309,8 @@ func slowSpreadCall(tx *gorm.DB, ws uuid.UUID, c slowSpreadCandidate, f detect.S
 	return e, ok, nil
 }
 
-// RunSlowSpreadWorker analyses every workspace once a day, on one replica.
+// RunSlowSpreadWorker analyses every workspace once a day. Each replica has its
+// own timer: runs don't overlap, and a repeated one raises nothing new.
 // AUTHSEC_DISABLE_HISTORY_ANALYSIS=true turns it off.
 func RunSlowSpreadWorker(ctx context.Context, db *gorm.DB) {
 	if os.Getenv("AUTHSEC_DISABLE_HISTORY_ANALYSIS") == "true" {

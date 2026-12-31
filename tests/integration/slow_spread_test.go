@@ -32,13 +32,13 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		return e
 	}
 	spread := []string{"ec2", "rds", "dynamodb", "lambda", "ecs", "redshift"}
-	// world seeds days of ordinary use before the window, then the spread,
-	// each call passed through change (nil: as it is).
+	// world seeds ordinary use on each of the last days before the window,
+	// then the spread, each call passed through change (nil: as it is).
 	world := func(name string, days int, change func(*agentruntime.Event)) (*liveWorld, []agentruntime.Event) {
 		w := liveSeed(t, db, name)
 		var evs, slow []agentruntime.Event
 		for d := 0; d < days; d++ {
-			evs = append(evs, call(w, "s3", "ListBuckets", ago(40-d)))
+			evs = append(evs, call(w, "s3", "ListBuckets", ago(14+days-d)))
 		}
 		for i, s := range spread {
 			e := call(w, s, "DescribeThings", ago(12-2*i))
@@ -73,7 +73,7 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		return got
 	}
 
-	w, slow := world("sl-spread", 20, nil)
+	w, slow := world("sl-spread", 30, nil)
 	if got := run(w); got != 1 {
 		t.Fatalf("raised %d", got)
 	}
@@ -104,14 +104,19 @@ func TestSlowSpreadAlerts(t *testing.T) {
 			e.SessionIssuerARN = "arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef"
 		},
 	} {
-		w, _ := world("sl-"+name, 20, change)
+		w, _ := world("sl-"+name, 30, change)
 		if got := run(w); got != 0 {
 			t.Errorf("%s: raised %+v", name, alerts(w))
 		}
 	}
-	// The connection sent everything on 9 days only before the window.
-	if w, _ := world("sl-narrow", 9, nil); run(w) != 0 {
+	// The connection sent everything only from 20 days before the window on.
+	if w, _ := world("sl-narrow", 20, nil); run(w) != 0 {
 		t.Errorf("not every event reached AuthSec before the window: %+v", alerts(w))
+	}
+	// The same, with calls of its own from the start: the services are new, but
+	// come from a region that sent nothing before the window.
+	if w, _ := world("sl-region", 30, func(e *agentruntime.Event) { e.Region = "eu-west-1" }); run(w) != 0 {
+		t.Errorf("a region added in the window: %+v", alerts(w))
 	}
 	// Only events of the stream's own selection before the window.
 	w = liveSeed(t, db, "sl-selected")
@@ -134,8 +139,8 @@ func TestSlowSpreadAlerts(t *testing.T) {
 	// The forwarding stopped long before the window: what came after is not known.
 	w = liveSeed(t, db, "sl-stopped")
 	evs = nil
-	for d := 0; d < 12; d++ {
-		evs = append(evs, call(w, "s3", "ListBuckets", ago(42-d)))
+	for d := 0; d < 20; d++ {
+		evs = append(evs, call(w, "s3", "ListBuckets", ago(44-d)))
 	}
 	for i, s := range spread {
 		evs = append(evs, call(w, s, "DescribeThings", ago(12-2*i)))
@@ -147,7 +152,7 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		t.Errorf("the forwarding stopped before the window: %+v", alerts(w))
 	}
 	// Ordinary events are deleted before the read's start.
-	w, _ = world("sl-short", 20, nil)
+	w, _ = world("sl-short", 30, nil)
 	arExec(t, db, `INSERT INTO agent_evidence_retention (workspace_id, record_class, retention_days) VALUES (?, 'default', 30)`, w.g.ws)
 	if got := run(w); got != 0 {
 		t.Errorf("events kept for 30 days: %+v", alerts(w))
@@ -157,16 +162,17 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		t.Errorf("events kept for 44 days: raised %d", got)
 	}
 	// Declared automation.
-	w, slow = world("sl-declared", 20, nil)
+	w, slow = world("sl-declared", 30, nil)
 	arExec(t, db, `INSERT INTO agent_automation_identity (workspace_id, kind, principal_pattern, d3_effect, reason, requested_by, approved_by)
 	               VALUES (?, 'iac', ?, 'low', 'test', gen_random_uuid(), gen_random_uuid())`, w.g.ws, slow[0].SessionIssuerARN)
 	if got := run(w); got != 0 {
 		t.Errorf("declared automation: %+v", alerts(w))
 	}
 	// The rule switched off.
-	w, _ = world("sl-off", 20, nil)
-	arExec(t, db, `INSERT INTO agent_alert_setting (workspace_id, detections) VALUES (?, '{"R-SLOW-SPREAD":{"enabled":false}}')
-	               ON CONFLICT (workspace_id) DO UPDATE SET detections = EXCLUDED.detections`, w.g.ws)
+	w, _ = world("sl-off", 30, nil)
+	arExec(t, db, `UPDATE agent_detection_rule_version SET state = 'superseded', superseded_at = now() WHERE workspace_id = ? AND state = 'active'`, w.g.ws)
+	arExec(t, db, `INSERT INTO agent_detection_rule_version (workspace_id, version_no, detections, state, activated_at)
+	               VALUES (?, 1000, '{"R-SLOW-SPREAD":{"enabled":false}}', 'active', now())`, w.g.ws)
 	if got := run(w); got != 0 {
 		t.Errorf("switched off: %+v", alerts(w))
 	}
