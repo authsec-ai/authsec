@@ -28,6 +28,8 @@ func TestSlowSpread(t *testing.T) {
 		{"three days are enough", svcs("new", 9, 9, 9, 5, 5, 1), time.Time{}, 6},
 		{"five services", svcs("new", 12, 10, 8, 6, 4), time.Time{}, 0},
 		{"a deployment: two days", svcs("new", 5, 5, 5, 5, 4, 4, 4), time.Time{}, 0},
+		{"a deployment, then one on each of two days", svcs("new", 9, 9, 9, 9, 5, 1), time.Time{}, 0},
+		{"a deployment inside a spread", svcs("new", 12, 9, 9, 9, 9, 5, 1), time.Time{}, 7},
 		{"on the window's edge", svcs("new", 14, 10, 8, 6, 4, 2), time.Time{}, 6},
 		{"one is older than the window", svcs("new", 14.01, 10, 8, 6, 4, 2), time.Time{}, 0},
 		{"always trying something else", append(svcs("prev", 25, 20, 16), svcs("new", 12, 10, 8, 6, 4, 2)...), time.Time{}, 0},
@@ -51,7 +53,7 @@ func TestSlowSpread(t *testing.T) {
 
 	got := SlowSpread(append(known, svcs("new", 2, 4, 6, 8, 10, 12)...), now, time.Time{})
 	d := SlowSpreadDetail(got)
-	if got[0].Service != "new5.amazonaws.com" || d != "6 services never called before, one after another over 11 days: new5, new4, new3, new2, new1, new0" {
+	if got[0].Service != "new5.amazonaws.com" || d != "6 services not called in the 30 days before, one after another over 11 days: new5, new4, new3, new2, new1, new0" {
 		t.Errorf("detail %q", d)
 	}
 	var many []ServiceFirst

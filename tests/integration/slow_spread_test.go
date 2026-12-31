@@ -78,7 +78,7 @@ func TestSlowSpreadAlerts(t *testing.T) {
 		t.Fatalf("raised %d", got)
 	}
 	a := alerts(w)
-	if len(a) != 1 || a[0].Severity != "medium" || !strings.Contains(a[0].Title, "the latest of 6 services it had never called") {
+	if len(a) != 1 || a[0].Severity != "medium" || !strings.Contains(a[0].Title, "the latest of 6 services it had not called in the 30 days before") {
 		t.Fatalf("alerts %+v", a)
 	}
 	for _, e := range slow {
@@ -130,6 +130,38 @@ func TestSlowSpreadAlerts(t *testing.T) {
 	}
 	if got := run(w); got != 0 {
 		t.Errorf("the forwarding was turned on in the window: %+v", alerts(w))
+	}
+	// The forwarding stopped long before the window: what came after is not known.
+	w = liveSeed(t, db, "sl-stopped")
+	evs = nil
+	for d := 0; d < 12; d++ {
+		evs = append(evs, call(w, "s3", "ListBuckets", ago(42-d)))
+	}
+	for i, s := range spread {
+		evs = append(evs, call(w, s, "DescribeThings", ago(12-2*i)))
+	}
+	if err := sink.Process(ctx, w.g.ws, w.g.conn, evs); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(w); got != 0 {
+		t.Errorf("the forwarding stopped before the window: %+v", alerts(w))
+	}
+	// Ordinary events are deleted before the read's start.
+	w, _ = world("sl-short", 20, nil)
+	arExec(t, db, `INSERT INTO agent_evidence_retention (workspace_id, record_class, retention_days) VALUES (?, 'default', 30)`, w.g.ws)
+	if got := run(w); got != 0 {
+		t.Errorf("events kept for 30 days: %+v", alerts(w))
+	}
+	arExec(t, db, `UPDATE agent_evidence_retention SET retention_days = 44 WHERE workspace_id = ?`, w.g.ws)
+	if got := run(w); got != 1 {
+		t.Errorf("events kept for 44 days: raised %d", got)
+	}
+	// Declared automation.
+	w, slow = world("sl-declared", 20, nil)
+	arExec(t, db, `INSERT INTO agent_automation_identity (workspace_id, kind, principal_pattern, d3_effect, reason, requested_by, approved_by)
+	               VALUES (?, 'iac', ?, 'low', 'test', gen_random_uuid(), gen_random_uuid())`, w.g.ws, slow[0].SessionIssuerARN)
+	if got := run(w); got != 0 {
+		t.Errorf("declared automation: %+v", alerts(w))
 	}
 	// The rule switched off.
 	w, _ = world("sl-off", 20, nil)

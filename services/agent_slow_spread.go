@@ -22,23 +22,30 @@ import (
 // Once a day, per workspace, the job reads which AWS services each role and
 // IAM user called in the last SlowSpreadHistory + SlowSpreadWindow of the
 // evidence store, and raises an alert for one that spread slowly to services
-// it had never called. The alert is written as every other rule's
+// it had not called in SlowSpreadHistory. The alert is written as every other rule's
 // (upsertAgentAlert): settings, suppressions, cases and delivery apply.
 //
 // What AuthSec could not see is not new. A connection counts only when, before
 // the window, it brought events that the stream's selection leaves out, on
-// slowSpreadVisibleDays different days: every management event reached AuthSec
-// then (ForwardAllManagementEvents, a scan or a backfill). Without this check,
+// slowSpreadVisibleDays different days, the last at most slowSpreadVisibleGap
+// before it: every management event reached AuthSec then (ForwardAllManagementEvents, a scan or a backfill). Without this check,
 // turning the forwarding on would make every service new for everybody.
 //
+// Nor is what AuthSec has deleted: with a retention shorter than the read, an
+// ordinary call from before it is gone while rarer, longer-kept ones remain, so
+// the workspace is skipped.
+//
 // Left out: calls AWS makes for an identity (invokedBy), service-linked roles,
-// people (console sessions, IAM Identity Center roles) and AuthSec's roles.
+// console sessions, IAM Identity Center roles, declared automation and AuthSec's
+// roles. A person with an IAM user or a SAML role on the command line is not
+// told apart from a program: suppress the rule for them.
 //
 // The job keeps no state: a second run finds the alert of the first and counts
 // only what came after it.
 
 const (
 	slowSpreadVisibleDays = 10
+	slowSpreadVisibleGap  = 3 * 24 * time.Hour
 	slowSpreadEvery       = 24 * time.Hour
 	// slowSpreadStartDelay keeps the read out of a restart's first minutes.
 	slowSpreadStartDelay = 10 * time.Minute
@@ -95,6 +102,10 @@ func (s *SlowSpreadService) Run(ctx context.Context, ws uuid.UUID) (int, error) 
 		if st, err = readAgentAlertSettings(tx, ws); err != nil || !st.DetectConfig().Enabled(detect.RSlowSpread) {
 			return err
 		}
+		keep, err := readEvidenceRetention(tx, ws)
+		if err != nil || time.Duration(keep.Days[EvidenceClassDefault])*24*time.Hour < detect.SlowSpreadHistory+detect.SlowSpreadWindow {
+			return err
+		}
 		found, err = slowSpreadCandidates(tx, ws, now)
 		return err
 	})
@@ -139,8 +150,8 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 	if err := tx.Raw(`SELECT connector_id FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND provider = 'aws' AND connector_id IS NOT NULL AND event_time >= ? AND event_time < ?
 	                     AND `+notRemovedConnectorSQL("agent_evidence_event", "connector_id")+` AND NOT `+sel+`
-	                   GROUP BY connector_id HAVING count(DISTINCT (event_time AT TIME ZONE 'UTC')::date) >= ?`,
-		append(append([]any{ws, from, start}, args...), slowSpreadVisibleDays)...).Scan(&visible).Error; err != nil || len(visible) == 0 {
+	                   GROUP BY connector_id HAVING count(DISTINCT (event_time AT TIME ZONE 'UTC')::date) >= ? AND max(event_time) >= ?`,
+		append(append([]any{ws, from, start}, args...), slowSpreadVisibleDays, start.Add(-slowSpreadVisibleGap))...).Scan(&visible).Error; err != nil || len(visible) == 0 {
 		return nil, err
 	}
 	var rows []struct {
@@ -181,7 +192,7 @@ func (s *SlowSpreadService) raise(ctx context.Context, ws uuid.UUID, c slowSprea
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) (err error) {
 		e, _, err = slowSpreadCall(tx, ws, c, last)
 		return err
-	}); err != nil || e.EventID == "" || env.isOwn(e) {
+	}); err != nil || e.EventID == "" || env.isOwn(e) || detect.DeclaredAny(env.automations, e) {
 		return false, err
 	}
 	subj, err := resolver.Resolve(ctx, ws, c.connector, e.Attribution())

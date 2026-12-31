@@ -18,10 +18,12 @@ const (
 	// in it, or earlier than the read, is not new.
 	SlowSpreadHistory = 30 * 24 * time.Hour
 	// SlowSpreadServices is how many new services make a finding, and
-	// SlowSpreadDays over how many different days (UTC) they must have come:
-	// a deployment brings several at once.
+	// SlowSpreadDays over how many different days (UTC) they must have come.
+	// One day counts for SlowSpreadPerDay at most: a deployment brings several
+	// at once.
 	SlowSpreadServices = 6
 	SlowSpreadDays     = 3
+	SlowSpreadPerDay   = 3
 )
 
 // ServiceFirst is when an identity first called a service (succeeded or
@@ -44,15 +46,18 @@ func SlowSpread(firsts []ServiceFirst, now, since time.Time) []ServiceFirst {
 	start := now.Add(-SlowSpreadWindow)
 	before := start.Add(-SlowSpreadWindow)
 	var fresh []ServiceFirst
-	days := map[string]bool{}
-	known, earlier := false, 0
+	days := map[string]int{}
+	known, earlier, counted := false, 0, 0
 	for _, f := range firsts {
 		switch {
 		case f.First.After(now):
 		case !f.First.Before(start):
 			if f.First.After(since) {
 				fresh = append(fresh, f)
-				days[f.First.UTC().Format("2006-01-02")] = true
+				d := f.First.UTC().Format("2006-01-02")
+				if days[d]++; days[d] <= SlowSpreadPerDay {
+					counted++
+				}
 			}
 		case !f.First.Before(before):
 			earlier++
@@ -60,7 +65,7 @@ func SlowSpread(firsts []ServiceFirst, now, since time.Time) []ServiceFirst {
 			known = true
 		}
 	}
-	if !known || 2*earlier >= SlowSpreadServices || len(fresh) < SlowSpreadServices || len(days) < SlowSpreadDays {
+	if !known || 2*earlier >= SlowSpreadServices || counted < SlowSpreadServices || len(days) < SlowSpreadDays {
 		return nil
 	}
 	sort.Slice(fresh, func(i, j int) bool {
@@ -83,5 +88,5 @@ func SlowSpreadDetail(fresh []ServiceFirst) string {
 		more, names = fmt.Sprintf(" and %d more", len(names)-20), names[:20]
 	}
 	days := int(fresh[len(fresh)-1].First.Sub(fresh[0].First)/(24*time.Hour)) + 1
-	return fmt.Sprintf("%d services never called before, one after another over %d days: %s%s", len(fresh), days, strings.Join(names, ", "), more)
+	return fmt.Sprintf("%d services not called in the 30 days before, one after another over %d days: %s%s", len(fresh), days, strings.Join(names, ", "), more)
 }
