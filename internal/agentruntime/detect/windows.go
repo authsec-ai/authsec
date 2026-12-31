@@ -295,21 +295,33 @@ func (w *Window) Bound(maxBytes int) int {
 		if k < 1 {
 			k = 1
 		}
-		cut := ts[k-1]
+		// Entries as old as the cut go only as far as k: CloudTrail's times are
+		// whole seconds, so a burst can share one.
+		cut, ties := ts[k-1], 0
+		for i := k - 1; i >= 0 && ts[i] == cut; i-- {
+			ties++
+		}
+		drop := func(t int64) bool {
+			if t != cut {
+				return t < cut
+			}
+			ties--
+			return ties >= 0
+		}
 		for _, l := range w.lists() {
 			kept := (*l)[:0]
 			for _, x := range *l {
-				if x.T > cut {
-					kept = append(kept, x)
-				} else {
+				if drop(x.T) {
 					dropped++
+				} else {
+					kept = append(kept, x)
 				}
 			}
 			*l = kept
 		}
 		for _, m := range []map[string]int64{w.Denied, w.Reads, w.Puts, w.Tried} {
 			for key, t := range m {
-				if t*1000 <= cut {
+				if drop(t * 1000) {
 					delete(m, key)
 					dropped++
 				}
