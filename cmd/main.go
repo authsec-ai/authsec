@@ -137,6 +137,14 @@ func main() {
 	if err := config.CheckConsoleAddressAtStartup(); err != nil {
 		log.Fatalf("[console] refusing to start: %v", err)
 	}
+	// Console sign-in with Google / Microsoft (AS-514): the platform provider
+	// rows follow CONSOLE_SSO_*_CLIENT_ID (+ the provider's client secret).
+	// Unset leaves the table as it is.
+	if names, err := services.EnsureConsoleSSOProviders(context.Background(), config.Database.DB, nil); err != nil {
+		log.Printf("[console-sso] WARNING: could not configure console sign-in providers: %v", err)
+	} else if len(names) > 0 {
+		log.Printf("[console-sso] console sign-in providers configured from the environment: %v", names)
+	}
 	// Existing workspaces whose name is now reserved keep working; they are
 	// reported (AS-211).
 	if ws, err := services.ReservedWorkspaces(config.Database.DB); err != nil {

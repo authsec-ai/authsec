@@ -734,6 +734,18 @@ func (uc *UserController) WebAuthnCallback(c *gin.Context) {
 		return
 	}
 
+	// A provider identity this sign-in verified is linked to the account
+	// now that both factors have passed, never at the first factor (AS-516).
+	if p := ticket.PendingIdentity; p != nil {
+		linked, lerr := database.NewOIDCUserIdentityRepository(config.GetDatabase()).
+			LinkVerifiedIdentity(c.Request.Context(), tenant.WorkspaceID, user.ID, p.Provider, p.Subject, p.Email, p.Name)
+		if lerr != nil {
+			log.Printf("WebAuthnCallback: linking the %s identity of %s failed: %v", p.Provider, user.ID, lerr)
+		} else if !linked {
+			log.Printf("WebAuthnCallback: the %s identity of %s was not linked (another account holds it, or the account has another)", p.Provider, user.ID)
+		}
+	}
+
 	now := time.Now()
 	user.LastLogin = &now
 
