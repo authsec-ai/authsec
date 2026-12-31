@@ -109,8 +109,8 @@ func TestN1WindowBoundKeepsNewest(t *testing.T) {
 	}
 	dropped := w.Bound(WindowBudget)
 	raw, _ := json.Marshal(w)
-	if len(raw) > WindowBudget || dropped == 0 {
-		t.Fatalf("size %d after dropping %d", len(raw), dropped)
+	if storedSize(raw) > WindowBudget || dropped == 0 {
+		t.Fatalf("size %d after dropping %d", storedSize(raw), dropped)
 	}
 	if len(w.Refused) == 0 || w.Refused[len(w.Refused)-1].T != 399000 || w.ListAt != 42 {
 		t.Errorf("kept %d entries, newest %v, ListAt %d", len(w.Refused), w.Refused[len(w.Refused)-1], w.ListAt)

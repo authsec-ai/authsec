@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
 	"time"
@@ -28,8 +29,8 @@ import (
 // DECISION N1-2 (window size). Every list keeps at most MaxWindowEntries
 // entries (the oldest dropped first) and entries older than the caller's keep
 // (24 h) are pruned; Bound then drops the oldest entries, across lists, until
-// the window's JSON fits WindowBudget bytes (agent_detect_state.state is
-// bounded at 16 KB). A window is never wiped: its scalar state and its newest
+// the window fits WindowBudget bytes as stored (agent_detect_state.state is
+// bounded at 16384 bytes of jsonb, which takes more room than the JSON text). A window is never wiped: its scalar state and its newest
 // entries always survive. A rule threshold above what a list holds counts the
 // newest MaxWindowEntries entries only.
 //
@@ -58,8 +59,9 @@ type Cite struct {
 const (
 	MaxWindowEntries = 128
 	MaxCites         = 50
-	// WindowBudget is the largest JSON a window persists as (bytes).
-	WindowBudget = 15000
+	// WindowBudget is the largest size a window is stored as (bytes of jsonb,
+	// storedSize), under agent_detect_state's 16384.
+	WindowBudget = 16000
 	// maxRhythmCalls is R-RHYTHM's call list (n cycles of bursts of up to 14
 	// calls, ARTEX's published shape, fit).
 	maxRhythmCalls = 96
@@ -249,8 +251,45 @@ func (w *Window) pruneEntries(cut int64) {
 	}
 }
 
+// storedSize is the most bytes PostgreSQL stores a JSON document in as jsonb
+// (pg_column_size, uncompressed): a 4-byte length, and per container a 4-byte
+// header with 4 bytes for each element, key and value. Strings take their
+// bytes; a number is a numeric (6 bytes and 2 per 4 decimal digits); numbers
+// and containers are aligned to 4 bytes, counted here as the full 3.
+func storedSize(raw []byte) int {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return len(raw)
+	}
+	return 4 + jsonbSize(v)
+}
+
+func jsonbSize(v any) int {
+	switch x := v.(type) {
+	case string:
+		return len(x)
+	case json.Number:
+		return 3 + 6 + 2*(len(x)/4+2)
+	case []any:
+		n := 3 + 4 + 4*len(x)
+		for _, e := range x {
+			n += jsonbSize(e)
+		}
+		return n
+	case map[string]any:
+		n := 3 + 4 + 8*len(x)
+		for k, e := range x {
+			n += len(k) + jsonbSize(e)
+		}
+		return n
+	}
+	return 0 // null, true, false: held in the 4 bytes counted above
+}
+
 // Bound caps every list at MaxWindowEntries and then drops the oldest entries
-// across lists until the window's JSON is at most maxBytes (DECISION N1-2).
+// across lists until the window is stored in at most maxBytes (DECISION N1-2).
 // R-KEY-NEW-PLACE's attempt map (Window.Tried, F2-4) is trimmed with the
 // legacy maps: an attempt dropped here may raise the rule once more.
 // It returns how many entries it dropped; the scalar state is never dropped.
@@ -264,7 +303,7 @@ func (w *Window) Bound(maxBytes int) int {
 	}
 	for i := 0; i < 64; i++ {
 		raw, err := json.Marshal(w)
-		if err != nil || len(raw) <= maxBytes {
+		if err != nil || storedSize(raw) <= maxBytes {
 			return dropped
 		}
 		var ts []int64
