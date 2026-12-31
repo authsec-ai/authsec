@@ -83,9 +83,10 @@ agent instead of a key.
   is saved in the pin store, so it stays refused after a restart; the warning
   and `GET /admin/pins` (`flagged`, `pending`) give its hash. To accept a tool
   you have reviewed, approve it (`/admin/pins/approve`, as above) or put the
-  hash in `pins`; the next listing shows it again. Going back to `report` or
-  `off` does not lift a refusal. A tool that was refused from the start and then
-  lists a clean definition is pinned as usual. The rules know common
+  hash in `pins`; the next listing shows it again. In `report` and `off` the
+  scan refuses nothing, but with `pin_tools` a definition refused before it was
+  ever pinned still needs an approval. A tool that was refused from the start and
+  then lists a clean definition is pinned as usual. The rules know common
   techniques, not every wording, and do not read tool results, prompts or
   resources: keep an allowlist of tools as the main control.
 - **AuthSec unreachable** (`fail_mode`): `auto` (default) denies tools and

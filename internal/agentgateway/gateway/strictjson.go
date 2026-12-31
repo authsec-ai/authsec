@@ -30,7 +30,7 @@ const maxJSONDepth = 64
 func checkUnambiguousJSON(b []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
-	// One frame per open container: keys (lower-cased) for an object, nil
+	// One frame per open container: keys (see foldRune) for an object, nil
 	// for an array; expectKey is true where the next string is a key.
 	type frame struct {
 		keys      map[string]bool
