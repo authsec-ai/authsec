@@ -1,0 +1,141 @@
+package integration
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/services"
+)
+
+// R-SLOW-SPREAD over the evidence store: events go through the evidence sink,
+// the daily analysis reads them back. One new service every other day raises
+// one alert that cites them; a second run adds nothing.
+func TestSlowSpreadAlerts(t *testing.T) {
+	db := igaDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	agentruntime.SetResolver(services.NewAgentRuntimeResolver(db))
+	sink, svc := services.NewAgentEvidenceSink(db), services.NewSlowSpreadService(db)
+	ago := func(d int) time.Time { return now.Add(-time.Duration(d)*24*time.Hour - time.Hour) }
+	readOnly := true
+	n := 0
+	call := func(w *liveWorld, source, name string, at time.Time) agentruntime.Event {
+		n++
+		e := w.event(fmt.Sprintf("sl-%03d-%s", n, uuid.NewString()[:8]), source+".amazonaws.com", name, at)
+		e.ReadOnly = &readOnly
+		return e
+	}
+	spread := []string{"ec2", "rds", "dynamodb", "lambda", "ecs", "redshift"}
+	// world seeds days of ordinary use before the window, then the spread,
+	// each call passed through change (nil: as it is).
+	world := func(name string, days int, change func(*agentruntime.Event)) (*liveWorld, []agentruntime.Event) {
+		w := liveSeed(t, db, name)
+		var evs, slow []agentruntime.Event
+		for d := 0; d < days; d++ {
+			evs = append(evs, call(w, "s3", "ListBuckets", ago(40-d)))
+		}
+		for i, s := range spread {
+			e := call(w, s, "DescribeThings", ago(12-2*i))
+			if i%2 == 1 {
+				e.ErrorCode, e.AuthorizationDenied = "AccessDenied", true
+			}
+			if change != nil {
+				change(&e)
+			}
+			slow = append(slow, e)
+		}
+		if err := sink.Process(ctx, w.g.ws, w.g.conn, append(evs, slow...)); err != nil {
+			t.Fatal(err)
+		}
+		return w, slow
+	}
+	type alert struct{ Severity, Title, Evidence, State string }
+	alerts := func(w *liveWorld) (out []alert) {
+		t.Helper()
+		if err := db.Raw(`SELECT severity, title, evidence::text AS evidence, state FROM agent_alert
+		                   WHERE workspace_id = ? AND detection = 'R-SLOW-SPREAD' ORDER BY created_at`, w.g.ws).Scan(&out).Error; err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	run := func(w *liveWorld) int {
+		t.Helper()
+		got, err := svc.Run(ctx, w.g.ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	w, slow := world("sl-spread", 20, nil)
+	if got := run(w); got != 1 {
+		t.Fatalf("raised %d", got)
+	}
+	a := alerts(w)
+	if len(a) != 1 || a[0].Severity != "medium" || !strings.Contains(a[0].Title, "the latest of 6 services it had never called") {
+		t.Fatalf("alerts %+v", a)
+	}
+	for _, e := range slow {
+		if !strings.Contains(a[0].Evidence, e.EventID) {
+			t.Errorf("%s (%s) is not cited: %s", e.EventID, e.EventSource, a[0].Evidence)
+		}
+	}
+	t.Log(a[0].Title)
+	if got := run(w); got != 0 || len(alerts(w)) != 1 {
+		t.Errorf("a second run raised %d, %d alerts", got, len(alerts(w)))
+	}
+	// Resolved: the same services do not come back.
+	arExec(t, db, `UPDATE agent_alert SET state = 'resolved' WHERE workspace_id = ?`, w.g.ws)
+	if got := run(w); got != 0 {
+		t.Errorf("raised %d again after it was resolved", got)
+	}
+
+	for name, change := range map[string]func(*agentruntime.Event){
+		"aws-made": func(e *agentruntime.Event) { e.InvokedBy = "cloudformation.amazonaws.com" },
+		"console":  func(e *agentruntime.Event) { e.FromConsole = true },
+		"service":  func(e *agentruntime.Event) { e.EventType = "AwsServiceEvent" },
+		"person": func(e *agentruntime.Event) {
+			e.SessionIssuerARN = "arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef"
+		},
+	} {
+		w, _ := world("sl-"+name, 20, change)
+		if got := run(w); got != 0 {
+			t.Errorf("%s: raised %+v", name, alerts(w))
+		}
+	}
+	// The connection sent everything on 9 days only before the window.
+	if w, _ := world("sl-narrow", 9, nil); run(w) != 0 {
+		t.Errorf("not every event reached AuthSec before the window: %+v", alerts(w))
+	}
+	// Only events of the stream's own selection before the window.
+	w = liveSeed(t, db, "sl-selected")
+	var evs []agentruntime.Event
+	write := false
+	for d := 0; d < 25; d++ {
+		e := call(w, "iam", "CreateUser", ago(40-d))
+		e.ReadOnly = &write
+		evs = append(evs, e)
+	}
+	for i, s := range spread {
+		evs = append(evs, call(w, s, "DescribeThings", ago(12-2*i)))
+	}
+	if err := sink.Process(ctx, w.g.ws, w.g.conn, evs); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(w); got != 0 {
+		t.Errorf("the forwarding was turned on in the window: %+v", alerts(w))
+	}
+	// The rule switched off.
+	w, _ = world("sl-off", 20, nil)
+	arExec(t, db, `INSERT INTO agent_alert_setting (workspace_id, detections) VALUES (?, '{"R-SLOW-SPREAD":{"enabled":false}}')
+	               ON CONFLICT (workspace_id) DO UPDATE SET detections = EXCLUDED.detections`, w.g.ws)
+	if got := run(w); got != 0 {
+		t.Errorf("switched off: %+v", alerts(w))
+	}
+}

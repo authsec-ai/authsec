@@ -91,7 +91,10 @@ const (
 	RUnusualAction   ID = "R-UNUSUAL-ACTION"
 	RDormantKey      ID = "R-DORMANT-KEY"
 	RSessionPlaces   ID = "R-SESSION-TWO-PLACES"
-	RIndicator       ID = "R-INDICATOR"
+	// RSlowSpread is raised by the daily history analysis
+	// (services/agent_slow_spread.go), never by Evaluate.
+	RSlowSpread ID = "R-SLOW-SPREAD"
+	RIndicator  ID = "R-INDICATOR"
 	// RGuardDuty is raised by the GuardDuty ingest
 	// (services/agent_guardduty.go), never by Evaluate; it is in All so the
 	// rule settings (switch, severity) cover it.
@@ -101,7 +104,7 @@ const (
 // All lists every detection the rule settings range over, in order.
 var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain,
 	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
-	RUnusualAction, RDormantKey, RSessionPlaces, RIndicator, RGuardDuty}
+	RUnusualAction, RDormantKey, RSessionPlaces, RSlowSpread, RIndicator, RGuardDuty}
 
 // AIOnly reports whether id runs only for AI-labelled subjects (D6, D8:
 // model use; R-UNUSUAL-ACTION: an agent leaving its pattern). D1 runs for every principal (DECISION N1-5).
@@ -238,6 +241,8 @@ func Name(id ID) string {
 		return "Unused access key active again"
 	case RSessionPlaces:
 		return "Temporary credential used from two places"
+	case RSlowSpread:
+		return "Slow spread to new services"
 	case RIndicator:
 		return "Matched a known attacker indicator"
 	case RGuardDuty:

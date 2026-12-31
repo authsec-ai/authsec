@@ -218,7 +218,7 @@ func displayConsequence(calls []agentruntime.Event) string {
 var displayAddsContext = map[detect.ID]bool{detect.D2: true, detect.D5: true, detect.D6: true, detect.D8: true,
 	detect.RRefusedSweep: true, detect.RSecretSweep: true, detect.RCognitoChain: true, detect.RWriteDelete: true, detect.RRhythm: true,
 	detect.RFastPivot: true, detect.RKeyNewPlace: true, detect.ROffAWSRoleCreds: true, detect.RXAccount: true, detect.RModelThenAct: true,
-	detect.RUnusualAction: true, detect.RDormantKey: true, detect.RSessionPlaces: true, detect.RIndicator: true, detect.RGuardDuty: true}
+	detect.RUnusualAction: true, detect.RDormantKey: true, detect.RSessionPlaces: true, detect.RSlowSpread: true, detect.RIndicator: true, detect.RGuardDuty: true}
 
 // displayFinding says what an alert's finding found, without who: the queue
 // and the alert name the caller beside it. background: AuthSec judged it a read
