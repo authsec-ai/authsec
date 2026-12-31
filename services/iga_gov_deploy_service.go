@@ -500,8 +500,8 @@ func (s *GovDeployments) start(ctx context.Context, run *PolicyJobRun, d *models
 		if plan, err = s.loadPlanRow(tx, ws, d.PlanID); err != nil {
 			return err
 		}
-		connector = mustControlConnector(tx, ws, d.ControlID)
-		return nil
+		connector, err = controlConnector(tx, ws, d.ControlID)
+		return err
 	})
 	if err != nil {
 		return err
@@ -579,10 +579,15 @@ func (s *GovDeployments) start(ctx context.Context, run *PolicyJobRun, d *models
 	return nil
 }
 
-func mustControlConnector(db *gorm.DB, ws, control uuid.UUID) uuid.UUID {
-	var id uuid.UUID
-	db.Raw(`SELECT connector_id FROM iga_gov_control WHERE workspace_id = ? AND id = ?`, ws, control).Scan(&id)
-	return id
+// controlConnector is the AWS connector a control belongs to. It reads into a
+// struct: gorm cannot fill a bare uuid.UUID.
+func controlConnector(db *gorm.DB, ws, control uuid.UUID) (uuid.UUID, error) {
+	var row struct{ ConnectorID uuid.UUID }
+	err := db.Raw(`SELECT connector_id FROM iga_gov_control WHERE workspace_id = ? AND id = ?`, ws, control).Scan(&row).Error
+	if err == nil && row.ConnectorID == uuid.Nil {
+		err = fmt.Errorf("governance control %s not found", control)
+	}
+	return row.ConnectorID, err
 }
 
 // authority is §2.8's check before a deployment starts. It returns a block

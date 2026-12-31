@@ -42,8 +42,16 @@ func newDLab(t *testing.T) *dLab {
 	d.approver = d.memberWith("governance:approve")
 	d.fake.Now = d.now
 	dispatch := services.NewEnforcementBindingDispatchCheck(d.enf.svc)
+	gate := services.NewEnforcementBindingDeployGate(d.enf.svc)
 	d.env = services.GovDeployEnv{AWS: d.access,
-		Binding:      func(context.Context, uuid.UUID, uuid.UUID) error { return d.bindErr },
+		// Production's gate, so a deployment that asks about the wrong
+		// connector is blocked here too.
+		Binding: func(ctx context.Context, ws, connector uuid.UUID) error {
+			if d.bindErr != nil {
+				return d.bindErr
+			}
+			return gate(ctx, ws, connector)
+		},
 		BindingState: dispatch}
 	env := d.env
 	d.dep = services.NewGovDeployments(d.db, &env).WithClock(d.now).WithSleep(noSleep)
