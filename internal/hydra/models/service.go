@@ -1,7 +1,6 @@
 package hydramodels
 
 import (
-	"context"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec/config"
-	"github.com/authsec-ai/authsec/services"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
@@ -638,16 +636,4 @@ func (s *OAuthLoginService) GetOIDCProvidersForTenant(workspaceID string) ([]OID
 		})
 	}
 	return providers, nil
-}
-
-func (s *OAuthLoginService) GetUIAccessToken(ctx context.Context, req string) (*TokenResponse, error) {
-	resp, err := services.IssueOIDCJWT(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	return &TokenResponse{
-		AccessToken: resp.AccessToken,
-		TokenType:   resp.TokenType,
-		ExpiresIn:   int(resp.ExpiresIn),
-	}, nil
 }

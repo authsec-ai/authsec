@@ -79,6 +79,45 @@ func Test_EndUserPasswordReset_NeedsTheProof(t *testing.T) {
 	}
 }
 
+// Wrong reset codes are counted per account: after five the right code is
+// refused too, also a newly sent one, with the answer of a wrong code.
+func Test_EndUserPasswordReset_LimitsWrongCodes(t *testing.T) {
+	env := testsupport.Get(t)
+	n := emailSafeNonce()
+	ws := seedWorkspace(t, n)
+	email, other := "limit-"+n+"@example.test", "limit2-"+n+"@example.test"
+	send := func(email string) string {
+		env.Do("POST", "/authsec/uflow/user/forgot-password", map[string]string{"email": email, "workspace_id": ws.WorkspaceID.String()}, "")
+		return latestOTP(t, email)
+	}
+	verify := func(email, otp string) *httptest.ResponseRecorder {
+		return env.Do("POST", "/authsec/uflow/user/forgot-password/verify-otp", map[string]string{"email": email, "otp": otp}, "")
+	}
+	seedCustomUser(t, ws, email)
+	seedCustomUser(t, ws, other)
+	code, otherCode := send(email), send(other)
+
+	var wrong string
+	for range 5 {
+		w := verify(email, "nope")
+		assertStatus(t, w, http.StatusBadRequest)
+		wrong = w.Body.String()
+	}
+	for _, c := range []string{code, send(email)} {
+		if w := verify(email, c); w.Code != http.StatusBadRequest || w.Body.String() != wrong {
+			t.Fatalf("after five wrong codes: %d %s", w.Code, w.Body)
+		}
+	}
+	// Another account is not affected, and a right code clears its count.
+	for range 2 {
+		for range 3 {
+			assertStatus(t, verify(other, "nope"), http.StatusBadRequest)
+		}
+		assertStatus(t, verify(other, otherCode), http.StatusOK)
+		otherCode = send(other)
+	}
+}
+
 // A token issued to an MCP client is held by that client's server. It must not
 // buy an AuthSec session for the user (whose MFA is off here).
 func Test_OIDCLogin_RefusesResourceServerTokens(t *testing.T) {

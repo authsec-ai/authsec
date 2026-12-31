@@ -434,7 +434,7 @@ in more than one workspace; send the same one to `/forgot-password`)
 | POST | `/register/complete` | Public | Complete registration |
 | POST | `/register` | Public | Full registration (single step) |
 | POST | `/forgot-password` | Public | Initiate password reset |
-| POST | `/forgot-password/verify-otp` | Public | Verify reset OTP |
+| POST | `/forgot-password/verify-otp` | Public | Verify reset OTP; wrong codes are limited per account, as in the admin reset |
 | POST | `/forgot-password/reset` | Public | Set new password |
 | POST | `/oidc/login` | Public | OIDC-initiated login |
 | GET | `/enduser/:workspace_id/:user_id` | JWT + owner/admin | Get end-user profile |

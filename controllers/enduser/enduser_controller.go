@@ -19,6 +19,7 @@ import (
 	"github.com/authsec-ai/authsec/internal/tenancy"
 	"github.com/authsec-ai/authsec/middlewares"
 	"github.com/authsec-ai/authsec/models"
+	"github.com/authsec-ai/authsec/services"
 	"github.com/authsec-ai/authsec/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -1593,25 +1594,25 @@ func (euc *EndUserController) CustomVerifyPasswordResetOTP(c *gin.Context) {
 	}
 	input.Email = strings.ToLower(input.Email)
 
-	// Verify OTP using the same pattern as tenant controller
-	var otpEntry models.OTPEntry
-	if err := config.DB.Where("email = ? AND otp = ? AND expires_at > ? AND verified = ? AND purpose = ?",
-		input.Email, input.OTP, time.Now(), false, database.OTPPurposeEndUserPasswordReset).First(&otpEntry).Error; err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid or expired OTP"})
-		return
-	}
+	// Its time must not tell whether the email has a code.
+	floor := time.Now().Add(time.Second)
+	defer func() { time.Sleep(time.Until(floor)) }()
 
-	// Mark the OTP as verified, under a new id: the proof the reset must carry.
-	proof := uuid.New()
-	res := config.DB.Model(&models.OTPEntry{}).Where("id = ? AND verified = ?", otpEntry.ID, false).
-		Updates(map[string]interface{}{"id": proof, "verified": true})
-	if res.Error != nil {
-		log.Printf("Failed to mark OTP as verified: %v", res.Error)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify OTP"})
+	// Wrong codes are counted per account as in the admin reset. The proof is
+	// the verified row's new id, which the reset must carry. A locked account
+	// gets the answer of a wrong code.
+	sqlDB, err := config.DB.DB()
+	var proof uuid.UUID
+	if err == nil {
+		proof, err = services.VerifyEndUserResetCode(c.Request.Context(), sqlDB, input.Email, input.OTP)
+	}
+	if errors.Is(err, services.ErrResetCodeInvalid) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid or expired OTP"})
 		return
 	}
-	if res.RowsAffected != 1 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid or expired OTP"})
+	if err != nil {
+		log.Printf("Failed to verify password reset OTP: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify OTP"})
 		return
 	}
 	shared.SetResetProof(c, shared.EndUserResetProof, proof)
