@@ -7,6 +7,8 @@ image:
 
 # Pins are per replica (a local file): with more than one replica, pre-pin
 # tool hashes in config.yaml (mcp_servers[].pins) so every replica agrees.
+# A tool_scan refusal is in that file too: a replica learns of it only from a
+# listing it served itself.
 replicaCount: 1
 
 args: ["-config", "/etc/agent-gateway/config.yaml"]

@@ -36,6 +36,7 @@ type Gateway struct {
 	pdp      *PDPClient
 	up       *Uploader
 	pins     *PinStore
+	flagged  flaggedTools
 	upstream *http.Client
 	keys     map[string]AgentKey // legacy local keys, by sha256
 	spiffe   map[string]SPIFFEAgent

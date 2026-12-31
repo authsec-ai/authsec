@@ -18,7 +18,8 @@ import (
 // first use) unless the configuration pre-pins one. A later, different hash
 // is kept as pending and the tool is refused (tool_definition_changed) until
 // an operator approves the new hash on the local admin API or in the pin
-// file.
+// file. With tool_scan "block" a definition that matched a scan rule is saved
+// here too, never as the approved hash by first use.
 
 // Pin states.
 const (
@@ -29,10 +30,17 @@ const (
 
 // Pin is one tool's pinned definition.
 type Pin struct {
-	Server    string    `json:"server"`
-	Tool      string    `json:"tool"`
-	Hash      string    `json:"hash"`
-	Pending   string    `json:"pending,omitempty"`
+	Server string `json:"server"`
+	Tool   string `json:"tool"`
+	// Hash is empty while the tool has only had refused definitions.
+	Hash    string `json:"hash"`
+	Pending string `json:"pending,omitempty"`
+	// Flagged holds the scan rules of a refused definition (Pending, or Hash
+	// when nothing is pending).
+	Flagged string `json:"flagged,omitempty"`
+	// Approved says an operator approved Hash, which first use does not: the
+	// scan trusts it.
+	Approved  bool      `json:"approved,omitempty"`
 	PinnedAt  time.Time `json:"pinned_at"`
 	ChangedAt time.Time `json:"changed_at,omitempty"`
 }
@@ -77,6 +85,9 @@ func (s *PinStore) Seed(server, tool, hash string) {
 	defer s.mu.Unlock()
 	k := pinKey(server, tool)
 	if p, ok := s.pins[k]; ok && p.Hash == hash {
+		if p.Pending == "" {
+			p.Flagged = "" // the configuration accepts the flagged definition
+		}
 		return
 	}
 	s.pins[k] = &Pin{Server: server, Tool: tool, Hash: hash, PinnedAt: s.now().UTC()}
@@ -121,22 +132,89 @@ func (s *PinStore) Observe(server, tool, hash string) bool {
 	defer s.mu.Unlock()
 	k := pinKey(server, tool)
 	p, ok := s.pins[k]
+	cleared := ok && p.Flagged != "" && p.Pending != hash
+	if cleared {
+		p.Flagged = ""
+	}
 	switch {
 	case !ok:
 		s.pins[k] = &Pin{Server: server, Tool: tool, Hash: hash, PinnedAt: s.now().UTC()}
+	case p.Pending == hash && hash != "":
+		return true
+	case p.Hash == "":
+		// Only refused definitions so far: this is the first use of another.
+		p.Hash, p.Pending, p.PinnedAt = hash, "", s.now().UTC()
 	case p.Hash == hash:
-		if p.Pending == "" {
+		if p.Pending == "" && !cleared {
 			return false
 		}
 		// The server went back to the approved definition.
 		p.Pending = ""
-	case p.Pending == hash:
-		return true
 	default:
 		p.Pending, p.ChangedAt = hash, s.now().UTC()
 	}
 	_ = s.saveLocked()
 	return ok && p.Pending != ""
+}
+
+// Refuse saves a definition that matched the scan rules. It never becomes the
+// approved hash here, so it stays refused after a restart.
+func (s *PinStore) Refuse(server, tool, hash, rules string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := pinKey(server, tool)
+	p, ok := s.pins[k]
+	if !ok {
+		p = &Pin{Server: server, Tool: tool}
+		s.pins[k] = p
+	}
+	pending := hash
+	if hash == p.Hash {
+		pending = "" // pinned before it was scanned
+	}
+	if p.Flagged == rules && p.Pending == pending {
+		return
+	}
+	if p.Pending != pending {
+		p.Pending, p.ChangedAt = pending, s.now().UTC()
+	}
+	p.Flagged = rules
+	_ = s.saveLocked()
+}
+
+// Unrefuse drops a refusal for a server whose tools are not pinned, once it
+// lists a definition that is clean.
+func (s *PinStore) Unrefuse(server, tool string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := pinKey(server, tool)
+	p, ok := s.pins[k]
+	if !ok || p.Flagged == "" {
+		return
+	}
+	p.Flagged, p.Pending = "", ""
+	if p.Hash == "" {
+		delete(s.pins, k)
+	}
+	_ = s.saveLocked()
+}
+
+// Refused returns the rules of a tool's refused definition, or "".
+func (s *PinStore) Refused(server, tool string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.pins[pinKey(server, tool)]; ok {
+		return p.Flagged
+	}
+	return ""
+}
+
+// Approved reports whether an operator approved this definition.
+func (s *PinStore) Approved(server, tool, hash string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pins[pinKey(server, tool)]
+	return ok && p.Approved && p.Hash == hash
 }
 
 // Check is the state of a tool before a call.
@@ -153,7 +231,8 @@ func (s *PinStore) Check(server, tool string) (string, Pin) {
 	return PinOK, *p
 }
 
-// Approve pins hash (default: the pending one) as the tool's definition.
+// Approve pins hash (default: the pending one, else the pinned one, which
+// first use took without a review) as the tool's definition. The scan trusts it from then on.
 func (s *PinStore) Approve(server, tool, hash string) (Pin, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -165,6 +244,9 @@ func (s *PinStore) Approve(server, tool, hash string) (Pin, error) {
 		hash = p.Pending
 	}
 	if hash == "" {
+		hash = p.Hash
+	}
+	if hash == "" {
 		return *p, nil
 	}
 	if !agentgateway.ValidDigest(hash) {
@@ -173,7 +255,7 @@ func (s *PinStore) Approve(server, tool, hash string) (Pin, error) {
 	if hash != p.Hash && hash != p.Pending {
 		return Pin{}, fmt.Errorf("hash is neither the pinned nor the pending definition")
 	}
-	p.Hash, p.Pending, p.PinnedAt = hash, "", s.now().UTC()
+	p.Hash, p.Pending, p.Flagged, p.Approved, p.PinnedAt = hash, "", "", true, s.now().UTC()
 	return *p, s.saveLocked()
 }
 
@@ -197,7 +279,7 @@ func ToolDefinitionHash(def json.RawMessage) (string, string, error) {
 		return "", "", err
 	}
 	var name string
-	if err := json.Unmarshal(m["name"], &name); err != nil || name == "" {
+	if err := json.Unmarshal(m[keyFold(m, "name")], &name); err != nil || name == "" {
 		return "", "", fmt.Errorf("tool without a name")
 	}
 	delete(m, "_meta")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 )
 
 // errAmbiguousJSON refuses a body that two JSON parsers could read
@@ -29,7 +30,7 @@ const maxJSONDepth = 64
 func checkUnambiguousJSON(b []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
-	// One frame per open container: keys (lower-cased) for an object, nil
+	// One frame per open container: keys (see foldRune) for an object, nil
 	// for an array; expectKey is true where the next string is a key.
 	type frame struct {
 		keys      map[string]bool
@@ -71,7 +72,7 @@ func checkUnambiguousJSON(b []byte) error {
 			}
 		case string:
 			if top != nil && top.keys != nil && top.expectKey {
-				k := strings.ToLower(t)
+				k := strings.Map(foldRune, t)
 				if top.keys[k] {
 					return fmt.Errorf("%w: the key %q appears more than once (keys are compared ignoring case)", errAmbiguousJSON, t)
 				}
@@ -89,4 +90,16 @@ func checkUnambiguousJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// foldRune maps the letters encoding/json and strings.EqualFold take for the
+// same one, such as s, S and U+017F (long s), to one of them.
+func foldRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
 }

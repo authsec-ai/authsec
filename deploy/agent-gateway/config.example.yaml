@@ -61,6 +61,7 @@ mcp_servers:
       Authorization: "env:GITHUB_MCP_AUTHORIZATION"   # "Bearer ghp_..." stays here
     pin_tools: true
     require_pinned: false
+    tool_scan: report               # poisoned tool definitions: report (log), block or off
 
 llm:
   - provider: openai                 # agents: base_url http://agent-gateway:8080/llm/openai/v1

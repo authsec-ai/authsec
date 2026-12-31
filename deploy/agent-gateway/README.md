@@ -66,12 +66,29 @@ agent instead of a key.
 
 - **Denied tool call**: JSON-RPC error `-31001` with `data.reason`
   (`policy_deny`, `not_allowlisted`, `default_deny`, `rate_limited`,
-  `tool_definition_changed`, `tool_not_pinned`, `pdp_unavailable`).
+  `tool_definition_changed`, `tool_definition_suspicious`, `tool_not_pinned`,
+  `pdp_unavailable`).
 - **Denied model call**: HTTP 403 in the provider's error format.
 - **Header mismatch** (`Mcp-Method`/`Mcp-Name` vs body): 400, JSON-RPC `-32020`.
 - **Tool definition changed** since it was pinned: calls refused until
   approved: `curl -X POST 127.0.0.1:9091/admin/pins/approve -H "Authorization:
   Bearer $AGENT_GATEWAY_ADMIN_TOKEN" -d '{"server":"github","tool":"create_issue"}'`.
+- **Tool definition looks poisoned** (`tool_scan`, per MCP server): the name,
+  description and schema of every listed tool are checked for hidden text,
+  instructions to ignore other instructions or to keep something from the user,
+  prompt markup, and requests to hand over credential files. `report` (default)
+  logs the tool and the rules it matched; `block` also removes it from
+  `tools/list` and refuses calls to it (`tool_definition_suspicious`); `off`
+  does nothing. Start with `report`, then turn on `block`. A refused definition
+  is saved in the pin store, so it stays refused after a restart; the warning
+  and `GET /admin/pins` (`flagged`, `pending`) give its hash. To accept a tool
+  you have reviewed, approve it (`/admin/pins/approve`, as above) or put the
+  hash in `pins`; the next listing shows it again. In `report` and `off` the
+  scan refuses nothing, but with `pin_tools` a definition refused before it was
+  ever pinned still needs an approval. A tool that was refused from the start and
+  then lists a clean definition is pinned as usual. The rules know common
+  techniques, not every wording, and do not read tool results, prompts or
+  resources: keep an allowlist of tools as the main control.
 - **AuthSec unreachable** (`fail_mode`): `auto` (default) denies tools and
   models covered by a deny policy, and everything in enforce mode; `closed`
   denies all; `open` allows all. Every such decision is logged and uploaded

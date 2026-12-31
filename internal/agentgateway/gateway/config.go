@@ -212,6 +212,11 @@ type MCPServer struct {
 	RequirePinned bool `yaml:"require_pinned"`
 	// Pins pre-approve definition hashes by tool name.
 	Pins map[string]string `yaml:"pins"`
+	// ToolScan is what to do with a tool whose definition looks poisoned:
+	// report (default: log it), block (remove it from tools/list and refuse
+	// calls) or off. A definition whose hash is in Pins, or was approved on the
+	// admin API, is trusted.
+	ToolScan string `yaml:"tool_scan"`
 }
 
 // LLMUpstream is one model provider.
@@ -408,6 +413,13 @@ func (c *Config) finish(getenv func(string) string) error {
 		if s.PinTools == nil {
 			t := true
 			s.PinTools = &t
+		}
+		switch s.ToolScan {
+		case "":
+			s.ToolScan = ToolScanReport
+		case ToolScanOff, ToolScanReport, ToolScanBlock:
+		default:
+			return fmt.Errorf("mcp_servers[%d]: tool_scan must be report, block or off", i)
 		}
 		if s.Headers, err = resolveHeaders(s.Headers, getenv); err != nil {
 			return fmt.Errorf("mcp_servers[%d]: %w", i, err)
