@@ -26,7 +26,10 @@ func TestSetupComparisonSaysOnlyWhatWasCompared(t *testing.T) {
 		// Named, for certain rules or roles only: the policy may be what refused it.
 		{r, "events.amazonaws.com", "PutTargets", "events:PutTargets", SetupPermissionUnverified, SetupReasonScopeNotCompared, true},
 		{r, "iam.amazonaws.com", "GetRole", "iam:GetRole", SetupPermissionUnverified, SetupReasonScopeNotCompared, true},
-		{r, "iam.amazonaws.com", "ListRolePolicies", "iam:ListRolePolicies", SetupPermissionMissing, "", false},
+		{r, "iam.amazonaws.com", "ListRolePolicies", "iam:ListRolePolicies", SetupPermissionUnverified, SetupReasonScopeNotCompared, true},
+		// Before 2026-12-31 the execution role had no ListRolePolicies (AS-513).
+		{role("2026-12-24", "s3:GetObject"), "iam.amazonaws.com", "ListRolePolicies", "iam:ListRolePolicies", SetupPermissionMissing, "", false},
+		{role("2026-12-24", "s3:GetObject"), "events.amazonaws.com", "ListTagsForResource", "events:ListTagsForResource", SetupPermissionMissing, "", false},
 		// The stack's own version decides, not this build's.
 		{r, "iam.amazonaws.com", "CreateServiceLinkedRole", "iam:CreateServiceLinkedRole", SetupPermissionUnverified, SetupReasonScopeNotCompared, true},
 		{role("2026-11-27", "s3:GetObject"), "iam.amazonaws.com", "CreateServiceLinkedRole", "iam:CreateServiceLinkedRole", SetupPermissionMissing, "", false},
@@ -55,7 +58,7 @@ func TestSetupComparisonSaysOnlyWhatWasCompared(t *testing.T) {
 		ops = addSetupRefusal(ops, r, c[0], c[1])
 	}
 	sortSetupRefusals(ops)
-	if want := (SetupComparisonTotals{Operations: 4, Evaluated: 3, Present: 1, Missing: 2, Unverified: 1}); setupTotalsOf(ops) != want ||
+	if want := (SetupComparisonTotals{Operations: 4, Evaluated: 2, Present: 1, Missing: 1, Unverified: 2}); setupTotalsOf(ops) != want ||
 		ops[0].EventSource != "events.amazonaws.com" || ops[0].Calls != 2 {
 		t.Errorf("totals %+v of %+v, want %+v", setupTotalsOf(ops), ops, want)
 	}

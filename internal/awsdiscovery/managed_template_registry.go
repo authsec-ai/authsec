@@ -46,9 +46,16 @@ import (
      2026-12-16  three roles equal today's; the execution role changed inside
                  the version (ec6cd4b1/cc62609d vs ba5479e8/758f5701)
                                                            -> that role unverifiable
-     2026-12-17, 2026-12-18, 2026-12-21: every role equals today's
-     2026-12-24  this build's (AgentEventStreamTemplateVersion; only the
-                 rule's pattern changed, AS-412)                           */
+     2026-12-17, 2026-12-18: invoke, region planner, StackSet administration
+                 roles equal today's; execution role = templatehistory excerpt
+                 (4a11acdd; the same block in every commit of both versions)
+     2026-12-21  the execution role changed inside the version (5c9ed246..
+                 853c11bd vs 59efc25c/87e3ee00, AS-357's forward-all rule)
+                                                           -> that role unverifiable
+     2026-12-24  three roles equal today's; execution role = templatehistory
+                 excerpt (3ce466d6; the same block in every 2026-12-24 commit)
+     2026-12-31  this build's (AgentEventStreamTemplateVersion; the
+                 execution role gained three read actions, AS-513)         */
 
 // Template registry states.
 const (
@@ -76,11 +83,16 @@ const (
 	shaInvokeRole      = "a1b614c044b3adb9e8379c9f7ce68600bc0ff701cd63f7a0b192beb6d582009e"
 	shaRegionPlanRole  = "101d207ba35df6fcb299e6dec2479af4e7c62933d0710be7ac66850a70d0f317"
 	shaStackSetAdmin   = "a5077f30cf4b74be534f3570f9cd0243e9492af5049588be4e1d9b7445662e27"
-	shaStackSetExec    = "40c0b46045340e2e2a5e2dc08831101812034167348343737096b3ec11af061d"
+	shaStackSetExec    = "40c0b46045340e2e2a5e2dc08831101812034167348343737096b3ec11af061d" // 2026-12-17, 2026-12-18
+	shaStackSetExec124 = "19d326756598be62baea8e98440237cae72a024c7dc8194f5e50a28129e6d468" // 2026-12-24
 	shaStackSetExec111 = "57566fc82d9b360c361c98b34f70623171c52bb3ccf19de09dc550b2c9fb2a20" // 2026-11-27
 )
 
-const historyExec20261127 = "templatehistory/agent-event-stream-stackset-2026-11-27.yaml"
+const (
+	historyExec20261127 = "templatehistory/agent-event-stream-stackset-2026-11-27.yaml"
+	historyExec20261217 = "templatehistory/agent-event-stream-stackset-2026-12-17.yaml"
+	historyExec20261224 = "templatehistory/agent-event-stream-stackset-2026-12-24.yaml"
+)
 
 func currentRoles(exec registryRole) map[string]registryRole {
 	return map[string]registryRole{
@@ -96,9 +108,10 @@ func currentRoles(exec registryRole) map[string]registryRole {
 var templateRegistry = map[string]map[string]registryRole{
 	"2026-11-27": currentRoles(registryRole{source: historyExec20261127, sha: shaStackSetExec111}),
 	"2026-12-16": currentRoles(registryRole{reason: "role_changed_within_version"}),
-	"2026-12-17": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
-	"2026-12-18": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
-	"2026-12-21": currentRoles(registryRole{source: "current", sha: shaStackSetExec}),
+	"2026-12-17": currentRoles(registryRole{source: historyExec20261217, sha: shaStackSetExec}),
+	"2026-12-18": currentRoles(registryRole{source: historyExec20261217, sha: shaStackSetExec}),
+	"2026-12-21": currentRoles(registryRole{reason: "role_changed_within_version"}),
+	"2026-12-24": currentRoles(registryRole{source: historyExec20261224, sha: shaStackSetExec124}),
 }
 
 // unverifiableVersions: published, but the repo holds two documents for the
