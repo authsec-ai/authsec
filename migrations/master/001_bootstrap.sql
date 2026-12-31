@@ -19957,3 +19957,15 @@ COMMENT ON COLUMN public.oidc_states.redirect_uri IS
 ALTER TABLE public.login_tickets ADD COLUMN IF NOT EXISTS pending_identity jsonb;
 COMMENT ON COLUMN public.login_tickets.pending_identity IS
     'A provider identity the first factor verified, linked to the account only when the session is issued after MFA.';
+
+-- >>> 576: each connector broker's execute scope is linked to its permission
+INSERT INTO public.oauth_scope_permissions (scope_id, permission_id)
+SELECT s.id, p.id
+  FROM public.oauth_scopes s
+  JOIN public.resource_servers rs
+    ON rs.id = s.resource_server_id AND rs.workspace_id = s.workspace_id
+   AND rs.managed AND rs.application_type = 'connector_broker'
+  JOIN public.permissions p
+    ON p.workspace_id IS NULL AND p.resource = 'connector' AND p.action = 'execute'
+ WHERE s.scope_string = 'connector:execute'
+ON CONFLICT DO NOTHING;
