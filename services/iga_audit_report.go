@@ -110,6 +110,11 @@ type AuditApprovals struct {
 	// second person has reviewed since.
 	BreakGlass int64 `json:"break_glass"`
 	Unreviewed int64 `json:"unreviewed"`
+	// NoReviewRecord: AuthSec records no review of this kind, so every
+	// break-glass one counts as unreviewed.
+	NoReviewRecord bool `json:"no_review_record,omitempty"`
+	// changes are the records that are evidence of change authorisation.
+	changes int64
 }
 
 // Report sections a control can point at.
@@ -154,6 +159,7 @@ var auditReportLimits = []string{
 	"The control list shows where evidence was found. It does not say that a control is met.",
 	"Counts are not the records. The population report and an approved export give each record with its SHA-256.",
 	"Access reviews and approvals are shown as they stood when the report was made, not at the end of the window.",
+	"A request is counted in the window it was made in. One applied without a second person is dated when it was applied, even if what it changes was asked for earlier.",
 	"The audit log check shows that recorded entries were not altered. It cannot show that every action was recorded.",
 }
 
@@ -273,13 +279,15 @@ func (s *HistoryService) AuditReport(ctx context.Context, ws uuid.UUID, from, to
 	for _, r := range out.Records {
 		sections[auditSectionOfKind[r.Kind]] = auditEvidence(r.Status == MetricAvailable, r.Count)
 	}
-	var approvals int64
+	// Change management is judged from the approvals of changes only: a held
+	// tool call or an export is not a change.
+	var changes int64
 	known := false
 	for _, a := range out.Approvals {
-		approvals += a.Total
-		known = known || a.Status != AuditEvidenceNotAvailable
+		changes += a.changes
+		known = known || (a.Status != AuditEvidenceNotAvailable)
 	}
-	sections[auditSecApprovals] = auditEvidence(known, approvals)
+	sections[auditSecApprovals] = auditEvidence(known, changes)
 	out.Controls = controlsWith(sections)
 	return out, nil
 }
@@ -309,44 +317,32 @@ func auditReviews(tx *gorm.DB, ws uuid.UUID, p SchemaProbe, w MetricWindow, now 
 	return err
 }
 
-// auditApprovals counts the requests made in w that need a second person.
-func auditApprovals(tx *gorm.DB, ws uuid.UUID, p SchemaProbe, w MetricWindow) ([]AuditApprovals, error) {
-	out := []AuditApprovals{
-		{Kind: "tool_call", Label: "Agent tool calls held for a person", Status: AuditEvidenceNotAvailable, States: map[string]int64{}},
-		{Kind: "history_change", Label: "Exports, redactions and legal-hold releases", Status: AuditEvidenceNotAvailable, States: map[string]int64{}},
-	}
-	type row struct {
-		State                     string
-		N, BreakGlass, Unreviewed int64
-	}
-	read := func(a *AuditApprovals, q string) error {
-		var rows []row
-		if err := tx.Raw(q, ws, w.From, w.To).Scan(&rows).Error; err != nil {
-			return err
-		}
-		for _, r := range rows {
-			a.States[r.State] = r.N
-			a.Total += r.N
-			a.BreakGlass += r.BreakGlass
-			a.Unreviewed += r.Unreviewed
-		}
-		a.Status = auditEvidence(true, a.Total)
-		return nil
-	}
-	if p.Has("agent_gateway_hold", "state", "created_at") {
-		if err := read(&out[0], `SELECT state, count(*) AS n FROM agent_gateway_hold
-			WHERE workspace_id = ? AND created_at >= ? AND created_at < ? GROUP BY state`); err != nil {
-			return nil, err
-		}
-	}
-	if p.Has("iga_history_approval", "state", "requested_at", "break_glass", "reviewed_at") {
-		if err := read(&out[1], `SELECT state, count(*) AS n, count(*) FILTER (WHERE break_glass) AS break_glass,
-			       count(*) FILTER (WHERE break_glass AND reviewed_at IS NULL) AS unreviewed
-			  FROM iga_history_approval WHERE workspace_id = ? AND requested_at >= ? AND requested_at < ? GROUP BY state`); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+// auditIGAApprovals are the second-person records of the history and of
+// access governance. The rest are in audit_report_approvals.go, which names no
+// IGA table.
+var auditIGAApprovals = []auditApprovalSource{
+	{kind: "history_change", label: "Exports, redactions and legal-hold releases",
+		table: "iga_history_approval", cols: []string{"action", "state", "requested_at", "break_glass", "reviewed_at"},
+		query: auditSecondPersonSQL("iga_history_approval", "state", "requested_at", "action <> 'bulk_export'", "true")},
+	// A plan approval is stored as the decision, so it is dated by it;
+	// proposals still waiting have no row here.
+	{kind: "access_policy", label: "Access policy plan decisions (dated when decided)",
+		table: "iga_gov_approval", cols: []string{"decision", "decided_at", "revoked_at"},
+		query: `SELECT CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN decision = 'approve' THEN 'approved' ELSE 'rejected' END AS state,
+		               count(*) AS n, count(*) AS changes
+		          FROM iga_gov_approval WHERE workspace_id = ? AND decided_at >= ? AND decided_at < ? GROUP BY 1`},
+	// Only the deployments made without an approval: the others are counted by
+	// the plan decision above.
+	{kind: "emergency_deployment", label: "Emergency undo or removal of an access control", noReview: true,
+		table: "iga_gov_deployment", cols: []string{"emergency_by", "state", "created_at"},
+		query: `SELECT state, count(*) AS n, count(*) AS changes, count(*) AS break_glass, count(*) AS unreviewed
+		          FROM iga_gov_deployment WHERE workspace_id = ? AND created_at >= ? AND created_at < ? AND emergency_by IS NOT NULL
+		         GROUP BY state`},
+	{kind: "session_revocation", label: "Session revocations", noReview: true,
+		table: "iga_gov_session_revocation", cols: []string{"emergency", "state", "created_at"},
+		query: `SELECT state, count(*) AS n, count(*) AS changes, count(*) FILTER (WHERE emergency) AS break_glass,
+		               count(*) FILTER (WHERE emergency) AS unreviewed
+		          FROM iga_gov_session_revocation WHERE workspace_id = ? AND created_at >= ? AND created_at < ? GROUP BY state`},
 }
 
 /* ----------------------------------- page ----------------------------------- */
@@ -436,6 +432,9 @@ func auditDuration(secs float64) string {
 	}
 	return strconv.FormatFloat(round2(secs/86400), 'f', -1, 64) + " days"
 }
+
+// LastDay is a time on the last day the window covers (its end is excluded).
+func (r *AuditReport) LastDay() time.Time { return r.Window.To.Add(-time.Microsecond) }
 
 // HTML renders the report as one printable page without scripts or links to
 // other files.

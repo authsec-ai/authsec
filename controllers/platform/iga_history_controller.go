@@ -32,6 +32,7 @@ import (
 //	GET  /metrics/posture?as_of=                              governance:read
 //	GET  /reports/ciso?month=YYYY-MM                          governance:read
 //	GET  /reports/audit?from=&to=&format=json|html           governance:read
+//	     (a "to" date without a time includes that day)
 //	GET  /reports/population?from=&to=&kind=&cursor=&limit=   governance:read
 //	POST /exports                                             governance:author {from, to, kinds?, reason, break_glass?} tier 3
 //	GET  /exports                                             governance:read
@@ -272,6 +273,11 @@ func (ctl *IGAHistoryController) AuditReport(c *gin.Context) {
 		if err != nil {
 			return nil, err
 		}
+		// The window excludes its end, so a date as the end means the next
+		// midnight: an auditor's "to=2026-03-31" includes 31 March.
+		if _, err := time.Parse("2006-01-02", strings.TrimSpace(c.Query("to"))); err == nil {
+			to = to.AddDate(0, 0, 1)
+		}
 		from, err := historyTime(c, "from", to.AddDate(0, 0, -90))
 		if err != nil {
 			return nil, err
@@ -310,7 +316,7 @@ func (ctl *IGAHistoryController) AuditReport(c *gin.Context) {
 		gin.H{"sha256": hash, "from": r.Window.From, "to": r.Window.To})
 	c.Header("X-Content-SHA256", hash)
 	c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-	c.Header("Content-Disposition", `attachment; filename="authsec-audit-report-`+r.Window.From.Format("20060102")+"-"+r.Window.To.Format("20060102")+`.html"`)
+	c.Header("Content-Disposition", `attachment; filename="authsec-audit-report-`+r.Window.From.Format("20060102")+"-"+r.LastDay().Format("20060102")+`.html"`)
 	c.Data(http.StatusOK, "text/html; charset=utf-8", body)
 }
 

@@ -409,7 +409,8 @@ F1–F8 in §4. Small changes, mostly in existing files.
   - `GET /api/iga/v1/reports/audit?from=&to=&format=json|html` (one document
     for an auditor: evidence by SOC 2 and ISO 27001 control, access reviews,
     approvals, metrics and chain checks; counts only, and it never says a
-    control is met);
+    control is met; `window.to` is excluded, and a `to` date without a time
+    includes that day);
   - `POST /api/iga/v1/exports` (beyond one case: tier 3).
 
 ## 7. New tables at a glance

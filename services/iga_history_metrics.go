@@ -27,7 +27,23 @@ import (
 type nullableSecs struct{ Secs *float64 }
 
 // metricRowCap bounds the rows one duration metric reads.
-const metricRowCap = 100000
+var metricRowCap = 100000
+
+// SetMetricRowCap changes the bound and returns the undo (tests).
+func SetMetricRowCap(n int) func() {
+	old := metricRowCap
+	metricRowCap = n
+	return func() { metricRowCap = old }
+}
+
+// capMetricRows cuts rows read with one more than the bound, and says so.
+func capMetricRows[T any](m *MetricResult, rows []T) []T {
+	if len(rows) <= metricRowCap {
+		return rows
+	}
+	m.Truncated = true
+	return rows[:metricRowCap]
+}
 
 // agentClassifications are the workload classifications that make an agent.
 const agentClassificationsSQL = `('provider_native_agent', 'classified_agent')`
@@ -159,9 +175,10 @@ func socTimeToFirstAction(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWind
 	                    FROM agent_alert a
 	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
-	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
+	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap+1).Scan(&secs).Error; err != nil {
 		return err
 	}
+	secs = capMetricRows(m, secs)
 	var vals []float64
 	noAction := 0
 	for _, s := range secs {
@@ -201,9 +218,10 @@ func socTimeToContain(tx *gorm.DB, ws uuid.UUID, w MetricWindow, m *MetricResult
 	                            AND `+coveringLevelSQL+`) cov ON true
 	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
-	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&rows).Error; err != nil {
+	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap+1).Scan(&rows).Error; err != nil {
 		return err
 	}
+	rows = capMetricRows(m, rows)
 	var vals []float64
 	notCovering, none := 0, 0
 	for _, r := range rows {
@@ -233,9 +251,10 @@ func socUnprovenStops(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, 
 	                   WHERE c.workspace_id = ? AND c.created_at >= ? AND c.created_at < ?
 	                     AND c.state IN ('contained', 'partially_contained') AND `+unproven+`
 	                     AND `+notRemovedConnectorSQL("c", "connector_id")+`
-	                   LIMIT ?`, now, ws, w.From, w.To, metricRowCap).Scan(&raw).Error; err != nil {
+	                   LIMIT ?`, now, ws, w.From, w.To, metricRowCap+1).Scan(&raw).Error; err != nil {
 		return err
 	}
+	raw = capMetricRows(m, raw)
 	ages := make([]float64, 0, len(raw))
 	for _, a := range raw {
 		if a.Secs != nil {
@@ -257,9 +276,10 @@ func socTimeToResolve(tx *gorm.DB, ws uuid.UUID, v socVariants, w MetricWindow, 
 	if err := tx.Raw(`SELECT EXTRACT(EPOCH FROM (`+res+` - a.created_at))::float8 AS secs FROM agent_alert a
 	                   WHERE a.workspace_id = ? AND a.created_at >= ? AND a.created_at < ? AND NOT a.historical
 	                     AND `+notPurgedConnectorSQL("a", "connector_id")+`
-	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap).Scan(&secs).Error; err != nil {
+	                   ORDER BY a.created_at LIMIT ?`, ws, w.From, w.To, metricRowCap+1).Scan(&secs).Error; err != nil {
 		return err
 	}
+	secs = capMetricRows(m, secs)
 	var vals []float64
 	open := 0
 	for _, s := range secs {

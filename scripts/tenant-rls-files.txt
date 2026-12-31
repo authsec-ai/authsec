@@ -190,6 +190,7 @@ services/aws_trail_reading.go
 services/agent_ingest_collectors.go
 services/agent_trail_backfill.go
 services/iga_audit_report.go
+services/audit_report_approvals.go
 services/iga_history_changes.go
 services/iga_history_metrics.go
 services/iga_history_reports.go

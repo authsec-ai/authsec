@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Audit report: {{.WorkspaceName}}, {{day .Window.From}} to {{day .Window.To}}</title>
+<title>Audit report: {{.WorkspaceName}}, {{day .Window.From}} to {{day .LastDay}}</title>
 <style>
 body { font: 14px/1.5 system-ui, sans-serif; color: #1b1f24; background: #fff; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
 h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
@@ -65,7 +65,7 @@ th { font-weight: 600; background: #f4f6f8; }
 <h2>Approvals by a second person</h2>
 <table>
 <tr><th>Kind</th><th class="n">Requests</th><th>Outcome</th><th>Applied without a second person</th></tr>
-{{range .Approvals}}<tr><td>{{.Label}}</td>{{if eq .Status "not_available"}}<td class="n">Not available</td><td></td><td></td>{{else}}<td class="n">{{.Total}}</td><td>{{counts .States}}</td><td>{{.BreakGlass}}{{if .Unreviewed}} (<span class="bad">{{.Unreviewed}} not reviewed</span>){{end}}</td>{{end}}</tr>
+{{range .Approvals}}<tr><td>{{.Label}}</td>{{if eq .Status "not_available"}}<td class="n">Not available</td><td></td><td></td>{{else}}<td class="n">{{.Total}}</td><td>{{counts .States}}</td><td>{{.BreakGlass}}{{if .Unreviewed}} (<span class="bad">{{.Unreviewed}} not reviewed</span>{{if .NoReviewRecord}}: AuthSec records no review of these{{end}}){{end}}</td>{{end}}</tr>
 {{end}}</table>
 
 <h2>Response in the window</h2>
@@ -77,5 +77,5 @@ th { font-weight: 600; background: #f4f6f8; }
 </html>
 {{define "metrics"}}<table>
 <tr><th class="m">Measure</th><th class="m">Value</th><th>How it is measured</th></tr>
-{{range .}}<tr><td>{{.Label}}</td><td>{{metric .}}</td><td class="note">{{.Definition.Text}}{{if .Reason}} {{.Reason}}{{end}}{{if .Coverage.Note}} {{.Coverage.Note}}{{end}}</td></tr>
+{{range .}}<tr><td>{{.Label}}</td><td>{{metric .}}</td><td class="note">{{.Definition.Text}}{{if .Reason}} {{.Reason}}{{end}}{{if .Coverage.Note}} {{.Coverage.Note}}{{end}}{{if .Truncated}} <span class="bad">The window holds more records than one measure reads; the rest was not counted.</span>{{end}}</td></tr>
 {{end}}</table>{{end}}

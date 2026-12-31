@@ -54,6 +54,7 @@ func TestAuditReportPage(t *testing.T) {
 		GeneratedAt: at, PostureAsOf: at, Limits: auditReportLimits, Controls: controlsWith(nil),
 		Records:       []PopulationKindStatus{{Kind: PopulationAlert, Status: MetricUnavailable}, {Kind: PopulationCase, Status: MetricAvailable, Count: 42}},
 		AccessReviews: AuditAccessReviews{Status: AuditEvidenceNotAvailable},
+		Approvals:     []AuditApprovals{{Label: "Session revocations", Status: AuditEvidencePresent, BreakGlass: 2, Unreviewed: 2, NoReviewRecord: true}},
 		AuditLog:      &AuditVerifyReport{OK: true, RowsChecked: 5, Truncated: true},
 		History:       &ChainVerification{OK: false, Problems: []string{"2026-12-02: chain_hash does not match"}},
 		Response:      []MetricResult{{Label: "Time to contain", Unit: "seconds", Status: MetricAvailable, Median: fptr(90), P90: fptr(7200)}},
@@ -68,7 +69,8 @@ func TestAuditReportPage(t *testing.T) {
 		t.Error("the workspace name is not escaped")
 	}
 	for _, want := range []string{"&lt;script&gt;", "42", "Not available", "the rest was not checked", "1 problem(s) found",
-		"median 90 s, 90th percentile 2 h", "33.33%", "not an audit opinion"} {
+		"median 90 s, 90th percentile 2 h", "33.33%", "not an audit opinion",
+		"AuthSec records no review of these", "dated when it was applied"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q", want)
 		}
