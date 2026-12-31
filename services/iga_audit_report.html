@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audit report: {{.WorkspaceName}}, {{day .Window.From}} to {{day .LastDay}}</title>
+<style>
+body { font: 14px/1.5 system-ui, sans-serif; color: #1b1f24; background: #fff; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.15rem; margin: 2rem 0 .5rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: .4rem .6rem; border-bottom: 1px solid #d5dae0; overflow-wrap: anywhere; }
+th { font-weight: 600; background: #f4f6f8; }
+.n { text-align: right; }
+.m { width: 22%; }
+.note { color: #555e68; }
+.bad { color: #a40e26; font-weight: 600; }
+.scroll { overflow-x: auto; }
+@media print { body { margin: 0; max-width: none; } tr { break-inside: avoid; } h2 { break-after: avoid; } }
+</style>
+</head>
+<body>
+<h1>Audit report: {{.WorkspaceName}}</h1>
+<p>{{when .Window.From}} up to {{when .Window.To}}<br>
+<span class="note">Made by AuthSec on {{when .GeneratedAt}}. Workspace {{.WorkspaceID}}.</span></p>
+
+<h2>What this report does and does not show</h2>
+<ul>{{range .Limits}}<li>{{.}}</li>{{end}}</ul>
+
+<h2>Integrity of the records</h2>
+<table>
+<tr><th>Check</th><th>Result</th><th>Scope</th></tr>
+<tr><td>Audit log chain</td>
+<td>{{with .AuditLog}}{{if not .OK}}<span class="bad">{{len .Breaks}} problem(s) found</span>{{else if .Truncated}}No problem found in the part checked{{else if eq .RowsChecked 0}}Nothing to check{{else}}Intact{{end}}{{end}}</td>
+<td>{{.AuditLog.RowsChecked}} entries checked, {{.AuditLog.AnchorsChecked}} anchors{{if .AuditLog.GapsCrossed}}, {{.AuditLog.GapsCrossed}} recorded retention gaps{{end}}{{if .AuditLog.UnchainedRows}}. {{.AuditLog.UnchainedRows}} entries are not in the chain and could not be checked{{end}}{{if .AuditLog.Truncated}}. <span class="bad">The window holds more entries than one check reads; the rest was not checked</span>{{end}}</td></tr>
+{{range .AuditLog.Breaks}}<tr><td></td><td class="bad">{{words .Kind}}</td><td>Entry {{.Seq}} {{.Detail}}</td></tr>{{end}}
+<tr><td>Daily history chain</td>
+<td>{{if not .History.OK}}<span class="bad">{{len .History.Problems}} problem(s) found</span>{{else if eq .History.DaysChecked 0}}Nothing to check{{else if .HistoryTruncated}}No problem found in the part checked{{else}}Intact{{end}}</td>
+<td>{{.History.DaysChecked}} days, {{.History.RowsChecked}} rows checked</td></tr>
+{{range .History.Problems}}<tr><td></td><td class="bad">Problem</td><td>{{.}}</td></tr>{{end}}
+</table>
+
+<h2>Evidence by control</h2>
+<table>
+<tr><th>Control</th><th>Topic</th><th>Looked at</th><th>Evidence</th></tr>
+{{range .Controls}}<tr><td>{{.Framework}} {{.Ref}}</td><td>{{.Topic}}</td><td>{{list .Sections}}</td><td>{{evidence .Evidence}}</td></tr>
+{{end}}</table>
+
+<h2>Records in the window</h2>
+<table>
+<tr><th>Record</th><th class="n">Count</th></tr>
+{{range .Records}}<tr><td>{{words .Kind}}</td><td class="n">{{if eq .Status "available"}}{{.Count}}{{else}}Not available{{end}}</td></tr>
+{{end}}</table>
+
+<h2>Access reviews</h2>
+{{if eq .AccessReviews.Status "not_available"}}<p>Not available.</p>
+{{else if not .AccessReviews.Campaigns}}<p>No access review was open in the window.</p>
+{{else}}<div class="scroll"><table>
+<tr><th>Review</th><th>Opened</th><th>Due</th><th>Closed</th><th class="n">Items</th><th class="n">Decided</th><th class="n">Kept</th><th class="n">Revoked</th><th class="n">Revocations not carried out</th></tr>
+{{range .AccessReviews.Campaigns}}<tr><td>{{.Name}}</td><td>{{day .OpenedAt}}</td><td>{{dayp .DueAt}}{{if .Overdue}} <span class="bad">overdue</span>{{end}}</td><td>{{if .ClosedAt}}{{dayp .ClosedAt}}{{else}}Open{{end}}</td><td class="n">{{.Items}}</td><td class="n">{{.Decided}}</td><td class="n">{{.Kept}}</td><td class="n">{{.Revoked}}</td><td class="n">{{.RevocationsOpen}}</td></tr>
+{{end}}</table></div>
+<p class="note">{{len .AccessReviews.Campaigns}} of {{.AccessReviews.Total}} shown.</p>
+{{end}}
+
+<h2>Approvals by a second person</h2>
+<table>
+<tr><th>Kind</th><th class="n">Requests</th><th>Outcome</th><th>Applied without a second person</th></tr>
+{{range .Approvals}}<tr><td>{{.Label}}</td>{{if eq .Status "not_available"}}<td class="n">Not available</td><td></td><td></td>{{else}}<td class="n">{{.Total}}</td><td>{{counts .States}}</td><td>{{.BreakGlass}}{{if .Unreviewed}} (<span class="bad">{{.Unreviewed}} not reviewed</span>{{if .NoReviewRecord}}: AuthSec records no review of these{{end}}){{end}}</td>{{end}}</tr>
+{{end}}</table>
+
+<h2>Response in the window</h2>
+{{template "metrics" .Response}}
+
+<h2>Posture on {{day .PostureAsOf}}</h2>
+{{template "metrics" .Posture}}
+</body>
+</html>
+{{define "metrics"}}<table>
+<tr><th class="m">Measure</th><th class="m">Value</th><th>How it is measured</th></tr>
+{{range .}}<tr><td>{{.Label}}</td><td>{{metric .}}</td><td class="note">{{.Definition.Text}}{{if .Reason}} {{.Reason}}{{end}}{{if .Coverage.Note}} {{.Coverage.Note}}{{end}}{{if .Truncated}} <span class="bad">The window holds more records than one measure reads; the rest was not counted.</span>{{end}}</td></tr>
+{{end}}</table>{{end}}

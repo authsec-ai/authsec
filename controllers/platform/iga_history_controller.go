@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strconv"
@@ -29,6 +31,8 @@ import (
 //	GET  /metrics/soc?period=7d|30d|90d                       governance:read
 //	GET  /metrics/posture?as_of=                              governance:read
 //	GET  /reports/ciso?month=YYYY-MM                          governance:read
+//	GET  /reports/audit?from=&to=&format=json|html           governance:read
+//	     (a "to" date without a time includes that day)
 //	GET  /reports/population?from=&to=&kind=&cursor=&limit=   governance:read
 //	POST /exports                                             governance:author {from, to, kinds?, reason, break_glass?} tier 3
 //	GET  /exports                                             governance:read
@@ -78,6 +82,7 @@ func RegisterIGAHistoryRoutes(g gin.IRoutes, ctl *IGAHistoryController, read, au
 	g.GET("/metrics/soc", read, ctl.SOC)
 	g.GET("/metrics/posture", read, ctl.Posture)
 	g.GET("/reports/ciso", read, ctl.CISO)
+	g.GET("/reports/audit", read, ctl.AuditReport)
 	g.GET("/reports/population", read, ctl.Population)
 	g.POST("/exports", author, ctl.CreateExport)
 	g.GET("/exports", read, ctl.ListExports)
@@ -256,6 +261,63 @@ func (ctl *IGAHistoryController) CISO(c *gin.Context) {
 		r, err := ctl.svc().CISO(c.Request.Context(), ws, c.Query("month"))
 		return r, nil, err
 	})
+}
+
+// AuditReport handles GET /reports/audit: the last 90 days unless the window
+// is given, as JSON or (format=html) as a printable file. Making the file
+// writes its sha256 to the audit log, so a copy can be checked later.
+func (ctl *IGAHistoryController) AuditReport(c *gin.Context) {
+	report := func(ws uuid.UUID) (*services.AuditReport, error) {
+		now := time.Now().UTC()
+		to, err := historyTime(c, "to", now)
+		if err != nil {
+			return nil, err
+		}
+		// The window excludes its end, so a date as the end means the next
+		// midnight: an auditor's "to=2026-03-31" includes 31 March.
+		if _, err := time.Parse("2006-01-02", strings.TrimSpace(c.Query("to"))); err == nil {
+			to = to.AddDate(0, 0, 1)
+		}
+		from, err := historyTime(c, "from", to.AddDate(0, 0, -90))
+		if err != nil {
+			return nil, err
+		}
+		return ctl.svc().AuditReport(c.Request.Context(), ws, from, to)
+	}
+	switch c.DefaultQuery("format", "json") {
+	case "json":
+		govCall(c, func(ws uuid.UUID) (any, any, error) {
+			r, err := report(ws)
+			return r, nil, err
+		})
+		return
+	case "html":
+	default:
+		govError(c, services.GovBadParam("format", "format must be json or html."))
+		return
+	}
+	ws, ok := policyWorkspace(c)
+	if !ok {
+		return
+	}
+	r, err := report(ws)
+	if err != nil {
+		govError(c, err)
+		return
+	}
+	body, err := r.HTML()
+	if err != nil {
+		policyInternal(c, err)
+		return
+	}
+	sum := sha256.Sum256(body)
+	hash := hex.EncodeToString(sum[:])
+	auditAdminMutation(c, ws.String(), "history.audit_report_created", "iga_audit_report", hash, http.StatusOK, nil,
+		gin.H{"sha256": hash, "from": r.Window.From, "to": r.Window.To})
+	c.Header("X-Content-SHA256", hash)
+	c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	c.Header("Content-Disposition", `attachment; filename="authsec-audit-report-`+r.Window.From.Format("20060102")+"-"+r.LastDay().Format("20060102")+`.html"`)
+	c.Data(http.StatusOK, "text/html; charset=utf-8", body)
 }
 
 // Population handles GET /reports/population.

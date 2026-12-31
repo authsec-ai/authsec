@@ -60,6 +60,8 @@ type MetricResult struct {
 	Source       string        `json:"source,omitempty"`
 	SnapshotDate string        `json:"snapshot_date,omitempty"`
 	Previous     *MetricResult `json:"previous,omitempty"`
+	// Truncated: the window holds more rows than the measure reads.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 func fptr(v float64) *float64 { return &v }
