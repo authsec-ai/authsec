@@ -156,7 +156,7 @@ var auditControls = []AuditControl{
 var auditReportLimits = []string{
 	"This report covers what AuthSec recorded for this workspace. It is evidence for an audit, not an audit opinion or a certification.",
 	"The control list shows where evidence was found. It does not say that a control is met.",
-	"Counts are not the records. The population report and an approved export give each record with its SHA-256.",
+	"Counts are not the records. The population report and an approved export give each entry of \"Records in the window\" with its SHA-256. Ask them for the exact end time above: they take a date without a time as the start of that day. Access reviews are not in them: read those from the review itself.",
 	"Access reviews and approvals are shown as they stood when the report was made, not at the end of the window.",
 	"A request is counted in the window it was made in. One applied without a second person is dated when it was applied, even if what it changes was asked for earlier.",
 	"The audit log check shows that recorded entries were not altered. It cannot show that every action was recorded.",
@@ -312,6 +312,14 @@ var auditIGAApprovals = []auditApprovalSource{
 		query: `SELECT state, count(*) AS n, count(*) AS changes, count(*) AS break_glass, count(*) AS unreviewed
 		          FROM iga_gov_deployment WHERE workspace_id = ? AND created_at >= ? AND created_at < ? AND emergency_by IS NOT NULL
 		         GROUP BY state`},
+	{kind: "runtime_policy", label: "Runtime policy versions",
+		table: "iga_gov_runtime_version", cols: []string{"status", "created_at"},
+		query: `SELECT status AS state, count(*) AS n, count(*) AS changes
+		          FROM iga_gov_runtime_version WHERE workspace_id = ? AND created_at >= ? AND created_at < ? GROUP BY status`},
+	{kind: "runtime_hold", label: "Agent operations held by a runtime policy",
+		table: "iga_gov_runtime_hold", cols: []string{"state", "created_at"},
+		query: `SELECT state, count(*) AS n FROM iga_gov_runtime_hold
+		         WHERE workspace_id = ? AND created_at >= ? AND created_at < ? GROUP BY state`},
 	// One that belongs to an access policy needs no second person; any other
 	// one cannot be decided by whoever asked for it (iga_gov_tg_sod_chk).
 	{kind: "temporary_access", label: "Temporary access grants",

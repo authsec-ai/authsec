@@ -40,6 +40,10 @@ func TestAuditReport(t *testing.T) {
 	campaign(b.ws, "B only", "active", now.AddDate(0, 0, -5), nil)
 	p3exec(t, e.db, `INSERT INTO certification_items (campaign_id, workspace_id, subject_type, subject_id, decision, decided_at)
 		VALUES (?, ?, 'user', gen_random_uuid(), 'revoke', now())`, open, a.ws)
+	// Generated again after the window: it was open all the same.
+	again := campaign(a.ws, "Q3 agents", "active", now.AddDate(0, 0, 2), nil)
+	p3exec(t, e.db, `INSERT INTO certification_items (campaign_id, workspace_id, subject_type, subject_id, decision, created_at)
+		VALUES (?, ?, 'user', gen_random_uuid(), 'pending', ?)`, again, a.ws, now.AddDate(0, 0, -20))
 	bad := e.event(a.ws, a.author.String(), "thing.changed", "POST", "admin_change", now.Add(-time.Hour))
 
 	svc := services.NewHistoryService(e.db)
@@ -64,7 +68,8 @@ func TestAuditReport(t *testing.T) {
 	if count(r, "alert") != 2 || count(r, "containment") != 2 {
 		t.Fatalf("records: %+v", r.Records)
 	}
-	if rv := r.AccessReviews; rv.Total != 1 || len(rv.Campaigns) != 1 || rv.Campaigns[0].Name != "Q4 agents" ||
+	if rv := r.AccessReviews; rv.Total != 2 || len(rv.Campaigns) != 2 || rv.Campaigns[0].Name != "Q4 agents" ||
+		rv.Campaigns[1].Name != "Q3 agents" || !rv.Campaigns[1].OpenedAt.Before(now.AddDate(0, 0, -19)) ||
 		!rv.Campaigns[0].Overdue || rv.Campaigns[0].RevocationsOpen != 1 {
 		t.Fatalf("reviews: %+v", rv)
 	}

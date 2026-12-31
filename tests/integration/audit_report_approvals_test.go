@@ -23,7 +23,7 @@ func TestAuditReportApprovals(t *testing.T) {
 	due := now.Add(24 * time.Hour)
 	tables := []string{"pending_change", "agent_pending_change", "agent_detection_rule_version", "agent_alert_suppression",
 		"audit_governance_change", "agent_capability_declaration", "agent_containment_release_request", "iga_gov_approval",
-		"iga_gov_deployment", "iga_gov_session_revocation", "iga_gov_temp_grant"}
+		"iga_gov_deployment", "iga_gov_session_revocation", "iga_gov_temp_grant", "iga_gov_runtime_version", "iga_gov_runtime_hold"}
 	t.Cleanup(func() {
 		for _, table := range tables {
 			e.superuser(`DELETE FROM `+table+` WHERE workspace_id IN (?, ?)`, a.ws, b.ws)
@@ -89,6 +89,10 @@ func TestAuditReportApprovals(t *testing.T) {
 			policy_name, policy_arn, request_hash, state, requested_by, decided_by, decided_at, approved_request_hash, issued_before, remove_after, document_hash, created_at)
 			VALUES (?, gen_random_uuid(), gen_random_uuid(), '111111111111', ?, 'arn', 'r', ?, 'p', 'arn', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			g.ws, uuid.NewString(), alone, hash, state("requested", "approved"), g.author, decidedBy, decidedAt, approved, issued, remove, doc, at)
+		e.superuser(`INSERT INTO iga_gov_runtime_version (workspace_id, policy_id, version_no, intent, intent_hash, created_by, created_at)
+			VALUES (?, gen_random_uuid(), 1, '{}', ?, ?, ?)`, g.ws, "sha256:"+hash, g.author, at)
+		e.superuser(`INSERT INTO iga_gov_runtime_hold (workspace_id, decision_id, policy_id, version_id, agent_ref, human_user_id, tool, args_digest, idempotency_key, expires_at, created_at)
+			VALUES (?, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'a', ?, 't', ?, ?, ?, ?)`, g.ws, g.author, "sha256:"+hash, uuid.NewString(), due, at)
 		// Beside the grant asked for, one of an access policy, which needs no
 		// second person.
 		for _, policy := range []*uuid.UUID{nil, &id} {
@@ -119,7 +123,8 @@ func TestAuditReportApprovals(t *testing.T) {
 	}{
 		{"settings_change", 2, 1, false}, {"remediation", 2, 1, false}, {"agent_change", 2, 1, false}, {"detection_rules", 2, 1, false},
 		{"alert_suppression", 2, 1, false}, {"audit_change", 2, 1, false}, {"coverage_declaration", 2, 1, false},
-		{"containment_release", 2, 1, false}, {"access_policy", 2, 0, false}, {"temporary_access", 2, 0, false}, {"emergency_deployment", 1, 1, true},
+		{"containment_release", 2, 1, false}, {"access_policy", 2, 0, false}, {"temporary_access", 2, 0, false},
+		{"runtime_policy", 2, 0, false}, {"runtime_hold", 2, 0, false}, {"emergency_deployment", 1, 1, true},
 		{"session_revocation", 2, 1, true},
 	} {
 		k := got[c.kind]
