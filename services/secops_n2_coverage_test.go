@@ -53,7 +53,8 @@ func TestN2RuleCoverageExactSources(t *testing.T) {
 		detect.D7:            "sign-ins through an identity provider",
 		detect.RRefusedSweep: "authorization refusals", detect.RXAccount: "sharing calls (EC2", detect.RRhythm: "calls to services",
 		detect.RFastPivot: "calls to services", detect.RKeyNewPlace: "calls to services", detect.ROffAWSRoleCreds: "calls to services",
-		detect.RModelThenAct: "calls to services", detect.RIndicator: "calls to services", detect.RCognitoChain: "calls to services"}
+		detect.RModelThenAct: "calls to services", detect.RIndicator: "calls to services", detect.RCognitoChain: "calls to services",
+		detect.RUnusualAction: "calls to services"}
 	for id, what := range degraded {
 		c := m[id]
 		if c.State != detect.CoverageDegraded || !strings.Contains(c.Reason, what) || !strings.Contains(c.Reason, "ForwardAllManagementEvents") ||

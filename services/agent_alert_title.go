@@ -562,6 +562,8 @@ func agentTitlePredicate(in agentTitleInput) string {
 		base += " with a credential issued minutes earlier, from a place its issuer never used"
 	case detect.RModelThenAct:
 		base += " right after a model call, the first such action for this identity"
+	case detect.RUnusualAction:
+		base += ", which this agent had not done before"
 	case detect.RCognitoChain:
 		base += " with identity-pool credentials of a new Cognito sign-up"
 	case detect.RIndicator:

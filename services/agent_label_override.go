@@ -255,7 +255,7 @@ func (st *agentRuntimeState) loadLabelOverrides(tx *gorm.DB, ws uuid.UUID) error
 
 // DECISION (2026-12-14, label override tiers; services/governance_tiers.go
 // agent_runtime.label_override.*, gt13): an AI label decides whether the
-// AI-only detections run for the identity (D6, D8, and R-MODEL-THEN-ACT when
+// AI-only detections run for the identity (D6, D8, R-UNUSUAL-ACTION, and R-MODEL-THEN-ACT when
 // no workload runs as it). So:
 //   - "not an AI workload" loosens detection: tier 3, stored as a
 //     pending_change (kind agent_label_override) that another member holding
