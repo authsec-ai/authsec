@@ -134,7 +134,7 @@ Description: >-
 
 Metadata:
   AuthSec:
-    TemplateVersion: '2026-12-24'
+    TemplateVersion: '2026-12-31'
     Kind: agent-event-stream
   AWS::CloudFormation::Interface:
     ParameterGroups:
@@ -930,7 +930,7 @@ Resources:
       RootStackId: !Ref RootStackId
       ConnectorId: !Ref ConnectorId
       AccountId: !Ref 'AWS::AccountId'
-      TemplateVersion: '2026-12-24'
+      TemplateVersion: '2026-12-31'
       Regions: !Ref 'AWS::Region'
       RuleArns: !If [ForwardAllCond, !Join [',', [!GetAtt AuthSecEventRule.Arn, !GetAtt AuthSecEventRuleAll.Arn]], !GetAtt AuthSecEventRule.Arn]
       GuardDutyRuleArns: !If [GuardDutyCond, !GetAtt AuthSecGuardDutyRule.Arn, '']
@@ -943,7 +943,7 @@ Resources:
 Outputs:
   TemplateVersion:
     Description: The AuthSec template version of this stack.
-    Value: '2026-12-24'
+    Value: '2026-12-31'
   RuleArn:
     Description: The EventBridge rule forwarding events to AuthSec.
     Value: !GetAtt AuthSecEventRule.Arn

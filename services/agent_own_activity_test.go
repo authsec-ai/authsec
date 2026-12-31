@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/awsdiscovery"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
 
@@ -73,10 +74,27 @@ func refusedSetupReads(n int, mutate func(i int, e *agentruntime.Event)) []agent
 	return out
 }
 
+// setupRoleAt records the connector's setup role as made from version.
+func setupRoleAt(env *agentDetectEnv, version string) {
+	for i := range env.managed {
+		if env.managed[i].Kind == awsdiscovery.ManagedStackSetExecRole {
+			env.managed[i].TemplateVersion = version
+		}
+	}
+}
+
 func TestSetupRoleRefusalsOpenNoBehaviouralFinding(t *testing.T) {
 	env := ownActivityEnv(t)
+	// 2026-12-24's setup role lacked these reads (AS-513): AWS refusing them is expected.
+	setupRoleAt(env, "2026-12-24")
 	if got := findingsOf(env, refusedSetupReads(12, nil)); len(got) != 0 {
 		t.Fatalf("AuthSec's setup role refused reads its stack makes raised %v", got)
+	}
+	// From 2026-12-31 its policy grants them: something else refused them.
+	current := ownActivityEnv(t)
+	setupRoleAt(current, awsdiscovery.AgentEventStreamTemplateVersion)
+	if got := findingsOf(current, refusedSetupReads(12, nil)); len(got) == 0 {
+		t.Fatalf("refusals of reads the setup role's own version grants raised nothing")
 	}
 	at := func(only int, change func(e *agentruntime.Event)) func(int, *agentruntime.Event) {
 		return func(i int, e *agentruntime.Event) {
