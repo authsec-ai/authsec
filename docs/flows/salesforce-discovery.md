@@ -40,9 +40,14 @@ agents from the inventory and its credential from Vault.
 |---|---|
 | Agent name, type, active version | `BotDefinition`, `BotVersion` |
 | The user it runs as, its permission sets, and whether it can read or change all data | `User`, `PermissionSetAssignment` |
-| Topics and actions, and which actions ask a person first | `GenAiPlannerDefinition`, `GenAiPluginDefinition`, `GenAiFunctionDefinition` (Tooling API) |
+| Topics and actions, and which actions ask a person first | `GenAiPlannerDefinition`, `GenAiPluginDefinition`, `GenAiFunctionDefinition`; library ones through `GenAiPlannerFunctionDef` and `GenAiPluginFunctionDef` (Tooling API) |
 
 Classic Einstein Bots follow a script. They are counted, not listed.
+
+Salesforce ties an agent version to its plan only by name: `<agent>_<version>`,
+the agent's name for `v1`, or a chain such as `<agent>_v2_v3`. When none, or
+more than one, fits, no plan is guessed. An attached topic or action that has no
+definition in the org is named in `last_error` and not counted.
 
 If a part cannot be read, the agents are still listed, the source's status is
 `partial` and `last_error` says what is missing. Rights that could not be read

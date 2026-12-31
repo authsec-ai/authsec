@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -144,5 +145,175 @@ func TestLogin_RefusedAndRedirected(t *testing.T) {
 	defer redir.Close()
 	if _, err := salesforce.NewTestClient(redir.URL).Login(context.Background(), cred); err == nil || reached {
 		t.Fatalf("redirect: err %v, followed %t", err, reached)
+	}
+}
+
+// library attaches to the active agent: a library topic by id and one by name,
+// an action without a topic, and actions of topics through their junction.
+func library(o *sftest.Org) {
+	plan, own := "16j000000000001AAA", "179000000000001AAA"
+	o.Rows["GenAiPluginDefinition"] = append(o.Rows["GenAiPluginDefinition"],
+		sftest.Row{"Id": "179000000000002AAA", "DeveloperName": "Orders", "MasterLabel": "Orders"},
+		sftest.Row{"Id": "179000000000003AAA", "DeveloperName": "AnswerQuestions", "MasterLabel": "Answers"},
+		sftest.Row{"Id": "179000000000009AAA", "DeveloperName": "Unused", "MasterLabel": "Unused"})
+	for i, n := range []string{"Track_Order", "Send_Mail", "Search", "Unused_Action"} {
+		o.Rows["GenAiFunctionDefinition"] = append(o.Rows["GenAiFunctionDefinition"],
+			sftest.Row{"Id": "17200000000001" + string(rune('0'+i)) + "AAA", "DeveloperName": n, "MasterLabel": n, "IsConfirmationRequired": false})
+	}
+	o.Rows["GenAiPlannerFunctionDef"] = []sftest.Row{
+		{"PlannerId": plan, "Plugin": "179000000000002"}, // the 15-character form
+		{"PlannerId": plan, "Plugin": "AnswerQuestions"},
+		{"PlannerId": plan, "Plugin": own}, // also has a PlannerId
+		{"PlannerId": plan, "Plugin": "172000000000011AAA"},
+	}
+	o.Rows["GenAiPluginFunctionDef"] = []sftest.Row{
+		{"PluginId": "179000000000002AAA", "Function": "172000000000010AAA"},
+		{"PluginId": "179000000000003AAA", "Function": "Search"},
+		{"PluginId": "179000000000003AAA", "Function": "172000000000010AAA"}, // in two topics
+		{"PluginId": own, "Function": "172000000000001AAA"},                  // also has a PluginId
+	}
+}
+
+func names(actions []salesforce.Action) string {
+	var out []string
+	for _, a := range actions {
+		out = append(out, a.Name)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func TestAgents_LibraryTopicsAndActions(t *testing.T) {
+	o := sftest.New()
+	defer o.Close()
+	o.Set(library)
+	s := login(t, o)
+	for _, page := range []int{0, 2} {
+		o.Set(func(o *sftest.Org) { o.PageSize = page })
+		inv, err := s.Agents(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := inv.Agents[0]
+		if got := strings.Join(a.Topics, ","); got != "Refunds,Orders,Answers" && page == 0 {
+			t.Errorf("topics %s", got)
+		}
+		if got := names(a.Actions); page == 0 && (got != "Close Case,Issue Refund,Search,Send_Mail,Track_Order" || len(inv.Gaps) != 0) {
+			t.Errorf("actions %s, gaps %q", got, inv.Gaps)
+		}
+	}
+}
+
+func TestAgents_AttachedWithoutADefinition(t *testing.T) {
+	o := sftest.New()
+	defer o.Close()
+	o.Set(func(o *sftest.Org) {
+		o.Rows["GenAiPlannerFunctionDef"] = []sftest.Row{{"PlannerId": "16j000000000001AAA", "Plugin": "Standard__Topic"}}
+		o.Rows["GenAiPluginFunctionDef"] = []sftest.Row{{"PluginId": "179000000000001AAA", "Function": "x') OR Id != ('"}}
+	})
+	inv, err := login(t, o).Agents(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Gaps) != 1 || !strings.Contains(inv.Gaps[0], "Service_Agent: Standard__Topic") || len(inv.Agents[0].Actions) != 2 {
+		t.Fatalf("gaps %q actions %+v", inv.Gaps, inv.Agents[0].Actions)
+	}
+	for _, q := range o.Queries {
+		if strings.Contains(q, "OR Id") {
+			t.Errorf("a junction value reached a query: %s", q)
+		}
+	}
+}
+
+func TestAgents_OrgWithoutTheJunctions(t *testing.T) {
+	o := sftest.New()
+	defer o.Close()
+	o.Set(func(o *sftest.Org) {
+		o.Missing["GenAiPlannerFunctionDef"], o.Missing["GenAiPluginFunctionDef"] = "INVALID_TYPE", "INVALID_FIELD"
+	})
+	inv, err := login(t, o).Agents(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(inv.Gaps, "|")
+	if len(inv.Gaps) != 2 || !strings.Contains(all, "INVALID_TYPE") || !strings.Contains(all, "INVALID_FIELD") || len(inv.Agents[0].Actions) != 2 {
+		t.Fatalf("gaps %q actions %+v", inv.Gaps, inv.Agents[0].Actions)
+	}
+}
+
+func TestAgents_PlanNames(t *testing.T) {
+	for _, c := range []struct {
+		version, other string
+		plans          []string
+		want           string // the plan read; empty: a gap
+	}{
+		{"v2", "", []string{"Service_Agent_v2"}, "Service_Agent_v2"},
+		{"v1", "", []string{"Service_Agent"}, "Service_Agent"},
+		{"v1", "", []string{"Service_Agent", "Service_Agent_v1"}, "Service_Agent_v1"},
+		{"v3", "", []string{"Service_Agent_v2_v3"}, "Service_Agent_v2_v3"},
+		{"v3", "", []string{"Service_Agent_v2_v3", "Service_Agent_v3"}, "Service_Agent_v3"},
+		{"v3", "", []string{"Service_Agent_v2_v3", "Service_Agent_v1_v3"}, ""},
+		{"v2", "", []string{"Service_Agent"}, ""},
+		{"v2", "", []string{"Service_Agent_Test_v2", "Service_Agents_v2"}, ""},
+		{"v3", "Service_Agent_v2", []string{"Service_Agent_v2_v3"}, ""},
+		{"v2", "Service_Agent_v2", []string{"Service_Agent_v2"}, ""},
+		{"v2", "Service_Agent_EU", []string{"Service_Agent_EU_v2"}, ""},
+	} {
+		o := sftest.New()
+		o.Set(func(o *sftest.Org) {
+			o.Rows["BotVersion"] = []sftest.Row{{"DeveloperName": c.version, "BotDefinitionId": "0Xx000000000001AAA"}}
+			if c.other != "" {
+				o.Rows["BotDefinition"][1]["DeveloperName"] = c.other
+			}
+			o.Rows["GenAiPlannerDefinition"], o.Rows["GenAiPluginDefinition"] = nil, nil
+			for i, p := range c.plans {
+				id := "16j00000000000" + string(rune('1'+i)) + "AAA"
+				o.Rows["GenAiPlannerDefinition"] = append(o.Rows["GenAiPlannerDefinition"], sftest.Row{"Id": id, "DeveloperName": p})
+				o.Rows["GenAiPluginDefinition"] = append(o.Rows["GenAiPluginDefinition"],
+					sftest.Row{"Id": "17900000000000" + string(rune('1'+i)) + "AAA", "DeveloperName": p, "MasterLabel": p, "PlannerId": id})
+			}
+		})
+		inv, err := login(t, o).Agents(context.Background())
+		o.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, gap := strings.Join(inv.Agents[0].Topics, ","), strings.Contains(strings.Join(inv.Gaps, "|"), "no plan is listed for Service_Agent_"+c.version)
+		if got != c.want || gap != (c.want == "") {
+			t.Errorf("%+v: read %q, gaps %q", c, got, inv.Gaps)
+		}
+	}
+}
+
+func TestAgents_UnreadableUserAndType(t *testing.T) {
+	o := sftest.New()
+	defer o.Close()
+	s := login(t, o)
+	for field, word := range map[string]string{"BotUserId": "run as", "AgentType": "agent types"} {
+		o.Set(func(o *sftest.Org) {
+			o.Fields = nil
+			for _, f := range []string{"Id", "DeveloperName", "MasterLabel", "Type", "AgentType", "BotUserId"} {
+				if f != field {
+					o.Fields = append(o.Fields, f)
+				}
+			}
+		})
+		inv, err := s.Agents(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(inv.Gaps) != 1 || !strings.Contains(inv.Gaps[0], word) {
+			t.Errorf("without %s: gaps %q", field, inv.Gaps)
+		}
+	}
+	// An agent of type Bot is not dropped as a classic bot when its AgentType is hidden.
+	o.Set(func(o *sftest.Org) {
+		o.Fields = []string{"Id", "DeveloperName", "MasterLabel", "Type", "BotUserId"}
+		for _, b := range o.Rows["BotDefinition"] {
+			delete(b, "AgentType")
+		}
+	})
+	if inv, err := s.Agents(context.Background()); err != nil || len(inv.Agents) != 3 || inv.ClassicBots != 0 {
+		t.Fatalf("%+v %v", inv, err)
 	}
 }

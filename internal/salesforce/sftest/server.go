@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -26,6 +27,9 @@ type Org struct {
 	PageSize int
 	// Refuse answers queries of an object with 403.
 	Refuse map[string]bool
+	// Missing answers queries of an object with this error code, as an org
+	// without the object (INVALID_TYPE) or a field of it (INVALID_FIELD) does.
+	Missing map[string]string
 	// Queries is the SOQL received.
 	Queries []string
 }
@@ -34,7 +38,7 @@ type Org struct {
 func New() *Org {
 	o := &Org{OrgID: "00Dxx0000000001AAA", ClientID: "key", ClientSecret: "sf-secret-value",
 		Fields: []string{"Id", "DeveloperName", "MasterLabel", "Type", "AgentType", "BotUserId"},
-		Refuse: map[string]bool{},
+		Refuse: map[string]bool{}, Missing: map[string]string{},
 		Rows: map[string][]Row{
 			"BotDefinition": {
 				{"Id": "0Xx000000000001AAA", "DeveloperName": "Service_Agent", "MasterLabel": "Service Agent", "Type": "ExternalCopilot", "AgentType": "EinsteinServiceAgent", "BotUserId": "005000000000001AAA"},
@@ -47,8 +51,8 @@ func New() *Org {
 			"GenAiPlannerDefinition":  {{"Id": "16j000000000001AAA", "DeveloperName": "Service_Agent_v2"}},
 			"GenAiPluginDefinition":   {{"Id": "179000000000001AAA", "DeveloperName": "Refunds", "MasterLabel": "Refunds", "PlannerId": "16j000000000001AAA"}},
 			"GenAiFunctionDefinition": {
-				{"DeveloperName": "Issue_Refund", "MasterLabel": "Issue Refund", "InvocationTargetType": "flow", "InvocationTarget": "Refund_Flow", "IsConfirmationRequired": false, "PluginId": "179000000000001AAA"},
-				{"DeveloperName": "Close_Case", "MasterLabel": "Close Case", "InvocationTargetType": "apex", "InvocationTarget": "CaseCloser", "IsConfirmationRequired": true, "PluginId": "179000000000001AAA"},
+				{"Id": "172000000000001AAA", "DeveloperName": "Issue_Refund", "MasterLabel": "Issue Refund", "InvocationTargetType": "flow", "InvocationTarget": "Refund_Flow", "IsConfirmationRequired": false, "PluginId": "179000000000001AAA"},
+				{"Id": "172000000000002AAA", "DeveloperName": "Close_Case", "MasterLabel": "Close Case", "InvocationTargetType": "apex", "InvocationTarget": "CaseCloser", "IsConfirmationRequired": true, "PluginId": "179000000000001AAA"},
 			},
 		}}
 	o.Server = httptest.NewServer(http.HandlerFunc(o.serve))
@@ -63,6 +67,25 @@ func (o *Org) Set(fn func(*Org)) {
 }
 
 var from = regexp.MustCompile(` FROM (\w+)`)
+
+var whereIn = regexp.MustCompile(` WHERE (\w+) IN \(([^)]*)\)`)
+
+// matching is the rows a query's IN list selects.
+func matching(q string, rows []Row) []Row {
+	w := whereIn.FindStringSubmatch(q)
+	if w == nil {
+		return append([]Row{}, rows...)
+	}
+	out := []Row{}
+	for _, row := range rows {
+		v, _ := row[w[1]].(string)
+		// Salesforce takes the 15-character form of an id too.
+		if strings.Contains(w[2], "'"+v+"'") || len(v) == 18 && strings.Contains(w[2], "'"+v[:15]+"'") {
+			out = append(out, row)
+		}
+	}
+	return out
+}
 
 func (o *Org) serve(w http.ResponseWriter, r *http.Request) {
 	o.mu.Lock()
@@ -98,7 +121,7 @@ func (o *Org) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	q, start := r.URL.Query().Get("q"), 0
 	if next := r.URL.Query().Get("more"); next != "" { // nextRecordsUrl
-		q = " FROM " + next
+		q = next
 		start = o.PageSize
 	} else {
 		o.Queries = append(o.Queries, q)
@@ -112,13 +135,17 @@ func (o *Org) serve(w http.ResponseWriter, r *http.Request) {
 		answer(403, []Row{{"errorCode": "INSUFFICIENT_ACCESS", "message": "no access to " + m[1]}})
 		return
 	}
-	rows := append([]Row{}, o.Rows[m[1]]...)
+	if code := o.Missing[m[1]]; code != "" {
+		answer(400, []Row{{"errorCode": code, "message": "not supported: " + m[1]}})
+		return
+	}
+	rows := matching(q, o.Rows[m[1]])
 	out := Row{"done": true}
 	if start > 0 {
 		rows = rows[start:]
 	} else if o.PageSize > 0 && len(rows) > o.PageSize {
 		rows = rows[:o.PageSize]
-		out["done"], out["nextRecordsUrl"] = false, "/services/data/v67.0/query/x?more="+m[1]
+		out["done"], out["nextRecordsUrl"] = false, "/services/data/v67.0/query/x?more="+url.QueryEscape(q)
 	}
 	out["records"] = rows
 	answer(200, out)
