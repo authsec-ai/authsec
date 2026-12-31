@@ -19957,3 +19957,12 @@ COMMENT ON COLUMN public.oidc_states.redirect_uri IS
 ALTER TABLE public.login_tickets ADD COLUMN IF NOT EXISTS pending_identity jsonb;
 COMMENT ON COLUMN public.login_tickets.pending_identity IS
     'A provider identity the first factor verified, linked to the account only when the session is issued after MFA.';
+
+-- >>> 577: the salesforce discovery source kind
+ALTER TABLE public.discovery_sources DROP CONSTRAINT IF EXISTS discovery_sources_kind_chk;
+ALTER TABLE public.discovery_sources ADD CONSTRAINT discovery_sources_kind_chk CHECK (
+    kind IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node', 'salesforce'));
+
+ALTER TABLE public.discovered_agents DROP CONSTRAINT IF EXISTS discovered_agents_source_chk;
+ALTER TABLE public.discovered_agents ADD CONSTRAINT discovered_agents_source_chk CHECK (
+    source IN ('k8s_webhook', 'aws', 'azure', 'gcp', 'vm_sensor', 'repo_scan', 'k8s_node', 'salesforce'));
