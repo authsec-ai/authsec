@@ -38,7 +38,7 @@ func TestOIDCProviderRedirectURIUsedForAuthorizationAndTokenExchange(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, callbackURL, parsedAuthURL.Query().Get("redirect_uri"))
 
-	_, err = svc.exchangeCodeForTokens(provider, "code", "verifier", "client-secret")
+	_, err = svc.exchangeCodeForTokens(provider, "code", "verifier", "client-secret", svc.resolveCallbackURL(provider))
 	require.NoError(t, err)
 	require.Equal(t, callbackURL, tokenForm.Get("redirect_uri"))
 }

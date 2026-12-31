@@ -577,7 +577,6 @@ func (ctrl *HmgrController) InitiateAuthHandler(c *gin.Context) {
 	if originDomain == "" {
 		originDomain = middlewares.AllowedHostOr(middlewares.EffectiveHost(c), "")
 	}
-	ctrl.oidcSvc.SetRequestOrigin(originDomain)
 
 	// Delegate to the v4 service. Action="hydra_login" tells the callback at
 	// /authsec/uflow/oidc/callback to accept the Hydra challenge and 302
@@ -588,7 +587,7 @@ func (ctrl *HmgrController) InitiateAuthHandler(c *gin.Context) {
 		WorkspaceDomain: originDomain,
 		ApplicationID:   appID,
 		LoginChallenge:  req.LoginChallenge,
-	}, "hydra_login", &workspaceID)
+	}, "hydra_login", &workspaceID, services.InitiateOptions{OriginDomain: originDomain})
 	if err != nil {
 		// Workspace gate or Application policy rejected. Surface as 403 so
 		// the UI's catch block shows the right error to the user.

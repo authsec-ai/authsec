@@ -21,12 +21,24 @@ import (
 
 // OIDCService handles OIDC provider interactions
 type OIDCService struct {
-	providerRepo  *database.OIDCProviderRepository
-	stateRepo     *database.OIDCStateRepository
-	identityRepo  *database.OIDCUserIdentityRepository
-	httpClient    *http.Client
-	requestHost   string // Store current request host for dynamic callbacks
-	requestOrigin string // Store origin domain for post-auth redirect
+	providerRepo *database.OIDCProviderRepository
+	stateRepo    *database.OIDCStateRepository
+	identityRepo *database.OIDCUserIdentityRepository
+	httpClient   *http.Client
+}
+
+// InitiateOptions is what the initiating request contributes to a flow. It is
+// passed per call: the service is shared by every request and keeps no
+// request state (AS-515: the request's host and origin used to be set on the
+// shared service, racing between requests).
+type InitiateOptions struct {
+	// OriginDomain is the allowed host the sign-in started on (where the
+	// browser returns after it), or "".
+	OriginDomain string
+	// Console is true when the sign-in started on the IGA console
+	// (IGA_UI_ORIGIN). A platform provider then returns the browser to
+	// <IGA_UI_ORIGIN>/sign-in/callback.
+	Console bool
 }
 
 // NewOIDCService creates a new OIDC service
@@ -111,7 +123,7 @@ func publicOIDCProviders(providers []models.OIDCProvider) []models.OIDCProviderP
 // input.ApplicationID is set AND the Application has any
 // application_identity_provider_policies rows, the IDP must be in the enabled
 // set (default-allow when no policies exist).
-func (s *OIDCService) InitiateOIDCFlow(input *models.OIDCInitiateInput, action string, workspaceIDPtr *uuid.UUID) (*models.OIDCInitiateResponse, error) {
+func (s *OIDCService) InitiateOIDCFlow(input *models.OIDCInitiateInput, action string, workspaceIDPtr *uuid.UUID, opts InitiateOptions) (*models.OIDCInitiateResponse, error) {
 	var provider *models.OIDCProvider
 	var signedState string
 	var err error
@@ -152,6 +164,10 @@ func (s *OIDCService) InitiateOIDCFlow(input *models.OIDCInitiateInput, action s
 	}
 	codeChallenge := generateCodeChallenge(codeVerifier)
 
+	// The redirect_uri is decided here, once, and kept on the state: the
+	// token exchange must send the same value.
+	callbackURL := s.redirectURIFor(provider, opts.Console)
+
 	// Store state in database (expires in 30 minutes)
 	state := &models.OIDCState{
 		StateToken:      stateToken,
@@ -159,30 +175,26 @@ func (s *OIDCService) InitiateOIDCFlow(input *models.OIDCInitiateInput, action s
 		ApplicationID:   input.ApplicationID,
 		SignedState:     signedState,
 		WorkspaceDomain: input.WorkspaceDomain,
-		OriginDomain:    s.requestOrigin, // Store origin domain for post-auth redirect
+		OriginDomain:    opts.OriginDomain, // Store origin domain for post-auth redirect
 		ProviderName:    input.Provider,
 		Action:          action, // "login" | "register" | "discover" | "hydra_login"
 		CodeVerifier:    codeVerifier,
 		RedirectAfter:   input.RedirectAfter,
+		RedirectURI:     callbackURL,
 		LoginChallenge:  input.LoginChallenge, // populated only for action=="hydra_login"
 		ExpiresAt:       time.Now().Add(30 * time.Minute),
 	}
-	log.Printf("DEBUG InitiateOIDCFlow: Creating state with origin_domain='%s' (request_host column)", s.requestOrigin)
 
 	if err := s.stateRepo.CreateState(state); err != nil {
 		log.Printf("ERROR: Failed to store OIDC state: %v", err)
 		return nil, fmt.Errorf("failed to store OIDC state: %w", err)
 	}
-	log.Printf("DEBUG InitiateOIDCFlow: created state, workspace_domain='%s', origin_domain='%s', action='%s'", input.WorkspaceDomain, s.requestOrigin, action)
 
 	// Build authorization URL
-	callbackURL := s.resolveCallbackURL(provider)
-	log.Printf("DEBUG InitiateOIDCFlow: Using callbackURL='%s' for provider '%s'", callbackURL, provider.ProviderName)
 	authURL, err := s.buildAuthorizationURL(provider, stateToken, codeChallenge, callbackURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build authorization URL: %w", err)
 	}
-	log.Printf("DEBUG InitiateOIDCFlow: Built authURL with callbackURL='%s'", callbackURL)
 
 	return &models.OIDCInitiateResponse{
 		RedirectURL: authURL,
@@ -198,10 +210,9 @@ func (s *OIDCService) HandleCallback(input *models.OIDCCallbackInput) (*models.O
 	}
 
 	// Validate and retrieve state
-	log.Printf("DEBUG HandleCallback: Looking up state with token='%s'", input.State)
 	state, err := s.stateRepo.GetStateByToken(input.State)
 	if err != nil {
-		log.Printf("ERROR HandleCallback: Failed to get state for token='%s': %v", input.State, err)
+		log.Printf("ERROR HandleCallback: state lookup failed: %v", err)
 		return nil, nil, fmt.Errorf("invalid or expired state: %w", err)
 	}
 	log.Printf("DEBUG HandleCallback: Found state: workspace_domain='%s', action='%s', provider='%s'", state.WorkspaceDomain, state.Action, state.ProviderName)
@@ -246,10 +257,30 @@ func (s *OIDCService) HandleCallback(input *models.OIDCCallbackInput) (*models.O
 		return nil, nil, fmt.Errorf("failed to get client secret: %w", err)
 	}
 
+	// The token exchange sends the redirect_uri the authorization sent.
+	callbackURL := state.RedirectURI
+	if callbackURL == "" {
+		callbackURL = s.resolveCallbackURL(provider) // a state from before 573
+	}
+
 	// Exchange authorization code for tokens
-	tokens, err := s.exchangeCodeForTokens(provider, input.Code, state.CodeVerifier, clientSecret)
+	tokens, err := s.exchangeCodeForTokens(provider, input.Code, state.CodeVerifier, clientSecret, callbackURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to exchange code for tokens: %w", err)
+	}
+
+	// The console's identity providers (platform google / microsoft): the
+	// verified id_token is the identity, and nothing else is read (AS-514).
+	if profile, ok := consoleSSOProfileFor(provider); ok {
+		userInfo, verr := verifyConsoleIDToken(profile, provider.ClientID, tokens.IDToken, s.httpClient)
+		if verr != nil {
+			log.Printf("OIDC %s: id_token refused: %v", provider.ProviderName, verr)
+			return nil, nil, verr
+		}
+		if err := s.stateRepo.DeleteState(input.State); err != nil {
+			log.Printf("Warning: failed to delete OIDC state: %v", err)
+		}
+		return state, userInfo, nil
 	}
 
 	// Get user info from provider
@@ -259,9 +290,8 @@ func (s *OIDCService) HandleCallback(input *models.OIDCCallbackInput) (*models.O
 	}
 
 	// If userinfo didn't return sub/email (e.g. v1 userinfo endpoint or missing
-	// openid scope), fall back to the id_token JWT claims. The id_token is
-	// issued directly by Google over HTTPS so we trust its payload without
-	// re-verifying the signature here.
+	// openid scope), fall back to the id_token JWT claims. Workspace-owned
+	// providers only; see AS-518 for what is left to verify here.
 	if (userInfo.Sub == "" || userInfo.Email == "") && tokens.IDToken != "" {
 		if claims, parseErr := parseIDTokenClaims(tokens.IDToken); parseErr == nil {
 			if userInfo.Sub == "" {
@@ -285,7 +315,6 @@ func (s *OIDCService) HandleCallback(input *models.OIDCCallbackInput) (*models.O
 			if userInfo.Name == "" {
 				userInfo.Name = claims.Name
 			}
-			log.Printf("DEBUG HandleCallback: filled missing userinfo fields from id_token sub=%q email=%q", userInfo.Sub, userInfo.Email)
 		} else {
 			log.Printf("DEBUG HandleCallback: id_token parse failed: %v", parseErr)
 		}
@@ -490,19 +519,22 @@ func (s *OIDCService) resolveCallbackURL(provider *models.OIDCProvider) string {
 	return s.getCallbackURL()
 }
 
-// SetRequestHost sets the current request host for dynamic callback URLs
-func (s *OIDCService) SetRequestHost(host string) {
-	s.requestHost = host
-}
+// ConsoleSignInCallbackPath is the IGA console page a console sign-in
+// returns to with ?code=&state=; it hands them to
+// POST /authsec/uflow/oidc/exchange-code.
+const ConsoleSignInCallbackPath = "/sign-in/callback"
 
-// SetRequestOrigin sets the origin domain for post-auth redirect
-func (s *OIDCService) SetRequestOrigin(origin string) {
-	s.requestOrigin = origin
-}
-
-// GetRequestOrigin returns the stored request origin
-func (s *OIDCService) GetRequestOrigin() string {
-	return s.requestOrigin
+// redirectURIFor returns the redirect_uri a flow sends: the console's own
+// callback page when the sign-in started on the IGA console and the provider
+// is a platform provider (the console's OAuth app); otherwise the provider
+// row's redirect_uri or the BASE_URL default, as before.
+func (s *OIDCService) redirectURIFor(provider *models.OIDCProvider, console bool) string {
+	if console && provider != nil && provider.WorkspaceID == nil {
+		if ca, ok := config.Console(); ok {
+			return ca.Origin + ConsoleSignInCallbackPath
+		}
+	}
+	return s.resolveCallbackURL(provider)
 }
 
 // buildAuthorizationURL constructs the OAuth2 authorization URL
@@ -523,7 +555,7 @@ func (s *OIDCService) buildAuthorizationURL(provider *models.OIDCProvider, state
 	// Provider-specific parameters
 	switch provider.ProviderName {
 	case "google":
-		params.Set("access_type", "offline")
+		// No access_type=offline: sign-in needs no refresh token.
 		params.Set("prompt", "select_account")
 	case "github":
 		// GitHub doesn't support PKCE, but we include state for CSRF
@@ -537,9 +569,7 @@ func (s *OIDCService) buildAuthorizationURL(provider *models.OIDCProvider, state
 }
 
 // exchangeCodeForTokens exchanges the authorization code for access tokens
-func (s *OIDCService) exchangeCodeForTokens(provider *models.OIDCProvider, code, codeVerifier, clientSecret string) (*models.OIDCTokenResponse, error) {
-	callbackURL := s.resolveCallbackURL(provider)
-
+func (s *OIDCService) exchangeCodeForTokens(provider *models.OIDCProvider, code, codeVerifier, clientSecret, callbackURL string) (*models.OIDCTokenResponse, error) {
 	// URL decode the code before setting it, to prevent double encoding issues
 	decodedCode, err := url.QueryUnescape(code)
 	if err != nil {
@@ -579,8 +609,9 @@ func (s *OIDCService) exchangeCodeForTokens(provider *models.OIDCProvider, code,
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("Token exchange failed with status %d: %s", resp.StatusCode, string(body))
-		return nil, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
+		// The body may echo request details; log only the status.
+		log.Printf("Token exchange with %s failed with status %d", provider.ProviderName, resp.StatusCode)
+		return nil, fmt.Errorf("token exchange failed with status %d", resp.StatusCode)
 	}
 
 	var tokens models.OIDCTokenResponse
@@ -613,11 +644,9 @@ func (s *OIDCService) getUserInfo(provider *models.OIDCProvider, accessToken str
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("UserInfo request failed: %s", string(body))
+		log.Printf("UserInfo request to %s failed with status %d", provider.ProviderName, resp.StatusCode)
 		return nil, fmt.Errorf("userinfo request failed with status %d", resp.StatusCode)
 	}
-
-	log.Printf("DEBUG getUserInfo: provider=%q url=%q raw_body=%s", provider.ProviderName, provider.UserinfoURL, string(body))
 
 	// Parse response based on provider
 	var userInfo models.OIDCUserInfo
@@ -634,7 +663,6 @@ func (s *OIDCService) getUserInfo(provider *models.OIDCProvider, accessToken str
 		return nil, fmt.Errorf("failed to parse userinfo response: %w", err)
 	}
 
-	log.Printf("DEBUG getUserInfo: parsed sub=%q email=%q email_verified=%v", userInfo.Sub, userInfo.Email, userInfo.EmailVerified)
 	return &userInfo, nil
 }
 

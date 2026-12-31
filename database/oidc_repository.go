@@ -234,6 +234,10 @@ func (r *OIDCStateRepository) CreateState(state *models.OIDCState) error {
 		String: state.LoginChallenge,
 		Valid:  state.LoginChallenge != "",
 	}
+	redirectURIParam := sql.NullString{
+		String: state.RedirectURI,
+		Valid:  state.RedirectURI != "",
+	}
 	var applicationIDParam interface{} // either uuid string or nil for NULL
 	if state.ApplicationID != nil {
 		applicationIDParam = state.ApplicationID.String()
@@ -252,6 +256,7 @@ func (r *OIDCStateRepository) CreateState(state *models.OIDCState) error {
 		applicationIDParam,
 		signedStateParam,
 		loginChallengeParam,
+		redirectURIParam,
 	}
 
 	var err error
@@ -259,15 +264,15 @@ func (r *OIDCStateRepository) CreateState(state *models.OIDCState) error {
 		err = insertScoped(WithWorkspace(context.Background(), *state.WorkspaceID), r.db.DB, `
 		INSERT INTO oidc_states (workspace_id, id, state_token, workspace_domain, request_host, provider_name,
 		                         action, code_verifier, redirect_after, expires_at, created_at,
-		                         application_id, signed_state, login_challenge)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`, args...)
+		                         application_id, signed_state, login_challenge, redirect_uri)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`, args...)
 	} else {
 		// TENANT-EXEMPT: platform login or sign-up state, written before any workspace exists (workspace_id NULL).
 		_, err = r.db.Exec(`
 		INSERT INTO oidc_states (workspace_id, id, state_token, workspace_domain, request_host, provider_name,
 		                         action, code_verifier, redirect_after, expires_at, created_at,
-		                         application_id, signed_state, login_challenge)
-		VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`, args...)
+		                         application_id, signed_state, login_challenge, redirect_uri)
+		VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`, args...)
 	}
 	if err != nil {
 		log.Printf("ERROR CreateState: Failed to insert state: %v", err)
@@ -284,7 +289,7 @@ func (r *OIDCStateRepository) GetStateByToken(stateToken string) (*models.OIDCSt
 	query := `
 		SELECT id, state_token, workspace_id, workspace_domain, request_host, provider_name,
 		       action, code_verifier, redirect_after, expires_at, created_at,
-		       application_id, signed_state, login_challenge
+		       application_id, signed_state, login_challenge, redirect_uri
 		FROM oidc_states
 		WHERE state_token = $1 AND expires_at > $2
 	`
@@ -292,7 +297,7 @@ func (r *OIDCStateRepository) GetStateByToken(stateToken string) (*models.OIDCSt
 	state := &models.OIDCState{}
 	var workspaceID sql.NullString
 	var requestHost, codeVerifier, redirectAfter sql.NullString
-	var applicationID, signedState, loginChallenge sql.NullString
+	var applicationID, signedState, loginChallenge, redirectURI sql.NullString
 
 	err := r.db.QueryRow(query, stateToken, time.Now()).Scan(
 		&state.ID,
@@ -309,6 +314,7 @@ func (r *OIDCStateRepository) GetStateByToken(stateToken string) (*models.OIDCSt
 		&applicationID,
 		&signedState,
 		&loginChallenge,
+		&redirectURI,
 	)
 
 	if err != nil {
@@ -342,6 +348,7 @@ func (r *OIDCStateRepository) GetStateByToken(stateToken string) (*models.OIDCSt
 	if loginChallenge.Valid {
 		state.LoginChallenge = loginChallenge.String
 	}
+	state.RedirectURI = redirectURI.String
 
 	return state, nil
 }
@@ -614,4 +621,44 @@ func (r *OIDCUserIdentityRepository) GetTenantsByProviderEmail(email string) ([]
 	}
 
 	return workspaceIDs, rows.Err()
+}
+
+// LinkVerifiedIdentity links (provider, subject) to userID in ws once a
+// console sign-in through that provider has completed its second factor
+// (AS-516). An existing link of the same account is refreshed; a link that
+// would take the subject from another account, or give the account a second
+// subject of the provider, is not written (linked reports whether the
+// account is now linked). Each statement runs under row-level security for ws.
+func (r *OIDCUserIdentityRepository) LinkVerifiedIdentity(ctx context.Context, ws, userID uuid.UUID, provider, subject, email, name string) (linked bool, err error) {
+	if ws == uuid.Nil || userID == uuid.Nil || provider == "" || subject == "" {
+		return false, fmt.Errorf("incomplete identity link")
+	}
+	profile, _ := json.Marshal(map[string]interface{}{"name": name})
+	ctx = WithWorkspace(ctx, ws)
+	res, err := tenancy.ExecContext(ctx, r.db.DB, `
+		UPDATE oidc_user_identities
+		   SET email = $5, last_login_at = now(), updated_at = now()
+		 WHERE workspace_id = $1 AND provider_name = $2 AND provider_user_id = $3 AND user_id = $4`,
+		provider, subject, userID, email)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	// Any unique conflict (the subject held by another account, or the
+	// account already linked to another subject of the provider) writes
+	// nothing.
+	res, err = tenancy.InsertContext(ctx, r.db.DB, `
+		INSERT INTO oidc_user_identities (workspace_id, id, user_id, provider_name, provider_user_id,
+		                                  email, profile_data, created_at, updated_at, last_login_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now(), now(), now())
+		ON CONFLICT DO NOTHING`,
+		uuid.New(), userID, provider, subject, email, string(profile))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	linked = n > 0
+	return linked, err
 }

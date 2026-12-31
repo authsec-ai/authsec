@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -54,6 +55,24 @@ type Ticket struct {
 	FirstFactor   string
 	MFAVerifiedAt *time.Time
 	ExpiresAt     time.Time
+	// PendingIdentity is a provider identity the first factor verified that
+	// is linked to the account only when the session is issued (migration
+	// 573); nil when there is none.
+	PendingIdentity *PendingIdentity
+}
+
+// FirstFactorOIDC is the first factor of a sign-in through an external
+// identity provider (Google, Microsoft, ...). Such a ticket may verify an
+// existing second factor but never enrol one.
+const FirstFactorOIDC = "oidc"
+
+// PendingIdentity is a provider identity to link to the ticket's account once
+// the sign-in completes.
+type PendingIdentity struct {
+	Provider string `json:"provider"`
+	Subject  string `json:"subject"`
+	Email    string `json:"email,omitempty"`
+	Name     string `json:"name,omitempty"`
 }
 
 // MFAVerified reports whether a second factor was verified for this ticket.
@@ -62,6 +81,12 @@ func (t *Ticket) MFAVerified() bool { return t.MFAVerifiedAt != nil }
 // Issue creates a ticket for a subject whose first factor was just verified
 // and returns the opaque value to hand to the client.
 func Issue(db *sql.DB, realm string, workspaceID, userID uuid.UUID, email, firstFactor string) (string, error) {
+	return IssueWithIdentity(db, realm, workspaceID, userID, email, firstFactor, nil)
+}
+
+// IssueWithIdentity is Issue carrying a provider identity to link when the
+// session is issued (ConsumeVerified returns it).
+func IssueWithIdentity(db *sql.DB, realm string, workspaceID, userID uuid.UUID, email, firstFactor string, pending *PendingIdentity) (string, error) {
 	if realm != RealmAdmin && realm != RealmEndUser {
 		return "", errors.New("logintickets: unknown realm")
 	}
@@ -73,11 +98,22 @@ func Issue(db *sql.DB, realm string, workspaceID, userID uuid.UUID, email, first
 		return "", err
 	}
 	value := base64.RawURLEncoding.EncodeToString(raw)
+	var pendingJSON interface{}
+	if pending != nil {
+		if pending.Provider == "" || pending.Subject == "" {
+			return "", errors.New("logintickets: pending identity is incomplete")
+		}
+		b, err := json.Marshal(pending)
+		if err != nil {
+			return "", err
+		}
+		pendingJSON = string(b)
+	}
 	// TENANT-EXEMPT: pre-session; the ticket records the workspace the first factor verified
 	_, err := db.Exec(`
-		INSERT INTO login_tickets (ticket_hash, realm, workspace_id, user_id, email, first_factor, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		hash(value), realm, workspaceID, userID, strings.ToLower(email), firstFactor, time.Now().Add(TTL))
+		INSERT INTO login_tickets (ticket_hash, realm, workspace_id, user_id, email, first_factor, expires_at, pending_identity)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+		hash(value), realm, workspaceID, userID, strings.ToLower(email), firstFactor, time.Now().Add(TTL), pendingJSON)
 	if err != nil {
 		return "", err
 	}
@@ -131,13 +167,14 @@ func ConsumeVerified(db *sql.DB, value, realm string) (*Ticket, error) {
 	}
 	t := &Ticket{}
 	var mfa sql.NullTime
+	var pending sql.NullString
 	// TENANT-EXEMPT: pre-session lookup by the random ticket's hash
 	err := db.QueryRow(`
 		UPDATE login_tickets SET consumed_at = now()
 		 WHERE ticket_hash = $1 AND realm = $2 AND consumed_at IS NULL
 		   AND expires_at > now() AND mfa_verified_at IS NOT NULL
-		RETURNING id, realm, workspace_id, user_id, email, first_factor, mfa_verified_at, expires_at`,
-		hash(value), realm).Scan(&t.ID, &t.Realm, &t.WorkspaceID, &t.UserID, &t.Email, &t.FirstFactor, &mfa, &t.ExpiresAt)
+		RETURNING id, realm, workspace_id, user_id, email, first_factor, mfa_verified_at, expires_at, pending_identity::text`,
+		hash(value), realm).Scan(&t.ID, &t.Realm, &t.WorkspaceID, &t.UserID, &t.Email, &t.FirstFactor, &mfa, &t.ExpiresAt, &pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInvalid
 	}
@@ -147,7 +184,19 @@ func ConsumeVerified(db *sql.DB, value, realm string) (*Ticket, error) {
 	if mfa.Valid {
 		t.MFAVerifiedAt = &mfa.Time
 	}
+	t.PendingIdentity = parsePending(pending)
 	return t, nil
+}
+
+func parsePending(v sql.NullString) *PendingIdentity {
+	if !v.Valid || v.String == "" {
+		return nil
+	}
+	var p PendingIdentity
+	if json.Unmarshal([]byte(v.String), &p) != nil || p.Provider == "" || p.Subject == "" {
+		return nil
+	}
+	return &p
 }
 
 func hash(value string) string {
