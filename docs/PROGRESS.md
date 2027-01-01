@@ -4,6 +4,19 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2027-01-01 — Azure alerts on behaviour
+
+Branch `feat/azure-behaviour-alerts`, on `feat/azure-alert-rules`. No migration.
+
+- Four rules that read only CloudTrail now read Azure too: R-UNUSUAL-ACTION and R-SLOW-SPREAD from the activity log, R-DORMANT-KEY from `ServicePrincipalSignInLogs`, R-SESSION-TWO-PLACES from `MicrosoftGraphActivityLogs` (`detect/azure_behaviour.go`, `services/agent_slow_spread_azure.go`).
+- A log the customer doesn't send leaves its rule silent. R-DORMANT-KEY and R-SLOW-SPREAD also stay silent when the log had a gap, so missing records are not taken for silence.
+- R-UNUSUAL-ACTION learns for a week per subscription, so one connected later doesn't look new.
+- Alerts on Azure identities now say when the identity is an agent: declared by Entra, Foundry, Copilot Studio or the agent registry, or registered by a person. One AuthSec only inferred is a suggested agent.
+- The Graph log's request URL is never read or stored. The user agent of Azure sign-ins and Graph calls now is.
+- Left out: people (token and slow-spread rules), Microsoft's own apps (all but R-UNUSUAL-ACTION), AuthSec's own app.
+- Limits: the activity log has no reads, so neither do its rules. A token used outside Graph is not compared. Rule coverage still describes AWS logs only. Suppression still needs an AWS ARN.
+- Microsoft documents these logs' columns, not the JSON an event hub delivers; the field names follow the columns. Not tried against a live tenant.
+
 ## 2026-12-31 — Azure changes raise alerts
 
 Branch `feat/azure-alert-rules`, on `feat/history-slow-spread`. No migration.

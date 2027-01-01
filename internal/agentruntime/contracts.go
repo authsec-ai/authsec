@@ -392,6 +392,8 @@ type Subject struct {
 	// run for it: a dormant AI identity calling a model again is what they
 	// are for, and a call they miss is learned into the baseline for good.
 	DormantAI bool
+	// VendorApp: one of Microsoft's own apps in an Azure tenant.
+	VendorApp bool
 }
 
 // SubjectResolver resolves an event's attribution to a Subject. Implemented

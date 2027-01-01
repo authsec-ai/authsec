@@ -25,6 +25,13 @@ const (
 	FactImpersonatedUser = "impersonated_user" // Kubernetes impersonatedUser.username
 	FactCorrelationID    = "correlation_id"    // Azure correlationId
 	FactAppID            = "app_id"            // Azure application (client) id
+	// FactCredentialID is the id of the client secret or certificate an app
+	// signed in to Entra with (servicePrincipalCredentialKeyId). Not set for a
+	// managed identity or a federated credential, which hold no lasting secret.
+	FactCredentialID = "credential_id"
+	// FactTokenID is the Entra token's own id (the uti claim), as Graph's
+	// activity log states it (signInActivityId). It can't be used to sign in.
+	FactTokenID = "token_id"
 )
 
 // ErrCollectorBody: not a body the collector accepts.
@@ -78,9 +85,18 @@ type azureProps struct {
 	ServicePrincipalID   string `json:"servicePrincipalId"`
 	ServicePrincipalName string `json:"servicePrincipalName"`
 	IPAddress            string `json:"ipAddress"`
-	StatusCode           string `json:"statusCode"`
-	Result               string `json:"result"` // Entra audit: success, failure, timeout
-	Status               *struct {
+	UserAgent            string `json:"userAgent"`
+	CredentialKeyID      string `json:"servicePrincipalCredentialKeyId"`
+	CredentialType       string `json:"clientCredentialType"`
+	// Microsoft Graph activity log. The request's URL is not read: it names
+	// people, files and search words.
+	SignInActivityID   string      `json:"signInActivityId"`
+	RequestMethod      string      `json:"requestMethod"`
+	RequestID          string      `json:"requestId"`
+	ResponseStatusCode json.Number `json:"responseStatusCode"`
+	StatusCode         string      `json:"statusCode"`
+	Result             string      `json:"result"` // Entra audit: success, failure, timeout
+	Status             *struct {
 		ErrorCode json.Number `json:"errorCode"`
 	} `json:"status"`
 	InitiatedBy *struct {
@@ -166,6 +182,8 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 	switch {
 	case p.ID != "":
 		e.EventID = p.ID
+	case strings.EqualFold(r.Category, azureGraphCategory) && p.RequestID != "":
+		e.EventID = "graph:" + p.RequestID
 	case r.ID != "" && !strings.HasPrefix(r.ID, "/"):
 		e.EventID = r.ID
 	case r.EventDataID != "":
@@ -206,6 +224,10 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 			e.PrincipalID, e.PrincipalARN = p.UserID, p.UserPrincipalName
 		}
 		setFact(FactAppID, p.AppID)
+		e.UserAgent = clip(p.UserAgent)
+		if cat == "serviceprincipalsigninlogs" && azureLastingCredential(p.CredentialType) {
+			setFact(FactCredentialID, p.CredentialKeyID)
+		}
 		ro := true
 		e.ReadOnly = &ro
 		code := r.ResultType
@@ -214,6 +236,27 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 		}
 		if code != "" && code != "0" && !strings.EqualFold(code, "success") {
 			e.ErrorCode = clip(code)
+		}
+	case cat == azureGraphCategory:
+		e.EventType, e.EventSource = "AzureGraph", "azure:microsoft.graph"
+		switch {
+		case p.ServicePrincipalID != "":
+			e.PrincipalType, e.PrincipalID, e.PrincipalARN = "ServicePrincipal", p.ServicePrincipalID, p.AppID
+		case p.UserID != "":
+			e.PrincipalType, e.PrincipalID = "User", p.UserID
+		}
+		setFact(FactAppID, p.AppID)
+		setFact(FactTokenID, p.SignInActivityID)
+		e.UserAgent = clip(p.UserAgent)
+		if m := strings.ToUpper(p.RequestMethod); m != "" {
+			e.EventName = clip(m + " request")
+			ro := m == "GET" || m == "HEAD" || m == "OPTIONS"
+			e.ReadOnly = &ro
+		}
+		code, err := strconv.Atoi(firstNonEmpty(p.ResponseStatusCode.String(), r.ResultSignature))
+		e.Succeeded = err == nil && code >= 200 && code < 400
+		if err == nil && code >= 400 {
+			e.ErrorCode = strconv.Itoa(code)
 		}
 	case cat == "auditlogs":
 		e.EventType, e.EventSource = "AzureAudit", "azure:entra-audit"
@@ -286,6 +329,19 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 		e.AccountID = AzureSubscription(r.ResourceID)
 	}
 	return AzureRecord{Event: e, TenantID: strings.ToLower(strings.TrimSpace(r.TenantID))}
+}
+
+// azureGraphCategory is the Microsoft Graph activity log, lower case.
+const azureGraphCategory = "microsoftgraphactivitylogs"
+
+// azureLastingCredential reports whether a sign-in's clientCredentialType is a
+// secret the app keeps, or not stated.
+func azureLastingCredential(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "none", "managedidentity", "federatedidentitycredential":
+		return false
+	}
+	return true
 }
 
 // azureClaims reads identity.claims as strings; identity may be a string

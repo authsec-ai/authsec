@@ -391,7 +391,7 @@ func (env *agentDetectEnv) unread(from time.Time) bool {
 func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator bool) detect.EvalContext {
 	x := detect.EvalContext{AI: AgentAlertLabels[subj.Label] || subj.DormantAI, Compute: len(subj.WorkloadIDs) > 0, AuthSecOwn: own,
 		AuthSecActuator: own && actuator,
-		Unresolved:      subj.Label == AgentAlertLabelUnresolved}
+		Unresolved:      subj.Label == AgentAlertLabelUnresolved, VendorApp: subj.VendorApp}
 	if env == nil {
 		return x
 	}

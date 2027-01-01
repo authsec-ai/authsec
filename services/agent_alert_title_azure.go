@@ -55,7 +55,45 @@ func agentTitleAzureAction(e agentruntime.Event) (agentTitleAction, string) {
 		}
 		return agentTitleAction{past: p[0], inf: p[1]}, p[2]
 	}
+	switch e.EventType {
+	case "AzureSignIn":
+		return agentTitleAction{past: "signed in", inf: "sign in"}, "to Microsoft Entra"
+	case "AzureGraph":
+		return agentTitleAction{generic: true}, "Microsoft Graph"
+	}
 	return agentTitleAction{generic: true}, where
+}
+
+// agentTitleAzureDid is agentTitleDid for a failed Entra sign-in and a
+// Microsoft Graph request, which have no operation to name; "" for others.
+func agentTitleAzureDid(e agentruntime.Event) string {
+	failed := ""
+	if e.ErrorCode != "" {
+		failed = " and it failed (" + e.ErrorCode + ")"
+	}
+	switch {
+	case e.EventType == "AzureSignIn" && failed != "" && !e.AuthorizationDenied:
+		return "tried to sign in to Microsoft Entra" + failed
+	case e.EventType == "AzureGraph":
+		return "made a " + agentTitleQuote(e.EventName) + " to Microsoft Graph" + failed
+	}
+	return ""
+}
+
+// agentTitleLastingCredential names the kind of credential R-DORMANT-KEY is on.
+func agentTitleLastingCredential(e agentruntime.Event) string {
+	if e.Provider == agentruntime.ProviderAzure {
+		return "a client secret or certificate"
+	}
+	return "an access key"
+}
+
+// agentTitleShortCredential is the same for R-SESSION-TWO-PLACES.
+func agentTitleShortCredential(e agentruntime.Event) string {
+	if e.Provider == agentruntime.ProviderAzure {
+		return "an access token"
+	}
+	return "temporary credentials"
 }
 
 // agentTitleAzureActor names an Azure caller.

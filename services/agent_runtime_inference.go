@@ -1069,6 +1069,9 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 			return err
 		}
 		out = subjectFromState(st, ident)
+		if a.How == attributionAzureObject {
+			return labelAzureSubject(tx, ws, ident, &out)
+		}
 		return nil
 	})
 	if err != nil {

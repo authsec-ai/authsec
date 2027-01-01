@@ -81,7 +81,7 @@ func SlowSpread(firsts []ServiceFirst, now, since time.Time) []ServiceFirst {
 func SlowSpreadDetail(fresh []ServiceFirst) string {
 	names := make([]string, 0, len(fresh))
 	for _, f := range fresh {
-		names = append(names, strings.TrimSuffix(f.Service, ".amazonaws.com"))
+		names = append(names, strings.TrimPrefix(strings.TrimSuffix(f.Service, ".amazonaws.com"), "azure:"))
 	}
 	more := ""
 	if len(names) > 20 {

@@ -466,6 +466,9 @@ func agentTitleMaskKey(k string) string {
 
 // agentTitleAPI is the call as "<service>:<name>".
 func agentTitleAPI(e agentruntime.Event) string {
+	if e.Provider == agentruntime.ProviderAzure && e.EventType == "AzureActivity" {
+		return e.EventName // it starts with the service
+	}
 	svc := agentTitleService(e)
 	if svc == "" {
 		return e.EventName
@@ -567,9 +570,9 @@ func agentTitlePredicate(in agentTitleInput) string {
 	case detect.RUnusualAction:
 		base += ", which this agent had not done before"
 	case detect.RDormantKey:
-		base += " with an access key unused for 45 days or more"
+		base += " with " + agentTitleLastingCredential(e) + " unused for 45 days or more"
 	case detect.RSessionPlaces:
-		base += " with temporary credentials also in use from another network and client"
+		base += " with " + agentTitleShortCredential(e) + " also in use from another network and client"
 	case detect.RSlowSpread:
 		if n, _, ok := strings.Cut(detail, " services not called in the 30 days before"); ok {
 			base += ", the latest of " + n + " services it had not called in the 30 days before, tried over several days"
@@ -640,6 +643,9 @@ func agentTitleKeyNewPlace(in agentTitleInput, owner agentTitleActor) string {
 
 // agentTitleDid is "<outcome> <action> <resource>" for one call.
 func agentTitleDid(e agentruntime.Event, background bool) string {
+	if s := agentTitleAzureDid(e); s != "" {
+		return s
+	}
 	switch {
 	case e.AuthorizationDenied:
 		return "was refused " + agentTitleRefusedObject(e, background)
