@@ -26,8 +26,9 @@ const (
 	// the indicator feed (272), automation declarations (335), scoped
 	// suppressions and the cap for every rule (336, L2), and historical and
 	// recurring alerts (390), one alert per workload pattern (555), and
-	// R-UNUSUAL-ACTION (578), the credential abuse rules (579) and R-SLOW-SPREAD (580).
-	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578, 579, 580"
+	// R-UNUSUAL-ACTION (578), the credential abuse rules (579), R-SLOW-SPREAD (580) and
+	// suppressions of Azure and Google Cloud callers (583).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578, 579, 580, 583"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
@@ -77,7 +78,7 @@ var (
 	agentAlertsGate = &agentSchemaGate{head: AgentAlertsSchemaHead, relations: agentAlertsSchemaRelations,
 		columns: [][2]string{{"agent_alert", "reopen_count"}, {"agent_alert", "suppressed_by"}, {"agent_alert", "access_key_ids"},
 			{"agent_alert", "coverage_state"}, {"agent_alert", "over_cap_count"}, {"agent_alert", "automation_id"},
-			{"agent_alert_suppression", "principal_pattern"}, {"agent_alert_suppression", "hit_count"},
+			{"agent_alert_suppression", "principal_pattern"}, {"agent_alert_suppression", "hit_count"}, {"agent_alert_suppression", "operation"},
 			{"agent_alert", "historical"}, {"agent_alert", "recurrence_count"}, {"agent_alert", "recurrence_key"},
 			{"agent_alert", "grouped_by"}, {"agent_alert", "group_key"}, {"agent_alert", "grouped_runs"}},
 		checks: [][3]string{{"agent_alert", "agent_alert_detection_chk", string(detect.RUnusualAction)},

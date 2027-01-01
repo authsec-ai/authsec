@@ -4,6 +4,18 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2027-01-01 — Suppressing alerts of a known Azure or Google Cloud caller
+
+Branch `feat/alert-automation-azure-gcp`, on `feat/gcp-audit-alerts`. Migration 583 (one column, one check, two unique indexes; expand only).
+
+- A scoped suppression needed an AWS ARN, so a pipeline that assigns Azure or Google Cloud roles kept alerting. `principal_pattern` may now be `azure:<object id>`, `gcp:<address>` or `gcp:principal://<federated subject>`.
+- It names one caller exactly, by the id the cloud states, never by a display name and never with `*`.
+- `operation` narrows it to one operation, written as the log names it: `Microsoft.Authorization/roleAssignments/write`, `cloudresourcemanager.googleapis.com:SetIamPolicy`. D1-D4 and the other rules that record harm need one.
+- The rest is as for AWS: a second person, 30 days at most for those rules, and the alerts are still stored and counted.
+- A Google Cloud grant to everyone is never suppressed.
+- An Azure or Google Cloud event no longer matches a scope written for an ARN.
+- Limits: a method is matched whole, so two API versions of one need a suppression each. The automation declarations (`/automation-identities`) still know only AWS.
+
 ## 2027-01-01 — Google Cloud audit logs and their alerts
 
 Branch `feat/gcp-audit-alerts`, on `feat/azure-behaviour-alerts`. Migrations 581 (wider checks, one column; expand only) and 582 (validates the evidence table's checks).
