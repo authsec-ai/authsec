@@ -238,7 +238,7 @@ func Name(id ID) string {
 	case RUnusualAction:
 		return "Agent acted outside its usual pattern"
 	case RDormantKey:
-		return "Unused access key active again"
+		return "Unused credential active again"
 	case RSessionPlaces:
 		return "Temporary credential used from two places"
 	case RSlowSpread:
@@ -502,14 +502,19 @@ func later(m map[string]time.Time, key string, at time.Time) {
 // keyLearning reports whether key is in its learning period at now, noting
 // its first observation when it is new.
 func (b *Baseline) keyLearning(cfg Config, key string, at, now time.Time) bool {
+	return now.Sub(b.firstObserved(key, at, now)) < cfg.normalised().LearningPeriod
+}
+
+// firstObserved is when AuthSec first observed key (a long-term key, or an
+// Azure subscription's activity log), noting it when it is new.
+func (b *Baseline) firstObserved(key string, at, now time.Time) time.Time {
 	first, ok := b.keyObserved[key]
 	if !ok {
 		first = now
 		b.keyObserved[key] = first
-		c := &Change{Kind: KindKeyObserved, Key: key, First: now, Last: at}
-		b.changes[[2]string{KindKeyObserved, key}] = c
+		b.changes[[2]string{KindKeyObserved, key}] = &Change{Kind: KindKeyObserved, Key: key, First: now, Last: at}
 	}
-	return now.Sub(first) < cfg.normalised().LearningPeriod
+	return first
 }
 
 // Know records a stored "seen" key (model, role, ip, region).
@@ -862,6 +867,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	r.run()
 	r.sessionPlaces(out)
 	r.unusualAction(out)
+	r.azureBehaviour(out)
 	r.attachCites(out)
 	return out
 }

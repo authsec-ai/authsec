@@ -1069,12 +1069,21 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 			return err
 		}
 		out = subjectFromState(st, ident)
+		if a.How == attributionAzureObject {
+			return labelAzureSubject(tx, ws, ident, st.saidNotAI(ident.ID), &out)
+		}
 		return nil
 	})
 	if err != nil {
 		return agentruntime.Subject{ConnectorID: connectorID}, err
 	}
 	return out, nil
+}
+
+// saidNotAI reports an analyst's verdict that the identity is not an AI workload.
+func (st *agentRuntimeState) saidNotAI(id uuid.UUID) bool {
+	o := st.overrides[id]
+	return o != nil && o.Label == agentruntime.LabelNotAIWorkload
 }
 
 // subjectFromState is the Subject of one identity. The label is the strongest

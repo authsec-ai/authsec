@@ -38,6 +38,35 @@ func TestAzureAlertTitles(t *testing.T) {
 	}
 }
 
+// The rules shared with AWS name Azure's credentials, not AWS's.
+func TestAzureBehaviourAlertTitles(t *testing.T) {
+	const who = "Principal `deployer` (Microsoft Entra service principal) "
+	sign := agentruntime.Event{Provider: agentruntime.ProviderAzure, EventType: "AzureSignIn", EventSource: "azure:entra-signin", EventName: "Sign-in activity",
+		PrincipalType: "ServicePrincipal", PrincipalID: "oid-1", Succeeded: true}
+	failed := sign
+	failed.Succeeded, failed.ErrorCode = false, "7000215"
+	graph := sign
+	graph.EventType, graph.EventSource, graph.EventName = "AzureGraph", "azure:microsoft.graph", "GET request"
+	change := sign
+	change.EventType, change.EventSource, change.EventName = "AzureActivity", "azure:microsoft.storage", "MICROSOFT.STORAGE/STORAGEACCOUNTS/DELETE"
+	change.Resources = []string{"/subscriptions/s-1/providers/x"}
+	for _, c := range []struct {
+		rule detect.ID
+		e    agentruntime.Event
+		want string
+	}{
+		{detect.RDormantKey, sign, "signed in to Microsoft Entra (`Sign-in activity`) with a client secret or certificate unused for 45 days or more"},
+		{detect.RDormantKey, failed, "tried to sign in to Microsoft Entra and it failed (7000215) with a client secret or certificate unused for 45 days or more"},
+		{detect.RSessionPlaces, graph, "made a `GET request` to Microsoft Graph with an access token also in use from another network and client"},
+		{detect.RUnusualAction, change, "called `MICROSOFT.STORAGE/STORAGEACCOUNTS/DELETE` on subscription `s-1`, which this agent had not done before"},
+	} {
+		got := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "deployer"}, Finding: detect.Finding{Detection: c.rule}, Event: c.e})
+		if got != who+c.want {
+			t.Errorf("title\n%s\nwant\n%s", got, who+c.want)
+		}
+	}
+}
+
 // A call a person adds to a case is the same subject as its alert.
 func TestAzureCaseCallerIsTheAlertSubject(t *testing.T) {
 	ws := uuid.New()

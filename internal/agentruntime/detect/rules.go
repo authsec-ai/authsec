@@ -62,6 +62,12 @@ type EvalContext struct {
 	// is connected with. It lowers D3 on a role assignment, which connecting
 	// a tenant makes (azure.go), and nothing else.
 	AzureOwnApp func(agentruntime.Event) bool
+	// AzureSignInsRead reports whether the connection's service principal
+	// sign-in logs reached AuthSec without a break since from. Nil: not known,
+	// and an unused Entra credential is not reported.
+	AzureSignInsRead func(from time.Time) bool
+	// VendorApp: the caller is one of Microsoft's own apps in the tenant.
+	VendorApp bool
 	// AdminRole reports whether the role e opened is an administrator, from
 	// the inventory (nil: not known). It applies to D7 in the identity's
 	// learning period alone (AS-447).
@@ -1226,24 +1232,37 @@ func (r *ruleRun) dormantKey() {
 	if !r.self || !strings.HasPrefix(k, "AKIA") {
 		return
 	}
-	used, known := b.keyUsed[k]
+	used, ok := r.dormant(k, r.x.Unread)
 	if r.success {
 		later(b.keyUsed, k, r.at)
 	}
-	if !known || r.at.Sub(used) < DormantKeyAfter {
-		return
-	}
-	if r.x.Unread != nil && r.x.Unread(r.at.Add(-DormantKeyAfter)) {
-		return
-	}
-	woke, tried := b.keyWoke[k]
-	later(b.keyWoke, k, r.at)
-	b.note(KindKeyObserved, k+keyWokeSuffix, r.at)
-	if tried && r.at.Sub(woke) < DormantKeyAfter {
+	if !ok {
 		return
 	}
 	r.add(RDormantKey, SeverityMedium, fmt.Sprintf("%s: long-term key %s called %s after %d days with no successful use AuthSec saw (last one %s)",
 		outcomeWord(e), k, api(e), int(r.at.Sub(used)/(24*time.Hour)), used.UTC().Format("2006-01-02")))
+}
+
+// dormant reports whether credential k is used or tried for the first time
+// after DormantKeyAfter without a successful use, and when that last use was.
+// It notes the awakening; the caller moves the latest use (b.keyUsed). unread
+// says whether a part of the silence was not read (nil: nothing is known to be
+// missing).
+func (r *ruleRun) dormant(k string, unread func(from time.Time) bool) (used time.Time, ok bool) {
+	b := r.b
+	used, known := b.keyUsed[k]
+	if !known || r.at.Sub(used) < DormantKeyAfter {
+		return used, false
+	}
+	woke, tried := b.keyWoke[k]
+	known = tried && r.at.Sub(woke) < DormantKeyAfter
+	// unread can read the stored events, so it is not asked about each retry.
+	if !known && unread != nil && unread(r.at.Add(-DormantKeyAfter)) {
+		return used, false
+	}
+	later(b.keyWoke, k, r.at)
+	b.note(KindKeyObserved, k+keyWokeSuffix, r.at)
+	return used, !known
 }
 
 // sentByOthers reports a request its key's holder may have signed for somebody
@@ -1295,9 +1314,28 @@ func (r *ruleRun) sessionPlaces(raised []Finding) {
 	if net == "" || fam == "" || fam == "aws internal" || strings.HasSuffix(fam, ".amazonaws.com") {
 		return
 	}
-	w := r.b.window(SessionKey(e))
-	if _, done := w.Fired[string(RSessionPlaces)]; done {
+	quiet := false
+	for _, f := range raised {
+		quiet = quiet || f.Detection == RFastPivot || f.Detection == ROffAWSRoleCreds
+	}
+	other := r.twoPlaces(SessionKey(e), net, fam, quiet)
+	if other == nil {
 		return
+	}
+	n, f, _ := strings.Cut(other.K, " ")
+	r.cite(RSessionPlaces, *other, entryOf(e, r.at, ""))
+	r.add(RSessionPlaces, SeverityMedium, fmt.Sprintf("%s: temporary credential %s used from network %s (IP %s) with client %s, and %ds apart from network %s with client %s (%s)",
+		outcomeWord(e), e.AccessKeyID, net, strings.TrimSpace(e.SourceIP), fam, abs64(other.T-r.at.UnixMilli())/1000, n, f, api(e)))
+}
+
+// twoPlaces remembers that the credential of window key was used from net with
+// client fam, and returns the nearest earlier or later use from another network
+// and client within SessionPlacesWindow, once per window; nil when there is
+// none. quiet: it is remembered but not returned.
+func (r *ruleRun) twoPlaces(key, net, fam string, quiet bool) *Entry {
+	w := r.b.window(key)
+	if _, done := w.Fired[string(RSessionPlaces)]; done {
+		return nil
 	}
 	t := r.at.UnixMilli()
 	var other *Entry
@@ -1310,23 +1348,15 @@ func (r *ruleRun) sessionPlaces(raised []Finding) {
 			other = &x
 		}
 	}
-	w.Places = capEntries(insertPlace(w.Places, entryOf(e, r.at, net+" "+fam)), maxPlaceEntries)
-	if other == nil {
-		return
-	}
-	for _, f := range raised {
-		if f.Detection == RFastPivot || f.Detection == ROffAWSRoleCreds {
-			return
-		}
+	w.Places = capEntries(insertPlace(w.Places, entryOf(r.e, r.at, net+" "+fam)), maxPlaceEntries)
+	if other == nil || quiet {
+		return nil
 	}
 	if w.Fired == nil {
 		w.Fired = map[string]int64{}
 	}
 	w.Fired[string(RSessionPlaces)], w.Places = r.at.Unix(), nil
-	n, f, _ := strings.Cut(other.K, " ")
-	r.cite(RSessionPlaces, *other, entryOf(e, r.at, ""))
-	r.add(RSessionPlaces, SeverityMedium, fmt.Sprintf("%s: temporary credential %s used from network %s (IP %s) with client %s, and %ds apart from network %s with client %s (%s)",
-		outcomeWord(e), e.AccessKeyID, net, strings.TrimSpace(e.SourceIP), fam, abs64(other.T-t)/1000, n, f, api(e)))
+	return other
 }
 
 var (

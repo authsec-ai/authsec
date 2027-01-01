@@ -43,6 +43,10 @@ var agentUnresolvedNS = uuid.MustParse("6f0c4c2a-7d1e-5b9a-9c4e-c4de7ec70001")
 // detectStateTTL is how long rule windows and chain rows are kept.
 const detectStateTTL = 25 * time.Hour
 
+// detectTokenTTL is how long an app token's window is kept until it raises an
+// alert: long enough for two calls within SessionPlacesWindow to arrive apart.
+const detectTokenTTL = 2 * time.Hour
+
 // unresolvedPrincipalKey is the key an unresolved principal is alerted under
 // (§6.5.1: by access key or session) and its display name; ok false for an
 // event with no principal at all (an AWS service's own event).
@@ -391,7 +395,7 @@ func (env *agentDetectEnv) unread(from time.Time) bool {
 func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator bool) detect.EvalContext {
 	x := detect.EvalContext{AI: AgentAlertLabels[subj.Label] || subj.DormantAI, Compute: len(subj.WorkloadIDs) > 0, AuthSecOwn: own,
 		AuthSecActuator: own && actuator,
-		Unresolved:      subj.Label == AgentAlertLabelUnresolved}
+		Unresolved:      subj.Label == AgentAlertLabelUnresolved, VendorApp: subj.VendorApp}
 	if env == nil {
 		return x
 	}
@@ -1070,7 +1074,11 @@ func saveAgentDetectWindows(tx *gorm.DB, ws, identity uuid.UUID, b *detect.Basel
 		if err != nil {
 			return err
 		}
-		if err := upsertDetectState(tx, ws, identity, "window", key, st, now, false); err != nil {
+		ttl := detectStateTTL
+		if strings.HasPrefix(key, detect.TokenWindow) && len(w.Fired) == 0 {
+			ttl = detectTokenTTL
+		}
+		if err := upsertDetectStateTTL(tx, ws, identity, "window", key, st, now, false, ttl); err != nil {
 			return err
 		}
 	}

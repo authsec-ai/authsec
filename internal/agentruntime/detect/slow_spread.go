@@ -77,11 +77,20 @@ func SlowSpread(firsts []ServiceFirst, now, since time.Time) []ServiceFirst {
 	return fresh
 }
 
+// SlowSpreadVerb is what the identity had not done in service before. Only
+// AWS's history has the reads too.
+func SlowSpreadVerb(service string) string {
+	if strings.HasPrefix(service, "azure:") {
+		return "changed"
+	}
+	return "called"
+}
+
 // SlowSpreadDetail is the finding's detail for what SlowSpread returned.
 func SlowSpreadDetail(fresh []ServiceFirst) string {
 	names := make([]string, 0, len(fresh))
 	for _, f := range fresh {
-		names = append(names, strings.TrimSuffix(f.Service, ".amazonaws.com"))
+		names = append(names, strings.TrimPrefix(strings.TrimSuffix(f.Service, ".amazonaws.com"), "azure:"))
 	}
 	more := ""
 	if len(names) > 20 {
@@ -90,5 +99,5 @@ func SlowSpreadDetail(fresh []ServiceFirst) string {
 	// Calendar days (UTC), as they are counted.
 	day := func(t time.Time) time.Time { return t.UTC().Truncate(24 * time.Hour) }
 	days := int(day(fresh[len(fresh)-1].First).Sub(day(fresh[0].First))/(24*time.Hour)) + 1
-	return fmt.Sprintf("%d services not called in the 30 days before, one after another over %d days: %s%s", len(fresh), days, strings.Join(names, ", "), more)
+	return fmt.Sprintf("%d services not %s in the 30 days before, one after another over %d days: %s%s", len(fresh), SlowSpreadVerb(fresh[0].Service), days, strings.Join(names, ", "), more)
 }

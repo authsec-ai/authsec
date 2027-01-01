@@ -21,6 +21,8 @@ import (
 
 // Batch analysis over stored history: R-SLOW-SPREAD (detect/slow_spread.go).
 //
+// The AWS part; agent_slow_spread_azure.go has Azure's.
+//
 // Once a day, per workspace, the job reads which AWS services each role and
 // IAM user called in the last SlowSpreadHistory + SlowSpreadWindow of the
 // evidence store, and raises an alert for one that spread slowly to services
@@ -106,6 +108,7 @@ type slowSpreadCandidate struct {
 	connector uuid.UUID
 	principal string
 	firsts    []detect.ServiceFirst
+	calls     string // the SQL that selects the identity's own calls
 }
 
 // slowSpreadCallsSQL selects the calls an identity made itself.
@@ -141,7 +144,11 @@ func (s *SlowSpreadService) Run(ctx context.Context, ws uuid.UUID) (int, error) 
 		if kept, err := slowSpreadKept(tx, ws); err != nil || kept < slowSpreadKeep {
 			return err
 		}
-		found, err = slowSpreadCandidates(tx, ws, now)
+		if found, err = slowSpreadCandidates(tx, ws, now); err != nil {
+			return err
+		}
+		azure, err := slowSpreadAzureCandidates(tx, ws, now)
+		found = append(found, azure...)
 		return err
 	})
 	if err != nil {
@@ -244,7 +251,7 @@ func slowSpreadCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSprea
 	}
 	var out []slowSpreadCandidate
 	for i := 0; i < len(rows); {
-		c := slowSpreadCandidate{connector: rows[i].ConnectorID, principal: rows[i].Principal}
+		c := slowSpreadCandidate{connector: rows[i].ConnectorID, principal: rows[i].Principal, calls: slowSpreadCallsSQL}
 		for ; i < len(rows) && rows[i].ConnectorID == c.connector && rows[i].Principal == c.principal; i++ {
 			if !rows[i].First.Before(start) && !visible[place{c.connector, rows[i].Region}] {
 				continue
@@ -284,11 +291,11 @@ func (s *SlowSpreadService) raise(ctx context.Context, ws uuid.UUID, c slowSprea
 	if err := tenancy.InWorkspaceRead(ctx, s.db, ws, func(tx *gorm.DB) (err error) {
 		e, _, err = slowSpreadCall(tx, ws, c, last)
 		return err
-	}); err != nil || e.EventID == "" || env.isOwn(e) || detect.DeclaredAny(env.automations, e) {
+	}); err != nil || e.EventID == "" || env.isOwn(e) || env.azureOwnApp(e) || detect.DeclaredAny(env.automations, e) {
 		return false, err
 	}
-	subj, err := resolver.Resolve(ctx, ws, c.connector, e.Attribution())
-	if err != nil || subj.IdentityID == uuid.Nil {
+	subj, err := resolver.Resolve(ctx, ws, c.connector, alertSubjectAttribution(e))
+	if err != nil || subj.IdentityID == uuid.Nil || subj.VendorApp {
 		return false, err // an identity the inventory does not know yet: the next run
 	}
 	if subj.ConnectorID == uuid.Nil {
@@ -346,10 +353,13 @@ func slowSpreadCall(tx *gorm.DB, ws uuid.UUID, c slowSpreadCandidate, f detect.S
 	var rows []struct{ Body json.RawMessage }
 	if err := tx.Raw(`SELECT body FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND principal = ? AND event_time = ? AND connector_id = ? AND event_source = ?
-	                     AND `+slowSpreadCallsSQL+` ORDER BY id LIMIT 1`, ws, c.principal, f.First, c.connector, f.Service).Scan(&rows).Error; err != nil || len(rows) == 0 {
+	                     AND `+c.calls+` ORDER BY id LIMIT 1`, ws, c.principal, f.First, c.connector, f.Service).Scan(&rows).Error; err != nil || len(rows) == 0 {
 		return agentruntime.Event{}, false, err
 	}
 	e, ok := agentEventFromRecord(rows[0].Body)
+	if e.Provider == agentruntime.ProviderAzure {
+		e.PrincipalID = c.principal // the record keeps it in its principal column only
+	}
 	return e, ok, nil
 }
 
