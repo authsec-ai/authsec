@@ -279,7 +279,7 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 		if !r.scoped() || !agentSuppressionLiteralAccountRe.MatchString(r.PrincipalPattern) ||
 			(r.SessionNamePattern == "" && r.UserAgentProduct == "" && r.OIDCProvider == "") {
 			return govErr(http.StatusBadRequest, GovCodeSuppressionScopeRequired,
-				"This detection records a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened, a new role assumed, secrets swept, cross-account access, a sensitive action after a model call, or a Cognito sign-up's credentials used). It can be suppressed only for a scope: a principal_pattern naming a literal account (arn:aws:iam::<account>:...) narrowed by a session_name_pattern, a user_agent_product or an oidc_provider, for at most 30 days, approved by a second person.",
+				"This detection records a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened, a new role assumed, secrets swept, cross-account access, a sensitive action after a model call, or a Cognito sign-up's credentials used). It can be suppressed only for a scope: a principal_pattern naming a literal account (arn:aws:iam::<account>:...) narrowed by a session_name_pattern, a user_agent_product or an oidc_provider, for at most 30 days, approved by a second person. Azure callers have no such scope yet, so their alerts for this detection cannot be suppressed.",
 				map[string]any{"detection": r.Detection})
 		}
 		if r.Days == 0 {

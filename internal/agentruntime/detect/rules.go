@@ -58,6 +58,10 @@ type EvalContext struct {
 	// and the event is inside the stack's create or update window. Never a
 	// name or a tag. It applies to D1, D3 (IAM and widened) and D4 alone.
 	OwnProvisioning func(agentruntime.Event) bool
+	// AzureOwnApp reports whether an Azure call was made with the app AuthSec
+	// is connected with. It lowers D3 on a role assignment, which connecting
+	// a tenant makes (azure.go), and nothing else.
+	AzureOwnApp func(agentruntime.Event) bool
 	// AdminRole reports whether the role e opened is an administrator, from
 	// the inventory (nil: not known). It applies to D7 in the identity's
 	// learning period alone (AS-447).

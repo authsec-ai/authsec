@@ -90,11 +90,14 @@ func (c agentCasePinnedCall) caller(ws uuid.UUID) (AgentCaseIdentity, bool) {
 			break
 		}
 	}
+	if c.Provider == agentruntime.ProviderAzure && c.PrincipalID != "" {
+		name = "" // named by its directory object id, as its alerts are
+	}
 	if name == "" {
 		// Not signed in, or named only by its account: the subject its alerts
 		// would have (unresolvedPrincipalKey), so both are one identity.
-		key, called, ok := unresolvedPrincipalKey(agentruntime.Event{PrincipalType: c.PrincipalType, PrincipalAccountID: c.PrincipalAccount,
-			PrincipalID: c.PrincipalID, AccountID: c.AccountID, AccessKeyID: c.AccessKeyID})
+		key, called, ok := unresolvedPrincipalKey(agentruntime.Event{Provider: c.Provider, PrincipalType: c.PrincipalType, PrincipalARN: c.PrincipalARN,
+			PrincipalAccountID: c.PrincipalAccount, PrincipalID: c.PrincipalID, AccountID: c.AccountID, AccessKeyID: c.AccessKeyID})
 		if !ok {
 			return AgentCaseIdentity{}, false
 		}

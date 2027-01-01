@@ -79,6 +79,7 @@ type azureProps struct {
 	ServicePrincipalName string `json:"servicePrincipalName"`
 	IPAddress            string `json:"ipAddress"`
 	StatusCode           string `json:"statusCode"`
+	Result               string `json:"result"` // Entra audit: success, failure, timeout
 	Status               *struct {
 		ErrorCode json.Number `json:"errorCode"`
 	} `json:"status"`
@@ -223,10 +224,21 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 			case ib.App != nil && ib.App.ServicePrincipalID != "":
 				e.PrincipalType, e.PrincipalID, e.PrincipalARN = "ServicePrincipal", ib.App.ServicePrincipalID, ib.App.DisplayName
 				setFact(FactAppID, ib.App.AppID)
+			case ib.App != nil && (ib.App.AppID != "" || ib.App.DisplayName != ""):
+				// Microsoft's own services are often named without an object id.
+				e.PrincipalType, e.PrincipalARN = "ServicePrincipal", firstNonEmpty(ib.App.DisplayName, ib.App.AppID)
+				setFact(FactAppID, ib.App.AppID)
 			}
 		}
-		if rt := strings.ToLower(r.ResultType); rt != "" && rt != "success" && rt != "0" {
+		// The outcome is often in properties.result alone.
+		rt, pr := strings.ToLower(r.ResultType), strings.ToLower(p.Result)
+		switch {
+		case rt != "" && rt != "success" && rt != "0":
 			e.ErrorCode = clip(r.ResultType)
+		case pr != "" && pr != "success":
+			e.ErrorCode = clip(p.Result)
+		default:
+			e.Succeeded = rt != "" || pr != ""
 		}
 	default:
 		e.EventType = "AzureActivity"
@@ -248,6 +260,7 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 		switch {
 		case claims[claimUPN] != "":
 			e.PrincipalType, e.PrincipalARN = "User", claims[claimUPN]
+			setFact(FactAppID, claims[claimAppID]) // the app the person used
 		case claims[claimAppID] != "":
 			e.PrincipalType, e.PrincipalARN = "ServicePrincipal", claims[claimAppID]
 			setFact(FactAppID, claims[claimAppID])
@@ -257,6 +270,7 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 		if strings.EqualFold(claims["idtyp"], "app") {
 			e.PrincipalType = "ServicePrincipal"
 		}
+		e.Succeeded = strings.EqualFold(r.ResultType, "Success") || strings.EqualFold(r.ResultType, "Succeeded")
 		if strings.EqualFold(r.ResultType, "Failure") || strings.EqualFold(r.ResultType, "Failed") {
 			e.ErrorCode = clip(firstNonEmpty(p.StatusCode, r.ResultSignature, r.ResultType))
 			sig := strings.ToLower(p.StatusCode + " " + r.ResultSignature)
@@ -269,7 +283,7 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 	}
 	e.AccountID = r.TenantID
 	if e.AccountID == "" {
-		e.AccountID = azureSubscription(r.ResourceID)
+		e.AccountID = AzureSubscription(r.ResourceID)
 	}
 	return AzureRecord{Event: e, TenantID: strings.ToLower(strings.TrimSpace(r.TenantID))}
 }
@@ -296,8 +310,8 @@ func azureClaims(raw json.RawMessage) map[string]string {
 	return out
 }
 
-// azureSubscription is the subscription id of an ARM resource id.
-func azureSubscription(resourceID string) string {
+// AzureSubscription is the subscription id of an ARM resource id.
+func AzureSubscription(resourceID string) string {
 	parts := strings.Split(strings.Trim(resourceID, "/"), "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.EqualFold(parts[i], "subscriptions") {
