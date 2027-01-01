@@ -624,7 +624,7 @@ func (s *AgentAlertSink) Process(ctx context.Context, workspaceID, connectorID u
 		if e.EventID == "" {
 			continue
 		}
-		a := e.Attribution()
+		a := alertSubjectAttribution(e)
 		gk := a.How + "|" + a.ARN + "|" + a.UniqueID
 		var key, name string
 		if a.How == "" {

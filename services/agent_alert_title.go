@@ -372,6 +372,8 @@ func agentTitleWorkloadKind(k string) string {
 // agentTitleTypeActor names a principal by its CloudTrail type.
 func agentTitleTypeActor(e agentruntime.Event, subj agentruntime.Subject, role, user string) agentTitleActor {
 	switch {
+	case e.Provider == agentruntime.ProviderAzure:
+		return agentTitleAzureActor(e, subj)
 	case detect.IsAnonymous(e):
 		return agentTitleActor{kind: agentActorAnonymous, ident: []string{"not signed in"}}
 	case e.PrincipalType == "Root":
@@ -814,6 +816,9 @@ var agentTitleActions = map[string][2]string{
 
 // agentTitleActionOf is the phrase of e's call and the resource it acted on.
 func agentTitleActionOf(e agentruntime.Event) (agentTitleAction, string) {
+	if e.Provider == agentruntime.ProviderAzure {
+		return agentTitleAzureAction(e)
+	}
 	res := agentTitleObject(e)
 	name := e.EventName
 	if agentTitleService(e) == "lambda" {

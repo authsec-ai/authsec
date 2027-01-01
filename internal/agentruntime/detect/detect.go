@@ -828,6 +828,11 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		}
 	}
 
+	// D2, D3 and D4 for Azure (azure.go).
+	if id, sev, detail, ok := azureChange(e, x); ok {
+		add(id, sev, detail)
+	}
+
 	// D5: N authorization denials within M minutes. Fires when the window's
 	// count reaches N.
 	if e.AuthorizationDenied {

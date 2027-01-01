@@ -120,6 +120,12 @@ type Event struct {
 	// Shadow: request details only the tracking shadow work reads
 	// (shadow_facts.go); never stored, never serialised.
 	Shadow ShadowFacts `json:"-"`
+	// Succeeded: an Azure record states that the operation finished and
+	// worked. An activity-log operation is logged several times (Start,
+	// Accept, Success), and the earlier ones carry no error either, so a
+	// missing ErrorCode is not enough. Never stored; false for every other
+	// provider, whose records are one per call.
+	Succeeded bool `json:"-"`
 
 	// Provider is the event id's namespace: "" or ProviderAWS for a
 	// CloudTrail record, ProviderAzure, ProviderK8s (evidence.go).

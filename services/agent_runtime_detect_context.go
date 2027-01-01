@@ -55,6 +55,9 @@ const detectStateTTL = 25 * time.Hour
 func unresolvedPrincipalKey(e agentruntime.Event) (key, name string, ok bool) {
 	a := e.Attribution()
 	switch {
+	case e.Provider == agentruntime.ProviderAzure && e.PrincipalID != "":
+		// The directory object id: names and sign-in names change.
+		return "azure:" + strings.ToLower(e.PrincipalID), firstNonEmpty(e.PrincipalARN, e.PrincipalID), true
 	case e.PrincipalType == "AWSService":
 		return "", "", false
 	case a.ARN != "":
@@ -78,6 +81,23 @@ func unresolvedPrincipalKey(e agentruntime.Event) (key, name string, ok bool) {
 		return "account:" + e.PrincipalAccountID + ":" + e.PrincipalID, "principal " + e.PrincipalID + " of account " + e.PrincipalAccountID, true
 	}
 	return "", "", false
+}
+
+// attributionAzureObject: an Azure caller, by directory object id, which is
+// the native id its inventory identity is stored under (lower case).
+const attributionAzureObject = "azure_object"
+
+// alertSubjectAttribution is the key an event's principal is looked up by for alerts:
+// Event.Attribution, and the directory object id of an Azure caller, which
+// Event.Attribution (an AWS ARN) leaves out.
+func alertSubjectAttribution(e agentruntime.Event) agentruntime.Attribution {
+	if e.Provider == agentruntime.ProviderAzure {
+		if e.PrincipalID == "" {
+			return agentruntime.Attribution{}
+		}
+		return agentruntime.Attribution{How: attributionAzureObject, ARN: strings.ToLower(e.PrincipalID)}
+	}
+	return e.Attribution()
 }
 
 // unresolvedSubject is the subject of an unresolved principal: a stable id
@@ -120,7 +140,10 @@ type agentDetectEnv struct {
 	profileRoles map[string][]string
 	// L2: the workspace's connected AWS accounts, its automation
 	// declarations and its suppressions in force.
-	ownAccounts  map[string]bool
+	ownAccounts map[string]bool
+	// azureApps: the client ids (lower case) of the apps the workspace's
+	// Azure connections sign in with.
+	azureApps    map[string]bool
 	automations  []detect.Automation
 	suppressions agentSuppressionSet
 	// monitoringSince is when AuthSec started watching the batch's account
@@ -376,7 +399,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 	if len(env.connectorActuators) > 0 {
 		x.ConnectorRoleAssume = env.connectorRoleAssume
 	}
-	x.OwnSetupWrite = env.ownSetupWrite
+	x.OwnSetupWrite, x.AzureOwnApp = env.ownSetupWrite, env.azureOwnApp
 	if len(env.managed) > 0 {
 		x.OwnProvisioning, x.OwnSetupRefusal = env.ownProvisioning, env.setupRefusal
 	}
@@ -559,6 +582,9 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 		for _, a := range accts {
 			env.ownAccounts[strings.TrimSpace(a)] = true
 		}
+		if env.azureApps, err = loadAzureApps(tx, ws); err != nil {
+			return err
+		}
 		if env.automations, err = loadAgentAutomations(tx, ws); err != nil {
 			return err
 		}
@@ -595,6 +621,28 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 	}
 	env.indicators = detect.NewIndicators(list)
 	return env, nil
+}
+
+// loadAzureApps reads the client ids of the apps ws's Azure connections use
+// (cloud_connector.auth_ref "azure-app:<client id>").
+func loadAzureApps(tx *gorm.DB, ws uuid.UUID) (map[string]bool, error) {
+	var refs []string
+	if err := tx.Raw(`SELECT DISTINCT auth_ref FROM cloud_connector
+	                   WHERE workspace_id = ? AND provider = ? AND auth_ref LIKE 'azure-app:_%'`,
+		ws, models.CloudProviderAzure).Scan(&refs).Error; err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, r := range refs {
+		out[strings.ToLower(strings.TrimPrefix(r, "azure-app:"))] = true
+	}
+	return out, nil
+}
+
+// azureOwnApp reports whether e was made with one of those apps.
+func (env *agentDetectEnv) azureOwnApp(e agentruntime.Event) bool {
+	id := strings.ToLower(strings.TrimSpace(e.RequestFacts[agentruntime.FactAppID]))
+	return e.Provider == agentruntime.ProviderAzure && id != "" && env.azureApps[id]
 }
 
 // instanceProfileKey keys an instance profile reference: a profile ARN by

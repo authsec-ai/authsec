@@ -1,0 +1,72 @@
+package services
+
+import (
+	"strings"
+
+	"github.com/authsec-ai/authsec/internal/agentruntime"
+	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
+)
+
+// Titles of alerts on Azure events (agent_alert_title.go has the grammar).
+
+// agentTitleAzureActions phrase the operations detect/azure.go alerts on, by
+// lower-case name with dashes made plain: past tense, infinitive, and what was
+// acted on. The record doesn't say which role or permission, so neither does
+// the phrase.
+var agentTitleAzureActions = map[string][3]string{
+	"microsoft.authorization/roleassignments/write":     {"assigned", "assign", "an Azure role"},
+	"microsoft.authorization/roledefinitions/write":     {"created or changed", "create or change", "a custom Azure role"},
+	"microsoft.authorization/elevateaccess/action":      {"took", "take", "access to every subscription in the tenant"},
+	"microsoft.insights/diagnosticsettings/delete":      {"deleted", "delete", "a log export (diagnostic setting)"},
+	"microsoft.aadiam/diagnosticsettings/delete":        {"deleted", "delete", "the directory's log export (diagnostic setting)"},
+	"microsoft.operationalinsights/workspaces/delete":   {"deleted", "delete", "a Log Analytics workspace"},
+	"microsoft.network/networkwatchers/flowlogs/delete": {"deleted", "delete", "a network flow log"},
+	"microsoft.managedidentity/userassignedidentities/federatedidentitycredentials/write": {
+		"let an outside identity sign in as", "let an outside identity sign in as", "a managed identity"},
+	"add service principal credentials":                        {"added", "add", "credentials to a service principal"},
+	"update application - certificates and secrets management": {"changed", "change", "the credentials of an app"},
+	"add member to role":                                       {"added", "add", "a member to a directory role"},
+	"add eligible member to role":                              {"made", "make", "a member eligible for a directory role"},
+	"add member to role in pim completed (permanent)":          {"added", "add", "a permanent member to a directory role"},
+	"add member to role in pim completed (timebound)":          {"added", "add", "a member to a directory role for a limited time"},
+	"add eligible member to role in pim completed (permanent)": {"made", "make", "a member eligible for a directory role"},
+	"add eligible member to role in pim completed (timebound)": {"made", "make", "a member eligible for a directory role for a limited time"},
+	"add app role assignment to service principal":             {"granted", "grant", "an app permission to a service principal"},
+	"set domain authentication":                                {"changed", "change", "how a domain signs in"},
+	"set federation settings on domain":                        {"changed", "change", "a domain's federation settings"},
+	"delete conditional access policy":                         {"deleted", "delete", "a Conditional Access policy"},
+	"add owner to application":                                 {"added", "add", "an owner to an app"},
+	"add owner to service principal":                           {"added", "add", "an owner to a service principal"},
+	"consent to application":                                   {"gave", "give", "an app consent to access data"},
+	"add delegated permission grant":                           {"granted", "grant", "an app delegated permissions"},
+}
+
+// agentTitleAzureAction is an Azure event's phrase and what it acted on.
+func agentTitleAzureAction(e agentruntime.Event) (agentTitleAction, string) {
+	where := ""
+	if e.EventType == "AzureActivity" && e.AccountID != "" && len(e.Resources) > 0 &&
+		strings.Contains(strings.ToLower(e.Resources[0]), "/subscriptions/") {
+		where = "subscription " + agentTitleQuote(e.AccountID)
+	}
+	if p, ok := agentTitleAzureActions[detect.AzureOperation(e.EventName)]; ok {
+		if where != "" {
+			p[2] += " in " + where
+		}
+		return agentTitleAction{past: p[0], inf: p[1]}, p[2]
+	}
+	return agentTitleAction{generic: true}, where
+}
+
+// agentTitleAzureActor names an Azure caller.
+func agentTitleAzureActor(e agentruntime.Event, subj agentruntime.Subject) agentTitleActor {
+	a := agentTitleActor{kind: agentActorPrincipal, name: firstNonEmpty(subj.Name, e.PrincipalARN, e.PrincipalID)}
+	switch e.PrincipalType {
+	case "User":
+		a.kind, a.ident = agentActorUser, []string{"Microsoft Entra user"}
+	case "ServicePrincipal":
+		a.ident = []string{"Microsoft Entra service principal"}
+	case "ManagedIdentity":
+		a.ident = []string{"Azure managed identity"}
+	}
+	return a
+}

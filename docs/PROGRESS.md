@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2026-12-31 — Azure changes raise alerts
+
+Branch `feat/azure-alert-rules`, on `feat/history-slow-spread`. No migration.
+
+- The Azure collector's events raise D2 (credentials), D3 (access) and D4 (logging), not only D5 (refusals). `detect/azure.go` lists the operations: activity log (role assignments and definitions, elevated access, federated credentials, diagnostic settings, Log Analytics workspaces, flow logs) and Entra audit log (directory roles, app permissions and credentials, consent, owners, domain federation, Conditional Access deletion).
+- Only an operation whose record says it succeeded counts: an activity-log operation is logged as Start and Accept first. An Entra failure stated only in `properties.result` is now recorded as a failure.
+- An Azure caller is matched to the inventory by its directory object id. One the inventory doesn't hold is alerted under that id, not its sign-in name.
+- Lowered to low, never hidden: a role assignment made with the app AuthSec is connected with, and a role added by Privileged Identity Management.
+- Not read: which role, permission or target. A role assignment is therefore medium whatever the role, and changes to a diagnostic setting (not its deletion) raise nothing.
+- Built from Microsoft's documented record formats. Not tried against a live tenant.
+
 ## 2026-12-31 — Console sign-in with Google and Microsoft (AS-514..AS-518)
 
 Branch `feat/console-sso` from `authsec-staging` `4fc1098c`. Migration 573 (two nullable columns; expand only).
