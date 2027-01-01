@@ -272,7 +272,7 @@ func (c *agentCaseReferences) countHeld(tx *gorm.DB, ws uuid.UUID) error {
 		ids = append(ids, id)
 	}
 	return tx.Raw(`SELECT count(DISTINCT event_id) FROM agent_evidence_event
-	                WHERE workspace_id = ? AND provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[])`,
+	                WHERE workspace_id = ? AND provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?::text[])`,
 		ws, pq.StringArray(ids)).Scan(&c.totals.CallsHeld).Error
 }
 

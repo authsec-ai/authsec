@@ -236,11 +236,11 @@ func evidenceRowOf(e agentruntime.Event, now time.Time, producer string, connect
 // evidencePrincipal is the principal an evidence query names, and the caller
 // as the record states it. AWS: an assumed role's role ARN (the session
 // issuer), an IAM user's ARN, else the caller ARN. Azure: the Entra object
-// id. Kubernetes: the user name.
+// id. Google Cloud: the email address. Kubernetes: the user name.
 func evidencePrincipal(e agentruntime.Event) (string, string) {
 	detail := truncate(e.PrincipalARN, 2048)
 	switch e.ProviderOf() {
-	case agentruntime.ProviderAzure:
+	case agentruntime.ProviderAzure, agentruntime.ProviderGCP:
 		if e.PrincipalID != "" {
 			return truncate(e.PrincipalID, 2048), detail
 		}
@@ -264,7 +264,8 @@ var sensitiveEvidenceSources = map[string]bool{
 	"kms.amazonaws.com": true, "cloudtrail.amazonaws.com": true, "organizations.amazonaws.com": true,
 	"signin.amazonaws.com": true, "sso.amazonaws.com": true,
 	"azure:microsoft.authorization": true, "azure:microsoft.keyvault": true, "azure:entra-audit": true,
-	"azure:microsoft.managedidentity": true, "k8s:rbac.authorization.k8s.io": true,
+	"azure:microsoft.managedidentity": true, "gcp:iam.googleapis.com": true, "gcp:iamcredentials.googleapis.com": true,
+	"gcp:secretmanager.googleapis.com": true, "gcp:cloudkms.googleapis.com": true, "gcp:logging.googleapis.com": true, "k8s:rbac.authorization.k8s.io": true,
 }
 
 // evidenceRecordClass is the retention class an event is stored with:
@@ -346,7 +347,7 @@ func insertEvidenceRows(tx *gorm.DB, ws uuid.UUID, source string, conn *uuid.UUI
 func validEvidenceSource(s string) bool {
 	switch s {
 	case agentruntime.DeliveryAWSStream, agentruntime.DeliveryCloudTrailPoll, agentruntime.DeliveryTrailBackfill,
-		agentruntime.DeliveryAzureDiag, agentruntime.DeliveryK8sAudit, agentruntime.DeliveryGateway, agentruntime.DeliveryOther:
+		agentruntime.DeliveryAzureDiag, agentruntime.DeliveryGCPPubSub, agentruntime.DeliveryK8sAudit, agentruntime.DeliveryGateway, agentruntime.DeliveryOther:
 		return true
 	}
 	return false
@@ -362,7 +363,7 @@ func defaultHeartbeatSilentAfter(kind string) *int64 {
 	switch kind {
 	case agentruntime.DeliveryAWSStream:
 		d = agentEvidenceDefaultStreamSilentHB
-	case agentruntime.DeliveryAzureDiag:
+	case agentruntime.DeliveryAzureDiag, agentruntime.DeliveryGCPPubSub:
 		d = 6 * time.Hour
 	case agentruntime.DeliveryK8sAudit:
 		d = time.Hour
@@ -518,7 +519,7 @@ func (s *AgentEvidenceService) WithClock(now func() time.Time) *AgentEvidenceSer
 // principal or the caller as stated.
 func (s *AgentEvidenceService) List(ctx context.Context, ws uuid.UUID, f AgentEvidenceFilter, cursor string, limit int) ([]AgentEvidenceEvent, string, error) {
 	if f.Source != "" && !validEvidenceSource(f.Source) {
-		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, k8s_audit, gateway, other.")
+		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, gcp_pubsub, k8s_audit, gateway, other.")
 	}
 	if len(f.Principal) > 2048 {
 		return nil, "", GovBadParam("principal", "principal is too long.")

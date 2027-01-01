@@ -62,6 +62,8 @@ func unresolvedPrincipalKey(e agentruntime.Event) (key, name string, ok bool) {
 	case e.Provider == agentruntime.ProviderAzure && e.PrincipalID != "":
 		// The directory object id: names and sign-in names change.
 		return "azure:" + strings.ToLower(e.PrincipalID), firstNonEmpty(e.PrincipalARN, e.PrincipalID), true
+	case e.Provider == agentruntime.ProviderGCP:
+		return "gcp:" + strings.ToLower(e.PrincipalID), e.PrincipalID, e.PrincipalID != ""
 	case e.PrincipalType == "AWSService":
 		return "", "", false
 	case a.ARN != "":
@@ -91,6 +93,11 @@ func unresolvedPrincipalKey(e agentruntime.Event) (key, name string, ok bool) {
 // the native id its inventory identity is stored under (lower case).
 const attributionAzureObject = "azure_object"
 
+// attributionGCPEmail: a Google Cloud service account, by the email address its
+// records name it by. Its inventory identity is stored under its unique id and
+// keeps the email in attrs.
+const attributionGCPEmail = "gcp_email"
+
 // alertSubjectAttribution is the key an event's principal is looked up by for alerts:
 // Event.Attribution, and the directory object id of an Azure caller, which
 // Event.Attribution (an AWS ARN) leaves out.
@@ -100,6 +107,12 @@ func alertSubjectAttribution(e agentruntime.Event) agentruntime.Attribution {
 			return agentruntime.Attribution{}
 		}
 		return agentruntime.Attribution{How: attributionAzureObject, ARN: strings.ToLower(e.PrincipalID)}
+	}
+	if e.Provider == agentruntime.ProviderGCP {
+		if e.PrincipalType != "ServiceAccount" {
+			return agentruntime.Attribution{}
+		}
+		return agentruntime.Attribution{How: attributionGCPEmail, ARN: strings.ToLower(e.PrincipalID)}
 	}
 	return e.Attribution()
 }

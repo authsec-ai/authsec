@@ -21,7 +21,8 @@ import (
 
 // Batch analysis over stored history: R-SLOW-SPREAD (detect/slow_spread.go).
 //
-// The AWS part; agent_slow_spread_azure.go has Azure's.
+// The AWS part; agent_slow_spread_azure.go and agent_slow_spread_gcp.go have
+// Azure's and Google Cloud's.
 //
 // Once a day, per workspace, the job reads which AWS services each role and
 // IAM user called in the last SlowSpreadHistory + SlowSpreadWindow of the
@@ -147,9 +148,14 @@ func (s *SlowSpreadService) Run(ctx context.Context, ws uuid.UUID) (int, error) 
 		if found, err = slowSpreadCandidates(tx, ws, now); err != nil {
 			return err
 		}
-		azure, err := slowSpreadAzureCandidates(tx, ws, now)
-		found = append(found, azure...)
-		return err
+		for _, cloud := range []slowSpreadCloud{slowSpreadAzure, slowSpreadGCP} {
+			more, err := slowSpreadCloudCandidates(tx, ws, now, cloud)
+			if err != nil {
+				return err
+			}
+			found = append(found, more...)
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("history analysis: %w", err)
@@ -357,7 +363,7 @@ func slowSpreadCall(tx *gorm.DB, ws uuid.UUID, c slowSpreadCandidate, f detect.S
 		return agentruntime.Event{}, false, err
 	}
 	e, ok := agentEventFromRecord(rows[0].Body)
-	if e.Provider == agentruntime.ProviderAzure {
+	if e.Provider == agentruntime.ProviderAzure || e.Provider == agentruntime.ProviderGCP {
 		e.PrincipalID = c.principal // the record keeps it in its principal column only
 	}
 	return e, ok, nil

@@ -37,7 +37,7 @@ type agentCasePinnedCall struct {
 
 // agentCasePinSQL joins a person's pins p (no alert) to their events e.
 const agentCasePinSQL = `agent_case_evidence p
-	 JOIN agent_evidence_event e ON e.workspace_id = p.workspace_id AND e.provider IN ('aws', 'azure', 'k8s', 'gateway')
+	 JOIN agent_evidence_event e ON e.workspace_id = p.workspace_id AND e.provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway')
 	  AND e.event_id = p.event_id AND e.source = p.source AND p.alert_id IS NULL`
 
 // agentCasePinCallerSQL adds the inventory identities ci a pinned call e names
@@ -90,8 +90,8 @@ func (c agentCasePinnedCall) caller(ws uuid.UUID) (AgentCaseIdentity, bool) {
 			break
 		}
 	}
-	if c.Provider == agentruntime.ProviderAzure && c.PrincipalID != "" {
-		name = "" // named by its directory object id, as its alerts are
+	if (c.Provider == agentruntime.ProviderAzure || c.Provider == agentruntime.ProviderGCP) && c.PrincipalID != "" {
+		name = "" // named by its directory object id or email, as its alerts are
 	}
 	if name == "" {
 		// Not signed in, or named only by its account: the subject its alerts

@@ -68,7 +68,7 @@ const agentCaseRecordMatchSQL = `EXISTS (SELECT 1
 // that way: a plain join let the planner, which can't tell how many events the
 // alerts' JSON cites, read every event of the workspace instead (AS-454).
 const agentCaseEventJoinSQL = ` JOIN LATERAL (SELECT * FROM agent_evidence_event k WHERE k.workspace_id = ?
-	 AND k.provider IN ('aws', 'azure', 'k8s', 'gateway') AND k.event_id = cited.event_id OFFSET 0) e ON true`
+	 AND k.provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND k.event_id = cited.event_id OFFSET 0) e ON true`
 
 func agentCaseLike(q string) string { return "%" + igaread.EscapeLike(q) + "%" }
 

@@ -17,6 +17,7 @@ const (
 	ProviderAWS   = "aws"
 	ProviderAzure = "azure"
 	ProviderK8s   = "k8s"
+	ProviderGCP   = "gcp"
 )
 
 // Delivery kinds: the path a batch arrived by. They are also the source kinds
@@ -26,6 +27,7 @@ const (
 	DeliveryCloudTrailPoll = "cloudtrail_poll" // LookupEvents during a scan
 	DeliveryTrailBackfill  = "trail_backfill"  // log files read from the trail's S3 bucket
 	DeliveryAzureDiag      = "azure_diag"      // POST /authsec/ingest/azure/events (diagnostic settings)
+	DeliveryGCPPubSub      = "gcp_pubsub"      // POST /authsec/ingest/gcp/events/<connector> (Pub/Sub push)
 	DeliveryK8sAudit       = "k8s_audit"       // POST /authsec/ingest/k8s/audit (iga-agent)
 	DeliveryGateway        = "gateway"         // agent gateway decision log (not dispatched yet)
 	DeliveryOther          = "other"           // a dispatch that did not say

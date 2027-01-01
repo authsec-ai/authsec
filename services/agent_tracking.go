@@ -308,7 +308,7 @@ func trackingClassesOf(tx *gorm.DB, ws uuid.UUID, refs []string) (map[string]tra
 // limit items while next_cursor continues the scan.
 func (s *AgentEvidenceService) Tracking(ctx context.Context, ws uuid.UUID, f TrackingFilter, cursor string, limit int) ([]TrackingItem, string, error) {
 	if f.Source != "" && !validEvidenceSource(f.Source) {
-		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, k8s_audit, gateway, other.")
+		return nil, "", GovBadParam("source", "source must be one of aws_stream, cloudtrail_poll, trail_backfill, azure_diag, gcp_pubsub, k8s_audit, gateway, other.")
 	}
 	if len(f.Principal) > 2048 {
 		return nil, "", GovBadParam("principal", "principal is too long.")

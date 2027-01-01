@@ -374,6 +374,8 @@ func agentTitleTypeActor(e agentruntime.Event, subj agentruntime.Subject, role, 
 	switch {
 	case e.Provider == agentruntime.ProviderAzure:
 		return agentTitleAzureActor(e, subj)
+	case e.Provider == agentruntime.ProviderGCP:
+		return agentTitleGCPActor(e, subj)
 	case detect.IsAnonymous(e):
 		return agentTitleActor{kind: agentActorAnonymous, ident: []string{"not signed in"}}
 	case e.PrincipalType == "Root":
@@ -468,6 +470,12 @@ func agentTitleMaskKey(k string) string {
 func agentTitleAPI(e agentruntime.Event) string {
 	if e.Provider == agentruntime.ProviderAzure && e.EventType == "AzureActivity" {
 		return e.EventName // it starts with the service
+	}
+	if e.Provider == agentruntime.ProviderGCP {
+		if strings.Contains(e.EventName, ".") {
+			return e.EventName // it names the service
+		}
+		return agentTitleGCPService(e) + ":" + e.EventName
 	}
 	svc := agentTitleService(e)
 	if svc == "" {
@@ -825,6 +833,9 @@ var agentTitleActions = map[string][2]string{
 func agentTitleActionOf(e agentruntime.Event) (agentTitleAction, string) {
 	if e.Provider == agentruntime.ProviderAzure {
 		return agentTitleAzureAction(e)
+	}
+	if e.Provider == agentruntime.ProviderGCP {
+		return agentTitleGCPAction(e)
 	}
 	res := agentTitleObject(e)
 	name := e.EventName

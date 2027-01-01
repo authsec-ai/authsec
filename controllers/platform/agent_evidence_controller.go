@@ -110,6 +110,9 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	ar.GET("/azure/connectors/:id/ingest", read, ctl.requireSchema, ctl.GetAzureIngest)
 	ar.POST("/azure/connectors/:id/ingest", discoveryAdmin, ctl.requireSchema, ctl.CreateAzureIngest)
 	ar.DELETE("/azure/connectors/:id/ingest", discoveryAdmin, ctl.requireSchema, ctl.RevokeAzureIngest)
+	ar.GET("/gcp/connectors/:id/ingest", read, ctl.requireSchema, ctl.GetGCPIngest)
+	ar.POST("/gcp/connectors/:id/ingest", discoveryAdmin, ctl.requireSchema, ctl.EnableGCPIngest)
+	ar.DELETE("/gcp/connectors/:id/ingest", discoveryAdmin, ctl.requireSchema, ctl.RevokeGCPIngest)
 	cov := g.Group("/coverage")
 	cov.GET("/capabilities", read, ctl.requireSchema, ctl.ListCapabilities)
 	cov.GET("/sources", read, ctl.requireSchema, ctl.ListSources)
@@ -122,10 +125,11 @@ func RegisterAgentEvidenceRoutes(g gin.IRouter, ctl *AgentEvidenceController, re
 	RegisterAgentIndicatorWriteRoutes(ar, ctl, enforce)
 }
 
-// MountAgentCollectorIngestRoutes mounts the two collectors on the
+// MountAgentCollectorIngestRoutes mounts the collectors on the
 // unauthenticated /authsec group.
 func MountAgentCollectorIngestRoutes(g gin.IRouter, ctl *AgentEvidenceController) {
 	g.POST("/ingest/azure/events", ctl.IngestAzureEvents)
+	g.POST("/ingest/gcp/events/:connector", ctl.IngestGCPEvents)
 	g.POST("/ingest/k8s/audit", ctl.IngestK8sAudit)
 }
 

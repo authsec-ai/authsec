@@ -90,7 +90,7 @@ func SlowSpreadVerb(service string) string {
 func SlowSpreadDetail(fresh []ServiceFirst) string {
 	names := make([]string, 0, len(fresh))
 	for _, f := range fresh {
-		names = append(names, strings.TrimPrefix(strings.TrimSuffix(f.Service, ".amazonaws.com"), "azure:"))
+		names = append(names, strings.NewReplacer("azure:", "", "gcp:", "", ".googleapis.com", "").Replace(strings.TrimSuffix(f.Service, ".amazonaws.com")))
 	}
 	more := ""
 	if len(names) > 20 {

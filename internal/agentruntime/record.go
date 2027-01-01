@@ -102,7 +102,7 @@ var recordFacts = map[string]bool{
 	FactLambdaChange: true, FactIssuedKeyID: true, FactSharedAccounts: true, FactLoggingEffect: true,
 	// Collectors' facts (Azure, Kubernetes).
 	FactNamespace: true, FactImpersonatedUser: true, FactCorrelationID: true, FactAppID: true,
-	FactCredentialID: true, FactTokenID: true,
+	FactCredentialID: true, FactTokenID: true, FactAccessChange: true,
 }
 
 // freeTextFacts are facts the caller chose: redacted as free text.

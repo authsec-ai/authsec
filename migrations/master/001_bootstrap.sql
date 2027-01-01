@@ -19999,3 +19999,21 @@ ALTER TABLE public.agent_alert_suppression ADD CONSTRAINT agent_alert_suppressio
                          'R-REFUSED-SWEEP','R-LOG-SECRET-SEARCH','R-SECRET-SWEEP','R-COGNITO-CHAIN','R-ANON-S3',
                          'R-WRITE-DELETE','R-RHYTHM','R-FAST-PIVOT','R-KEY-NEW-PLACE','R-OFF-AWS-ROLE-CREDS',
                          'R-XACCOUNT','R-MODEL-THEN-ACT','R-UNUSUAL-ACTION','R-DORMANT-KEY','R-SESSION-TWO-PLACES','R-SLOW-SPREAD','R-INDICATOR','R-GUARDDUTY'));
+
+-- >>> 581: Google Cloud audit logs
+ALTER TABLE public.agent_evidence_event DROP CONSTRAINT IF EXISTS agent_evidence_event_provider_check;
+ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_provider_check
+    CHECK (provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway'));
+ALTER TABLE public.agent_evidence_event DROP CONSTRAINT IF EXISTS agent_evidence_event_source_check;
+ALTER TABLE public.agent_evidence_event ADD CONSTRAINT agent_evidence_event_source_check
+    CHECK (source IN ('aws_stream', 'cloudtrail_poll', 'trail_backfill', 'azure_diag', 'gcp_pubsub', 'k8s_audit', 'gateway', 'other'));
+ALTER TABLE public.source_heartbeat DROP CONSTRAINT IF EXISTS source_heartbeat_source_kind_check;
+ALTER TABLE public.source_heartbeat ADD CONSTRAINT source_heartbeat_source_kind_check
+    CHECK (source_kind IN ('aws_stream', 'cloudtrail_poll', 'trail_backfill', 'azure_diag', 'gcp_pubsub', 'k8s_audit',
+                           'gateway', 'other', 'aws_guardduty'));
+ALTER TABLE public.agent_ingest_secret DROP CONSTRAINT IF EXISTS agent_ingest_secret_kind_check;
+ALTER TABLE public.agent_ingest_secret ADD CONSTRAINT agent_ingest_secret_kind_check
+    CHECK (kind IN ('azure_diag', 'gcp_pubsub'));
+-- gcp_pubsub: the service account a push is signed for. secret_hash is then the
+-- hash of the audience and this address, not of a secret.
+ALTER TABLE public.agent_ingest_secret ADD COLUMN IF NOT EXISTS push_account text NOT NULL DEFAULT '';

@@ -120,7 +120,7 @@ type Event struct {
 	// Shadow: request details only the tracking shadow work reads
 	// (shadow_facts.go); never stored, never serialised.
 	Shadow ShadowFacts `json:"-"`
-	// Succeeded: an Azure record states that the operation finished and
+	// Succeeded: an Azure or Google Cloud record states that the operation finished and
 	// worked. An activity-log operation is logged several times (Start,
 	// Accept, Success), and the earlier ones carry no error either, so a
 	// missing ErrorCode is not enough. Never stored; false for every other

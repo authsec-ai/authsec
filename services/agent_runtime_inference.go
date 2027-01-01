@@ -1053,6 +1053,9 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 			// connector is another account's identity.
 			q = q.Where("connector_id = ?", connectorID)
 		}
+		if a.How == attributionGCPEmail {
+			q = gcpIdentityByEmail(tx, ws, connectorID, a.ARN)
+		}
 		if err := q.Order("id").Limit(1).Scan(&idents).Error; err != nil {
 			return err
 		}
@@ -1071,6 +1074,9 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 		out = subjectFromState(st, ident)
 		if a.How == attributionAzureObject {
 			return labelAzureSubject(tx, ws, ident, st.saidNotAI(ident.ID), &out)
+		}
+		if a.How == attributionGCPEmail {
+			return labelGCPSubject(tx, ws, a.ARN, &out)
 		}
 		return nil
 	})

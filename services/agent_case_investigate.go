@@ -570,7 +570,7 @@ func agentCaseOwnWhere(sc *AgentCaseTimelineScope, maxCited int) (string, []any)
 		}
 		// provider IN (...) lets the (workspace_id, provider, event_id)
 		// unique key serve the lookup, as agentCasePinSQL's join does.
-		or = append(or, `(provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[]))`)
+		or = append(or, `(provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[]))`)
 		args = append(args, pq.StringArray(cited), pq.StringArray(conns))
 	}
 	return strings.Join(or, " OR "), args

@@ -838,6 +838,11 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 		add(id, sev, detail)
 	}
 
+	// And for Google Cloud (gcp.go).
+	if id, sev, detail, ok := gcpChange(e); ok {
+		add(id, sev, detail)
+	}
+
 	// D5: N authorization denials within M minutes. Fires when the window's
 	// count reaches N.
 	if e.AuthorizationDenied {
@@ -868,6 +873,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	r.sessionPlaces(out)
 	r.unusualAction(out)
 	r.azureBehaviour(out)
+	r.gcpBehaviour(out)
 	r.attachCites(out)
 	return out
 }

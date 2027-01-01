@@ -617,7 +617,7 @@ func displayRecords(tx *gorm.DB, ws uuid.UUID, ids, own []string) (map[string]ag
 		Body    json.RawMessage
 	}
 	if err := tx.Raw(`SELECT DISTINCT ON (event_id) event_id, body FROM agent_evidence_event
-	                   WHERE workspace_id = ? AND provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?)
+	                   WHERE workspace_id = ? AND provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?)
 	                     AND (event_id = ANY(?) OR event_name = ANY(?))
 	                   ORDER BY event_id, received_at DESC`,
 		ws, pq.StringArray(ids), pq.StringArray(own), displayRuleCalls).Scan(&rows).Error; err != nil {

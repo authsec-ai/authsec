@@ -4,6 +4,20 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2027-01-01 — Google Cloud audit logs and their alerts
+
+Branch `feat/gcp-audit-alerts`, on `feat/azure-behaviour-alerts`. Migration 581 (wider checks, one column; expand only).
+
+- `POST /authsec/ingest/gcp/events/<connector>` takes Cloud Audit Logs from a Pub/Sub push subscription. Pub/Sub can't send AuthSec's secret header, so a request is accepted only with a Google-signed token for the service account set on the connector and for the connector's own audience. Nothing secret is stored.
+- Set, read and revoke it at `/agent-runtime/gcp/connectors/:id/ingest`.
+- A message that can never be accepted is answered 202 and counted as rejected: any other answer makes Pub/Sub send it again for days.
+- Alerts (`detect/gcp.go`): D2, D3 and D4 on the activity log, D5 on refusals, R-UNUSUAL-ACTION, R-SLOW-SPREAD, and R-KEY-NEW-PLACE and R-DORMANT-KEY on service account keys.
+- Google's logs name no token, so R-SESSION-TWO-PLACES has nothing to compare. R-KEY-NEW-PLACE covers a stolen key instead.
+- R-DORMANT-KEY needs the project's Data Access logs, which are off by default. R-UNUSUAL-ACTION needs them for Vertex AI: a model call there is what makes a service account an AI workload.
+- A service account is matched to the inventory by its email. People and outside identities are alerted under theirs.
+- Limits: reading a secret raises nothing. An audit-logging setting changed inside an IAM policy is reported only as an access change. Rule coverage and suppression still know only AWS. An organization's or folder's connector takes any project its sink sends.
+- Built from Google's documented formats. Not tried against a live project.
+
 ## 2027-01-01 — Azure alerts on behaviour
 
 Branch `feat/azure-behaviour-alerts`, on `feat/azure-alert-rules`. No migration.

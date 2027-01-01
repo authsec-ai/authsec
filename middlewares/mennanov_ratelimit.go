@@ -166,6 +166,10 @@ func isConsoleReadPath(path string) bool {
 // ingestRateLimitPaths are the event-ingest endpoints, relative to /authsec.
 var ingestRateLimitPaths = []string{"/ingest/aws/events", "/ingest/otlp/v1/traces"}
 
+// ingestRateLimitPrefix is the Google Cloud ingest, one path per connector:
+// Pub/Sub sends one audit entry per request, from addresses customers share.
+const ingestRateLimitPrefix = "/ingest/gcp/events/"
+
 // pdpRateLimitPrefix is the agent gateway PDP (SPEC-agent-runtime-gateway.md
 // §10): gateways behind one NAT would share the general per-IP budget, and
 // a busy gateway asks once per uncached tool or model call, so it has its
@@ -277,6 +281,9 @@ func selectRateLimitConfig(path string) RateLimitConfig {
 		if rel == p {
 			return IngestRateLimit
 		}
+	}
+	if strings.HasPrefix(rel, ingestRateLimitPrefix) {
+		return IngestRateLimit
 	}
 	if strings.HasPrefix(rel, pdpRateLimitPrefix) {
 		return PDPRateLimit
