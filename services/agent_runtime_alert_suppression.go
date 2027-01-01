@@ -312,6 +312,10 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 		if err := r.validateCloudScope(); err != nil {
 			return err
 		}
+		// Its alert is about many services' calls, and a scope sees only one.
+		if r.Operation != "" && r.Detection == string(detect.RSlowSpread) {
+			return GovBadParam("operation", "R-SLOW-SPREAD covers many operations, so it can't be narrowed to one.")
+		}
 	case r.scoped():
 		if r.Operation != "" {
 			return GovBadParam("operation", "operation narrows an Azure or Google Cloud scope only.")

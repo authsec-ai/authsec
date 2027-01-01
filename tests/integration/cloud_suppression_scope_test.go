@@ -51,6 +51,7 @@ func TestCloudSuppressionScope(t *testing.T) {
 		"an operation on an ARN":    {"principal_pattern": l2TFRole, "user_agent_product": "terraform", "operation": "CreateUser"},
 		"a google wildcard":         {"principal_pattern": "gcp:*@p-1.iam.gserviceaccount.com", "operation": "iam.googleapis.com:SetIamPolicy"},
 		"google without a service":  {"principal_pattern": "gcp:ci@p-1.iam.gserviceaccount.com", "operation": "SetIamPolicy"},
+		"one operation of many":     {"detection": "R-SLOW-SPREAD", "principal_pattern": "azure:" + pipeline, "operation": assign},
 		"an instance digest on one": {"principal_pattern": "azure:" + pipeline, "operation": assign, "instance_digest": "x"},
 	} {
 		if code, out := ask(m); code != http.StatusBadRequest {
