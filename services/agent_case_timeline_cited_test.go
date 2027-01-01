@@ -24,7 +24,7 @@ func TestAgentCaseScopeWhereAlwaysSelectsCitedCalls(t *testing.T) {
 		cited: cited, citeConnectors: []uuid.UUID{conn}}
 	where, args := agentCaseScopeWhere(sc)
 	if !strings.Contains(where, "access_key_id = ANY") ||
-		!strings.Contains(where, ") OR (provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))") {
+		!strings.Contains(where, ") OR (provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))") {
 		t.Fatalf("cited calls are not ORed in: %s", where)
 	}
 	if len(args) != 5 || strings.Join(args[3].(pq.StringArray), ",") != strings.Join(cited, ",") ||
@@ -36,7 +36,7 @@ func TestAgentCaseScopeWhereAlwaysSelectsCitedCalls(t *testing.T) {
 	// the cited calls alone, never an empty timeline.
 	sc = &AgentCaseTimelineScope{From: &now, To: &now, cited: cited, citeConnectors: []uuid.UUID{conn}}
 	where, args = agentCaseScopeWhere(sc)
-	if where != ` AND ((provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))` || len(args) != 2 {
+	if where != ` AND ((provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))` || len(args) != 2 {
 		t.Fatalf("cited only: %s %v", where, args)
 	}
 
@@ -46,7 +46,7 @@ func TestAgentCaseScopeWhereAlwaysSelectsCitedCalls(t *testing.T) {
 	sc = &AgentCaseTimelineScope{From: &now, To: &now, calls: []agentCasePinnedCall{pin}, cited: cited,
 		citeConnectors: []uuid.UUID{conn}}
 	where, args = agentCaseScopeWhere(sc)
-	if where != ` AND (id = ANY(?::uuid[]) OR (provider IN ('aws', 'azure', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))` || len(args) != 3 {
+	if where != ` AND (id = ANY(?::uuid[]) OR (provider IN ('aws', 'azure', 'gcp', 'k8s', 'gateway') AND event_id = ANY(?::text[]) AND connector_id = ANY(?::uuid[])))` || len(args) != 3 {
 		t.Fatalf("pinned and cited: %s %v", where, args)
 	}
 
