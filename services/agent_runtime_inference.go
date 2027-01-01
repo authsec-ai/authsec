@@ -1076,7 +1076,7 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 			return labelAzureSubject(tx, ws, ident, st.saidNotAI(ident.ID), &out)
 		}
 		if a.How == attributionGCPEmail {
-			return labelGCPSubject(tx, ws, a.ARN, &out)
+			return labelGCPSubject(tx, ws, a.ARN, st.saidNotAI(ident.ID), &out)
 		}
 		return nil
 	})

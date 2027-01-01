@@ -178,6 +178,10 @@ func TestGCPAuditRules(t *testing.T) {
 		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'org', ?, 'test')`, org, g.ws, "org-"+name)
 		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
 			twin, g.ws, org, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
+		if name == "notai" {
+			p3exec(t, db, `INSERT INTO agent_label_override (workspace_id, connector_id, identity_arn, label, reason, decided_by, decided_at)
+				VALUES (?, ?, ?, 'not_ai_workload', 'a backup job', ?, now())`, g.ws, conn, "//iam.googleapis.com/serviceAccounts/"+name, g.author)
+		}
 		if _, err := services.NewCollectorService(db).EnableGCP(ctx, g.ws, conn, gcpPusher, g.author.String()); err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +232,7 @@ func TestGCPAuditRules(t *testing.T) {
 		}
 		got := map[string]string{}
 		for _, r := range rows {
-			if got[r.Detection] != "" || r.IdentityID != known || model != (r.SubjectLabel == agentruntime.LabelAIWorkload) {
+			if got[r.Detection] != "" || r.IdentityID != known || (model && name != "notai") != (r.SubjectLabel == agentruntime.LabelAIWorkload) {
 				t.Errorf("%s: %+v", name, r)
 			}
 			got[r.Detection] = r.Title
@@ -242,6 +246,7 @@ func TestGCPAuditRules(t *testing.T) {
 		want                string
 	}{
 		{"agent", true, true, false, "D2 D3 D4 R-DORMANT-KEY R-UNUSUAL-ACTION"},
+		{"notai", true, true, false, "D2 D3 D4 R-DORMANT-KEY"},
 		{"gap", true, false, true, "D2 D3 D4"},
 		{"activity", false, false, false, "D2 D3 D4"},
 	} {
@@ -301,5 +306,8 @@ func TestGCPSlowSpread(t *testing.T) {
 			t.Errorf("%s: %d alerts, want %d", name, len(titles), want)
 		}
 		t.Logf("%s: %v", name, titles)
+		if want == 1 && len(titles) == 1 && !strings.Contains(titles[0], "services it had not changed in the 30 days before") {
+			t.Errorf("says %q", titles[0])
+		}
 	}
 }

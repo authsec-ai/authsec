@@ -80,7 +80,7 @@ func SlowSpread(firsts []ServiceFirst, now, since time.Time) []ServiceFirst {
 // SlowSpreadVerb is what the identity had not done in service before. Only
 // AWS's history has the reads too.
 func SlowSpreadVerb(service string) string {
-	if strings.HasPrefix(service, "azure:") {
+	if strings.HasPrefix(service, "azure:") || strings.HasPrefix(service, "gcp:") {
 		return "changed"
 	}
 	return "called"

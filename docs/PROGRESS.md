@@ -6,7 +6,7 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ## 2027-01-01 — Google Cloud audit logs and their alerts
 
-Branch `feat/gcp-audit-alerts`, on `feat/azure-behaviour-alerts`. Migration 581 (wider checks, one column; expand only).
+Branch `feat/gcp-audit-alerts`, on `feat/azure-behaviour-alerts`. Migrations 581 (wider checks, one column; expand only) and 582 (validates the evidence table's checks).
 
 - `POST /authsec/ingest/gcp/events/<connector>` takes Cloud Audit Logs from a Pub/Sub push subscription. Pub/Sub can't send AuthSec's secret header, so a request is accepted only with a Google-signed token for the service account set on the connector and for the connector's own audience. Nothing secret is stored.
 - Set, read and revoke it at `/agent-runtime/gcp/connectors/:id/ingest`.

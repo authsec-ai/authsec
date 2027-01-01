@@ -26,15 +26,20 @@ var slowSpreadGCP = slowSpreadCloud{provider: agentruntime.ProviderGCP, place: `
 // Any service's count: which services write one is a setting AuthSec can't see.
 // It runs in tx, and only for a key that looks unused.
 func gcpKeyUseRead(tx *gorm.DB, ws uuid.UUID, now time.Time) func(project string, from time.Time) bool {
+	type key struct {
+		project string
+		day     time.Time
+	}
+	read := map[key]bool{} // a batch can hold many tries
 	return func(project string, from time.Time) bool {
-		var days []time.Time
-		if err := tx.Raw(`SELECT DISTINCT (event_time AT TIME ZONE 'UTC')::date AS day FROM agent_evidence_event
-		                   WHERE workspace_id = ? AND provider = 'gcp' AND account_id = ? AND event_time >= ? AND event_time <= ?
-		                     AND body->>'event_category' = 'data_access'
-		                   ORDER BY 1`, ws, project, from, now).Scan(&days).Error; err != nil {
-			return false
+		k := key{project, from.UTC().Truncate(24 * time.Hour)}
+		ok, known := read[k]
+		if !known {
+			ok = logUnbroken(tx, k.day, now.UTC().Truncate(24*time.Hour), now, `workspace_id = ? AND provider = 'gcp' AND account_id = ?
+			                     AND body->>'event_category' = 'data_access'`, ws, project)
+			read[k] = ok
 		}
-		return slowSpreadUnbroken(days, from, now)
+		return ok
 	}
 }
 
@@ -52,8 +57,8 @@ const gcpModelCallWindow = 30 * 24 * time.Hour
 // labelGCPSubject calls a service account an AI workload when Google's logs
 // show it using a Vertex AI model. AuthSec has no inventory of Google Cloud
 // agents, and these calls are in the Data Access logs, which are off by default.
-func labelGCPSubject(tx *gorm.DB, ws uuid.UUID, email string, sub *agentruntime.Subject) error {
-	if sub.Label != "" {
+func labelGCPSubject(tx *gorm.DB, ws uuid.UUID, email string, notAI bool, sub *agentruntime.Subject) error {
+	if sub.Label != "" || notAI {
 		return nil
 	}
 	var ai bool
