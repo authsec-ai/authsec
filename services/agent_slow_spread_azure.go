@@ -1,6 +1,7 @@
 package services
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -108,23 +109,43 @@ func slowSpreadAzureCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slow
 // no app signs in for days is not known to be read. It runs in tx, and only for
 // a credential that looks unused; a failed statement fails tx's next one.
 func azureSignInsRead(tx *gorm.DB, ws, connector uuid.UUID, now time.Time) func(from time.Time) bool {
+	read := map[time.Time]bool{} // by the day asked about: a batch can hold many tries
 	return func(from time.Time) bool {
-		var days []time.Time
-		if err := tx.Raw(`SELECT DISTINCT (event_time AT TIME ZONE 'UTC')::date AS day FROM agent_evidence_event
-		                   WHERE workspace_id = ? AND connector_id = ? AND provider = 'azure' AND event_time >= ? AND event_time <= ?
-		                     AND event_source = 'azure:entra-signin' AND principal_kind = 'ServicePrincipal'
-		                   ORDER BY 1`, ws, connector, from, now).Scan(&days).Error; err != nil {
+		day := from.UTC().Truncate(24 * time.Hour)
+		ok, known := read[day]
+		if !known {
+			ok = logUnbroken(tx, day, day.Add(detect.DormantKeyAfter), now, `workspace_id = ? AND connector_id = ? AND provider = 'azure'
+			                     AND event_source = 'azure:entra-signin' AND principal_kind = 'ServicePrincipal'`, ws, connector)
+			read[day] = ok
+		}
+		return ok
+	}
+}
+
+// logUnbroken is slowSpreadUnbroken from day to end (both UTC days) on the
+// stored events that match where (fixed SQL). It steps to the newest event
+// within slowSpreadMaxGap days and stops at the first break, so it reads a few
+// events of a log that kept arriving, not every one.
+func logUnbroken(tx *gorm.DB, day, end, now time.Time, where string, args ...any) bool {
+	const oneDay = 24 * time.Hour
+	for end.Sub(day) > slowSpreadMaxGap*oneDay {
+		var next []time.Time
+		if err := tx.Raw(`SELECT event_time FROM agent_evidence_event WHERE `+where+` AND event_time >= ? AND event_time < ? AND event_time <= ?
+		                   ORDER BY event_time DESC LIMIT 1`, append(slices.Clone(args), day.Add(oneDay), day.Add((slowSpreadMaxGap+1)*oneDay), now)...).
+			Scan(&next).Error; err != nil || len(next) == 0 {
 			return false
 		}
-		return slowSpreadUnbroken(days, from, from.Add(detect.DormantKeyAfter))
+		day = next[0].UTC().Truncate(oneDay)
 	}
+	return true
 }
 
 // labelAzureSubject sets what an alert says an Azure identity is. An agent is one the
 // inventory declares (an Entra agent identity, or an agent that Foundry,
 // Copilot Studio or the agent registry names with this identity) or a person
-// registered; one AuthSec only inferred is a suggested agent.
-func labelAzureSubject(tx *gorm.DB, ws uuid.UUID, ident *arIdentity, sub *agentruntime.Subject) error {
+// registered; one AuthSec only inferred is a suggested agent, unless an analyst
+// said the identity is not an AI workload (notAI).
+func labelAzureSubject(tx *gorm.DB, ws uuid.UUID, ident *arIdentity, notAI bool, sub *agentruntime.Subject) error {
 	var row struct{ Vendor, Agent, Suggested bool }
 	err := tx.Raw(`SELECT COALESCE((SELECT attrs->>'microsoft_first_party' = 'true' FROM cloud_identity WHERE workspace_id = ? AND id = ?), false) AS vendor,
 	                      COALESCE(bool_or(evidence_mode = 'declared' OR status = 'registered'), false) AS agent, count(*) > 0 AS suggested
@@ -138,7 +159,7 @@ func labelAzureSubject(tx *gorm.DB, ws uuid.UUID, ident *arIdentity, sub *agentr
 	switch {
 	case ident.Kind == models.CloudIdentityEntraAgentIdentity, ident.Kind == models.CloudIdentityEntraAgentUser, row.Agent:
 		sub.Label = agentruntime.LabelAgent
-	case row.Suggested:
+	case row.Suggested && !notAI && sub.Label != agentruntime.LabelAgent:
 		sub.Label = agentruntime.LabelSuggestedAgent
 	}
 	return nil

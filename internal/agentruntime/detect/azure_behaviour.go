@@ -128,6 +128,10 @@ func (r *ruleRun) azureDormantCredential() {
 		outcomeWord(e), id, int(r.at.Sub(used)/(24*time.Hour)), used.UTC().Format("2006-01-02")))
 }
 
+// TokenWindow starts the window key of an app token. An app can take a new
+// token for every run, so these windows are kept only briefly.
+const TokenWindow = "token:"
+
 // azureTokenPlaces is R-SESSION-TWO-PLACES on Microsoft Graph calls: one app
 // token used from two networks with two clients. Only Graph's log has both, and
 // its calls are compared only with each other: the way to another service can
@@ -143,7 +147,7 @@ func (r *ruleRun) azureTokenPlaces() {
 	if a, err := netip.ParseAddr(strings.TrimSpace(e.SourceIP)); err != nil || a.IsPrivate() || net == "" || fam == "" {
 		return
 	}
-	other := r.twoPlaces("token:"+truncate(token, 200), net, fam, false)
+	other := r.twoPlaces(TokenWindow+truncate(token, 200), net, fam, false)
 	if other == nil {
 		return
 	}

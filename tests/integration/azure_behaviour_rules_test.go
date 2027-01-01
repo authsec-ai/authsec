@@ -31,6 +31,7 @@ func TestAzureBehaviourRules(t *testing.T) {
 	// run sends one workspace's history and then the events, and returns what
 	// was alerted. gap: no log arrived between 30 and 20 days ago. vendor: the
 	// app is Microsoft's. declared: the inventory declares the identity an agent.
+	// "notai" has an agent AuthSec inferred and an analyst ruled out.
 	run := func(name string, gap, vendor, declared bool) map[string]string {
 		t.Helper()
 		g := p3NewGov(t, db, "azb-"+name)
@@ -42,6 +43,12 @@ func TestAzureBehaviourRules(t *testing.T) {
 		if declared {
 			p3exec(t, db, `INSERT INTO discovered_agents (id, workspace_id, source, fingerprint, display_name, metadata, evidence_mode, status, runtime_status)
 				VALUES (?, ?, 'azure', ?, 'helper', ?::jsonb, 'declared', 'unregistered', 'unknown')`, uuid.New(), g.ws, "azure:"+oid, `{"object_id":"`+oid+`"}`)
+		}
+		if name == "notai" {
+			p3exec(t, db, `INSERT INTO discovered_agents (id, workspace_id, source, fingerprint, display_name, metadata, evidence_mode, status, runtime_status)
+				VALUES (?, ?, 'azure', ?, 'helper', ?::jsonb, 'inferred', 'unregistered', 'unknown')`, uuid.New(), g.ws, "azure:"+oid, `{"object_id":"`+oid+`"}`)
+			p3exec(t, db, `INSERT INTO agent_label_override (workspace_id, connector_id, identity_arn, label, reason, decided_by, decided_at)
+				VALUES (?, ?, ?, 'not_ai_workload', 'a backup job', ?, now())`, g.ws, conn, oid, g.author)
 		}
 		_, secret, err := services.NewCollectorService(db).EnableOrRotateAzure(ctx, g.ws, conn, g.author.String())
 		if err != nil {
@@ -67,12 +74,12 @@ func TestAzureBehaviourRules(t *testing.T) {
 				"properties":{"id":"si-%s-%d","servicePrincipalId":%q,"appId":"app","ipAddress":"198.51.100.1","servicePrincipalCredentialKeyId":%q,"clientCredentialType":"clientSecret"}}`,
 				at.Format(time.RFC3339), tenant, name, n, who, cred)
 		}
-		graph := func(at time.Time, ip, ua string) string {
+		graph := func(at time.Time, token, ip, ua string) string {
 			n++
 			return fmt.Sprintf(`{"time":%q,"operationName":"Microsoft Graph Activity","category":"MicrosoftGraphActivityLogs","tenantId":%q,
-				"properties":{"requestId":"gr-%s-%d","signInActivityId":"tok","servicePrincipalId":%q,"appId":"app","ipAddress":%q,"userAgent":%q,"requestMethod":"GET",
+				"properties":{"requestId":"gr-%s-%d","signInActivityId":%q,"servicePrincipalId":%q,"appId":"app","ipAddress":%q,"userAgent":%q,"requestMethod":"GET",
 				"requestUri":"https://graph.microsoft.com/v1.0/users/private-name","responseStatusCode":200}}`,
-				at.Format(time.RFC3339), tenant, name, n, oid, ip, ua)
+				at.Format(time.RFC3339), tenant, name, n, token, oid, ip, ua)
 		}
 		history := []string{signIn(ago(50), oid, "sleepy")}
 		for d := 49; d >= 1; d-- {
@@ -90,7 +97,8 @@ func TestAzureBehaviourRules(t *testing.T) {
 		p3exec(t, db, `DELETE FROM agent_alert WHERE workspace_id = ?`, g.ws)
 		at := now.Add(-10 * time.Minute)
 		last := []string{signIn(at, oid, "sleepy"), activity(at, "MICROSOFT.STORAGE/STORAGEACCOUNTS/DELETE"),
-			graph(at, "198.51.100.1", "python-requests/2.31"), graph(at.Add(time.Minute), "203.0.113.9", "curl/8")}
+			graph(at, "tok", "198.51.100.1", "python-requests/2.31"), graph(at.Add(time.Minute), "tok", "203.0.113.9", "curl/8"),
+			graph(at, "one-run", "198.51.100.1", "python-requests/2.31")}
 		post(last...)
 		post(last...) // delivered twice
 		for i := 0; i < 2; i++ {
@@ -114,6 +122,17 @@ func TestAzureBehaviourRules(t *testing.T) {
 			got[r.Detection] = r.Title
 			t.Logf("%s: %s: %s", name, r.Detection, r.Title)
 		}
+		// An app with a token per run must not pile up windows for a day.
+		want := int64(1)
+		if vendor {
+			want = 0
+		}
+		if c := evCount(t, db, `SELECT count(*) FROM agent_detect_state WHERE workspace_id = ? AND key = 'token:one-run' AND expires_at < now() + interval '3 hours'`, g.ws); int64(c) != want {
+			t.Errorf("%s: %d short-lived token windows, want %d", name, c, want)
+		}
+		if s := got["R-SLOW-SPREAD"]; s != "" && !strings.Contains(s, "services it had not changed in the 30 days before") {
+			t.Errorf("slow spread says %q", s)
+		}
 		if c := evCount(t, db, `SELECT count(*) FROM agent_evidence_event WHERE workspace_id = ? AND body::text LIKE '%private-name%'`, g.ws); c != 0 {
 			t.Errorf("%d stored records hold the request's URL", c)
 		}
@@ -127,7 +146,8 @@ func TestAzureBehaviourRules(t *testing.T) {
 		{"all", false, false, true, "R-DORMANT-KEY R-SESSION-TWO-PLACES R-SLOW-SPREAD R-UNUSUAL-ACTION"},
 		{"plain", false, false, false, "R-DORMANT-KEY R-SESSION-TWO-PLACES R-SLOW-SPREAD"},
 		{"gap", true, false, false, "R-SESSION-TWO-PLACES"},
-		{"vendor", false, true, false, ""},
+		{"notai", false, false, false, "R-DORMANT-KEY R-SESSION-TWO-PLACES R-SLOW-SPREAD"},
+		{"vendor", false, true, true, "R-UNUSUAL-ACTION"},
 	} {
 		got := run(c.name, c.gap, c.vendor, c.declared)
 		for _, id := range []string{"R-DORMANT-KEY", "R-SESSION-TWO-PLACES", "R-SLOW-SPREAD", "R-UNUSUAL-ACTION"} {

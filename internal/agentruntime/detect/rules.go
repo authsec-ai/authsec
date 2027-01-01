@@ -1254,13 +1254,15 @@ func (r *ruleRun) dormant(k string, unread func(from time.Time) bool) (used time
 	if !known || r.at.Sub(used) < DormantKeyAfter {
 		return used, false
 	}
-	if unread != nil && unread(r.at.Add(-DormantKeyAfter)) {
+	woke, tried := b.keyWoke[k]
+	known = tried && r.at.Sub(woke) < DormantKeyAfter
+	// unread can read the stored events, so it is not asked about each retry.
+	if !known && unread != nil && unread(r.at.Add(-DormantKeyAfter)) {
 		return used, false
 	}
-	woke, tried := b.keyWoke[k]
 	later(b.keyWoke, k, r.at)
 	b.note(KindKeyObserved, k+keyWokeSuffix, r.at)
-	return used, !tried || r.at.Sub(woke) >= DormantKeyAfter
+	return used, !known
 }
 
 // sentByOthers reports a request its key's holder may have signed for somebody

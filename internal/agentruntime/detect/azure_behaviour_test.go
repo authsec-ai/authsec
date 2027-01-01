@@ -105,6 +105,15 @@ func TestAzureDormantCredential(t *testing.T) {
 	if !eval(b, read, "clientSecret", "7000215", t0) || eval(b, read, "clientSecret", "7000215", t0.Add(day)) || eval(b, read, "clientSecret", "0", t0.Add(2*day)) {
 		t.Error("one awakening must speak once")
 	}
+	// A retry loop must not read the stored logs each time.
+	asked := 0
+	count := EvalContext{AzureSignInsRead: func(time.Time) bool { asked++; return true }}
+	for b, i := used(), 0; i < 5; i++ {
+		eval(b, count, "clientSecret", "7000222", t0.Add(time.Duration(i)*time.Minute))
+	}
+	if asked != 1 {
+		t.Errorf("the logs were read %d times for 5 tries", asked)
+	}
 	// The use is stored as KnowKeyRow reads it back.
 	b = NewBaseline(t0)
 	eval(b, read, "clientSecret", "0", t0)

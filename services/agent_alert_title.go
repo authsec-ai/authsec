@@ -574,8 +574,9 @@ func agentTitlePredicate(in agentTitleInput) string {
 	case detect.RSessionPlaces:
 		base += " with " + agentTitleShortCredential(e) + " also in use from another network and client"
 	case detect.RSlowSpread:
-		if n, _, ok := strings.Cut(detail, " services not called in the 30 days before"); ok {
-			base += ", the latest of " + n + " services it had not called in the 30 days before, tried over several days"
+		verb := detect.SlowSpreadVerb(e.EventSource)
+		if n, _, ok := strings.Cut(detail, " services not "+verb+" in the 30 days before"); ok {
+			base += ", the latest of " + n + " services it had not " + verb + " in the 30 days before, tried over several days"
 		}
 	case detect.RCognitoChain:
 		base += " with identity-pool credentials of a new Cognito sign-up"
