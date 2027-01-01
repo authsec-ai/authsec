@@ -49,6 +49,7 @@ func TestAzureChanges(t *testing.T) {
 		{azAudit(t, "Add service principal credentials", "Success", "", azUser), D2, SeverityHigh},
 		{azAudit(t, "Update application – Certificates and secrets management ", "", "success", azUser), D2, SeverityHigh},
 		{azAudit(t, "Consent to application", "", "success", azUser), D3, SeverityMedium},
+		{azAudit(t, "Update Conditional Access policy", "", "success", azUser), D3, SeverityMedium},
 	} {
 		fs := azEval(c.e, EvalContext{Unresolved: true})
 		if len(fs) != 1 || fs[0].Detection != c.id || fs[0].Severity != c.sev {
@@ -95,7 +96,7 @@ func TestAzureLoweredNeverHidden(t *testing.T) {
 		"our app assigns a role":   {azActivity(t, "Microsoft.Authorization/roleAssignments/write", "Success", "ours"), SeverityLow},
 		"another app does":         {azActivity(t, "Microsoft.Authorization/roleAssignments/write", "Success", "theirs"), SeverityMedium},
 		"our app defines a role":   {azActivity(t, "Microsoft.Authorization/roleDefinitions/write", "Success", "ours"), SeverityHigh},
-		"an activation":            {azAudit(t, "Add member to role", "", "success", pim), SeverityLow},
+		"an activation":            {azAudit(t, "Add member to role", "", "success", pim), SeverityMedium},
 		"a person named like it":   {azAudit(t, "Add member to role", "", "success", `{"user":{"id":"u","userPrincipalName":"MS-PIM"}}`), SeverityHigh},
 		"PIM grants an app a role": {azAudit(t, "Add app role assignment to service principal", "", "success", pim), SeverityHigh},
 		"made eligible for good":   {azAudit(t, "Add eligible member to role in PIM completed (permanent)", "", "success", azUser), SeverityHigh},

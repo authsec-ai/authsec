@@ -283,7 +283,7 @@ func ParseAzureRecord(raw json.RawMessage) AzureRecord {
 	}
 	e.AccountID = r.TenantID
 	if e.AccountID == "" {
-		e.AccountID = azureSubscription(r.ResourceID)
+		e.AccountID = AzureSubscription(r.ResourceID)
 	}
 	return AzureRecord{Event: e, TenantID: strings.ToLower(strings.TrimSpace(r.TenantID))}
 }
@@ -310,8 +310,8 @@ func azureClaims(raw json.RawMessage) map[string]string {
 	return out
 }
 
-// azureSubscription is the subscription id of an ARM resource id.
-func azureSubscription(resourceID string) string {
+// AzureSubscription is the subscription id of an ARM resource id.
+func AzureSubscription(resourceID string) string {
 	parts := strings.Split(strings.Trim(resourceID, "/"), "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.EqualFold(parts[i], "subscriptions") {

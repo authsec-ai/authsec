@@ -51,10 +51,11 @@ var azureAuditRules = map[string]azureRule{
 	"set federation settings on domain":                        {D3, SeverityHigh},
 	"delete conditional access policy":                         {D3, SeverityHigh},
 	// Registering an app, and a person signing in to a new one, log these too.
-	"add owner to application":       {D3, SeverityMedium},
-	"add owner to service principal": {D3, SeverityMedium},
-	"consent to application":         {D3, SeverityMedium},
-	"add delegated permission grant": {D3, SeverityMedium},
+	"add owner to application":         {D3, SeverityMedium},
+	"add owner to service principal":   {D3, SeverityMedium},
+	"consent to application":           {D3, SeverityMedium},
+	"add delegated permission grant":   {D3, SeverityMedium},
+	"update conditional access policy": {D3, SeverityMedium}, // the record's name doesn't say if it was weakened
 }
 
 // azurePIM is the name Entra's Privileged Identity Management acts under.
@@ -70,11 +71,11 @@ func AzureOperation(name string) string {
 
 // azureChange is the D2, D3 or D4 finding of one Azure event.
 //
-// Two are lowered to low, never hidden, because the record is ordinary but
-// could be imitated: Entra adding a member to a role when someone activates a
-// role they are eligible for (named only by display name; making a person
-// eligible raises its own finding), and a role assignment made with the app
-// AuthSec is connected with (connecting a tenant makes one per subscription).
+// Two are lowered, never hidden. A role assignment made with the app AuthSec
+// is connected with (by its client id) is low: connecting a tenant makes one
+// per subscription. Adding a member to a role under Privileged Identity
+// Management's name is medium: it is what an activation looks like, but the
+// record proves only the display name, which any app can take.
 func azureChange(e agentruntime.Event, x EvalContext) (id ID, severity, detail string, ok bool) {
 	if e.Provider != agentruntime.ProviderAzure || !e.Succeeded || e.ErrorCode != "" {
 		return "", "", "", false
@@ -93,7 +94,7 @@ func azureChange(e agentruntime.Event, x EvalContext) (id ID, severity, detail s
 	detail = strings.TrimSpace(e.EventName)
 	switch {
 	case op == "add member to role" && e.PrincipalType == "ServicePrincipal" && AzureOperation(e.PrincipalARN) == azurePIM:
-		return r.id, SeverityLow, detail + " by Privileged Identity Management", true
+		return r.id, SeverityMedium, detail + " by an app named MS-PIM, as Privileged Identity Management is", true
 	case op == azureRoleAssignment && x.AzureOwnApp != nil && x.AzureOwnApp(e):
 		return r.id, SeverityLow, detail + " with the app AuthSec is connected with", true
 	}

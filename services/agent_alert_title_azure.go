@@ -1,8 +1,6 @@
 package services
 
 import (
-	"strings"
-
 	"github.com/authsec-ai/authsec/internal/agentruntime"
 	"github.com/authsec-ai/authsec/internal/agentruntime/detect"
 )
@@ -35,6 +33,7 @@ var agentTitleAzureActions = map[string][3]string{
 	"set domain authentication":                                {"changed", "change", "how a domain signs in"},
 	"set federation settings on domain":                        {"changed", "change", "a domain's federation settings"},
 	"delete conditional access policy":                         {"deleted", "delete", "a Conditional Access policy"},
+	"update conditional access policy":                         {"changed", "change", "a Conditional Access policy"},
 	"add owner to application":                                 {"added", "add", "an owner to an app"},
 	"add owner to service principal":                           {"added", "add", "an owner to a service principal"},
 	"consent to application":                                   {"gave", "give", "an app consent to access data"},
@@ -44,9 +43,11 @@ var agentTitleAzureActions = map[string][3]string{
 // agentTitleAzureAction is an Azure event's phrase and what it acted on.
 func agentTitleAzureAction(e agentruntime.Event) (agentTitleAction, string) {
 	where := ""
-	if e.EventType == "AzureActivity" && e.AccountID != "" && len(e.Resources) > 0 &&
-		strings.Contains(strings.ToLower(e.Resources[0]), "/subscriptions/") {
-		where = "subscription " + agentTitleQuote(e.AccountID)
+	if e.EventType == "AzureActivity" && len(e.Resources) > 0 {
+		// Not AccountID, which is the tenant when the record names it.
+		if sub := agentruntime.AzureSubscription(e.Resources[0]); sub != "" {
+			where = "subscription " + agentTitleQuote(sub)
+		}
 	}
 	if p, ok := agentTitleAzureActions[detect.AzureOperation(e.EventName)]; ok {
 		if where != "" {

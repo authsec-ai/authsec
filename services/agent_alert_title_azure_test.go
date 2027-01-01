@@ -12,7 +12,7 @@ import (
 
 func TestAzureAlertTitles(t *testing.T) {
 	user := agentruntime.Event{Provider: agentruntime.ProviderAzure, EventType: "AzureActivity", EventName: "MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE",
-		EventSource: "azure:microsoft.authorization", AccountID: "s-1", Resources: []string{"/SUBSCRIPTIONS/S-1/providers/x"},
+		EventSource: "azure:microsoft.authorization", AccountID: "tenant-1", Resources: []string{"/SUBSCRIPTIONS/S-1/providers/x"},
 		PrincipalType: "User", PrincipalID: "OID-1", PrincipalARN: "alice@example.com", Succeeded: true}
 	key, name, ok := unresolvedPrincipalKey(user)
 	if !ok || key != "azure:oid-1" || name != "alice@example.com" {

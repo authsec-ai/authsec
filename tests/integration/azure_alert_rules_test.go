@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,7 +69,9 @@ func TestAzureAlertRules(t *testing.T) {
 			t.Fatalf("%s evidence %s (%v)", r.Title, r.Evidence, err)
 		}
 		got[fmt.Sprintf("%s %s %s known=%v %s", refs[0].EventID, r.Detection, r.Severity, r.IdentityID == known, r.SubjectLabel)] = true
-		t.Log(r.Title)
+		if strings.Contains(r.Title, tenant) || refs[0].EventID == "az-assign" && !strings.Contains(r.Title, "in subscription `s-1`") {
+			t.Errorf("title %s", r.Title)
+		}
 	}
 	for _, want := range []string{"az-assign D3 medium known=true identity", "az-cred D2 high known=true identity",
 		"az-own D3 low known=false unresolved", "az-log D4 high known=false unresolved"} {
@@ -81,5 +84,21 @@ func TestAzureAlertRules(t *testing.T) {
 	}
 	if n := evCount(t, db, `SELECT count(*) FROM agent_alert WHERE workspace_id = ?`, b.ws); n != 0 {
 		t.Errorf("another workspace has %d alerts", n)
+	}
+	// Neither the first workspace's app nor its inventory counts in another.
+	tenantB, connB := uuid.NewString(), uuid.New()
+	p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref)
+		VALUES (?, ?, 'azure', 'tenant', ?, ?)`, connB, b.ws, tenantB, "azure-app:"+uuid.NewString())
+	_, secretB, err := services.NewCollectorService(db).EnableOrRotateAzure(context.Background(), b.ws, connB, b.author.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := strings.ReplaceAll(`{"records":[`+activity("az-b", assign, "Success", oid, ours)+`]}`, tenant, tenantB)
+	if code, out := evPost(eng, "/authsec/ingest/azure/events", map[string]string{services.AgentEventSecretHeader: secretB}, same); code != http.StatusAccepted {
+		t.Fatalf("ingest: %d %s", code, out)
+	}
+	if n := evCount(t, db, `SELECT count(*) FROM agent_alert WHERE workspace_id = ? AND detection = 'D3' AND severity = 'medium'
+		AND subject_label = 'unresolved' AND identity_id <> ?`, b.ws, known); n != 1 {
+		t.Errorf("the other workspace has %d such alerts, want 1", n)
 	}
 }
