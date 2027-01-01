@@ -119,6 +119,9 @@ type EvalContext struct {
 	// Automations are the workspace's active automation declarations
 	// (automation.go).
 	Automations []Automation
+	// Policies are what the workspace declared this identity may do, now and
+	// before (none: nothing was).
+	Policies []DeclaredPolicy
 }
 
 // ownProvisioning reports whether x says e is AuthSec's own provisioning.

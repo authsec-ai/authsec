@@ -94,7 +94,10 @@ const (
 	// RSlowSpread is raised by the daily history analysis
 	// (services/agent_slow_spread.go), never by Evaluate.
 	RSlowSpread ID = "R-SLOW-SPREAD"
-	RIndicator  ID = "R-INDICATOR"
+	// ROutsidePolicy reads the policy a workspace declared for the identity
+	// (declared_policy.go); without one it says nothing.
+	ROutsidePolicy ID = "R-OUTSIDE-POLICY"
+	RIndicator     ID = "R-INDICATOR"
 	// RGuardDuty is raised by the GuardDuty ingest
 	// (services/agent_guardduty.go), never by Evaluate; it is in All so the
 	// rule settings (switch, severity) cover it.
@@ -104,7 +107,7 @@ const (
 // All lists every detection the rule settings range over, in order.
 var All = []ID{D1, D2, D3, D4, D5, D6, D7, D8, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain,
 	RAnonS3, RWriteDelete, RRhythm, RFastPivot, RKeyNewPlace, ROffAWSRoleCreds, RXAccount, RModelThenAct,
-	RUnusualAction, RDormantKey, RSessionPlaces, RSlowSpread, RIndicator, RGuardDuty}
+	RUnusualAction, RDormantKey, RSessionPlaces, RSlowSpread, ROutsidePolicy, RIndicator, RGuardDuty}
 
 // AIOnly reports whether id runs only for AI-labelled subjects (D6, D8:
 // model use; R-UNUSUAL-ACTION: an agent leaving its pattern). D1 runs for every principal (DECISION N1-5).
@@ -152,7 +155,7 @@ func ValidSeverity(s string) bool { return SeverityRank(s) > 0 }
 func DefaultSeverity(id ID) string {
 	switch id {
 	case D1, D2, D3, D4, RRefusedSweep, RLogSecretSearch, RSecretSweep, RCognitoChain, RFastPivot,
-		ROffAWSRoleCreds, RXAccount, RModelThenAct, RIndicator, RGuardDuty:
+		ROffAWSRoleCreds, RXAccount, RModelThenAct, ROutsidePolicy, RIndicator, RGuardDuty:
 		return SeverityHigh
 	}
 	return SeverityMedium
@@ -244,6 +247,8 @@ func Name(id ID) string {
 		return "Temporary credential used from two places"
 	case RSlowSpread:
 		return "Slow spread to new services"
+	case ROutsidePolicy:
+		return "Acted outside its declared policy"
 	case RIndicator:
 		return "Matched a known attacker indicator"
 	case RGuardDuty:
@@ -878,6 +883,7 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	r.unusualAction(out)
 	r.azureBehaviour(out)
 	r.gcpBehaviour(out)
+	r.outsidePolicy()
 	r.attachCites(out)
 	return out
 }

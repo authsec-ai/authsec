@@ -104,6 +104,11 @@ var SecondPersonAnswers = []SecondPersonAnswer{
 		"The AI label was not changed: marking an identity not an AI workload needs a second person's approval."},
 	{"DELETE", arV1 + "/ai-workloads/:id/label-override", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
 		"The AI label was not changed: removing an AI-workload label needs a second person's approval."},
+	// Migration 584: a declared policy that allows more, or none.
+	{"PUT", arV1 + "/declared-policies/:id", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The declared policy was not changed: allowing more needs a second person's approval."},
+	{"POST", arV1 + "/declared-policies/:id/end", ApprovalKindPendingChange, http.StatusOK, "data.pending_change.id",
+		"The declared policy is still in force: ending it needs a second person's approval."},
 	// SecOps N1: expiring a workspace indicator entry early.
 	{"POST", arV1 + "/indicators/:id/expire", ApprovalKindPendingChange, http.StatusAccepted, "data.pending_change.id",
 		"The indicator entry was not expired: expiring it needs a second person's approval."},

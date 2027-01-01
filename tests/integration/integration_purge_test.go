@@ -289,6 +289,8 @@ func seedIntegration(t *testing.T, db *gorm.DB, ws, user uuid.UUID, account stri
 		"principal_pattern": "arn:aws:iam::" + account + ":role/ci-*", "reason": "r", "state": "active", "requested_by": user,
 		"approved_by": pdUser(t, db, ws)})
 	add("agent_automation_identity", w.automation)
+	add("agent_declared_policy", s.row("agent_declared_policy", map[string]any{"id": uuid.New(), "identity_id": w.identity, "allow": `["s3:*"]`,
+		"reason": "r", "state": "active", "requested_by": user}))
 	grp := s.row("responder_group", map[string]any{"id": uuid.New(), "name": "g-" + n})
 	add("responder_group_scope", s.row("responder_group_scope", map[string]any{"id": uuid.New(), "group_id": grp, "scope_kind": "account", "scope_ref": account}))
 	add("agent_hygiene_finding", s.row("agent_hygiene_finding", map[string]any{"id": uuid.New(), "kind": "overdue_key", "subject_key": w.accessKey,

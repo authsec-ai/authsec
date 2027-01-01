@@ -581,6 +581,8 @@ func agentTitlePredicate(in agentTitleInput) string {
 		base += " right after a model call, the first such action for this identity"
 	case detect.RUnusualAction:
 		base += ", which this agent had not done before"
+	case detect.ROutsidePolicy:
+		base += ", which its declared policy does not list"
 	case detect.RDormantKey:
 		base += " with " + agentTitleLastingCredential(e) + " unused for 45 days or more"
 	case detect.RSessionPlaces:
