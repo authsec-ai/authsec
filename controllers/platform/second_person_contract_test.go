@@ -119,6 +119,7 @@ var a4Accepted = map[string]struct {
 	"audit_governance_controller.go":       {1, "second"}, // changeStatus: retention, legal-hold release, unsuspend
 	"iga_history_controller.go":            {1, "second"}, // request: hold release, redact, bulk export
 	"agent_evidence_controller.go":         {4, "mixed"},  // coverage declare (second); backfill x2, collector ingest (async)
+	"agent_evidence_gcp_controller.go":     {1, "async"}, // audit log push from Pub/Sub
 	"agent_gateway_pdp_controller.go":      {1, "async"},
 	"agent_runtime_ingest_controller.go":   {1, "async"},
 	"aws_health_controller.go":             {1, "async"}, // Test connection: completed by the stream ingest (P3 health)
