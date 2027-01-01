@@ -34,30 +34,42 @@ const slowSpreadAzureCallsSQL = `provider = 'azure' AND principal_kind = 'Servic
 	AND body->>'event_type' = 'AzureActivity' AND COALESCE(body->>'read_only', 'false') <> 'true'
 	AND lower(body->>'event_category') = 'administrative'`
 
-// slowSpreadAzureCandidates is slowSpreadCandidates for Azure.
-func slowSpreadAzureCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slowSpreadCandidate, error) {
+// slowSpreadCloud is what differs between clouds read from their change logs.
+// Every field is fixed SQL.
+type slowSpreadCloud struct {
+	provider string
+	place    string // the subscription or project an event is from
+	seen     string // the events whose arrival shows the place was read
+	calls    string // an identity's own changes
+}
+
+var slowSpreadAzure = slowSpreadCloud{provider: agentruntime.ProviderAzure, place: azureSubscriptionSQL,
+	seen: `body->>'event_type' = 'AzureActivity' AND lower(body->>'event_category') = 'administrative'`, calls: slowSpreadAzureCallsSQL}
+
+// slowSpreadCloudCandidates is slowSpreadCandidates for cloud.
+func slowSpreadCloudCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time, cloud slowSpreadCloud) ([]slowSpreadCandidate, error) {
 	from, start := now.Add(-detect.SlowSpreadHistory-detect.SlowSpreadWindow), now.Add(-detect.SlowSpreadWindow)
 	type place struct {
-		connector    uuid.UUID
-		subscription string
+		connector uuid.UUID
+		name      string
 	}
 	var seen []struct {
-		ConnectorID  uuid.UUID
-		Subscription string
-		Day          time.Time
+		ConnectorID uuid.UUID
+		Place       string
+		Day         time.Time
 	}
-	if err := tx.Raw(`SELECT DISTINCT connector_id, `+azureSubscriptionSQL+` AS subscription, (event_time AT TIME ZONE 'UTC')::date AS day
+	if err := tx.Raw(`SELECT DISTINCT connector_id, `+cloud.place+` AS place, (event_time AT TIME ZONE 'UTC')::date AS day
 	                   FROM agent_evidence_event
-	                   WHERE workspace_id = ? AND provider = 'azure' AND connector_id IS NOT NULL AND event_time >= ? AND event_time < ?
+	                   WHERE workspace_id = ? AND provider = ? AND connector_id IS NOT NULL AND event_time >= ? AND event_time < ?
 	                     AND record_class = 'default' AND `+notRemovedConnectorSQL("agent_evidence_event", "connector_id")+`
-	                     AND body->>'event_type' = 'AzureActivity' AND lower(body->>'event_category') = 'administrative'
-	                   ORDER BY 1, 2, 3`, ws, from, start).Scan(&seen).Error; err != nil {
+	                     AND `+cloud.seen+`
+	                   ORDER BY 1, 2, 3`, ws, cloud.provider, from, start).Scan(&seen).Error; err != nil {
 		return nil, err
 	}
 	days := map[place][]time.Time{}
 	for _, x := range seen {
-		if x.Subscription != "" {
-			k := place{x.ConnectorID, x.Subscription}
+		if x.Place != "" {
+			k := place{x.ConnectorID, x.Place}
 			days[k] = append(days[k], x.Day)
 		}
 	}
@@ -73,25 +85,25 @@ func slowSpreadAzureCandidates(tx *gorm.DB, ws uuid.UUID, now time.Time) ([]slow
 		return nil, nil
 	}
 	var rows []struct {
-		ConnectorID  uuid.UUID
-		Principal    string
-		EventSource  string
-		Subscription string
-		First        time.Time
+		ConnectorID uuid.UUID
+		Principal   string
+		EventSource string
+		Place       string
+		First       time.Time
 	}
 	if err := tx.Raw(`SELECT DISTINCT ON (connector_id, principal, event_source) connector_id, principal, event_source,
-	                          `+azureSubscriptionSQL+` AS subscription, event_time AS first
+	                          `+cloud.place+` AS place, event_time AS first
 	                   FROM agent_evidence_event
 	                   WHERE workspace_id = ? AND connector_id IN ? AND event_time >= ? AND event_time <= ? AND event_source <> ''
-	                     AND `+slowSpreadAzureCallsSQL+`
-	                   ORDER BY connector_id, principal, event_source, event_time, subscription`, ws, connectors, from, now).Scan(&rows).Error; err != nil {
+	                     AND `+cloud.calls+`
+	                   ORDER BY connector_id, principal, event_source, event_time, place`, ws, connectors, from, now).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var out []slowSpreadCandidate
 	for i := 0; i < len(rows); {
-		c := slowSpreadCandidate{connector: rows[i].ConnectorID, principal: rows[i].Principal, calls: slowSpreadAzureCallsSQL}
+		c := slowSpreadCandidate{connector: rows[i].ConnectorID, principal: rows[i].Principal, calls: cloud.calls}
 		for ; i < len(rows) && rows[i].ConnectorID == c.connector && rows[i].Principal == c.principal; i++ {
-			if !rows[i].First.Before(start) && !visible[place{c.connector, rows[i].Subscription}] {
+			if !rows[i].First.Before(start) && !visible[place{c.connector, rows[i].Place}] {
 				continue
 			}
 			c.firsts = append(c.firsts, detect.ServiceFirst{Service: rows[i].EventSource, First: rows[i].First})

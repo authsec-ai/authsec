@@ -66,6 +66,10 @@ type EvalContext struct {
 	// sign-in logs reached AuthSec without a break since from. Nil: not known,
 	// and an unused Entra credential is not reported.
 	AzureSignInsRead func(from time.Time) bool
+	// GCPKeyUseRead reports whether a Google Cloud project's Data Access logs
+	// reached AuthSec without a break since from. Nil: not known, and an unused
+	// service account key is not reported.
+	GCPKeyUseRead func(project string, from time.Time) bool
 	// VendorApp: the caller is one of Microsoft's own apps in the tenant.
 	VendorApp bool
 	// AdminRole reports whether the role e opened is an administrator, from

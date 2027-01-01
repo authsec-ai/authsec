@@ -97,7 +97,8 @@ func agentAlertTitle(in agentTitleInput) string {
 		in.Event = agentTitleUnnamedSecrets(in.Event)
 	}
 	actor := agentTitleActorOf(in)
-	if in.Finding.Detection == detect.RKeyNewPlace && strings.HasPrefix(in.Event.AccessKeyID, "AKIA") {
+	if in.Finding.Detection == detect.RKeyNewPlace && (strings.HasPrefix(in.Event.AccessKeyID, "AKIA") ||
+		in.Event.Provider == agentruntime.ProviderGCP && in.Event.RequestFacts[agentruntime.FactCredentialID] != "") {
 		return truncateRunes(agentTitleKeyNewPlace(in, actor), agentAlertTitleMax)
 	}
 	return truncateRunes(actor.phrase()+" "+agentTitlePredicate(in), agentAlertTitleMax)
@@ -374,6 +375,8 @@ func agentTitleTypeActor(e agentruntime.Event, subj agentruntime.Subject, role, 
 	switch {
 	case e.Provider == agentruntime.ProviderAzure:
 		return agentTitleAzureActor(e, subj)
+	case e.Provider == agentruntime.ProviderGCP:
+		return agentTitleGCPActor(e, subj)
 	case detect.IsAnonymous(e):
 		return agentTitleActor{kind: agentActorAnonymous, ident: []string{"not signed in"}}
 	case e.PrincipalType == "Root":
@@ -469,6 +472,12 @@ func agentTitleAPI(e agentruntime.Event) string {
 	if e.Provider == agentruntime.ProviderAzure && e.EventType == "AzureActivity" {
 		return e.EventName // it starts with the service
 	}
+	if e.Provider == agentruntime.ProviderGCP {
+		if strings.Contains(e.EventName, ".") {
+			return e.EventName // it names the service
+		}
+		return agentTitleGCPService(e) + ":" + e.EventName
+	}
 	svc := agentTitleService(e)
 	if svc == "" {
 		return e.EventName
@@ -542,6 +551,9 @@ func agentTitlePredicate(in agentTitleInput) string {
 		if strings.Contains(detail, "model calls this hour") {
 			return "made " + detail
 		}
+	}
+	if f.Detection == detect.D4 && strings.HasSuffix(detail, detect.GCPAuditReducedDetail) {
+		return agentTitleGCPAuditReduced(e)
 	}
 	base := agentTitleDid(e, in.Facts.Background)
 	switch f.Detection {
@@ -629,7 +641,11 @@ func agentTitleKeyNewPlace(in agentTitleInput, owner agentTitleActor) string {
 		}
 	}
 	owner.ident = ident
-	s := "Access key " + agentTitleQuote(agentTitleMaskKey(e.AccessKeyID)) + " of " + owner.phrase() + " was used from a new " + where
+	key := "Access key " + agentTitleQuote(agentTitleMaskKey(e.AccessKeyID))
+	if e.Provider == agentruntime.ProviderGCP {
+		key = "Service account key " + agentTitleQuote(agentTitleMaskKey(e.RequestFacts[agentruntime.FactCredentialID]))
+	}
+	s := key + " of " + owner.phrase() + " was used from a new " + where
 	act, res := agentTitleActionOf(e)
 	switch {
 	case e.AuthorizationDenied:
@@ -825,6 +841,9 @@ var agentTitleActions = map[string][2]string{
 func agentTitleActionOf(e agentruntime.Event) (agentTitleAction, string) {
 	if e.Provider == agentruntime.ProviderAzure {
 		return agentTitleAzureAction(e)
+	}
+	if e.Provider == agentruntime.ProviderGCP {
+		return agentTitleGCPAction(e)
 	}
 	res := agentTitleObject(e)
 	name := e.EventName

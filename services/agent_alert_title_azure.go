@@ -85,6 +85,9 @@ func agentTitleLastingCredential(e agentruntime.Event) string {
 	if e.Provider == agentruntime.ProviderAzure {
 		return "a client secret or certificate"
 	}
+	if e.Provider == agentruntime.ProviderGCP {
+		return "a service account key"
+	}
 	return "an access key"
 }
 
