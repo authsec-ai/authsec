@@ -58,6 +58,12 @@ import (
 // opens or extends a delivered one), so a suppression cannot swallow an
 // attacker using the same role from another client.
 //
+// Azure and Google Cloud callers (migration 583) have no ARN. Their scope names
+// one caller exactly, by the id the cloud states (detect.CloudPrincipal), and is
+// narrowed by the operation instead: a harmful detection needs one. Session
+// name, user agent and OIDC provider don't apply to them, and a Google Cloud
+// grant to everyone is never suppressed.
+//
 // The instance digest narrows a suppression to one agent instance (P12).
 // Alerts carry no instance digest in this build, so a suppression naming
 // one matches nothing yet: it never widens.
@@ -104,7 +110,12 @@ var (
 	agentSuppressionLiteralAccountRe = regexp.MustCompile(`^arn:aws[a-z-]*:(iam|sts)::[0-9]{12}:`)
 	agentScopePatternRe              = regexp.MustCompile(`^[\x21-\x7e]{1,512}$`)
 	agentUAProductRe                 = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]{0,63}$`)
-	agentOIDCProviderRe              = regexp.MustCompile(`^[A-Za-z0-9.:/_-]{1,256}$`)
+	// An Azure caller's object id, or a Google Cloud caller's address or
+	// federated subject.
+	agentCloudPrincipalRe = regexp.MustCompile(`^(azure:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|gcp:[^\s@*:/]+@[a-z0-9.-]+|gcp:principal://[\x21-\x29\x2b-\x7e]{1,480})$`)
+	agentAzureOperationRe = regexp.MustCompile(`^[a-z0-9][\x20-\x29\x2b-\x7e]{0,255}$`)
+	agentGCPOperationRe   = regexp.MustCompile(`^[a-z0-9.-]+\.googleapis\.com:[a-z0-9_./-]{1,200}$`)
+	agentOIDCProviderRe   = regexp.MustCompile(`^[A-Za-z0-9.:/_-]{1,256}$`)
 )
 
 var agentInstanceDigestRe = regexp.MustCompile(`^[A-Za-z0-9._:/+=-]{1,200}$`)
@@ -123,6 +134,8 @@ type AgentAlertSuppression struct {
 	SessionNamePattern string     `json:"session_name_pattern" gorm:"column:session_name_pattern"`
 	UserAgentProduct   string     `json:"user_agent_product" gorm:"column:user_agent_product"`
 	OIDCProvider       string     `json:"oidc_provider" gorm:"column:oidc_provider"`
+	// Operation narrows an Azure or Google Cloud scope.
+	Operation string `json:"operation" gorm:"column:operation"`
 	// HitCount / LastHitAt: the findings this suppression kept from delivery.
 	HitCount     int64      `json:"hit_count" gorm:"column:hit_count"`
 	LastHitAt    *time.Time `json:"last_hit_at" gorm:"column:last_hit_at"`
@@ -148,21 +161,21 @@ type AgentAlertSuppression struct {
 
 const agentSuppressionColumns = `id, workspace_id, identity_id, detection, instance_digest, reason, duration_days, state, renewal_of,
 	renewals, requested_by, requested_at, approved_by, approved_at, rejected_by, rejected_at, starts_at, ends_at, ended_by, ended_at,
-	end_reason, break_glass, review_due_at, principal_pattern, session_name_pattern, user_agent_product, oidc_provider, hit_count,
-	last_hit_at`
+	end_reason, break_glass, review_due_at, principal_pattern, session_name_pattern, user_agent_product, oidc_provider, operation,
+	hit_count, last_hit_at`
 
 // Scope is the suppression's scope (empty PrincipalPattern for an identity
 // suppression).
 func (s *AgentAlertSuppression) Scope() detect.Scope {
 	return detect.Scope{PrincipalPattern: s.PrincipalPattern, SessionNamePattern: s.SessionNamePattern,
-		UserAgentProduct: s.UserAgentProduct, OIDCProvider: s.OIDCProvider}
+		UserAgentProduct: s.UserAgentProduct, OIDCProvider: s.OIDCProvider, Operation: s.Operation}
 }
 
 // request is the suppression's scope and terms as a request (renewals).
 func (s *AgentAlertSuppression) request(reason string, days int) AgentAlertSuppressionRequest {
 	r := AgentAlertSuppressionRequest{Detection: s.Detection, InstanceDigest: s.InstanceDigest, PrincipalPattern: s.PrincipalPattern,
 		SessionNamePattern: s.SessionNamePattern, UserAgentProduct: s.UserAgentProduct, OIDCProvider: s.OIDCProvider,
-		Reason: reason, Days: days}
+		Operation: s.Operation, Reason: reason, Days: days}
 	if s.IdentityID != nil {
 		r.IdentityID = *s.IdentityID
 	}
@@ -178,7 +191,8 @@ func (s *AgentAlertSuppression) normalise(now time.Time) {
 // AgentAlertSuppressionRequest is POST /suppressions and, without the
 // scope, POST /suppressions/:id/renew. It names either an identity
 // (identity_id, optionally instance_digest) or a scope (principal_pattern,
-// optionally session_name_pattern, user_agent_product, oidc_provider).
+// optionally session_name_pattern, user_agent_product, oidc_provider; for an
+// Azure or Google Cloud caller, operation).
 type AgentAlertSuppressionRequest struct {
 	IdentityID         uuid.UUID `json:"identity_id"`
 	Detection          string    `json:"detection"`
@@ -187,6 +201,7 @@ type AgentAlertSuppressionRequest struct {
 	SessionNamePattern string    `json:"session_name_pattern"`
 	UserAgentProduct   string    `json:"user_agent_product"`
 	OIDCProvider       string    `json:"oidc_provider"`
+	Operation          string    `json:"operation"`
 	Reason             string    `json:"reason"`
 	// Days is the suppression's length once in force (1..90, default 30).
 	Days int `json:"days"`
@@ -220,7 +235,39 @@ func validateSuppressionTerms(reason string, days int) (string, int, error) {
 
 // scoped reports whether the request names a scope (not an identity).
 func (r *AgentAlertSuppressionRequest) scoped() bool {
-	return r.PrincipalPattern != "" || r.SessionNamePattern != "" || r.UserAgentProduct != "" || r.OIDCProvider != ""
+	return r.PrincipalPattern != "" || r.SessionNamePattern != "" || r.UserAgentProduct != "" || r.OIDCProvider != "" || r.Operation != ""
+}
+
+// cloudScope reports whether the request's scope names an Azure or Google Cloud
+// caller.
+func (r *AgentAlertSuppressionRequest) cloudScope() bool {
+	return strings.HasPrefix(r.PrincipalPattern, "azure:") || strings.HasPrefix(r.PrincipalPattern, "gcp:")
+}
+
+// validateCloudScope checks and normalises an Azure or Google Cloud scope.
+func (r *AgentAlertSuppressionRequest) validateCloudScope() error {
+	if r.PrincipalPattern = detect.NormalCloudPrincipal(r.PrincipalPattern); len(r.PrincipalPattern) > 512 || !agentCloudPrincipalRe.MatchString(r.PrincipalPattern) {
+		return GovBadParam("principal_pattern", `principal_pattern must name one caller, without "*": azure:<object id>, gcp:<service account or user address> or gcp:principal://<federated subject>.`)
+	}
+	if r.SessionNamePattern != "" || r.UserAgentProduct != "" || r.OIDCProvider != "" {
+		return GovBadParam("operation", "An Azure or Google Cloud scope is narrowed by operation only.")
+	}
+	if r.InstanceDigest != "" {
+		return GovBadParam("instance_digest", "instance_digest narrows an identity suppression only.")
+	}
+	if r.Operation == "" {
+		return nil
+	}
+	if strings.HasPrefix(r.PrincipalPattern, "azure:") {
+		if r.Operation = detect.AzureOperation(r.Operation); !agentAzureOperationRe.MatchString(r.Operation) {
+			return GovBadParam("operation", `operation must be one operation as Azure's log names it ("Microsoft.Authorization/roleAssignments/write").`)
+		}
+		return nil
+	}
+	if r.Operation = strings.ToLower(r.Operation); !agentGCPOperationRe.MatchString(r.Operation) {
+		return GovBadParam("operation", `operation must be one service and method as the audit log names them ("cloudresourcemanager.googleapis.com:SetIamPolicy").`)
+	}
+	return nil
 }
 
 // scopeSQL is the WHERE fragment that selects the suppressions of the
@@ -229,8 +276,9 @@ func (r *AgentAlertSuppressionRequest) scopeSQL() (string, []any) {
 	if !r.scoped() {
 		return `identity_id = ? AND instance_digest = ?`, []any{r.IdentityID, r.InstanceDigest}
 	}
-	return `identity_id IS NULL AND principal_pattern = ? AND session_name_pattern = ? AND user_agent_product = ? AND oidc_provider = ?`,
-		[]any{r.PrincipalPattern, r.SessionNamePattern, r.UserAgentProduct, r.OIDCProvider}
+	return `identity_id IS NULL AND principal_pattern = ? AND session_name_pattern = ? AND user_agent_product = ? AND oidc_provider = ?
+	                AND operation = ?`,
+		[]any{r.PrincipalPattern, r.SessionNamePattern, r.UserAgentProduct, r.OIDCProvider, r.Operation}
 }
 
 // lockKey names the request's scope for the advisory lock.
@@ -238,7 +286,7 @@ func (r *AgentAlertSuppressionRequest) lockKey() string {
 	if !r.scoped() {
 		return r.IdentityID.String() + ":" + r.Detection
 	}
-	return "scope:" + r.Detection + ":" + r.PrincipalPattern + "|" + r.SessionNamePattern + "|" + r.UserAgentProduct + "|" + r.OIDCProvider
+	return "scope:" + r.Detection + ":" + r.PrincipalPattern + "|" + r.SessionNamePattern + "|" + r.UserAgentProduct + "|" + r.OIDCProvider + "|" + r.Operation
 }
 
 // validate checks the request's scope and terms.
@@ -251,6 +299,7 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 	r.UserAgentProduct = strings.ToLower(strings.TrimSpace(r.UserAgentProduct))
 	r.OIDCProvider = strings.TrimSpace(r.OIDCProvider)
 	r.InstanceDigest = strings.TrimSpace(r.InstanceDigest)
+	r.Operation = strings.TrimSpace(r.Operation)
 	harmful := detect.HarmfulOnSuccess(detect.ID(r.Detection))
 	switch {
 	case r.IdentityID != uuid.Nil && r.scoped():
@@ -258,9 +307,17 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 	case r.IdentityID == uuid.Nil && r.PrincipalPattern == "":
 		return GovBadParam("principal_pattern", "identity_id or principal_pattern is required.")
 	}
-	if r.scoped() {
+	switch {
+	case r.cloudScope():
+		if err := r.validateCloudScope(); err != nil {
+			return err
+		}
+	case r.scoped():
+		if r.Operation != "" {
+			return GovBadParam("operation", "operation narrows an Azure or Google Cloud scope only.")
+		}
 		if !strings.HasPrefix(r.PrincipalPattern, "arn:") || !agentScopePatternRe.MatchString(r.PrincipalPattern) {
-			return GovBadParam("principal_pattern", `principal_pattern must be a role or user ARN, "*" matching any run of characters (at most 512 printable characters).`)
+			return GovBadParam("principal_pattern", `principal_pattern must be a role or user ARN, "*" matching any run of characters (at most 512 printable characters), or one Azure or Google Cloud caller (azure:<object id>, gcp:<address>).`)
 		}
 		if r.SessionNamePattern != "" && (len(r.SessionNamePattern) > 256 || !agentScopePatternRe.MatchString(r.SessionNamePattern)) {
 			return GovBadParam("session_name_pattern", "session_name_pattern must be at most 256 printable characters.")
@@ -276,10 +333,14 @@ func (r *AgentAlertSuppressionRequest) validate() error {
 		}
 	}
 	if harmful {
-		if !r.scoped() || !agentSuppressionLiteralAccountRe.MatchString(r.PrincipalPattern) ||
-			(r.SessionNamePattern == "" && r.UserAgentProduct == "" && r.OIDCProvider == "") {
+		narrow := agentSuppressionLiteralAccountRe.MatchString(r.PrincipalPattern) &&
+			(r.SessionNamePattern != "" || r.UserAgentProduct != "" || r.OIDCProvider != "")
+		if r.cloudScope() {
+			narrow = r.Operation != ""
+		}
+		if !narrow {
 			return govErr(http.StatusBadRequest, GovCodeSuppressionScopeRequired,
-				"This detection records a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened, a new role assumed, secrets swept, cross-account access, a sensitive action after a model call, or a Cognito sign-up's credentials used). It can be suppressed only for a scope: a principal_pattern naming a literal account (arn:aws:iam::<account>:...) narrowed by a session_name_pattern, a user_agent_product or an oidc_provider, for at most 30 days, approved by a second person. Azure callers have no such scope yet, so their alerts for this detection cannot be suppressed.",
+				"This detection records a harmful call that succeeded (a secret read, credentials created, IAM changed, logging weakened, a new role assumed, secrets swept, cross-account access, a sensitive action after a model call, or a Cognito sign-up's credentials used). It can be suppressed only for a scope: a principal_pattern naming a literal account (arn:aws:iam::<account>:...) narrowed by a session_name_pattern, a user_agent_product or an oidc_provider, or an Azure or Google Cloud caller (azure:<object id>, gcp:<address>) narrowed by an operation, for at most 30 days, approved by a second person.",
 				map[string]any{"detection": r.Detection})
 		}
 		if r.Days == 0 {
@@ -537,11 +598,11 @@ func (s *AgentAlertService) requestSuppressionTx(ctx context.Context, tx *gorm.D
 	var rows []AgentAlertSuppression
 	if err := tx.Raw(`INSERT INTO agent_alert_suppression (workspace_id, identity_id, detection, instance_digest, reason, duration_days,
 	                         state, renewal_of, renewals, requested_by, requested_at, principal_pattern, session_name_pattern,
-	                         user_agent_product, oidc_provider)
-	                  VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?, ?)
+	                         user_agent_product, oidc_provider, operation)
+	                  VALUES (?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	                  RETURNING `+agentSuppressionColumns,
 		ws, identity, req.Detection, req.InstanceDigest, req.Reason, req.Days, renewalOf, renewals, actor, now,
-		req.PrincipalPattern, req.SessionNamePattern, req.UserAgentProduct, req.OIDCProvider).Scan(&rows).Error; err != nil {
+		req.PrincipalPattern, req.SessionNamePattern, req.UserAgentProduct, req.OIDCProvider, req.Operation).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	sup := &rows[0]

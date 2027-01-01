@@ -157,19 +157,66 @@ func PrincipalARNs(e agentruntime.Event) []string {
 	return out
 }
 
+// CloudPrincipal is an Azure or Google Cloud caller as a scope names it:
+// "azure:<object id>", or "gcp:<address>" ("gcp:principal://..." for a
+// federated one). "" when the record states no id, or for another provider.
+// A display name is never used: any app can take it.
+func CloudPrincipal(e agentruntime.Event) string {
+	switch {
+	case strings.TrimSpace(e.PrincipalID) == "":
+	case e.Provider == agentruntime.ProviderAzure:
+		return NormalCloudPrincipal("azure:" + e.PrincipalID)
+	case e.Provider == agentruntime.ProviderGCP:
+		return NormalCloudPrincipal("gcp:" + e.PrincipalID)
+	}
+	return ""
+}
+
+// NormalCloudPrincipal is p as CloudPrincipal writes it. Only a federated
+// subject is case-sensitive.
+func NormalCloudPrincipal(p string) string {
+	if p = strings.TrimSpace(p); strings.HasPrefix(p, "gcp:principal://") {
+		return p
+	}
+	return strings.ToLower(p)
+}
+
+// CloudOperation is an Azure or Google Cloud event's operation as a scope names
+// it: AzureOperation's form, or "<service>:<method>" for Google Cloud, the
+// method whole: storage.buckets.delete is not storage.objects.delete.
+func CloudOperation(e agentruntime.Event) string {
+	switch e.Provider {
+	case agentruntime.ProviderAzure:
+		return AzureOperation(e.EventName)
+	case agentruntime.ProviderGCP:
+		return strings.ToLower(strings.TrimPrefix(e.EventSource, "gcp:") + ":" + strings.TrimSpace(e.EventName))
+	}
+	return ""
+}
+
 // Scope is a principal scope shared by scoped suppressions and automation
 // declarations. Empty narrowing fields match anything; PrincipalPattern is
-// required.
+// required. For AWS it is a glob over an ARN; for Azure and Google Cloud it
+// names one caller (CloudPrincipal) and Operation is the narrowing.
 type Scope struct {
 	PrincipalPattern   string `json:"principal_pattern"`
 	SessionNamePattern string `json:"session_name_pattern,omitempty"`
 	UserAgentProduct   string `json:"user_agent_product,omitempty"`
 	OIDCProvider       string `json:"oidc_provider,omitempty"`
+	Operation          string `json:"operation,omitempty"`
 }
 
 // Matches reports whether e falls in the scope.
 func (s Scope) Matches(e agentruntime.Event) bool {
 	if s.PrincipalPattern == "" {
+		return false
+	}
+	if e.Provider == agentruntime.ProviderAzure || e.Provider == agentruntime.ProviderGCP {
+		// Access given to everyone is never a pipeline's routine.
+		return s.PrincipalPattern == CloudPrincipal(e) && (s.Operation == "" || s.Operation == CloudOperation(e)) &&
+			e.RequestFacts[agentruntime.FactAccessChange] != agentruntime.AccessPublic
+	}
+	if s.Operation != "" {
 		return false
 	}
 	hit := false

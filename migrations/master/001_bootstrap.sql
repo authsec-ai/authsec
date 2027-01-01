@@ -20017,3 +20017,22 @@ ALTER TABLE public.agent_ingest_secret ADD CONSTRAINT agent_ingest_secret_kind_c
 -- gcp_pubsub: the service account a push is signed for. secret_hash is then the
 -- hash of the audience and this address, not of a secret.
 ALTER TABLE public.agent_ingest_secret ADD COLUMN IF NOT EXISTS push_account text NOT NULL DEFAULT '';
+
+-- >>> 583: suppressions scoped to an Azure or Google Cloud caller
+ALTER TABLE public.agent_alert_suppression ADD COLUMN IF NOT EXISTS operation text NOT NULL DEFAULT '' CHECK (length(operation) <= 256);
+ALTER TABLE public.agent_alert_suppression DROP CONSTRAINT IF EXISTS agent_alert_suppression_scope_chk;
+ALTER TABLE public.agent_alert_suppression ADD CONSTRAINT agent_alert_suppression_scope_chk CHECK (
+    (identity_id IS NOT NULL AND principal_pattern = '' AND session_name_pattern = ''
+         AND user_agent_product = '' AND oidc_provider = '' AND operation = '')
+    OR (identity_id IS NULL AND principal_pattern LIKE 'arn:%' AND instance_digest = '' AND operation = '')
+    OR (identity_id IS NULL AND (principal_pattern LIKE 'azure:%' OR principal_pattern LIKE 'gcp:%') AND instance_digest = ''
+         AND session_name_pattern = '' AND user_agent_product = '' AND oidc_provider = ''));
+-- One request waiting and one suppression in force per scope: the operation is part of it.
+DROP INDEX IF EXISTS public.uq_agent_alert_suppression_scope_proposed;
+CREATE UNIQUE INDEX uq_agent_alert_suppression_scope_proposed
+    ON public.agent_alert_suppression (workspace_id, detection, principal_pattern, session_name_pattern, user_agent_product, oidc_provider, operation)
+    WHERE state = 'proposed' AND identity_id IS NULL;
+DROP INDEX IF EXISTS public.uq_agent_alert_suppression_scope_active;
+CREATE UNIQUE INDEX uq_agent_alert_suppression_scope_active
+    ON public.agent_alert_suppression (workspace_id, detection, principal_pattern, session_name_pattern, user_agent_product, oidc_provider, operation)
+    WHERE state = 'active' AND identity_id IS NULL;

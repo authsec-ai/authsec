@@ -168,7 +168,8 @@ func DefaultSeverity(id ID) string {
 // DECISION L2-1 (PR #114 review §1.3; replaces SecOps P6's "never
 // suppressed"): these detections may be suppressed, but only by a SCOPED
 // suppression (a literal-account principal pattern narrowed by a session
-// name, user-agent product or OIDC provider), approved by a second person
+// name, user-agent product or OIDC provider; or one Azure or Google Cloud caller
+// and one operation), approved by a second person
 // with no break-glass, for at most 30 days; the suppressed hits are still
 // stored and counted. The daily cap applies to them as to every rule.
 //

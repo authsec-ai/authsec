@@ -495,7 +495,7 @@ func (ctl *AgentRuntimeAlertsController) CreateSuppression(c *gin.Context) {
 	}
 	var req services.AgentAlertSuppressionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {identity_id | principal_pattern (+ session_name_pattern?, user_agent_product?, oidc_provider?), detection, instance_digest?, reason, days?}."))
+		govErrorOut(c, services.GovBadParam("body", "The body must be JSON: {identity_id | principal_pattern (+ session_name_pattern?, user_agent_product?, oidc_provider? | operation?), detection, instance_digest?, reason, days?}."))
 		return
 	}
 	r, err := ctl.svc().RequestSuppression(c.Request.Context(), ws, actor, req)
