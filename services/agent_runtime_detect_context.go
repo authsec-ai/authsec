@@ -163,6 +163,8 @@ type agentDetectEnv struct {
 	azureApps    map[string]bool
 	automations  []detect.Automation
 	suppressions agentSuppressionSet
+	// policies: the declared policy in force, by identity.
+	policies map[uuid.UUID][]detect.DeclaredPolicy
 	// monitoringSince is when AuthSec started watching the batch's account
 	// (the connector's attrs.monitoring_since; zero before it existed): an
 	// alert on activity before it is historical. Zero: unknown (nothing is
@@ -426,6 +428,7 @@ func (env *agentDetectEnv) evalContext(subj agentruntime.Subject, own, actuator 
 		x.ProfileRoles = func(account, profile string) []string { return m[instanceProfileKey(account, profile)] }
 	}
 	x.OwnAccounts, x.Automations = env.ownAccounts, env.automations
+	x.Policies = env.policies[subj.IdentityID]
 	if set := awsranges.Current(); set != nil {
 		x.Outside = func(ip string) (bool, bool) {
 			inside, ok := awsranges.InsideAWSOrPrivate(set, ip)
@@ -606,6 +609,9 @@ func loadAgentDetectEnv(ctx context.Context, db *gorm.DB, ws, connectorID uuid.U
 			return err
 		}
 		if env.suppressions, err = loadAgentSuppressions(tx, ws, now); err != nil {
+			return err
+		}
+		if env.policies, err = loadAgentDeclaredPolicies(tx, ws); err != nil {
 			return err
 		}
 		env.trailReads, err = loadAgentTrailReads(tx, ws, connectorID)

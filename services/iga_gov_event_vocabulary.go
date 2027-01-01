@@ -339,6 +339,10 @@ var GovEventVocabulary = []GovEventKind{
 	{GovEventAgentAutomationRequested, GovCatAgentAlert, GovObjAgentAutomation, "An automation identity declaration was requested; it waits for a second person (tier 3, no break-glass)."},
 	{GovEventAgentAutomationDeclared, GovCatAgentAlert, GovObjAgentAutomation, "A second person brought an automation identity declaration into force."},
 	{GovEventAgentAutomationEnded, GovCatAgentAlert, GovObjAgentAutomation, "An automation identity declaration was ended."},
+	// Declared policies (agent_declared_policy.go).
+	{GovEventAgentDeclaredPolicyRequested, GovCatAgentAlert, GovObjAgentDeclaredPolicy, "A change that loosens an identity's declared policy was requested; it waits for a second person (tier 3, no break-glass)."},
+	{GovEventAgentDeclaredPolicySet, GovCatAgentAlert, GovObjAgentDeclaredPolicy, "An identity's declared policy came into force; approved_by names the second person when it allows more than the one before."},
+	{GovEventAgentDeclaredPolicyEnded, GovCatAgentAlert, GovObjAgentDeclaredPolicy, "An identity's declared policy was ended by a second person's approval."},
 	{GovEventAgentAlertSIEMDelivered, GovCatAgentAlert, GovObjAgentAlert, "An alert was delivered to a SIEM endpoint."},
 	{GovEventAgentAlertSIEMFailed, GovCatAgentAlert, GovObjAgentAlert, "An alert's delivery to a SIEM endpoint failed for good (the error carries no URL)."},
 	// Workspace R-INDICATOR entries (agent_indicator_entries.go, N1).
@@ -409,6 +413,8 @@ const (
 	GovObjAgentAlertSuppression = "agent_alert_suppression"
 	// Declared automation identities (payload key automation_id).
 	GovObjAgentAutomation = "agent_automation_identity"
+	// Declared policies (payload key policy_id).
+	GovObjAgentDeclaredPolicy = "agent_declared_policy"
 	// Agent runtime cases (payload key case_id).
 	GovObjAgentCase = "agent_case"
 	// Audit governance (payload keys change_id, operator_id).

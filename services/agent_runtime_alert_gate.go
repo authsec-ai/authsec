@@ -27,8 +27,9 @@ const (
 	// suppressions and the cap for every rule (336, L2), and historical and
 	// recurring alerts (390), one alert per workload pattern (555), and
 	// R-UNUSUAL-ACTION (578), the credential abuse rules (579), R-SLOW-SPREAD (580) and
-	// suppressions of Azure and Google Cloud callers (583).
-	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578, 579, 580, 583"
+	// suppressions of Azure and Google Cloud callers (583), and declared
+	// policies (584).
+	AgentAlertsSchemaHead = "150, 164, 165, 166, 271, 272, 335, 336, 390, 555, 578, 579, 580, 583, 584"
 	// AgentCasesSchemaHead names the migrations cases need (over 150): the
 	// cases (186), the stops' proof state (193), the alerts' credentials
 	// (271), correlation with confidence (285), suggested links (286,
@@ -51,7 +52,7 @@ const (
 var agentAlertsSchemaRelations = []string{"agent_alert", "agent_alert_siem_endpoint", "agent_alert_delivery",
 	"agent_alert_baseline", "agent_alert_setting", "agent_alert_event_seen", "agent_detection_rule_version",
 	"agent_alert_transition", "agent_alert_suppression", "agent_detect_state", "agent_guardduty_finding", "agent_indicator_feed",
-	"agent_automation_identity"}
+	"agent_automation_identity", "agent_declared_policy"}
 
 var agentCasesSchemaRelations = []string{"agent_alert", "agent_case", "agent_case_alert", "agent_case_link",
 	"agent_case_note", "agent_case_evidence", "agent_case_suggestion"}
@@ -88,7 +89,9 @@ var (
 			{"agent_alert", "agent_alert_detection_chk", string(detect.RSessionPlaces)},
 			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RSessionPlaces)},
 			{"agent_alert", "agent_alert_detection_chk", string(detect.RSlowSpread)},
-			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RSlowSpread)}}}
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.RSlowSpread)},
+			{"agent_alert", "agent_alert_detection_chk", string(detect.ROutsidePolicy)},
+			{"agent_alert_suppression", "agent_alert_suppression_detection_check", string(detect.ROutsidePolicy)}}}
 	agentCasesGate = &agentSchemaGate{head: AgentCasesSchemaHead, relations: agentCasesSchemaRelations,
 		columns: [][2]string{{"agent_containment", "proof_state"}, {"agent_alert", "access_key_ids"},
 			{"agent_case_alert", "join_strength"}, {"agent_case_alert", "matched"}, {"agent_case_link", "reason"},

@@ -619,9 +619,10 @@ func (s *AgentAlertService) requestSuppressionTx(ctx context.Context, tx *gorm.D
 		payload["renewal_of"] = *renewalOf
 	}
 	// DECISION L2-1: a suppression of a detection that records a harmful
-	// outcome that succeeded always waits for a second person.
+	// outcome that succeeded always waits for a second person. So does one of a
+	// declared policy's alerts: ending the policy needs two people as well.
 	breakGlass := false
-	if !detect.HarmfulOnSuccess(detect.ID(req.Detection)) {
+	if id := detect.ID(req.Detection); !detect.HarmfulOnSuccess(id) && id != detect.ROutsidePolicy {
 		var err error
 		if breakGlass, err = BreakGlassAllowed(ctx, tx, ws, actor); err != nil {
 			return nil, err

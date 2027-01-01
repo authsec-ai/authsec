@@ -107,8 +107,11 @@ var govActions = map[string]GovAction{
 	"agent_alert.suppression.end":     gt1, // tightens
 	// L2: declaring an automation identity loosens detection (a second
 	// person, no break-glass); ending one tightens.
-	"agent_automation.declare":         gt3,
-	"agent_automation.end":             gt1,
+	"agent_automation.declare": gt3,
+	"agent_automation.end":     gt1,
+	// A declared policy that allows more, and ending one, loosen detection.
+	"agent_declared_policy.set":        gt13,
+	"agent_declared_policy.end":        gt3,
 	"agent_alert.siem_endpoint.create": gt1,
 	"agent_alert.siem_endpoint.delete": gt1,
 	"agent_alert.siem_endpoint.test":   gt1,
@@ -303,6 +306,8 @@ var govRouteActions = map[string]string{
 	"POST " + arV1 + "/suppressions/:id/end":                "agent_alert.suppression.end",
 	"POST " + arV1 + "/automation-identities":               "agent_automation.declare",
 	"POST " + arV1 + "/automation-identities/:id/end":       "agent_automation.end",
+	"PUT " + arV1 + "/declared-policies/:id":                "agent_declared_policy.set",
+	"POST " + arV1 + "/declared-policies/:id/end":           "agent_declared_policy.end",
 	"POST " + arV1 + "/siem-endpoints":                      "agent_alert.siem_endpoint.create",
 	"DELETE " + arV1 + "/siem-endpoints/:id":                "agent_alert.siem_endpoint.delete",
 	"POST " + arV1 + "/siem-endpoints/:id/test":             "agent_alert.siem_endpoint.test",

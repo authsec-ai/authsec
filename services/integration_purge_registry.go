@@ -59,6 +59,7 @@ var IntegrationPurgeRules = map[string]string{
 	"agent_alert_event_seen":            "delete: of its identities",
 	"agent_alert_suppression":           "delete: of its identities and ARNs",
 	"agent_automation_identity":         "delete: patterns naming the account",
+	"agent_declared_policy":             "delete: of its identities",
 	"agent_detect_state":                "delete: of its identities, keys and ARNs",
 	"agent_case":                        "delete: cases whose every alert and pinned call is its own (a mixed case keeps the other integration's alerts and its notes)",
 	"agent_case_alert":                  "delete: memberships of its alerts",

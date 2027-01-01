@@ -4,6 +4,17 @@ Newest first. Each session records what was done, what was learned, and what's n
 
 ---
 
+## 2027-01-01 — Alerts on calls outside a declared policy
+
+Branch `feat/declared-policy-alerts`, on `feat/alert-automation-azure-gcp`. Migration 584 (one table, one more value in two checks; expand only).
+
+- The other rules compare an identity with its own past. Here a workspace says what one is for: `PUT /agent-runtime/declared-policies/:identity` with the operations it may perform, e.g. `s3:Get*`, `Microsoft.Storage/storageAccounts/*`, `storage.googleapis.com:storage.objects.*`.
+- `R-OUTSIDE-POLICY` alerts when that identity succeeds in any other operation: high for a change, medium for a read. It works for AWS, Azure and Google Cloud, and needs no learning time.
+- It only reports. Nothing is blocked and no permission changes.
+- A first policy, and one that allows no more than the one in force, apply at once. One that allows more, and ending one, wait for a second person.
+- Left out: refused calls, calls made before the policy was set, calls a cloud service made for the identity, AuthSec's own calls, and `sts:GetCallerIdentity`.
+- Limits: a policy names operations, not resources. Only calls that reach the logs count; most reads of data don't unless the customer logs them. Azure sign-ins and Microsoft Graph requests are not judged.
+
 ## 2027-01-01 — Suppressing alerts of a known Azure or Google Cloud caller
 
 Branch `feat/alert-automation-azure-gcp`, on `feat/gcp-audit-alerts`. Migration 583 (one column, one check, two unique indexes; expand only).
