@@ -1,6 +1,7 @@
 package services
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -25,13 +26,31 @@ func TestGCPAlertTitles(t *testing.T) {
 		{detect.D3, call("cloudresourcemanager", "SetIamPolicy", agentruntime.AccessPublic), "gave everyone access to a resource in project `p-1` (`SetIamPolicy`)"},
 		{detect.D3, call("run", "google.cloud.run.v2.Services.SetIamPolicy", agentruntime.AccessOther), "changed who has access to a resource in project `p-1` (`google.cloud.run.v2.Services.SetIamPolicy`)"},
 		{detect.D4, call("logging", "google.logging.v2.ConfigServiceV2.DeleteSink", ""), "deleted a log export (sink) in project `p-1` (`google.logging.v2.ConfigServiceV2.DeleteSink`)"},
+		{detect.D4, call("cloudresourcemanager", "SetIamPolicy", agentruntime.AccessAdmin), "reduced audit logging in project `p-1` (`SetIamPolicy`)"},
+		{detect.D4, call("logging", "google.logging.v2.ConfigServiceV2.CreateSink", ""), "created a log export (sink) in project `p-1` (`google.logging.v2.ConfigServiceV2.CreateSink`)"},
 		{detect.RDormantKey, call("storage", "storage.objects.get", ""), "called `storage.objects.get` on project `p-1` with a service account key unused for 45 days or more"},
 	} {
-		got := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "deployer"}, Finding: detect.Finding{Detection: c.rule}, Event: c.e})
+		detail := ""
+		if c.rule == detect.D4 && detect.GCPSetsAccess(c.e) {
+			detail = c.e.EventName + detect.GCPAuditReducedDetail
+		}
+		got := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "deployer"}, Finding: detect.Finding{Detection: c.rule, Detail: detail}, Event: c.e})
 		if got != who+c.want {
 			t.Errorf("title\n%s\nwant\n%s", got, who+c.want)
 		}
 	}
+}
+
+func TestGCPKeyNewPlaceTitle(t *testing.T) {
+	e := agentruntime.Event{Provider: agentruntime.ProviderGCP, EventSource: "gcp:storage.googleapis.com", EventName: "storage.objects.get", AccountID: "p-1",
+		PrincipalType: "ServiceAccount", PrincipalID: "bot@p-1.iam.gserviceaccount.com", Succeeded: true,
+		RequestFacts: map[string]string{agentruntime.FactCredentialID: "0a1b2c3d4e5f60718293"}}
+	got := agentAlertTitle(agentTitleInput{Subject: agentruntime.Subject{Name: "deployer"}, Event: e, Finding: detect.Finding{Detection: detect.RKeyNewPlace,
+		Detail: "succeeded: service account key 0a1b2c3d4e5f60718293 used from new client curl (storage.objects.get)"}})
+	if !strings.HasPrefix(got, "Service account key `") || strings.Contains(got, "``") || !strings.Contains(got, "was used from a new client curl") {
+		t.Error(got)
+	}
+	t.Log(got)
 }
 
 // A Google Cloud caller is looked up, and named when unknown, by its address.

@@ -124,7 +124,7 @@ func verifyConsoleIDToken(p ConsoleSSOProfile, clientID, rawIDToken string, clie
 		jwt.WithLeeway(idTokenLeeway),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrIdentityNotVerified, err)
+		return nil, fmt.Errorf("%w: %w", ErrIdentityNotVerified, err)
 	}
 
 	iss, _ := claims["iss"].(string)
@@ -192,13 +192,21 @@ type jwksEntry struct {
 }
 
 var (
-	jwksMu    sync.Mutex
-	jwksByURL = map[string]*jwksEntry{}
+	jwksMu     sync.Mutex
+	jwksByURL  = map[string]*jwksEntry{}
+	jwksFailed = map[string]time.Time{} // when a fetch last failed
+
+	// errJWKSUnavailable: the keys could not be fetched, which says nothing
+	// about the token.
+	errJWKSUnavailable = errors.New("signing keys unavailable")
 )
 
 const (
 	jwksMaxAge     = time.Hour
 	jwksMinRefresh = time.Minute
+	// jwksRetryAfter keeps callers from queueing behind one slow fetch after
+	// another while a provider is down.
+	jwksRetryAfter = 5 * time.Second
 )
 
 // jwksKey returns the RSA key kid names at url. The set is cached for an
@@ -219,10 +227,15 @@ func jwksKey(url, kid string, client *http.Client) (*rsa.PublicKey, error) {
 			return nil, fmt.Errorf("unknown signing key %q", kid)
 		}
 	}
+	if at, failed := jwksFailed[url]; failed && time.Since(at) < jwksRetryAfter {
+		return nil, fmt.Errorf("%w: a fetch failed moments ago", errJWKSUnavailable)
+	}
 	keys, err := fetchJWKS(url, client)
 	if err != nil {
-		return nil, err
+		jwksFailed[url] = time.Now()
+		return nil, fmt.Errorf("%w: %v", errJWKSUnavailable, err)
 	}
+	delete(jwksFailed, url)
 	jwksByURL[url] = &jwksEntry{keys: keys, fetchedAt: time.Now()}
 	if k := pickKey(keys, kid); k != nil {
 		return k, nil

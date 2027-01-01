@@ -133,6 +133,16 @@ func TestGCPIngestAuth(t *testing.T) {
 	if err != nil || v.ReceivedCount != 2 || v.RejectedCount != 3 {
 		t.Errorf("%+v %v", v, err)
 	}
+	// Google's keys can't be fetched: AuthSec's failure, not the sender's.
+	down := httptest.NewServer(http.NotFoundHandler())
+	restore := services.SetConsoleSSOProfileForTest("google", services.ConsoleSSOProfile{Kind: "google", JWKSURL: down.URL, Issuers: []string{"https://accounts.google.com"}})
+	for i := 0; i < 2; i++ {
+		if code, _ := send(conn, gcpClaims(conn), good); code != http.StatusServiceUnavailable {
+			t.Errorf("with Google's keys out of reach: %d", code)
+		}
+	}
+	restore()
+	down.Close()
 	if _, err := col.RevokeGCP(ctx, a.ws, conn); err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +171,13 @@ func TestGCPAuditRules(t *testing.T) {
 		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'project', ?, 'test')`, conn, g.ws, project)
 		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
 			known, g.ws, conn, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
+		// An organization's connector has the same account in its inventory: the
+		// alerts belong to the connector the log came from.
+		org, twin := uuid.New(), uuid.New()
+		copy(twin[:4], []byte{0, 0, 0, 0}) // first by id
+		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'organization', ?, 'test')`, org, g.ws, "org-"+name)
+		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
+			twin, g.ws, org, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
 		if _, err := services.NewCollectorService(db).EnableGCP(ctx, g.ws, conn, gcpPusher, g.author.String()); err != nil {
 			t.Fatal(err)
 		}

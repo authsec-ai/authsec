@@ -842,6 +842,9 @@ func EvaluateCtx(cfg Config, b *Baseline, e agentruntime.Event, now time.Time, x
 	if id, sev, detail, ok := gcpChange(e); ok {
 		add(id, sev, detail)
 	}
+	if gcpAuditReduced(e) {
+		add(D4, SeverityHigh, strings.TrimSpace(e.EventName)+GCPAuditReducedDetail)
+	}
 
 	// D5: N authorization denials within M minutes. Fires when the window's
 	// count reaches N.

@@ -363,8 +363,10 @@ func defaultHeartbeatSilentAfter(kind string) *int64 {
 	switch kind {
 	case agentruntime.DeliveryAWSStream:
 		d = agentEvidenceDefaultStreamSilentHB
-	case agentruntime.DeliveryAzureDiag, agentruntime.DeliveryGCPPubSub:
+	case agentruntime.DeliveryAzureDiag:
 		d = 6 * time.Hour
+	case agentruntime.DeliveryGCPPubSub:
+		d = 72 * time.Hour // the log that is always on holds only changes: a quiet weekend has none
 	case agentruntime.DeliveryK8sAudit:
 		d = time.Hour
 	default:

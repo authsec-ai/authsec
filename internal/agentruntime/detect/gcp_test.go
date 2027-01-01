@@ -33,7 +33,9 @@ func TestGCPChanges(t *testing.T) {
 		{"logging", "google.logging.v2.ConfigServiceV2.DeleteSink", "", D4, SeverityHigh},
 		{"logging", "google.logging.v2.ConfigServiceV2.UpdateSink", "", D4, SeverityMedium},
 		{"storage", "google.logging.v2.ConfigServiceV2.DeleteSink", "", "", ""}, // another service's
-		{"logging", "google.logging.v2.ConfigServiceV2.CreateSink", "", "", ""},
+		{"logging", "google.logging.v2.ConfigServiceV2.CreateSink", "", D4, SeverityMedium},
+		{"logging", "google.logging.v2.ConfigServiceV2.CreateBucket", "", "", ""},
+		{"iam", "google.iam.admin.v1.WorkforcePools.CreateWorkforcePoolProvider", "", D2, SeverityHigh},
 	} {
 		e := gcpCall(c.service, c.method, t0)
 		if c.access != "" {
@@ -49,6 +51,25 @@ func TestGCPChanges(t *testing.T) {
 		e.Succeeded, e.Provider = true, agentruntime.ProviderAzure
 		if _, _, _, ok := gcpChange(e); ok {
 			t.Errorf("%s: another provider's", c.method)
+		}
+	}
+}
+
+// An access policy can also turn audit logging down: D4, whatever else it did.
+func TestGCPAuditReduced(t *testing.T) {
+	for access, want := range map[string]bool{agentruntime.AccessRemoved: false, agentruntime.AccessAdmin: true} {
+		e := gcpCall("cloudresourcemanager", "SetIamPolicy", t0)
+		e.RequestFacts[agentruntime.FactAccessChange] = access
+		if has(EvaluateCtx(DefaultConfig(), NewBaseline(t0), e, t0, EvalContext{}), D4) {
+			t.Error("D4 with logging untouched")
+		}
+		e.RequestFacts[agentruntime.FactLoggingEffect] = agentruntime.LoggingEffectWeakens
+		if fs := EvaluateCtx(DefaultConfig(), NewBaseline(t0), e, t0, EvalContext{}); !has(fs, D4) || has(fs, D3) != want {
+			t.Errorf("%s: %+v", access, fs)
+		}
+		e.Succeeded = false
+		if has(EvaluateCtx(DefaultConfig(), NewBaseline(t0), e, t0, EvalContext{}), D4) {
+			t.Error("not known to have worked")
 		}
 	}
 }

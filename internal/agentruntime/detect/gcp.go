@@ -29,6 +29,9 @@ var gcpRules = map[string]struct {
 	"iam.googleapis.com:updateworkloadidentitypoolprovider": {D2, SeverityHigh},
 	"iam.googleapis.com:createrole":                         {D3, SeverityMedium}, // grants nobody anything by itself
 	"iam.googleapis.com:updaterole":                         {D3, SeverityHigh},   // changes what its holders may do
+	"iam.googleapis.com:createworkforcepoolprovider":        {D2, SeverityHigh},
+	"iam.googleapis.com:updateworkforcepoolprovider":        {D2, SeverityHigh},
+	"logging.googleapis.com:createsink":                     {D4, SeverityMedium}, // can send the logs to somebody else
 	"logging.googleapis.com:deletesink":                     {D4, SeverityHigh},
 	"logging.googleapis.com:deletebucket":                   {D4, SeverityHigh},
 	"logging.googleapis.com:deletelog":                      {D4, SeverityHigh},
@@ -70,6 +73,16 @@ func gcpChange(e agentruntime.Event) (id ID, severity, detail string, ok bool) {
 	}
 	r, ok := gcpRules[strings.TrimPrefix(e.EventSource, "gcp:")+":"+GCPMethod(e.EventName)]
 	return r.id, r.severity, detail, ok
+}
+
+// GCPAuditReducedDetail ends the detail of gcpAuditReduced's finding.
+const GCPAuditReducedDetail = " with audit logging reduced"
+
+// gcpAuditReduced is D4 on an access policy, which also holds the project's
+// Data Access log settings: one was taken away, or somebody was exempted.
+func gcpAuditReduced(e agentruntime.Event) bool {
+	return e.Provider == agentruntime.ProviderGCP && e.Succeeded && e.EventCategory == agentruntime.GCPLogActivity && GCPSetsAccess(e) &&
+		e.RequestFacts[agentruntime.FactLoggingEffect] == agentruntime.LoggingEffectWeakens
 }
 
 // gcpBehaviour runs R-UNUSUAL-ACTION, R-KEY-NEW-PLACE and R-DORMANT-KEY on one

@@ -47,7 +47,7 @@ var (
 // Accounts a person creates, and the ones Google creates in a project. Not
 // Google's shared agents: any customer's subscription could act as one.
 var gcpPushAccountRe = regexp.MustCompile(
-	`^([a-z0-9][a-z0-9-]{4,61}@[a-z0-9][a-z0-9.-]{3,60}\.iam\.gserviceaccount\.com|[0-9]{6,20}-compute@developer\.gserviceaccount\.com)$`)
+	`^([a-z0-9][a-z0-9-]{4,61}@[a-z0-9][a-z0-9.-]{3,60}\.iam\.gserviceaccount\.com|[0-9]{6,20}-compute@developer\.gserviceaccount\.com|[a-z][a-z0-9-]{4,61}@appspot\.gserviceaccount\.com)$`)
 
 // GCPIngestAudience is the audience the subscription's tokens must name.
 func GCPIngestAudience(connectorID uuid.UUID) string {
@@ -201,6 +201,9 @@ func (s *CollectorService) AuthenticateGCP(ctx context.Context, connectorID uuid
 	google := consoleSSOProfiles["google"]
 	consoleSSOMu.RUnlock()
 	id, err := verifyConsoleIDToken(google, GCPIngestAudience(connectorID), strings.TrimSpace(bearer), nil)
+	if errors.Is(err, errJWKSUnavailable) {
+		return nil, err
+	}
 	if err != nil || !id.EmailVerified || gcpPushHash(connectorID, id.Email) != cred.SecretHash {
 		return nil, nil
 	}

@@ -18,6 +18,9 @@ var agentTitleGCPActions = map[string][3]string{
 	"iam:updateworkloadidentitypoolprovider": {"changed", "change", "which outside identities a workload identity pool accepts"},
 	"iam:createrole":                         {"created", "create", "a custom role"},
 	"iam:updaterole":                         {"changed", "change", "a custom role"},
+	"iam:createworkforcepoolprovider":        {"let an outside identity provider into", "let an outside identity provider into", "a workforce identity pool"},
+	"iam:updateworkforcepoolprovider":        {"changed", "change", "which outside identities a workforce identity pool accepts"},
+	"logging:createsink":                     {"created", "create", "a log export (sink)"},
 	"logging:deletesink":                     {"deleted", "delete", "a log export (sink)"},
 	"logging:updatesink":                     {"changed", "change", "a log export (sink)"},
 	"logging:deletebucket":                   {"deleted", "delete", "a log bucket"},
@@ -59,6 +62,17 @@ func agentTitleGCPAction(e agentruntime.Event) (agentTitleAction, string) {
 	return agentTitleAction{past: p[0], inf: p[1]}, p[2]
 }
 
+// agentTitleGCPAuditReduced is D4's title for an access policy that also
+// reduced audit logging.
+func agentTitleGCPAuditReduced(e agentruntime.Event) string {
+	_, res := agentTitleGCPAction(e)
+	_, where, ok := strings.Cut(res, " in ")
+	if ok {
+		where = " in " + where
+	}
+	return "reduced audit logging" + where + " (" + agentTitleQuote(agentTitleAPI(e)) + ")"
+}
+
 // agentTitleGCPActor names a Google Cloud caller.
 func agentTitleGCPActor(e agentruntime.Event, subj agentruntime.Subject) agentTitleActor {
 	a := agentTitleActor{kind: agentActorPrincipal, name: firstNonEmpty(subj.Name, e.PrincipalID)}
@@ -67,6 +81,8 @@ func agentTitleGCPActor(e agentruntime.Event, subj agentruntime.Subject) agentTi
 		a.kind, a.ident = agentActorUser, []string{"Google account"}
 	case "ServiceAccount":
 		a.ident = []string{"Google Cloud service account"}
+	case "GoogleService":
+		a.ident = []string{"Google service agent"}
 	case "Federated":
 		a.ident = []string{"outside identity"}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -77,19 +78,31 @@ type gcpEntry struct {
 					Role   string `json:"role"`
 					Member string `json:"member"`
 				} `json:"bindingDeltas"`
+				AuditConfigs []struct {
+					Action         string `json:"action"`
+					ExemptedMember string `json:"exemptedMember"`
+				} `json:"auditConfigDeltas"`
 			} `json:"policyDelta"`
 		} `json:"serviceData"`
 	} `json:"protoPayload"`
 }
 
-// SplitPubSubBody is the message a Pub/Sub push request carries.
+// SplitPubSubBody is the message a Pub/Sub push request carries, which is the
+// whole body when the subscription has payload unwrapping on.
 func SplitPubSubBody(body []byte) (json.RawMessage, error) {
 	var env struct {
+		LogName string `json:"logName"`
 		Message struct {
 			Data string `json:"data"`
 		} `json:"message"`
 	}
-	if err := json.Unmarshal(body, &env); err != nil || env.Message.Data == "" {
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, ErrCollectorBody
+	}
+	if env.Message.Data == "" {
+		if env.LogName != "" {
+			return body, nil
+		}
 		return nil, ErrCollectorBody
 	}
 	raw, err := base64.StdEncoding.DecodeString(env.Message.Data)
@@ -158,6 +171,8 @@ func ParseGCPRecord(raw json.RawMessage) GCPRecord {
 	switch {
 	case log == "system_event":
 		e.PrincipalType = "GoogleService"
+	case gcpServiceAgentRe.MatchString(email):
+		e.PrincipalType, e.PrincipalID = "GoogleService", clip(email)
 	case strings.HasSuffix(email, ".gserviceaccount.com"):
 		e.PrincipalType, e.PrincipalID = "ServiceAccount", clip(email)
 		if _, key, ok := strings.Cut(a.ServiceAccountKeyName, "/keys/"); ok {
@@ -199,8 +214,23 @@ func ParseGCPRecord(raw json.RawMessage) GCPRecord {
 		}
 	}
 	setFact(FactAccessChange, change)
+	for _, a := range p.ServiceData.PolicyDelta.AuditConfigs {
+		// An exemption is the one entry whose removal logs more.
+		if strings.EqualFold(a.Action, "REMOVE") == (a.ExemptedMember == "") {
+			setFact(FactLoggingEffect, LoggingEffectWeakens)
+		}
+	}
 	return GCPRecord{Event: e, Container: clip(container)}
 }
+
+// gcpServiceAgentRe matches the accounts Google's own services act as. Their
+// behaviour is not the customer's to explain, so only the risky changes they
+// make are reported. Cloud Build's, Compute's and App Engine's accounts run the
+// customer's code and are not here.
+var gcpServiceAgentRe = regexp.MustCompile(`^(service-[0-9]+@(gcp-sa-[a-z0-9-]+|gcp-gae-service|gae-api-prod|compute-system|container-engine-robot|` +
+	`containerregistry|container-analysis|serverless-robot-prod|gcf-admin-robot|gs-project-accounts|dataproc-accounts|dataflow-service-producer-prod|` +
+	`cloudcomposer-accounts|cloud-filer|cloud-redis|cloud-memcache-sa|cloud-ml|cloud-tpu|dlp-api|firebase-rules|security-center-api|` +
+	`service-networking|service-consumer-management|remotebuildexecution)\.iam|[0-9]+@cloudservices)\.gserviceaccount\.com$`)
 
 var gcpGrantRank = map[string]int{AccessRemoved: 1, AccessOther: 2, AccessAdmin: 3, AccessPublic: 4}
 

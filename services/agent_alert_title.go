@@ -551,6 +551,9 @@ func agentTitlePredicate(in agentTitleInput) string {
 			return "made " + detail
 		}
 	}
+	if f.Detection == detect.D4 && strings.HasSuffix(detail, detect.GCPAuditReducedDetail) {
+		return agentTitleGCPAuditReduced(e)
+	}
 	base := agentTitleDid(e, in.Facts.Background)
 	switch f.Detection {
 	case detect.D6, detect.D7:
@@ -637,7 +640,11 @@ func agentTitleKeyNewPlace(in agentTitleInput, owner agentTitleActor) string {
 		}
 	}
 	owner.ident = ident
-	s := "Access key " + agentTitleQuote(agentTitleMaskKey(e.AccessKeyID)) + " of " + owner.phrase() + " was used from a new " + where
+	key := "Access key " + agentTitleQuote(agentTitleMaskKey(e.AccessKeyID))
+	if e.Provider == agentruntime.ProviderGCP {
+		key = "Service account key " + agentTitleQuote(agentTitleMaskKey(e.RequestFacts[agentruntime.FactCredentialID]))
+	}
+	s := key + " of " + owner.phrase() + " was used from a new " + where
 	act, res := agentTitleActionOf(e)
 	switch {
 	case e.AuthorizationDenied:

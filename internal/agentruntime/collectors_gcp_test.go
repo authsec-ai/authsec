@@ -90,8 +90,43 @@ func TestGCPAccessChange(t *testing.T) {
 	}
 }
 
+func TestGCPAuditConfigChange(t *testing.T) {
+	for deltas, want := range map[string]string{
+		`{"action":"REMOVE","service":"allServices","logType":"DATA_READ"}`:                           LoggingEffectWeakens,
+		`{"action":"ADD","service":"allServices","exemptedMember":"user:a","logType":"DATA_READ"}`:    LoggingEffectWeakens,
+		`{"action":"ADD","service":"allServices","logType":"DATA_READ"}`:                              "",
+		`{"action":"REMOVE","service":"allServices","exemptedMember":"user:a","logType":"DATA_READ"}`: "",
+	} {
+		e := ParseGCPRecord(gcpLog("activity", `{}`, `,"serviceData":{"policyDelta":{"auditConfigDeltas":[`+deltas+`]}}}`)).Event
+		if got := e.RequestFacts[FactLoggingEffect]; got != want {
+			t.Errorf("%s: %q, want %q", deltas, got, want)
+		}
+	}
+}
+
+// Only Google's own agents: an account of a customer can't pass for one.
+func TestGCPServiceAgents(t *testing.T) {
+	for who, want := range map[string]string{
+		"service-123@compute-system.iam.gserviceaccount.com": "GoogleService",
+		"service-123@gcp-sa-pubsub.iam.gserviceaccount.com":  "GoogleService",
+		"123@cloudservices.gserviceaccount.com":              "GoogleService",
+		"service-123@my-project.iam.gserviceaccount.com":     "ServiceAccount",
+		"bot@compute-system.iam.gserviceaccount.com":         "ServiceAccount",
+		"123@cloudbuild.gserviceaccount.com":                 "ServiceAccount",
+		"123-compute@developer.gserviceaccount.com":          "ServiceAccount",
+	} {
+		if e := ParseGCPRecord(gcpLog("activity", `{"principalEmail":"`+who+`"}`, "}")).Event; e.PrincipalType != want || e.PrincipalID != who {
+			t.Errorf("%s: %s %s", who, e.PrincipalType, e.PrincipalID)
+		}
+	}
+}
+
 func TestSplitPubSubBody(t *testing.T) {
 	if raw, err := SplitPubSubBody([]byte(`{"message":{"data":"` + base64.StdEncoding.EncodeToString([]byte(`{"a":1}`)) + `","messageId":"1"},"subscription":"s"}`)); err != nil || string(raw) != `{"a":1}` {
+		t.Errorf("%s %v", raw, err)
+	}
+	// A subscription with payload unwrapping on sends the entry itself.
+	if raw, err := SplitPubSubBody([]byte(`{"logName":"projects/p/logs/x"}`)); err != nil || string(raw) != `{"logName":"projects/p/logs/x"}` {
 		t.Errorf("%s %v", raw, err)
 	}
 	for _, bad := range []string{``, `[]`, `{}`, `{"message":{}}`, `{"message":{"data":"%%"}}`} {

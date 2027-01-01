@@ -43,7 +43,7 @@ func gcpKeyUseRead(tx *gorm.DB, ws uuid.UUID, now time.Time) func(project string
 func gcpIdentityByEmail(tx *gorm.DB, ws, connector uuid.UUID, email string) *gorm.DB {
 	return tx.Table("cloud_identity").Select("id, connector_id, kind, native_id, name, attrs").
 		Where("workspace_id = ? AND kind = ? AND lower(attrs->>'email') = ?", ws, models.CloudIdentityGCPServiceAccount, email).
-		Order(gorm.Expr("connector_id <> ?", connector))
+		Order("connector_id <> '" + connector.String() + "'") // gorm ignores an expression here
 }
 
 // gcpModelCallWindow is how far back a model call makes an AI workload.
