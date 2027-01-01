@@ -1054,7 +1054,7 @@ func (r *agentRuntimeResolver) Resolve(ctx context.Context, ws, connectorID uuid
 			q = q.Where("connector_id = ?", connectorID)
 		}
 		if a.How == attributionGCPEmail {
-			q = gcpIdentityByEmail(tx, ws, connectorID, a.ARN)
+			q = gcpIdentityByEmail(tx, ws, a.ARN)
 		}
 		if err := q.Order("id").Limit(1).Scan(&idents).Error; err != nil {
 			return err

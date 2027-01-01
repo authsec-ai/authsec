@@ -43,12 +43,13 @@ func gcpKeyUseRead(tx *gorm.DB, ws uuid.UUID, now time.Time) func(project string
 	}
 }
 
-// gcpIdentityByEmail finds a service account by its address, in the connector's
-// own inventory first: an account of one project works in others.
-func gcpIdentityByEmail(tx *gorm.DB, ws, connector uuid.UUID, email string) *gorm.DB {
+// gcpIdentityByEmail finds a service account by its address, whichever
+// connector scanned it: an account of one project works in others. An account
+// deleted and made again has the same address; the one seen last counts.
+func gcpIdentityByEmail(tx *gorm.DB, ws uuid.UUID, email string) *gorm.DB {
 	return tx.Table("cloud_identity").Select("id, connector_id, kind, native_id, name, attrs").
 		Where("workspace_id = ? AND kind = ? AND lower(attrs->>'email') = ?", ws, models.CloudIdentityGCPServiceAccount, email).
-		Order("connector_id <> '" + connector.String() + "'") // gorm ignores an expression here
+		Order("last_seen_at DESC")
 }
 
 // gcpModelCallWindow is how far back a model call makes an AI workload.

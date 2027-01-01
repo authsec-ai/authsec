@@ -70,7 +70,7 @@ func agentTitleGCPAuditReduced(e agentruntime.Event) string {
 	if ok {
 		where = " in " + where
 	}
-	return "reduced audit logging" + where + " (" + agentTitleQuote(agentTitleAPI(e)) + ")"
+	return "reduced audit logging" + where + " (" + agentTitleQuote(e.EventName) + ")"
 }
 
 // agentTitleGCPActor names a Google Cloud caller.

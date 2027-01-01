@@ -97,7 +97,8 @@ func agentAlertTitle(in agentTitleInput) string {
 		in.Event = agentTitleUnnamedSecrets(in.Event)
 	}
 	actor := agentTitleActorOf(in)
-	if in.Finding.Detection == detect.RKeyNewPlace && strings.HasPrefix(in.Event.AccessKeyID, "AKIA") {
+	if in.Finding.Detection == detect.RKeyNewPlace && (strings.HasPrefix(in.Event.AccessKeyID, "AKIA") ||
+		in.Event.Provider == agentruntime.ProviderGCP && in.Event.RequestFacts[agentruntime.FactCredentialID] != "") {
 		return truncateRunes(agentTitleKeyNewPlace(in, actor), agentAlertTitleMax)
 	}
 	return truncateRunes(actor.phrase()+" "+agentTitlePredicate(in), agentAlertTitleMax)

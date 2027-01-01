@@ -171,13 +171,13 @@ func TestGCPAuditRules(t *testing.T) {
 		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'project', ?, 'test')`, conn, g.ws, project)
 		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
 			known, g.ws, conn, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
-		// An organization's connector has the same account in its inventory: the
-		// alerts belong to the connector the log came from.
+		// An account deleted earlier had the same address, in an organization's
+		// connector: the alerts belong to the one seen last.
 		org, twin := uuid.New(), uuid.New()
 		copy(twin[:4], []byte{0, 0, 0, 0}) // first by id
 		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'org', ?, 'test')`, org, g.ws, "org-"+name)
-		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
-			twin, g.ws, org, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
+		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs, last_seen_at) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb, now() - interval '9 days')`,
+			twin, g.ws, org, "//iam.googleapis.com/serviceAccounts/old-"+name, `{"email":"`+bot+`"}`)
 		if name == "notai" {
 			p3exec(t, db, `INSERT INTO agent_label_override (workspace_id, connector_id, identity_arn, label, reason, decided_by, decided_at)
 				VALUES (?, ?, ?, 'not_ai_workload', 'a backup job', ?, now())`, g.ws, conn, "//iam.googleapis.com/serviceAccounts/"+name, g.author)
