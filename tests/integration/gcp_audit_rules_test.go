@@ -175,7 +175,7 @@ func TestGCPAuditRules(t *testing.T) {
 		// alerts belong to the connector the log came from.
 		org, twin := uuid.New(), uuid.New()
 		copy(twin[:4], []byte{0, 0, 0, 0}) // first by id
-		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'organization', ?, 'test')`, org, g.ws, "org-"+name)
+		p3exec(t, db, `INSERT INTO cloud_connector (id, workspace_id, provider, scope_kind, scope_id, auth_ref) VALUES (?, ?, 'gcp', 'org', ?, 'test')`, org, g.ws, "org-"+name)
 		p3exec(t, db, `INSERT INTO cloud_identity (id, workspace_id, connector_id, kind, native_id, name, attrs) VALUES (?, ?, ?, 'gcp_service_account', ?, 'helper', ?::jsonb)`,
 			twin, g.ws, org, "//iam.googleapis.com/serviceAccounts/"+name, `{"email":"`+bot+`"}`)
 		if _, err := services.NewCollectorService(db).EnableGCP(ctx, g.ws, conn, gcpPusher, g.author.String()); err != nil {
